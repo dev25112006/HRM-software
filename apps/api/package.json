@@ -6,8 +6,8 @@
     "build": "node scripts/prisma.cjs generate-if-needed && nest build",
     "dev": "node scripts/dev-watch.cjs",
     "test:watch-lock": "node --test --test-isolation=none scripts/watch-lock.test.cjs scripts/prisma-generation-lock.test.cjs scripts/prisma-generation-retry.test.cjs",
-    "start": "node dist/main",
-    "start:prod": "node dist/main",
+    "start": "node dist/main.js",
+    "start:prod": "node scripts/start-prod.cjs",
     "lint": "eslint \"src/**/*.ts\" --cache --cache-location .cache/eslint/api",
     "typecheck": "tsc -p tsconfig.build.json --noEmit",
     "test": "jest",
@@ -32,7 +32,8 @@
     "demo:verify:all-http-login": "ts-node src/dev/verify-all-demo-http-login.ts",
     "demo:seed:super-admin": "ts-node src/dev/seed-super-admin-data.ts",
     "staging:bootstrap-admin": "ts-node src/staging/bootstrap-platform-admin.ts",
-    "staging:provision-demos": "ts-node src/staging/provision-demo-organizations.ts"
+    "staging:provision-demos": "ts-node src/staging/provision-demo-organizations.ts",
+    "storage:migrate:cloudinary": "ts-node src/dev/migrate-stored-files-to-cloudinary.ts"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1186.0",
@@ -46,6 +47,7 @@
     "@prisma/client": "6.19.3",
     "class-transformer": "^0.5.1",
     "class-validator": "^0.14.1",
+    "cloudinary": "^2.11.0",
     "compression": "^1.8.2",
     "dotenv": "^16.4.5",
     "nodemailer": "^10.6.6",
