@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "scripts": {
-    "build": "node scripts/prisma.cjs generate-if-needed && nest build",
+    "build": "pnpm --filter @hrm/shared build && node scripts/prisma.cjs generate-if-needed && nest build",
     "dev": "node scripts/dev-watch.cjs",
     "test:watch-lock": "node --test --test-isolation=none scripts/watch-lock.test.cjs scripts/prisma-generation-lock.test.cjs scripts/prisma-generation-retry.test.cjs",
     "start": "node dist/main.js",
