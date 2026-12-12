@@ -26,6 +26,12 @@ import { AccountAccessModule } from './account-access/account-access.module';
 import { NotificationsModule } from './notifications/notifications.module';
 import { AiModule } from './ai/ai.module';
 import { EmployeeExperienceModule } from './employee-experience/employee-experience.module';
+import { EmployeeLifecycleModule } from './employee-lifecycle/employee-lifecycle.module';
+import { EngagementModule } from './engagement/engagement.module';
+import { HolidaysModule } from './holidays/holidays.module';
+import { EmailModule } from './email/email.module';
+import { ProjectsModule } from './projects/projects.module';
+import { GlobalSearchModule } from './global-search/global-search.module';
 
 @Module({
   imports: [
@@ -49,6 +55,12 @@ import { EmployeeExperienceModule } from './employee-experience/employee-experie
     AccountAccessModule,
     AiModule,
     EmployeeExperienceModule,
+    EmployeeLifecycleModule,
+    EngagementModule,
+    HolidaysModule,
+    EmailModule,
+    ProjectsModule,
+    GlobalSearchModule,
   ],
   controllers: [],
   providers: [

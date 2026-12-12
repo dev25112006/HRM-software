@@ -30,6 +30,12 @@ enum VendorStatus {
   INACTIVE
 }
 
+enum VendorPaymentStatus {
+  PAID
+  PARTIAL
+  DUE
+}
+
 enum DocumentCategory {
   PERSONAL
   PROFESSIONAL
@@ -54,6 +60,8 @@ enum EmploymentType {
   CONTRACT
   INTERN
   SEASONAL
+  TEMPORARY
+  FREELANCER
 }
 
 enum JobPublicationStatus {
@@ -72,10 +80,88 @@ enum PublicJobEventType {
 
 enum EmploymentStatus {
   ACTIVE
+  PROBATION
   LEAVE_WITHOUT_PAY
+  NOTICE_PERIOD
   TERMINATED
   RESIGNED
   RETIRED
+  INACTIVE
+}
+
+enum EmployeeLifecycleType {
+  ONBOARDING
+  OFFBOARDING
+}
+
+enum EmployeeLifecycleCaseStatus {
+  PENDING_APPROVAL
+  IN_PROGRESS
+  COMPLETED
+  CANCELLED
+}
+
+enum EmployeeLifecycleStageStatus {
+  NOT_STARTED
+  IN_PROGRESS
+  COMPLETED
+}
+
+enum EmployeeLifecycleTaskStatus {
+  TODO
+  IN_PROGRESS
+  COMPLETED
+  BLOCKED
+  NOT_APPLICABLE
+}
+
+enum EmployeeLifecycleTaskKind {
+  GENERAL
+  EMPLOYEE_PROFILE
+  DOCUMENT
+  ASSET_RETURN
+  TRAINING
+  PAYROLL
+  IT_ACCESS
+}
+
+enum EmployeeLifecyclePriority {
+  LOW
+  NORMAL
+  HIGH
+  URGENT
+}
+
+enum EmployeeLifecycleApprovalStep {
+  MANAGER
+  HR
+}
+
+enum EmployeeLifecycleApprovalStatus {
+  PENDING
+  APPROVED
+  REJECTED
+}
+
+enum EngagementContentType {
+  ANNOUNCEMENT
+  COMPANY_NEWS
+  TEAM_CELEBRATION
+}
+
+enum EngagementContentStatus {
+  DRAFT
+  PUBLISHED
+  ARCHIVED
+}
+
+enum EngagementAudienceType {
+  ALL_EMPLOYEES
+  SPECIFIC_EMPLOYEES
+  DEPARTMENTS
+  DESIGNATIONS
+  ROLES
+  CUSTOM
 }
 
 enum Gender {
@@ -93,6 +179,20 @@ enum PayrollPeriodStatus {
   FINALIZED
 }
 
+enum EmailNotificationStatus {
+  PENDING
+  PROCESSING
+  RETRYING
+  SENT
+  FAILED
+  CANCELLED
+}
+
+enum HolidayStatus {
+  ACTIVE
+  INACTIVE
+}
+
 enum SalaryComponentType {
   EARNING
   DEDUCTION
@@ -101,6 +201,22 @@ enum SalaryComponentType {
 enum SalaryComponentCalculation {
   FIXED
   PERCENT_OF_BASE
+}
+
+enum SalaryType {
+  MONTHLY
+  ANNUAL
+  HOURLY
+}
+
+enum EmployeeProfileOptionCategory {
+  BUSINESS_UNIT
+  TEAM
+  WORK_LOCATION
+  COST_CENTER
+  EMPLOYEE_CATEGORY
+  NATIONALITY
+  MARITAL_STATUS
 }
 
 model Organization {
@@ -122,13 +238,19 @@ model Organization {
   departments                Department[]
   designations               Designation[]
   employeeProfiles           EmployeeProfile[]
+  employeeProfileDetails     EmployeeProfileDetails[]
+  employeeProfileOptions     EmployeeProfileOption[]
+  employeePayrollPrivateData EmployeePayrollPrivateDetails[]
   employmentRecords          EmploymentRecord[]
   attendanceRecords          AttendanceRecord[]
+  attendanceBreaks           AttendanceBreak[]
   auditLogs                  AuditLog[]
   sessions                   Session[]
   leaveTypes                 LeaveType[]
+  departmentLeavePolicies   DepartmentLeavePolicy[]
   leaveBalances              LeaveBalance[]
   leaveApplications          LeaveApplication[]
+  holidays                   OrganizationHoliday[]
   leaveBalanceLedgerEntries  LeaveBalanceLedger[]
   shifts                     Shift[]
   employeeShiftAssignments   EmployeeShiftAssignment[]
@@ -159,6 +281,7 @@ model Organization {
   payrollPeriods             PayrollPeriod[]
   payrollRecords             PayrollRecord[]
   vendors                    Vendor[]
+  vendorPurchases             VendorPurchase[]
   documentTypes              DocumentType[]
   documentRequirements       DocumentRequirement[]
   employeeDocuments          EmployeeDocument[]
@@ -166,6 +289,25 @@ model Organization {
   documentReviews            DocumentReview[]
   accountAccessHistory       AccountAccessHistory[]
   notifications              Notification[]
+  employeeLifecycleCases       EmployeeLifecycleCase[]
+  employeeLifecycleStages      EmployeeLifecycleStage[]
+  employeeLifecycleTasks       EmployeeLifecycleTask[]
+  employeeLifecycleApprovals   EmployeeLifecycleApproval[]
+  employeeLifecycleEvents      EmployeeLifecycleEvent[]
+  employeeLifecycleComments    EmployeeLifecycleTaskComment[]
+  employeeLifecycleAttachments EmployeeLifecycleAttachment[]
+  emailNotifications         EmailNotification[]
+  emailConfiguration         EmailConfiguration?
+  employeeLifecycleTemplates   EmployeeLifecycleTemplate[]
+  engagementPosts              EngagementPost[]
+  aiUsageEvents                AiUsageEvent[]
+  aiTokenWallet                AiTokenWallet?
+  aiTokenTransactions          AiTokenTransaction[]
+  aiTokenPurchases              AiTokenPurchase[]
+  projects                      Project[]
+  projectMembers                ProjectMember[]
+  projectTaskAssignments        ProjectTaskAssignee[]
+  projectTaskComments           ProjectTaskComment[]
 
   @@index([slug])
   @@index([status])
@@ -185,6 +327,14 @@ model User {
   avatarUrl                  String?
   timeZone                   String    @default("UTC")
   locale                     String    @default("en")
+  aiUsageEvents              AiUsageEvent[]
+  aiTokenTransactions        AiTokenTransaction[]
+  aiTokenPurchases            AiTokenPurchase[]
+  projectsManaged             Project[] @relation("ProjectManager")
+  projectMemberships          ProjectMember[]
+  projectTasksCreated         ProjectTask[] @relation("ProjectTaskCreator")
+  projectTaskAssignments      ProjectTaskAssignee[]
+  projectTaskComments         ProjectTaskComment[]
   isActive                   Boolean   @default(true)
   lastLoginAt                DateTime?
 
@@ -233,6 +383,21 @@ model User {
   hrAssetsCreated                  HrAsset[]                    @relation("HrAssetCreatedBy")
   hrAssetAssignmentsMade           HrAssetAssignment[]          @relation("HrAssetAssignmentAssignedBy")
   assetRequestsResolved            AssetRequest[]               @relation("AssetRequestResolvedBy")
+  lifecycleCasesInitiated          EmployeeLifecycleCase[]        @relation("LifecycleCaseInitiator")
+  lifecycleCasesManaged            EmployeeLifecycleCase[]        @relation("LifecycleCaseManagerApprover")
+  lifecycleCasesCancelled          EmployeeLifecycleCase[]        @relation("LifecycleCaseCanceller")
+  lifecycleCasesCompleted          EmployeeLifecycleCase[]        @relation("LifecycleCaseCompleter")
+  lifecycleTasksAssigned           EmployeeLifecycleTask[]        @relation("LifecycleTaskAssignee")
+  lifecycleTasksCompleted          EmployeeLifecycleTask[]        @relation("LifecycleTaskCompleter")
+  lifecycleApprovalsAssigned       EmployeeLifecycleApproval[]    @relation("LifecycleApprovalAssignee")
+  lifecycleApprovalsDecided        EmployeeLifecycleApproval[]    @relation("LifecycleApprovalDecider")
+  lifecycleEventsAuthored          EmployeeLifecycleEvent[]       @relation("LifecycleEventActor")
+  lifecycleCommentsAuthored        EmployeeLifecycleTaskComment[] @relation("LifecycleCommentAuthor")
+  lifecycleAttachmentsUploaded     EmployeeLifecycleAttachment[]  @relation("LifecycleAttachmentUploader")
+  lifecycleTemplatesCreated        EmployeeLifecycleTemplate[]    @relation("LifecycleTemplateCreator")
+  engagementPostsCreated           EngagementPost[]               @relation("EngagementPostCreator")
+  engagementPostsUpdated           EngagementPost[]               @relation("EngagementPostUpdater")
+  organizationHolidaysCreated       OrganizationHoliday[]          @relation("OrganizationHolidayCreator")
 
   @@index([email])
   @@index([deletedAt])
@@ -257,6 +422,7 @@ model Role {
   platformUsers           User[]                   @relation("PlatformRole")
   platformInvitations     PlatformInvitation[]
   organizationInvitations OrganizationInvitation[]
+  engagementAudienceRoles EngagementAudienceRole[]
   // NOTE: Partial unique index for platform role keys cannot be expressed in
   // Prisma schema DSL. Required raw SQL (see migration plan):
   // CREATE UNIQUE INDEX IF NOT EXISTS role_platform_key_unique
@@ -390,6 +556,7 @@ model Branch {
   deletedAt DateTime?
 
   departments       Department[]
+  holidays          OrganizationHoliday[]
   employeeProfiles  EmployeeProfile[]
   employmentRecords EmploymentRecord[] @relation("EmploymentRecordBranch")
 
@@ -415,9 +582,14 @@ model Department {
   children             Department[]          @relation("DepartmentHierarchy")
   employeeProfiles     EmployeeProfile[]     @relation("EmployeeProfileDepartment")
   designations         Designation[]
+  engagementAudience   EngagementAudienceDepartment[]
   documentRequirements DocumentRequirement[]
+  leavePolicies        DepartmentLeavePolicy[]
+  supportTickets      SupportTicket[]
+  shiftAssignments     EmployeeShiftAssignment[]
   employmentRecords    EmploymentRecord[]    @relation("EmploymentRecordDepartment")
   jobOpenings          JobOpening[]
+  holidays             OrganizationHoliday[]
   isActive             Boolean               @default(true)
 
   createdAt DateTime  @default(now())
@@ -448,6 +620,7 @@ model Designation {
   deletedAt DateTime?
 
   employeeProfiles     EmployeeProfile[]
+  engagementAudience   EngagementAudienceDesignation[]
   documentRequirements DocumentRequirement[]
   employmentRecords    EmploymentRecord[]    @relation("EmploymentRecordDesignation")
   jobOpenings          JobOpening[]
@@ -488,8 +661,11 @@ model EmployeeProfile {
   deletedAt DateTime?
 
   employmentRecords         EmploymentRecord[]
+  profileDetails            EmployeeProfileDetails?
+  payrollPrivateDetails     EmployeePayrollPrivateDetails?
   shiftAssignments          EmployeeShiftAssignment[]
   attendanceRecords         AttendanceRecord[]
+  attendanceBreaks          AttendanceBreak[]
   leaveBalances             LeaveBalance[]
   leaveApplications         LeaveApplication[]
   leaveBalanceLedgerEntries LeaveBalanceLedger[]
@@ -502,6 +678,8 @@ model EmployeeProfile {
   supportTickets            SupportTicket[]
   hrAssetAssignments        HrAssetAssignment[]
   assetRequests             AssetRequest[]
+  lifecycleCases            EmployeeLifecycleCase[]
+  engagementAudience        EngagementAudienceMember[]
 
   @@unique([organizationId, employeeId])
   @@unique([id, organizationId])
@@ -513,6 +691,319 @@ model EmployeeProfile {
   @@index([managerId])
   @@index([employmentStatus])
   @@index([deletedAt])
+}
+
+model EmployeeProfileDetails {
+  id                            String          @id @default(uuid())
+  organizationId                String
+  organization                  Organization    @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  employeeProfileId             String
+  employeeProfile                EmployeeProfile @relation(fields: [employeeProfileId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  personalEmail                 String?
+  alternatePhone                String?
+  maritalStatus                 String?
+  bloodGroup                    String?
+  currentAddress                String?
+  permanentAddress              String?
+  city                          String?
+  state                         String?
+  country                       String?
+  postalCode                    String?
+  emergencyContactName          String?
+  emergencyContactRelationship  String?
+  emergencyContactPhone         String?
+  emergencyContactEmail         String?
+  probationEndDate              DateTime?       @db.Date
+  confirmationDate              DateTime?       @db.Date
+  workLocation                  String?
+  businessUnit                  String?
+  team                          String?
+  costCenter                    String?
+  employeeCategory              String?
+  noticePeriodDays              Int?
+  contractStartDate             DateTime?       @db.Date
+  contractEndDate               DateTime?       @db.Date
+  exitDate                      DateTime?       @db.Date
+  exitReason                    String?
+  createdAt                     DateTime        @default(now())
+  updatedAt                     DateTime        @updatedAt
+
+  @@unique([employeeProfileId, organizationId])
+  @@index([organizationId])
+}
+
+model EmployeeProfileOption {
+  id             String                        @id @default(uuid())
+  organizationId String
+  organization   Organization                  @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  category       EmployeeProfileOptionCategory
+  value          String
+  normalizedValue String
+  createdById    String?
+  createdAt      DateTime                      @default(now())
+
+  @@unique([organizationId, category, normalizedValue])
+  @@index([organizationId, category, value])
+}
+
+model EmployeePayrollPrivateDetails {
+  id                String          @id @default(uuid())
+  organizationId    String
+  organization      Organization    @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  employeeProfileId String
+  employeeProfile   EmployeeProfile @relation(fields: [employeeProfileId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  encryptedDetails  String          @db.Text
+  updatedAt         DateTime        @updatedAt
+
+  @@unique([employeeProfileId, organizationId])
+  @@index([organizationId])
+}
+
+model EmployeeLifecycleCase {
+  id                String                      @id @default(uuid())
+  organizationId    String
+  organization      Organization                @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  employeeProfileId String
+  employeeProfile   EmployeeProfile             @relation(fields: [employeeProfileId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  type              EmployeeLifecycleType
+  status            EmployeeLifecycleCaseStatus @default(IN_PROGRESS)
+  title             String
+  separationType    String?
+  reason            String?
+  effectiveDate     DateTime                    @db.Date
+  lastWorkingDate   DateTime?                   @db.Date
+  initiatedById     String
+  initiatedBy       User                        @relation("LifecycleCaseInitiator", fields: [initiatedById], references: [id], onDelete: Restrict)
+  managerApproverId String?
+  managerApprover   User?                       @relation("LifecycleCaseManagerApprover", fields: [managerApproverId], references: [id], onDelete: SetNull)
+  cancelledById     String?
+  cancelledBy       User?                       @relation("LifecycleCaseCanceller", fields: [cancelledById], references: [id], onDelete: SetNull)
+  completedById     String?
+  completedBy       User?                       @relation("LifecycleCaseCompleter", fields: [completedById], references: [id], onDelete: SetNull)
+  completedAt       DateTime?
+  cancelledAt       DateTime?
+  createdAt         DateTime                    @default(now())
+  updatedAt         DateTime                    @updatedAt
+  stages            EmployeeLifecycleStage[]
+  tasks             EmployeeLifecycleTask[]
+  approvals         EmployeeLifecycleApproval[]
+  events            EmployeeLifecycleEvent[]
+
+  @@unique([id, organizationId])
+  @@index([organizationId, type, status, createdAt])
+  @@index([organizationId, employeeProfileId, type])
+  @@index([organizationId, effectiveDate])
+}
+
+model EmployeeLifecycleStage {
+  id             String                       @id @default(uuid())
+  organizationId String
+  organization   Organization                 @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  caseId         String
+  lifecycleCase  EmployeeLifecycleCase        @relation(fields: [caseId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  key            String
+  title          String
+  sortOrder      Int
+  status         EmployeeLifecycleStageStatus @default(NOT_STARTED)
+  completedAt    DateTime?
+  createdAt      DateTime                     @default(now())
+  updatedAt      DateTime                     @updatedAt
+  tasks          EmployeeLifecycleTask[]
+
+  @@unique([caseId, key])
+  @@unique([id, caseId, organizationId])
+  @@index([organizationId, caseId, sortOrder])
+}
+
+model EmployeeLifecycleTask {
+  id                String                         @id @default(uuid())
+  organizationId    String
+  organization      Organization                   @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  caseId            String
+  lifecycleCase     EmployeeLifecycleCase          @relation(fields: [caseId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  stageId           String
+  stage             EmployeeLifecycleStage         @relation(fields: [stageId, caseId, organizationId], references: [id, caseId, organizationId], onDelete: Cascade)
+  title             String
+  description       String?
+  kind              EmployeeLifecycleTaskKind      @default(GENERAL)
+  status            EmployeeLifecycleTaskStatus    @default(TODO)
+  priority          EmployeeLifecyclePriority      @default(NORMAL)
+  required          Boolean                        @default(true)
+  dueAt             DateTime?
+  assignedToId      String?
+  assignedTo        User?                          @relation("LifecycleTaskAssignee", fields: [assignedToId], references: [id], onDelete: SetNull)
+  completedById     String?
+  completedBy       User?                          @relation("LifecycleTaskCompleter", fields: [completedById], references: [id], onDelete: SetNull)
+  completedAt       DateTime?
+  relatedEntityType String?
+  relatedEntityId   String?
+  createdAt         DateTime                       @default(now())
+  updatedAt         DateTime                       @updatedAt
+  comments          EmployeeLifecycleTaskComment[]
+  attachments       EmployeeLifecycleAttachment[]
+
+  @@unique([id, organizationId])
+  @@index([organizationId, caseId, status])
+  @@index([organizationId, assignedToId, status, dueAt])
+  @@index([stageId, caseId, organizationId])
+}
+
+model EmployeeLifecycleApproval {
+  id             String                          @id @default(uuid())
+  organizationId String
+  organization   Organization                    @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  caseId         String
+  lifecycleCase  EmployeeLifecycleCase           @relation(fields: [caseId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  step           EmployeeLifecycleApprovalStep
+  status         EmployeeLifecycleApprovalStatus @default(PENDING)
+  assignedToId   String?
+  assignedTo     User?                           @relation("LifecycleApprovalAssignee", fields: [assignedToId], references: [id], onDelete: SetNull)
+  decidedById    String?
+  decidedBy      User?                           @relation("LifecycleApprovalDecider", fields: [decidedById], references: [id], onDelete: SetNull)
+  comment        String?
+  decidedAt      DateTime?
+  createdAt      DateTime                        @default(now())
+  updatedAt      DateTime                        @updatedAt
+
+  @@unique([caseId, step])
+  @@index([organizationId, assignedToId, status])
+}
+
+model EmployeeLifecycleEvent {
+  id             String                @id @default(uuid())
+  organizationId String
+  organization   Organization          @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  caseId         String
+  lifecycleCase  EmployeeLifecycleCase @relation(fields: [caseId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  actorId        String?
+  actor          User?                 @relation("LifecycleEventActor", fields: [actorId], references: [id], onDelete: SetNull)
+  action         String
+  message        String
+  metadata       Json?
+  createdAt      DateTime              @default(now())
+
+  @@index([organizationId, caseId, createdAt])
+}
+
+model EmployeeLifecycleTaskComment {
+  id             String                @id @default(uuid())
+  organizationId String
+  organization   Organization          @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  taskId         String
+  task           EmployeeLifecycleTask @relation(fields: [taskId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  authorId       String
+  author         User                  @relation("LifecycleCommentAuthor", fields: [authorId], references: [id], onDelete: Restrict)
+  body           String
+  createdAt      DateTime              @default(now())
+
+  @@index([organizationId, taskId, createdAt])
+}
+
+model EmployeeLifecycleAttachment {
+  id             String                @id @default(uuid())
+  organizationId String
+  organization   Organization          @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  taskId         String
+  task           EmployeeLifecycleTask @relation(fields: [taskId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  storageKey     String                @unique
+  filename       String
+  mimeType       String
+  fileSize       Int
+  uploadedById   String
+  uploadedBy     User                  @relation("LifecycleAttachmentUploader", fields: [uploadedById], references: [id], onDelete: Restrict)
+  createdAt      DateTime              @default(now())
+
+  @@index([organizationId, taskId, createdAt])
+}
+
+model EmployeeLifecycleTemplate {
+  id             String                @id @default(uuid())
+  organizationId String
+  organization   Organization          @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  name           String
+  type           EmployeeLifecycleType
+  description    String?
+  definition     Json
+  isActive       Boolean               @default(true)
+  createdById    String
+  createdBy      User                  @relation("LifecycleTemplateCreator", fields: [createdById], references: [id], onDelete: Restrict)
+  createdAt      DateTime              @default(now())
+  updatedAt      DateTime              @updatedAt
+
+  @@unique([id, organizationId])
+  @@index([organizationId, type, isActive])
+}
+
+model EngagementPost {
+  id                   String                          @id @default(uuid())
+  organizationId       String
+  organization         Organization                    @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  type                 EngagementContentType
+  status               EngagementContentStatus         @default(DRAFT)
+  audienceType         EngagementAudienceType          @default(ALL_EMPLOYEES)
+  title                String
+  content              String
+  publishAt            DateTime?
+  expiresAt            DateTime?
+  createdById          String
+  createdBy            User                            @relation("EngagementPostCreator", fields: [createdById], references: [id], onDelete: Restrict)
+  updatedById          String?
+  updatedBy            User?                           @relation("EngagementPostUpdater", fields: [updatedById], references: [id], onDelete: SetNull)
+  createdAt            DateTime                        @default(now())
+  updatedAt            DateTime                        @updatedAt
+  deletedAt            DateTime?
+  audienceMembers      EngagementAudienceMember[]
+  audienceDepartments  EngagementAudienceDepartment[]
+  audienceDesignations EngagementAudienceDesignation[]
+  audienceRoles        EngagementAudienceRole[]
+
+  @@unique([id, organizationId])
+  @@index([organizationId, status, publishAt])
+  @@index([organizationId, type, status, publishAt])
+}
+
+model EngagementAudienceMember {
+  postId            String
+  organizationId    String
+  employeeProfileId String
+  post              EngagementPost  @relation(fields: [postId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  employeeProfile   EmployeeProfile @relation(fields: [employeeProfileId, organizationId], references: [id, organizationId], onDelete: Cascade)
+
+  @@id([postId, employeeProfileId])
+  @@index([organizationId, employeeProfileId])
+}
+
+model EngagementAudienceDepartment {
+  postId         String
+  organizationId String
+  departmentId   String
+  post           EngagementPost @relation(fields: [postId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  department     Department     @relation(fields: [departmentId, organizationId], references: [id, organizationId], onDelete: Cascade)
+
+  @@id([postId, departmentId])
+  @@index([organizationId, departmentId])
+}
+
+model EngagementAudienceDesignation {
+  postId         String
+  organizationId String
+  designationId  String
+  post           EngagementPost @relation(fields: [postId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  designation    Designation    @relation(fields: [designationId, organizationId], references: [id, organizationId], onDelete: Cascade)
+
+  @@id([postId, designationId])
+  @@index([organizationId, designationId])
+}
+
+model EngagementAudienceRole {
+  postId         String
+  organizationId String
+  roleId         String
+  post           EngagementPost @relation(fields: [postId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  role           Role           @relation(fields: [roleId, organizationId], references: [id, organizationId], onDelete: Cascade)
+
+  @@id([postId, roleId])
+  @@index([organizationId, roleId])
 }
 
 model EmploymentRecord {
@@ -567,8 +1058,183 @@ model AuditLog {
   @@index([createdAt])
 }
 
+model EmailNotification {
+  id                  String                  @id @default(uuid())
+  organizationId      String?
+  organization        Organization?           @relation(fields: [organizationId], references: [id], onDelete: SetNull)
+  recipient           String
+  category            String                  @db.VarChar(64)
+  templateKey         String                  @db.VarChar(80)
+  subject             String                  @db.VarChar(255)
+  relatedEntityType   String?                 @db.VarChar(80)
+  relatedEntityId     String?
+  idempotencyKey      String                  @unique
+  encryptedPayload    String                  @db.Text
+  status              EmailNotificationStatus @default(PENDING)
+  attempts            Int                     @default(0)
+  maxAttempts         Int                     @default(8)
+  nextAttemptAt       DateTime                @default(now())
+  lockedAt            DateTime?
+  sentAt              DateTime?
+  failureReason       String?                 @db.VarChar(120)
+  createdAt           DateTime                @default(now())
+  updatedAt           DateTime                @updatedAt
+  deliveryAttempts    EmailDeliveryAttempt[]
+
+  @@index([organizationId, createdAt])
+  @@index([organizationId, category, status, createdAt])
+  @@index([status, nextAttemptAt, createdAt])
+  @@index([recipient, createdAt])
+}
+
+model EmailConfiguration {
+  id                   String       @id @default(uuid())
+  organizationId       String       @unique
+  host                 String
+  port                 Int
+  secure               Boolean      @default(false)
+  username             String?
+  encryptedPassword    String?
+  senderEmail          String
+  senderName           String?
+  notificationSettings Json         @default("{}")
+  createdAt            DateTime     @default(now())
+  updatedAt            DateTime     @updatedAt
+  organization         Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId])
+}
+
+model EmailDeliveryAttempt {
+  id                   String            @id @default(uuid())
+  emailNotificationId  String
+  emailNotification    EmailNotification @relation(fields: [emailNotificationId], references: [id], onDelete: Cascade)
+  status               EmailNotificationStatus
+  errorCode            String?           @db.VarChar(120)
+  attemptedAt          DateTime          @default(now())
+
+  @@index([emailNotificationId, attemptedAt])
+}
+
+enum ProjectPriority {
+  LOW
+  MEDIUM
+  HIGH
+  CRITICAL
+}
+enum ProjectStatus {
+  PLANNING
+  ACTIVE
+  ON_HOLD
+  COMPLETED
+  CANCELLED
+}
+enum ProjectTaskPriority {
+  LOW
+  MEDIUM
+  HIGH
+  CRITICAL
+}
+enum ProjectTaskStatus {
+  TODO
+  IN_PROGRESS
+  IN_REVIEW
+  BLOCKED
+  COMPLETED
+}
+
+model Project {
+  id String @id @default(uuid())
+  organizationId String
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  code String
+  name String
+  description String? @db.Text
+  managerId String?
+  manager User? @relation("ProjectManager", fields: [managerId], references: [id], onDelete: SetNull)
+  startDate DateTime? @db.Date
+  deadline DateTime? @db.Date
+  priority ProjectPriority @default(MEDIUM)
+  status ProjectStatus @default(PLANNING)
+  category String?
+  tags String[] @default([])
+  color String?
+  archivedAt DateTime?
+  createdById String
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  members ProjectMember[]
+  tasks ProjectTask[]
+  @@unique([id, organizationId])
+  @@unique([organizationId, code])
+  @@index([organizationId, status, deadline])
+}
+
+model ProjectMember {
+  id String @id @default(uuid())
+  organizationId String
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  projectId String
+  project Project @relation(fields: [projectId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  userId String
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  createdAt DateTime @default(now())
+  @@unique([projectId, userId])
+  @@index([organizationId, userId])
+}
+
+model ProjectTask {
+  id String @id @default(uuid())
+  organizationId String
+  projectId String
+  project Project @relation(fields: [projectId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  title String
+  description String? @db.Text
+  priority ProjectTaskPriority @default(MEDIUM)
+  status ProjectTaskStatus @default(TODO)
+  startDate DateTime? @db.Date
+  dueDate DateTime? @db.Date
+  estimatedHours Decimal? @db.Decimal(8, 2)
+  labels String[] @default([])
+  createdById String
+  creator User @relation("ProjectTaskCreator", fields: [createdById], references: [id], onDelete: Restrict)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  assignees ProjectTaskAssignee[]
+  comments ProjectTaskComment[]
+  @@unique([id, organizationId])
+  @@index([organizationId, projectId, status, dueDate])
+  @@index([organizationId, createdAt])
+}
+
+model ProjectTaskAssignee {
+  id String @id @default(uuid())
+  organizationId String
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  taskId String
+  task ProjectTask @relation(fields: [taskId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  userId String
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  @@unique([taskId, userId])
+  @@index([organizationId, userId])
+}
+
+model ProjectTaskComment {
+  id String @id @default(uuid())
+  organizationId String
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  taskId String
+  task ProjectTask @relation(fields: [taskId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  authorId String
+  author User @relation(fields: [authorId], references: [id], onDelete: Restrict)
+  body String @db.Text
+  createdAt DateTime @default(now())
+  @@index([organizationId, taskId, createdAt])
+}
+
 model Vendor {
   id             String       @id @default(uuid())
+  vendorCode     String?
   organizationId String
   organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
   vendorName     String
@@ -577,7 +1243,12 @@ model Vendor {
   email          String?
   phone          String?
   address        String?
+  taxId          String?
+  paymentTerms   String?
   description    String?
+  invoiceDetails String?
+  paymentDetails String?
+  paymentStatus  VendorPaymentStatus @default(DUE)
   status         VendorStatus @default(PENDING)
   rating         Decimal?     @db.Decimal(2, 1)
   notes          String?
@@ -588,13 +1259,43 @@ model Vendor {
   updatedBy      User?        @relation("VendorUpdatedBy", fields: [updatedById], references: [id], onDelete: SetNull)
   createdAt      DateTime     @default(now())
   updatedAt      DateTime     @updatedAt
+  purchases      VendorPurchase[]
 
+  @@unique([id, organizationId])
   @@unique([organizationId, email])
+  // PostgreSQL migration keeps this unique key partial so NULL legacy codes stay valid.
+  @@unique([organizationId, vendorCode], map: "Vendor_organizationId_vendorCode_key")
   @@index([organizationId, status, createdAt])
   @@index([organizationId, category])
   @@index([organizationId, vendorName])
   @@index([createdById])
   @@index([updatedById])
+}
+
+model VendorPurchase {
+  id               String       @id @default(uuid())
+  organizationId   String
+  organization     Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  vendorId         String
+  vendor           Vendor       @relation(fields: [vendorId, organizationId], references: [id, organizationId], onDelete: Restrict)
+  purchaseDate     DateTime
+  description      String
+  quantity         Decimal      @db.Decimal(12, 3)
+  unitPrice        Decimal      @db.Decimal(14, 2)
+  totalAmount      Decimal      @db.Decimal(14, 2)
+  subdescription   String?
+  paymentStatus    String?
+  dueDate          DateTime?
+  referenceNumber  String?
+  notes            String?
+  status           String       @default("VALID")
+  createdById      String?
+  createdAt        DateTime     @default(now())
+  updatedAt        DateTime     @updatedAt
+
+  @@index([organizationId, vendorId, purchaseDate])
+  @@index([organizationId, purchaseDate])
+  @@index([organizationId, status])
 }
 
 model DocumentType {
@@ -687,9 +1388,17 @@ model DocumentVersion {
 }
 
 model StoredFile {
-  storageKey String   @id
-  content    Bytes    @db.ByteA
-  createdAt  DateTime @default(now())
+  storageKey     String   @id
+  content        Bytes?  @db.ByteA
+  provider       String   @default("postgres")
+  objectKey      String?  @unique
+  organizationId String?
+  ownerId        String?
+  category       String?
+  originalName   String?
+  mimeType       String?
+  fileSize       Int?
+  createdAt      DateTime @default(now())
 }
 
 model DocumentReview {
@@ -714,6 +1423,8 @@ model TrainingProgram {
   organization       Organization         @relation(fields: [organizationId], references: [id], onDelete: Cascade, onUpdate: NoAction)
   title              String
   description        String
+  category           String               @default("General")
+  videoUrl           String?
   learningObjectives String[]             @default([])
   provider           String?
   instructor         String?
@@ -758,6 +1469,8 @@ model SupportTicket {
   organization      Organization              @relation(fields: [organizationId], references: [id], onDelete: Cascade, onUpdate: NoAction)
   employeeProfileId String
   employeeProfile   EmployeeProfile           @relation(fields: [employeeProfileId, organizationId], references: [id, organizationId], onDelete: Cascade, onUpdate: NoAction)
+  departmentId      String?
+  department        Department?               @relation(fields: [departmentId, organizationId], references: [id, organizationId], onDelete: Restrict, onUpdate: NoAction)
   category          String
   subject           String
   description       String
@@ -774,6 +1487,7 @@ model SupportTicket {
   @@unique([id, organizationId])
   @@index([organizationId, employeeProfileId, createdAt])
   @@index([organizationId, status, priority, updatedAt])
+  @@index([organizationId, departmentId, status, updatedAt])
 }
 
 model SupportTicketComment {
@@ -952,8 +1666,10 @@ model EmployeeShiftAssignment {
   id                String          @id @default(uuid())
   organizationId    String
   organization      Organization    @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  employeeProfileId String
-  employeeProfile   EmployeeProfile @relation(fields: [employeeProfileId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  employeeProfileId String?
+  employeeProfile   EmployeeProfile? @relation(fields: [employeeProfileId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  departmentId      String?
+  department        Department?     @relation(fields: [departmentId, organizationId], references: [id, organizationId], onDelete: Cascade)
   shiftId           String
   shift             Shift           @relation(fields: [shiftId, organizationId], references: [id, organizationId], onDelete: Cascade)
   effectiveFrom     DateTime        @db.Date
@@ -961,8 +1677,10 @@ model EmployeeShiftAssignment {
   createdAt         DateTime        @default(now())
 
   @@unique([organizationId, employeeProfileId, effectiveFrom])
+  @@unique([organizationId, departmentId, effectiveFrom])
   @@index([organizationId])
   @@index([employeeProfileId, effectiveFrom])
+  @@index([departmentId, effectiveFrom])
   @@index([shiftId])
 }
 
@@ -977,6 +1695,7 @@ model AttendanceRecord {
   date              DateTime         @db.Date
   checkInAt         DateTime?
   checkOutAt        DateTime?
+  actualWorkMinutes Int?
   checkInImageRef   String?
   checkInLatitude   Float?
   checkInLongitude  Float?
@@ -996,11 +1715,30 @@ model AttendanceRecord {
   correctedBy       User?            @relation("AttendanceCorrectedBy", fields: [correctedById], references: [id], onDelete: SetNull)
   createdAt         DateTime         @default(now())
   updatedAt         DateTime         @updatedAt
+  breaks            AttendanceBreak[]
 
   @@unique([organizationId, employeeProfileId, date])
+  @@unique([id, organizationId])
   @@index([organizationId, date])
   @@index([employeeProfileId, date])
   @@index([status])
+}
+
+model AttendanceBreak {
+  id                String           @id @default(uuid())
+  organizationId    String
+  organization      Organization     @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  attendanceRecordId String
+  attendanceRecord  AttendanceRecord @relation(fields: [attendanceRecordId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  employeeProfileId String
+  employeeProfile   EmployeeProfile  @relation(fields: [employeeProfileId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  startedAt         DateTime         @default(now())
+  endedAt           DateTime?
+  durationMinutes   Int?
+  createdAt         DateTime         @default(now())
+
+  @@index([organizationId, employeeProfileId, startedAt])
+  @@index([attendanceRecordId, endedAt])
 }
 
 enum LeaveStatus {
@@ -1033,6 +1771,106 @@ enum LeaveApprovalStatus {
   REJECTED
 }
 
+model OrganizationHoliday {
+  id             String       @id @default(uuid())
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  name           String       @db.VarChar(160)
+  date           DateTime     @db.Date
+  scopeKey       String       @db.VarChar(64)
+  description    String?      @db.VarChar(1000)
+  type           String       @default("PUBLIC") @db.VarChar(40)
+  paid           Boolean      @default(true)
+  status         HolidayStatus @default(ACTIVE)
+  branchId       String?
+  branch         Branch?      @relation(fields: [branchId, organizationId], references: [id, organizationId], onDelete: Restrict)
+  departmentId   String?
+  department     Department?  @relation(fields: [departmentId, organizationId], references: [id, organizationId], onDelete: Restrict)
+  createdById    String
+  createdBy      User         @relation("OrganizationHolidayCreator", fields: [createdById], references: [id], onDelete: Restrict)
+  createdAt      DateTime     @default(now())
+  updatedAt      DateTime     @updatedAt
+
+  @@unique([id, organizationId])
+  @@unique([organizationId, scopeKey])
+  @@index([organizationId, date, status])
+  @@index([organizationId, branchId, date])
+  @@index([organizationId, departmentId, date])
+}
+
+model AiUsageEvent {
+  id             String       @id @default(uuid())
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  userId         String
+  user           User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  provider       String       @db.VarChar(80)
+  model          String       @db.VarChar(160)
+  inputTokens    Int
+  outputTokens   Int
+  totalTokens    Int
+  usageSource    String       @default("provider") @db.VarChar(20)
+  estimatedCost  Decimal?     @db.Decimal(14, 8)
+  estimatedCostCurrency String? @db.VarChar(3)
+  createdAt      DateTime     @default(now())
+
+  @@index([organizationId, createdAt])
+  @@index([organizationId, userId, createdAt])
+}
+
+model AiTokenWallet {
+  organizationId String       @id
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  balance        Int          @default(0)
+  reservedTokens Int          @default(0)
+  updatedAt      DateTime     @updatedAt
+}
+
+model AiTokenTransaction {
+  id             String       @id @default(uuid())
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  userId         String
+  user           User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  purchaseId     String?      @unique
+  purchase       AiTokenPurchase? @relation(fields: [purchaseId], references: [id], onDelete: SetNull)
+  kind           String       @db.VarChar(24)
+  amount         Int
+  balanceAfter   Int
+  idempotencyKey String?      @unique
+  provider       String?      @db.VarChar(80)
+  model          String?      @db.VarChar(160)
+  inputTokens    Int          @default(0)
+  outputTokens   Int          @default(0)
+  totalTokens    Int          @default(0)
+  createdAt      DateTime     @default(now())
+
+  @@index([organizationId, createdAt])
+  @@index([organizationId, userId, createdAt])
+}
+
+model AiTokenPurchase {
+  id                String       @id @default(uuid())
+  organizationId    String
+  organization      Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  userId            String
+  user              User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  packageKey        String       @db.VarChar(80)
+  tokens            Int
+  amountMinor       Int
+  currency          String       @db.VarChar(3)
+  providerPaymentId String?      @unique
+  checkoutUrl       String?
+  status            String       @default("PENDING") @db.VarChar(24)
+  idempotencyKey    String       @unique
+  verifiedAt        DateTime?
+  createdAt         DateTime     @default(now())
+  transaction       AiTokenTransaction?
+
+  @@index([organizationId, createdAt])
+  @@index([status, createdAt])
+}
+
 model LeaveType {
   id                    String       @id @default(uuid())
   organizationId        String
@@ -1052,6 +1890,7 @@ model LeaveType {
   updatedAt             DateTime     @updatedAt
 
   balances             LeaveBalance[]
+  departmentPolicies   DepartmentLeavePolicy[]
   applications         LeaveApplication[]
   balanceLedgerEntries LeaveBalanceLedger[]
 
@@ -1059,6 +1898,23 @@ model LeaveType {
   @@unique([id, organizationId])
   @@index([organizationId, isActive])
   @@index([deletedAt])
+}
+
+model DepartmentLeavePolicy {
+  id              String       @id @default(uuid())
+  organizationId  String
+  organization    Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  departmentId    String
+  department      Department   @relation(fields: [departmentId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  leaveTypeId     String
+  leaveType       LeaveType    @relation(fields: [leaveTypeId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  year            Int
+  entitlementDays Decimal      @db.Decimal(6, 2)
+  createdAt       DateTime     @default(now())
+  updatedAt       DateTime     @updatedAt
+
+  @@unique([organizationId, departmentId, leaveTypeId, year])
+  @@index([organizationId, year])
 }
 
 model LeaveBalance {
@@ -1657,6 +2513,10 @@ model EmployeeSalaryAssignment {
   employeeProfile   EmployeeProfile @relation(fields: [employeeProfileId, organizationId], references: [id, organizationId], onDelete: Cascade)
   salaryStructureId String
   salaryStructure   SalaryStructure @relation(fields: [salaryStructureId, organizationId], references: [id, organizationId], onDelete: Restrict)
+  salaryType        SalaryType      @default(MONTHLY)
+  salaryAmount      Decimal?        @db.Decimal(14, 2)
+  monthlyBaseSalaryOverride Decimal? @db.Decimal(14, 2)
+  annualCtc         Decimal?        @db.Decimal(14, 2)
   effectiveFrom     DateTime        @db.Date
   effectiveTo       DateTime?       @db.Date
   createdAt         DateTime        @default(now())
@@ -1713,6 +2573,7 @@ model PayrollRecord {
   netPay             Decimal         @db.Decimal(14, 2)
   unpaidDays         Decimal         @db.Decimal(6, 2)
   calculationDetails Json
+  payslipStorageKey  String?
   createdAt          DateTime        @default(now())
   updatedAt          DateTime        @updatedAt
 

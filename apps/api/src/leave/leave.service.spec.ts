@@ -25,10 +25,13 @@ describe('LeaveService', () => {
           return null;
         }),
         findUnique: jest.fn().mockResolvedValue({ manager: { userId: 'mgr-1' } }),
+        findMany: jest.fn().mockResolvedValue([]),
       },
+      department: { findFirst: jest.fn().mockResolvedValue({ id: 'dept-1' }) },
+      departmentLeavePolicy: { findMany: jest.fn().mockResolvedValue([]), upsert: jest.fn().mockResolvedValue({ id: 'policy-1' }), findUnique: jest.fn() },
       organizationMembership: { findMany: jest.fn().mockResolvedValue([]) },
       leaveType: { findFirst: jest.fn().mockResolvedValue(null), findMany: jest.fn().mockResolvedValue([]), create: jest.fn(), update: jest.fn(), count: jest.fn().mockResolvedValue(0) },
-      leaveBalance: { findFirst: jest.fn(), findMany: jest.fn(), count: jest.fn().mockResolvedValue(0), updateMany: jest.fn().mockResolvedValue({ count: 1 }), update: jest.fn().mockResolvedValue({}) },
+      leaveBalance: { findFirst: jest.fn(), findUnique: jest.fn(), findMany: jest.fn(), count: jest.fn().mockResolvedValue(0), upsert: jest.fn(), create: jest.fn(), updateMany: jest.fn().mockResolvedValue({ count: 1 }), update: jest.fn().mockResolvedValue({}) },
       leaveBalanceLedger: { create: jest.fn().mockResolvedValue({}) },
       leaveApplication: { findFirst: jest.fn(), findMany: jest.fn(), count: jest.fn().mockResolvedValue(0), create: jest.fn().mockResolvedValue({ id: 'app-1' }), update: jest.fn().mockResolvedValue({ id: 'app-1' }), updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
       leaveApproval: { create: jest.fn().mockResolvedValue({}), findMany: jest.fn().mockResolvedValue([]), findFirst: jest.fn(), update: jest.fn().mockResolvedValue({}), updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
@@ -81,6 +84,60 @@ describe('LeaveService', () => {
     const result = await service.deleteLeaveType(user, 'lt-1');
     expect(result.deleted).toBe(true);
     expect(prisma.leaveType.update).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ isActive: false }) }));
+  });
+
+  it('updates department allocations while preserving used, pending, and adjustment days', async () => {
+    prisma.leaveType.findFirst.mockResolvedValue(leaveType);
+    prisma.employeeProfile.findMany.mockResolvedValue([{ id: 'emp-1' }]);
+    prisma.leaveBalance.findUnique.mockResolvedValue({
+      id: 'bal-1',
+      entitlementDays: 10,
+      adjustmentDays: 2,
+      usedDays: 4,
+      pendingDays: 1,
+    });
+
+    prisma.leaveBalance.update.mockResolvedValue({ id: 'bal-1' });
+    prisma.departmentLeavePolicy.upsert.mockResolvedValue({
+      id: 'policy-1',
+      department: { id: 'dept-1', name: 'Engineering' },
+      leaveType: { id: 'lt-1', name: 'Annual Leave', code: 'AL' },
+    });
+
+    await service.setDepartmentPolicy({ ...user, permissions: ['leave.manage.balances'] }, {
+      departmentId: 'dept-1',
+      leaveTypeId: 'lt-1',
+      year: 2027,
+      entitlementDays: 12,
+    } as any);
+
+    expect(prisma.leaveBalance.update).toHaveBeenCalledWith(expect.objectContaining({
+      where: { id: 'bal-1' },
+      data: { entitlementDays: 12, availableDays: 9 },
+    }));
+    expect(prisma.leaveBalanceLedger.create).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ transactionType: LeaveTransactionType.ENTITLEMENT, days: 2, balanceAfter: 9 }),
+    }));
+    expect(prisma.auditLog.create).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ action: 'leave.department-policy.set', entityType: 'DepartmentLeavePolicy' }),
+    }));
+  });
+
+  it('initializes the selected employee balance from their current department policy when viewed', async () => {
+    prisma.employeeProfile.findFirst.mockResolvedValue({ ...employee, departmentId: 'dept-1' });
+    prisma.departmentLeavePolicy.findMany.mockResolvedValue([{ leaveTypeId: 'lt-1' }]);
+    prisma.departmentLeavePolicy.findUnique.mockResolvedValue({ entitlementDays: 15 });
+    prisma.leaveBalance.findUnique.mockResolvedValue(null);
+    prisma.leaveBalance.create.mockResolvedValue({ id: 'bal-policy', entitlementDays: 15, availableDays: 15 });
+
+    await service.listBalances(user, { page: 1, pageSize: 20 } as any);
+
+    expect(prisma.leaveBalance.create).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ organizationId: 'org-1', employeeProfileId: 'emp-1', leaveTypeId: 'lt-1', entitlementDays: 15, availableDays: 15 }),
+    }));
+    expect(prisma.leaveBalanceLedger.create).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ leaveBalanceId: 'bal-policy', transactionType: LeaveTransactionType.ENTITLEMENT }),
+    }));
   });
 
   // ---- Leave applications ----
@@ -187,7 +244,7 @@ describe('LeaveService', () => {
     prisma.leaveBalance.findFirst.mockResolvedValue(null);
     await expect(
       service.createApplication(user, { leaveTypeId: 'lt-1', startDate: '2024-06-10', endDate: '2024-06-10', reason: 'vacation' } as any),
-    ).rejects.toThrow('No leave balance found for the requested leave period');
+    ).rejects.toThrow('No leave allocation is configured for this leave type and period');
   });
 
   it('rejects an application when balance is in the wrong tenant', async () => {
@@ -306,6 +363,16 @@ describe('LeaveService', () => {
     }));
     expect(prisma.auditLog.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ action: 'leave.balance.adjust' }) }));
     expect(result).toBe(balance);
+  });
+
+  it('creates a current-year allocation from an explicit positive admin adjustment when no balance exists', async () => {
+    prisma.leaveType.findFirst.mockResolvedValue(leaveType);
+    prisma.leaveBalance.findFirst.mockResolvedValue(null);
+    prisma.leaveBalance.upsert.mockImplementation(async ({ create }: any) => ({ id: 'bal-new', ...create, availableDays: create.availableDays }));
+    const result = await service.adjustBalance({ ...user, permissions: ['leave.manage.balances'] }, { employeeId: 'emp-1', leaveTypeId: 'lt-1', amount: 12, reason: 'Initial allocation per approved HR policy' } as any);
+    expect(prisma.leaveBalance.upsert).toHaveBeenCalledWith(expect.objectContaining({ create: expect.objectContaining({ entitlementDays: 0, adjustmentDays: 12, availableDays: 12 }) }));
+    expect(prisma.leaveBalanceLedger.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ leaveBalanceId: 'bal-new', days: 12, balanceAfter: 12 }) }));
+    expect(result.id).toBe('bal-new');
   });
 
   it('rejects a negative adjustment that would overdraw the balance', async () => {

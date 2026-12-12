@@ -1,170 +1,203 @@
 'use client';
-import { useEffect, useState } from 'react';
-import { Badge } from '@/components/ui/Badge';
-import { Button } from '@/components/ui/Button';
-import { fetchEmployees } from '@/lib/employees';
-import * as A from '@/lib/attendance';
-import { AttendanceProofCapture } from '@/components/attendance/AttendanceProofCapture';
+
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import Link from 'next/link';
+import { Activity, AlertCircle, Calendar, Check, ChevronLeft, ChevronRight, Clock3, Download, Home, Search, Users, User, UserX, Timer, Umbrella } from 'lucide-react';
 import { fetchMe } from '@/lib/auth';
+import { fetchDepartments } from '@/lib/employees';
+import { apiFetch, resolveAvatarUrl } from '@/lib/http';
+import * as A from '@/lib/attendance';
+import { AttendanceAdminActions } from '@/components/attendance/AttendanceAdminActions';
+import { EmployeeAttendanceQuickActions } from '@/components/attendance/EmployeeAttendanceQuickActions';
 
-type AsyncAction = () => Promise<unknown>;
+type User = Awaited<ReturnType<typeof fetchMe>>;
+type Summary = A.AttendanceSummary;
+type Filters = { from: string; to: string; status: string; search: string; departmentId: string };
+type Report = { totalRecords: number; present: number; absent: number; late: number; earlyDeparture: number; attendancePercent: number; byStatus: { status: string; count: number }[]; trend: { date: string; count: number }[]; history: Array<{ date: string; status: string; lateMinutes: number; checkInAt: string | null; checkOutAt: string | null; employeeProfile: { employeeId: string; designation: { name: string } | null; user: { id: string; firstName: string; lastName: string; avatarUrl: string | null } } }> };
 
-export default function AttendancePage() {
-  const [records, setRecords] = useState<A.AttendanceRecord[]>([]);
-  const [summary, setSummary] = useState<A.AttendanceSummary | null>(null);
-  const [employees, setEmployees] = useState<{ id: string; name: string }[]>([]);
-  const [employeeId, setEmployeeId] = useState('');
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const [message, setMessage] = useState<string | null>(null);
-  const [canManage, setCanManage] = useState(false);
+const dateOnly = (value: Date) => `${value.getFullYear()}-${String(value.getMonth() + 1).padStart(2, '0')}-${String(value.getDate()).padStart(2, '0')}`;
+const monthStart = (value: Date) => `${value.getFullYear()}-${String(value.getMonth() + 1).padStart(2, '0')}-01`;
+const label = (value: string) => value.toLowerCase().replaceAll('_', ' ').replace(/\b\w/g, (letter) => letter.toUpperCase());
+const time = (value?: string | null) => value ? new Date(value).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '—';
+const duration = (value?: number | null) => value == null ? '—' : `${Math.floor(value / 60)}h ${String(value % 60).padStart(2, '0')}m`;
 
-  const load = async () => {
-    setLoading(true); setError(null);
-    try {
-      const [list, sum, emps] = await Promise.all([
-        A.fetchAttendance({ page: 1, pageSize: 20 }),
-        A.fetchAttendanceSummary(),
-        fetchEmployees({ pageSize: 100 }),
-      ]);
-      setRecords(list.data);
-      setSummary(sum);
-      setEmployees(emps.data.map((e) => ({ id: e.id, name: `${e.user.firstName} ${e.user.lastName}` })));
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Failed to load attendance';
-      if (msg.toLowerCase().includes('unauth') || msg.toLowerCase().includes('invalid token')) {
-        window.location.href = '/login';
-        return;
-      }
-      setError(msg);
-    } finally {
-      setLoading(false);
-    }
-  };
-  useEffect(() => { load(); }, []);
-  useEffect(() => { void fetchMe().then((user) => setCanManage(user.role === 'org_admin' || user.permissions.includes('attendance.manage'))).catch(() => setCanManage(false)); }, []);
-
-  const correct = async (id: string) => {
-    const reason = window.prompt('Reason for attendance correction (required):');
-    if (!reason || reason.trim().length < 3) {
-      setMessage('A correction reason of at least 3 characters is required.');
-      return;
-    }
-    setMessage(null);
-    try {
-      await A.updateAttendance(id, { reason: reason.trim() });
-      setMessage('Attendance corrected successfully.');
-      load();
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Correction failed';
-      if (msg.toLowerCase().includes('unauth') || msg.toLowerCase().includes('invalid token')) {
-        window.location.href = '/login';
-        return;
-      }
-      if (msg.toLowerCase().includes('forbidden')) {
-        setMessage('You do not have permission to correct attendance.');
-        return;
-      }
-      setMessage(msg);
-    }
-  };
-
-  const action = async (fn: AsyncAction, ok: string) => {
-    if (!employeeId) return;
-    setMessage(null);
-    try { await fn(); setMessage(ok); load(); }
-    catch (err) {
-      const msg = err instanceof Error ? err.message : 'Action failed';
-      if (msg.toLowerCase().includes('unauth') || msg.toLowerCase().includes('invalid token')) {
-        window.location.href = '/login';
-        return;
-      }
-      setMessage(msg);
-    }
-  };
-
-
-  return (
-    <div className="space-y-6">
-      <div>
-        <h1 className="text-2xl font-semibold tracking-tight text-slate-900">Attendance</h1>
-        <p className="mt-1 text-sm text-slate-500">Track daily check-ins, check-outs, and attendance status.</p>
-      </div>
-
-
-      {summary && (
-        <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
-          {[
-            ['Present', summary.present],
-            ['Late', summary.late],
-            ['Not checked in', summary.notCheckedIn],
-            ['Total employees', summary.totalEmployees],
-          ].map(([label, value]) => (
-            <div key={label} className="rounded-xl border border-slate-200 bg-white p-4 shadow-card">
-              <p className="text-xs font-medium uppercase tracking-wider text-slate-500">{label}</p>
-              <p className="mt-1 text-2xl font-semibold text-slate-900">{value}</p>
-            </div>
-          ))}
-        </div>
-      )}
-      {canManage && <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-card">
-        <h2 className="mb-4 text-base font-semibold text-slate-900">Quick actions</h2>
-        <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
-          <select className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-700" value={employeeId} onChange={(e) => setEmployeeId(e.target.value)} aria-label="Employee">
-            <option value="">Select employee</option>
-            {employees.map((emp) => <option key={emp.id} value={emp.id}>{emp.name}</option>)}
-          </select>
-          <Button onClick={() => action(() => A.checkIn({ employeeId, source: 'MANUAL' }), 'Checked in successfully')} disabled={!employeeId}>Check in</Button>
-          <Button variant="outline" onClick={() => action(() => A.checkOut({ employeeId }), 'Checked out successfully')} disabled={!employeeId}>Check out</Button>
-        </div>
-        {message && <div className="mt-3 text-sm text-slate-600">{message}</div>}
-      </div>}
-      <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-card">
-        <h2 className="mb-1 text-base font-semibold text-slate-900">Photo and location attendance</h2>
-        <p className="mb-4 text-sm text-slate-500">Capture a live photo and current location before submitting your punch.</p>
-        <AttendanceProofCapture employeeId={employeeId || undefined} onComplete={() => { setMessage('Attendance proof submitted successfully.'); void load(); }} />
-      </div>
-      {error && <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700">{error}</div>}
-      <div className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-card">
-        <div className="border-b border-slate-200 px-4 py-3">
-          <h2 className="text-base font-semibold text-slate-900">Recent attendance</h2>
-        </div>
-        {loading ? <div className="px-4 py-8 text-sm text-slate-500">Loading…</div> : records.length === 0 ? <div className="px-4 py-8 text-sm text-slate-500">No attendance records found.</div> : (
-          <div className="overflow-x-auto">
-            <table className="min-w-full text-left text-sm">
-              <thead className="bg-slate-50 text-xs uppercase tracking-wider text-slate-500">
-                <tr>
-                  <th className="px-4 py-3">Employee</th>
-                  <th className="px-4 py-3">Date</th>
-                  <th className="px-4 py-3">Check in</th>
-                  <th className="px-4 py-3">Check out</th>
-                  <th className="px-4 py-3">Status</th>
-                  <th className="px-4 py-3">Late (min)</th>
-                   <th className="px-4 py-3">Action</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100">
-                {records.map((record) => (
-                  <tr key={record.id} className="hover:bg-slate-50/60">
-                    <td className="px-4 py-3">{record.employeeProfile?.user ? `${record.employeeProfile.user.firstName} ${record.employeeProfile.user.lastName}` : record.employeeProfileId}</td>
-                    <td className="px-4 py-3">{record.date.slice(0, 10)}</td>
-                    <td className="px-4 py-3">{record.checkInAt ? new Date(record.checkInAt).toLocaleTimeString() : '—'}</td>
-                    <td className="px-4 py-3">{record.checkOutAt ? new Date(record.checkOutAt).toLocaleTimeString() : '—'}</td>
-                    <td className="px-4 py-3"><Badge variant={record.status === 'PRESENT' ? 'success' : record.status === 'LATE' ? 'warning' : 'default'}>{record.status.replace(/_/g, ' ')}</Badge></td>
-                    <td className="px-4 py-3">{record.lateMinutes}</td>
-                    <td className="px-4 py-3">
-                      <Button variant="ghost" size="sm" onClick={() => correct(record.id)}>
-                        Correct
-                      </Button>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </div>
-    </div>
-  );
+async function getJson<T>(path: string): Promise<T> {
+  const response = await apiFetch(path);
+  const body = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(typeof body.message === 'string' ? body.message : 'Attendance data could not be loaded.');
+  return body as T;
 }
 
+function Section({ title, action, children, className = '' }: { title: string; action?: React.ReactNode; children: React.ReactNode; className?: string }) {
+  return <section className={`overflow-hidden rounded-md border border-[#e5e7eb] bg-white shadow-[0_1px_1px_rgba(15,23,42,.08)] ${className}`}><div className="flex min-h-[56px] items-center justify-between gap-3 border-b border-[#e8e8e8] px-5 py-3"><h2 className="text-[15px] font-semibold text-[#102a50]">{title}</h2>{action}</div>{children}</section>;
+}
+
+function DateControls({ value, onChange }: { value: string; onChange: (value: string) => void }) {
+  return <label className="inline-flex h-10 items-center gap-2 rounded-md border border-[#e5e7eb] bg-white px-3 text-sm text-[#13294b]"><Calendar className="h-4 w-4"/><input aria-label="Attendance month" type="month" value={value} onChange={(event) => onChange(event.target.value)} className="max-w-[138px] bg-transparent outline-none"/></label>;
+}
+
+function Avatar({ name, avatarUrl, userId, size = 'h-10 w-10' }: { name: string; avatarUrl?: string | null; userId?: string; size?: string }) {
+  const src = resolveAvatarUrl(avatarUrl, userId);
+  return <span className={`${size} grid shrink-0 place-items-center overflow-hidden rounded-full bg-[#e7f5f9] text-sm font-semibold text-[#0e5060]`}>{src ? <img src={src} alt="" className="h-full w-full object-cover"/> : name.split(' ').map((part) => part[0]).slice(0, 2).join('').toUpperCase()}</span>;
+}
+
+function ProgressRing({ value, color = '#fb6120' }: { value: number; color?: string }) {
+  const safe = Math.min(100, Math.max(0, value));
+  return <div className="relative grid h-32 w-32 place-items-center rounded-full" style={{ background: `conic-gradient(${color} ${safe * 3.6}deg, #edf0f3 0deg)` }}><div className="grid h-[92px] w-[92px] place-items-center rounded-full bg-white text-center"><span className="text-2xl font-bold text-[#12284a]">{safe}%</span><span className="text-[11px] text-[#718096]">Attendance</span></div></div>;
+}
+
+function AdminDashboard({ user, onError }: { user: User; onError: (value: string) => void }) {
+  const [month, setMonth] = useState(dateOnly(new Date()).slice(0, 7));
+  const [summary, setSummary] = useState<Summary | null>(null);
+  const [report, setReport] = useState<Report | null>(null);
+  const [records, setRecords] = useState<A.AttendanceRecord[]>([]);
+  const [filterDraft, setFilterDraft] = useState<Filters>({ from: monthStart(new Date()), to: dateOnly(new Date()), status: '', search: '', departmentId: '' });
+  const [filters, setFilters] = useState(filterDraft);
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(10);
+  const [departments, setDepartments] = useState<Array<{ id: string; name: string }>>([]);
+  const [pages, setPages] = useState(1);
+  const [total, setTotal] = useState(0);
+  const [loading, setLoading] = useState(true);
+  const [range, setRange] = useState<'1D' | '7D' | '1M' | '1Y'>('1Y');
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      const end = new Date(`${month}-01T00:00:00`);
+      const today = new Date();
+      const isCurrentMonth = month === dateOnly(today).slice(0, 7);
+      const reportEnd = isCurrentMonth ? dateOnly(today) : dateOnly(new Date(end.getFullYear(), end.getMonth() + 1, 0));
+      const reportStart = dateOnly(new Date(end.getFullYear(), end.getMonth() - 11, 1));
+      const [daily, aggregate, list] = await Promise.all([
+        A.fetchAttendanceSummary(isCurrentMonth ? dateOnly(today) : reportEnd),
+        getJson<Report>(`/reports/attendance?from=${reportStart}&to=${reportEnd}&page=1&limit=100`),
+        A.fetchAttendance({ page, pageSize, dateFrom: filters.from, dateTo: filters.to, status: filters.status, search: filters.search.trim(), departmentId: filters.departmentId }),
+      ]);
+      setSummary(daily);
+      setReport(aggregate);
+      setRecords(list.data);
+      setPages(list.meta.totalPages);
+      setTotal(list.meta.total);
+    } catch (cause) { onError(cause instanceof Error ? cause.message : 'Attendance dashboard could not be loaded.'); }
+    finally { setLoading(false); }
+  }, [filters, month, onError, page, pageSize]);
+  useEffect(() => { void load(); }, [load]);
+  useEffect(() => { void fetchDepartments().then(setDepartments).catch(() => setDepartments([])); }, []);
+
+  const dayTrends = useMemo(() => report?.trend ?? [], [report?.trend]);
+  const monthlyTrends = useMemo(() => {
+    const result = new Map<string, number>();
+    for (const day of dayTrends) {
+      const key = day.date.slice(0, 7);
+      result.set(key, (result.get(key) ?? 0) + day.count);
+    }
+    const [yearText, monthText] = month.split('-');
+    return Array.from({ length: 12 }, (_, index) => {
+      const date = new Date(Number(yearText), Number(monthText) - 12 + index, 1);
+      const key = dateOnly(date).slice(0, 7);
+      return [key, result.get(key) ?? 0] as [string, number];
+    });
+  }, [dayTrends, month]);
+  const dailyPoints: [string, number][] = dayTrends.map((item) => [item.date, item.count]);
+  const chartValues: [string, number][] = range === '1D' ? dailyPoints.slice(-1) : range === '7D' ? dailyPoints.slice(-7) : range === '1M' ? dailyPoints.slice(-30) : monthlyTrends;
+  const maxValue = Math.max(1, ...chartValues.map(([, value]) => value));
+  const lateRows = records.filter((record) => record.status === 'LATE').slice(0, 4);
+  const openRows = records.filter((record) => record.checkInAt && !record.checkOutAt).slice(0, 4);
+  const absent = summary?.absent ?? report?.absent ?? 0;
+  const present = summary?.present ?? report?.present ?? 0;
+  const rate = summary?.totalEmployees ? Math.round(((present + (summary.late ?? 0) + (summary.halfDay ?? 0) + (summary.earlyLeave ?? 0)) / summary.totalEmployees) * 100) : 0;
+  const counts = [
+    { title: 'Total Employees', value: summary?.totalEmployees ?? '—', icon: Users, color: '#fb6421' },
+    { title: 'Present Today', value: present, icon: Check, color: '#0d5060' },
+    { title: 'Absent Today', value: absent, icon: UserX, color: '#ffbd08' },
+    { title: 'Late Arrivals', value: summary?.late ?? report?.late ?? '—', icon: Clock3, color: '#2587ff' },
+    { title: 'Attendance Rate', value: summary ? `${rate}%` : `${report?.attendancePercent ?? 0}%`, icon: Activity, color: '#b94ec6' },
+    { title: 'On Leave Today', value: summary?.onLeave ?? 0, icon: Umbrella, color: '#e81010' },
+  ];
+  const status = [
+    ['Present', present, '#fb6421'], ['Work from home', null, '#fb8557'], ['Late', summary?.late ?? report?.late ?? 0, '#f49670'], ['On leave', summary?.onLeave ?? 0, '#f8a27f'], ['Absent', absent, '#f8b096'],
+  ] as const;
+  const statusTotal = status.reduce((sum, item) => sum + (item[1] ?? 0), 0);
+
+  return <div className="space-y-5">
+    <header className="flex flex-wrap items-start justify-between gap-4"><div><h1 className="text-[25px] font-semibold leading-tight text-[#142b4e]">Attendance Dashboard</h1><p className="mt-1 flex items-center gap-2 text-sm text-[#5e6f83]"><Home className="h-3.5 w-3.5"/><span>›</span><Link href="/dashboard">Dashboard</Link><span>›</span><span className="text-[#142b4e]">Attendance Dashboard</span></p></div><div className="flex flex-wrap items-center gap-2"><span className="rounded-md bg-[#eceeef] px-3 py-2 text-sm text-[#142b4e]">• <b>{summary?.onLeave ?? 0}</b> Total Leaves</span><DateControls value={month} onChange={(value) => value && setMonth(value)}/><button type="button" onClick={() => document.getElementById("attendance-actions")?.scrollIntoView({ behavior: "smooth" })} className="inline-flex h-10 items-center gap-2 rounded-md bg-[#fb6120] px-4 text-sm font-semibold text-white hover:bg-[#e95313]">Manage Attendance</button></div></header>
+    <Section title="Overview Statistics" action={<span className="rounded-full border border-[#e6e9ed] px-4 py-2 text-xs text-[#506076]">Today</span>}>
+      {loading && !summary ? <div className="grid gap-3 p-5 sm:grid-cols-2 xl:grid-cols-3">{Array.from({ length: 6 }, (_, i) => <div key={i} className="h-24 animate-pulse rounded border bg-[#f7f8f9]"/>)}</div> : <div className="grid gap-3 p-5 sm:grid-cols-2 xl:grid-cols-3">{counts.map(({ title, value, icon: Icon, color }) => <article key={title} className="flex min-h-24 items-center justify-between rounded border border-[#e8e9eb] bg-[#f8f9fa] px-5 py-4"><div><p className="text-sm text-[#68788b]">{title}</p><p className="mt-1 text-xl font-bold text-[#10284b]">{value}</p></div><span className="grid h-12 w-12 place-items-center rounded-full text-white" style={{ backgroundColor: color }}><Icon className="h-5 w-5"/></span></article>)}</div>}
+    </Section>
+    {user.permissions.includes('attendance.checkin') && <EmployeeAttendanceQuickActions/>}
+    {user.permissions.includes('attendance.manage') && <AttendanceAdminActions canManage/>}
+    <div className="grid gap-5 xl:grid-cols-[minmax(0,2fr)_minmax(300px,1fr)]">
+      <Section title="Attendance Trends" action={<div className="flex rounded-full border border-[#e9eaec] p-1">{(['1D', '7D', '1M', '1Y'] as const).map((option) => <button key={option} onClick={() => setRange(option)} className={`rounded-full px-2.5 py-1 text-xs ${range === option ? 'bg-[#202528] font-semibold text-white' : 'text-[#173052]'}`}>{option}</button>)}</div>}>
+        {chartValues.length ? <div className="p-5"><div className="relative flex h-64 items-end gap-2 border-b border-[#e8eaed] px-2 sm:gap-3">{[0, 25, 50, 75, 100].map((v) => <span key={v} className="pointer-events-none absolute left-0 right-0 border-t border-dashed border-[#e7e9ec]" style={{ bottom: `${v}%` }}><span className="absolute -top-4 left-0 bg-white pr-2 text-[10px] text-[#65768c]">{Math.round(maxValue * v / 100)}</span></span>)}{chartValues.map(([key, value]) => { const height = value === 0 ? 0 : Math.max(5, (value / maxValue) * 100); const highlighted = key === month; return <div key={key} className="relative z-[1] flex h-full min-w-0 flex-1 flex-col items-center justify-end"><div title={`${key}: ${value} records`} className={`w-full max-w-12 rounded-t-md ${highlighted ? 'bg-gradient-to-t from-[#fb6120] to-[#ef1717]' : 'bg-gradient-to-t from-[#fbd6c9] to-[#f2caca]'}`} style={{ height: `${height}%` }}/><span className="absolute -bottom-5 truncate text-[10px] text-[#293a51]">{range === '1Y' ? new Date(`${key}-01T00:00:00`).toLocaleDateString(undefined, { month: 'short' }) : new Date(`${key}T00:00:00`).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}</span></div>})}</div><div className="mt-9 flex items-center justify-between text-xs text-[#67788d]"><span>{range === '1Y' ? 'Monthly attendance records' : 'Daily attendance records'}</span><span>Record count</span></div></div> : <p className="p-8 text-sm text-[#738096]">No attendance records found for this period.</p>}
+      </Section>
+      <section className="overflow-hidden rounded-md border border-[#202528] bg-[#202528] text-white shadow-sm"><div className="flex items-center justify-between border-b border-white/10 px-5 py-4"><h2 className="font-semibold">Attendance Status</h2><Calendar className="h-4 w-4"/></div><div className="p-5"><p className="text-xs text-white/75">Attendance Records Today</p><p className="mt-1 text-2xl font-bold">{statusTotal || '—'}</p><div className="mt-4 flex h-12 overflow-hidden rounded-full border-4 border-[#51565a]">{status.map(([name, value, color]) => value !== null && statusTotal > 0 ? <span key={name} title={`${name}: ${value}`} style={{ width: `${value / statusTotal * 100}%`, backgroundColor: color }} className="border-r border-[#202528] last:border-0"/> : null)}</div><div className="mt-4 space-y-2">{status.map(([name, value, color]) => <div key={name} className="flex items-center justify-between rounded-full bg-white/5 px-3 py-2 text-xs"><span><i className="mr-2 inline-block h-2 w-2 rounded-full" style={{ backgroundColor: color }}/>{name}</span><b>{value === null ? 'Not tracked' : value}</b></div>)}</div><p className="mt-4 text-[11px] text-white/50">Office / remote location is not recorded in the current attendance data.</p></div></section>
+    </div>
+    <div className="grid gap-5 xl:grid-cols-3">
+      <Section title="Frequent Late Arrivals" action={<span className="rounded border px-3 py-2 text-xs text-[#627187]">Recent records</span>}><div className="p-5"><p className="text-sm text-[#718096]">Late records in the current filtered page</p><p className="mt-1 text-2xl font-semibold text-[#10284b]">{lateRows.length}</p><div className="mt-4 space-y-3">{lateRows.map((record) => { const profile = record.employeeProfile; const name = profile?.user ? `${profile.user.firstName} ${profile.user.lastName}` : 'Employee'; return <div key={record.id} className="flex items-center gap-3 rounded border border-[#eceef0] p-3"><Avatar name={name}/><div className="min-w-0 flex-1"><p className="truncate text-sm font-medium">{name}</p><p className="text-xs text-[#718096]">{record.lateMinutes} min late · {time(record.checkInAt)}</p></div><span className="rounded bg-[#fff0e8] px-2 py-1 text-[10px] text-[#f05b21]">Late</span></div>})}{!lateRows.length&&<p className="text-sm text-[#718096]">No late arrivals among the visible records.</p>}</div></div></Section>
+      <Section title="Missing Punches" action={<span className="rounded border px-3 py-2 text-xs text-[#627187]">Open records</span>}><div className="p-5"><p className="text-sm text-[#718096]">Checked in without a recorded check-out</p><p className="mt-1 text-2xl font-semibold text-[#10284b]">{openRows.length}</p><div className="mt-4 space-y-3">{openRows.map((record) => { const profile = record.employeeProfile; const name = profile?.user ? `${profile.user.firstName} ${profile.user.lastName}` : 'Employee'; return <div key={record.id} className="flex items-center gap-3 rounded border border-[#eceef0] p-3"><Avatar name={name}/><div className="min-w-0 flex-1"><p className="truncate text-sm font-medium">{name}</p><p className="text-xs text-[#718096]">Check-in {time(record.checkInAt)}</p></div><span className="rounded bg-[#ffeded] px-2 py-1 text-[10px] text-[#d91111]">Open</span></div>})}{!openRows.length&&<p className="text-sm text-[#718096]">No open punches among the visible records.</p>}</div></div></Section>
+      <Section title="Violations Statistics"><div className="space-y-3 p-5">{[['Late arrivals', summary?.late ?? report?.late ?? 0, '#fb6120'], ['Missing check-outs', openRows.length, '#317083'], ['Overall attendance rate', summary ? `${rate}%` : '—', '#00bc62']].map(([name, value, color]) => <div key={String(name)} className="flex items-center gap-3 text-sm"><i className="h-1 w-3 rounded" style={{ backgroundColor: String(color) }}/><span className="flex-1 text-[#506077]">{name}</span><b className="text-[#132a4b]">{value}</b></div>)}</div></Section>
+    </div>
+    <Section title="Attendance Details" action={<div className="flex items-center gap-2"><span className="text-xs text-[#5d6f82]">{total} records</span><button type="button" onClick={() => { const data = records.map((record) => [record.date.slice(0, 10), record.employeeProfile?.employeeId ?? record.employeeProfileId, record.status, record.checkInAt ?? '', record.checkOutAt ?? '', record.lateMinutes].join(',')).join('\n'); const url = URL.createObjectURL(new Blob([`Date,Employee,Status,Check In,Check Out,Late Minutes\n${data}`], { type: 'text/csv' })); const anchor = document.createElement('a'); anchor.href = url; anchor.download = 'attendance.csv'; anchor.click(); URL.revokeObjectURL(url); }} className="inline-flex items-center gap-2 rounded border border-[#e3e6e9] px-3 py-2 text-xs"><Download className="h-3.5 w-3.5"/>Export current page</button></div>}>
+      <div className="flex flex-wrap items-end gap-2 border-b border-[#e9eaec] p-4"><label className="grid gap-1 text-xs text-[#617086]">From<input type="date" value={filterDraft.from} onChange={(event) => setFilterDraft({ ...filterDraft, from: event.target.value })} className="h-9 rounded border px-2 text-sm text-[#13294b]"/></label><label className="grid gap-1 text-xs text-[#617086]">To<input type="date" value={filterDraft.to} onChange={(event) => setFilterDraft({ ...filterDraft, to: event.target.value })} className="h-9 rounded border px-2 text-sm text-[#13294b]"/></label><label className="grid gap-1 text-xs text-[#617086]">Department<select value={filterDraft.departmentId} onChange={(event) => setFilterDraft({ ...filterDraft, departmentId: event.target.value })} className="h-9 rounded border bg-white px-2 text-sm text-[#13294b]"><option value="">All departments</option>{departments.map((department) => <option key={department.id} value={department.id}>{department.name}</option>)}</select></label><label className="grid gap-1 text-xs text-[#617086]">Status<select value={filterDraft.status} onChange={(event) => setFilterDraft({ ...filterDraft, status: event.target.value })} className="h-9 rounded border bg-white px-2 text-sm text-[#13294b]"><option value="">All statuses</option>{['PRESENT', 'LATE', 'ABSENT', 'ON_LEAVE', 'HALF_DAY', 'EARLY_LEAVE'].map((value) => <option key={value}>{value}</option>)}</select></label><label className="relative ml-auto"><Search className="absolute left-2.5 top-2.5 h-4 w-4 text-[#718096]"/><input value={filterDraft.search} onChange={(event) => setFilterDraft({ ...filterDraft, search: event.target.value })} placeholder="Search employee" className="h-9 w-full rounded border pl-8 pr-3 text-sm sm:w-52"/></label><button type="button" onClick={() => { setPage(1); setFilters(filterDraft); }} className="h-9 rounded bg-[#fb6120] px-4 text-sm font-semibold text-white">Apply filters</button></div>
+      {loading ? <div className="space-y-3 p-5" aria-busy="true">{Array.from({ length: 5 }, (_, i) => <div key={i} className="h-10 animate-pulse rounded bg-[#f3f5f7]"/>)}</div> : <div className="overflow-x-auto"><table className="min-w-[900px] w-full border-collapse text-left text-sm"><thead className="bg-[#f1f2f4] text-[12px] font-semibold text-[#101f36]"><tr>{['Employee', 'Date', 'Status', 'Check In', 'Check Out', 'Break', 'Late', 'Production Hours', ...(user.permissions.includes('attendance.manage') ? ['Action'] : [])].map((title) => <th key={title} className="px-4 py-3">{title}</th>)}</tr></thead><tbody>{records.map((record) => { const profile = record.employeeProfile; const name = profile?.user ? `${profile.user.firstName} ${profile.user.lastName}` : profile?.id ?? 'Employee'; return <tr key={record.id} className="border-t border-[#e8eaed] hover:bg-[#fafbfc]"><td className="px-4 py-3"><div className="flex items-center gap-2"><Avatar name={name} size="h-8 w-8"/><span><b className="block text-[#13294b]">{name}</b><small className="text-[#718096]">{profile?.department?.name ?? '—'}</small></span></div></td><td className="px-4 py-3">{new Date(`${record.date.slice(0, 10)}T00:00:00`).toLocaleDateString()}</td><td className="px-4 py-3"><span className={`rounded px-2 py-1 text-[11px] font-semibold ${record.status === 'PRESENT' ? 'bg-[#d4f5e4] text-[#00a956]' : record.status === 'ABSENT' ? 'bg-[#ffdddd] text-[#dd1515]' : record.status === 'LATE' ? 'bg-[#fff0d3] text-[#dc8b00]' : 'bg-[#e9f2fd] text-[#287dd2]'}`}>• {label(record.status)}</span></td><td className="px-4 py-3">{time(record.checkInAt)}</td><td className="px-4 py-3">{time(record.checkOutAt)}</td><td className="px-4 py-3">{record.breaks?.length ? record.breaks.reduce((sum, item) => sum + (item.durationMinutes ?? 0), 0) + ' min' : '—'}</td><td className="px-4 py-3">{record.lateMinutes} min</td><td className="px-4 py-3"><span className="rounded bg-[#d4f5e4] px-2 py-1 text-[11px] font-semibold text-[#00a956]">{duration(record.actualWorkMinutes)}</span></td>{user.permissions.includes('attendance.manage') && <td className="px-4 py-3"><button type="button" onClick={async () => { const reason = window.prompt('Reason for attendance correction (required):'); if (!reason || reason.trim().length < 3) return; try { await A.updateAttendance(record.id, { reason: reason.trim() }); await load(); } catch (cause) { onError(cause instanceof Error ? cause.message : 'Attendance correction failed.'); } }} className="rounded border px-2 py-1 text-xs">Correct</button></td>}</tr>})}</tbody></table>{records.length === 0 && <p className="p-8 text-center text-sm text-[#718096]">No attendance records match the selected filters.</p>}</div>}
+      <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#e8eaed] px-5 py-3 text-xs text-[#63748a]"><label className="flex items-center gap-2">Rows per page<select value={pageSize} onChange={(event) => { setPageSize(Number(event.target.value)); setPage(1); }} className="h-8 rounded border bg-white px-2"><option value={10}>10</option><option value={25}>25</option><option value={50}>50</option></select></label><span>Page {page} of {pages}</span><div className="flex gap-2"><button onClick={() => setPage((value) => Math.max(1, value - 1))} disabled={page <= 1} className="rounded border p-2 disabled:opacity-40"><ChevronLeft className="h-4 w-4"/></button><button onClick={() => setPage((value) => Math.min(pages, value + 1))} disabled={page >= pages} className="rounded border p-2 disabled:opacity-40"><ChevronRight className="h-4 w-4"/></button></div></div>
+    </Section>
+  </div>;
+}
+
+function EmployeeDashboard({ user, onError }: { user: User; onError: (value: string) => void }) {
+  const [month, setMonth] = useState(dateOnly(new Date()).slice(0, 7));
+  const [records, setRecords] = useState<A.MyAttendanceRecord[]>([]);
+  const [summary, setSummary] = useState<Summary | null>(null);
+  const [loading, setLoading] = useState(true);
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      const first = new Date(`${month}-01T00:00:00`);
+      const last = dateOnly(new Date(first.getFullYear(), first.getMonth() + 1, 0));
+      const history = await A.fetchMyAttendanceHistory({ page: 1, pageSize: 100, dateFrom: `${month}-01`, dateTo: last });
+      setRecords(history.data);
+      const todayRecord = history.data.find((record) => record.date.slice(0, 10) === dateOnly(new Date()));
+      setSummary(todayRecord ? { date: dateOnly(new Date()), totalEmployees: 1, totalRecords: 1, present: todayRecord.status === 'PRESENT' ? 1 : 0, late: todayRecord.status === 'LATE' ? 1 : 0, absent: todayRecord.status === 'ABSENT' ? 1 : 0, onLeave: todayRecord.status === 'ON_LEAVE' ? 1 : 0, halfDay: todayRecord.status === 'HALF_DAY' ? 1 : 0, earlyLeave: todayRecord.status === 'EARLY_LEAVE' ? 1 : 0, notCheckedIn: todayRecord.checkInAt ? 0 : 1 } : null);
+    } catch (cause) { onError(cause instanceof Error ? cause.message : 'Your attendance could not be loaded.'); }
+    finally { setLoading(false); }
+  }, [month, onError]);
+  useEffect(() => { void load(); }, [load]);
+  const present = records.filter((record) => ['PRESENT', 'LATE', 'HALF_DAY', 'EARLY_LEAVE'].includes(record.status)).length;
+  const late = records.filter((record) => record.status === 'LATE').length;
+  const absent = records.filter((record) => record.status === 'ABSENT').length;
+  const totalMinutes = records.reduce((sum, record) => sum + (record.actualWorkMinutes ?? 0), 0);
+  const averageHours = present ? totalMinutes / present / 60 : 0;
+  const monthly = useMemo(() => { const result = new Map<string, number>(); records.forEach((record) => { const day = record.date.slice(0, 10); result.set(day, record.actualWorkMinutes ?? 0); }); return [...result].slice(-14); }, [records]);
+  const maxMinutes = Math.max(1, ...monthly.map(([, minutes]) => minutes));
+  const avatar = resolveAvatarUrl(user.avatarUrl, user.id);
+
+  return <div className="space-y-5">
+    <header className="flex flex-wrap items-center justify-between gap-4"><div><h1 className="text-[25px] font-semibold text-[#142b4e]">Employee Attendance</h1><p className="mt-1 flex items-center gap-2 text-sm text-[#5e6f83]"><Home className="h-3.5 w-3.5"/><span>›</span><span>Attendance</span><span>›</span><b className="font-medium text-[#142b4e]">Employee Attendance</b></p></div><div className="flex items-center gap-2"><DateControls value={month} onChange={(value) => value && setMonth(value)}/><Link href="/leave" className="rounded-md bg-[#fb6120] px-4 py-2.5 text-sm font-semibold text-white">Apply Leave</Link></div></header>
+    <EmployeeAttendanceQuickActions/>`r`n    <div className="grid gap-5 xl:grid-cols-[minmax(260px,.9fr)_minmax(0,2.1fr)]">
+      <section className="overflow-hidden rounded-md border border-[#e5e7eb] bg-white shadow-sm"><div className="flex items-center gap-3 bg-[#202528] px-5 py-4 text-white"><div className="grid h-12 w-12 place-items-center overflow-hidden rounded-full border-2 border-white">{avatar ? <img src={avatar} alt="" className="h-full w-full object-cover"/> : <User className="h-6 w-6"/>}</div><div><p className="font-semibold">{user.firstName} {user.lastName}</p><p className="text-xs text-white/75">{user.organization?.name ?? 'Employee'}</p></div></div><div className="space-y-4 p-5"><div><p className="text-xs text-[#718096]">Email Address</p><p className="mt-1 text-sm text-[#142b4e]">{user.email}</p></div><div><p className="text-xs text-[#718096]">Attendance date</p><p className="mt-1 text-sm text-[#142b4e]">{new Date().toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' })}</p></div><div><p className="text-xs text-[#718096]">Current period</p><p className="mt-1 text-sm text-[#142b4e]">{new Date(`${month}-01T00:00:00`).toLocaleDateString(undefined, { month: 'long', year: 'numeric' })}</p></div></div></section>
+      <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">{[{ label: 'Present days', value: present, icon: Check, color: '#fb6120' }, { label: 'Late arrivals', value: late, icon: Clock3, color: '#0e5262' }, { label: 'Absent days', value: absent, icon: UserX, color: '#ed1010' }, { label: 'Average hours', value: `${averageHours.toFixed(1)}h`, icon: Timer, color: '#2388ff' }].map(({ label: title, value, icon: Icon, color }) => <article key={title} className="rounded-md border border-[#e5e7eb] bg-white p-4 shadow-sm"><span className="grid h-9 w-9 place-items-center rounded text-white" style={{ backgroundColor: color }}><Icon className="h-4 w-4"/></span><p className="mt-3 text-xs text-[#6a7b8e]">{title}</p><p className="mt-1 text-2xl font-bold text-[#142b4e]">{value}</p></article>)}</div>
+    </div>
+    <div className="grid gap-5 xl:grid-cols-[minmax(0,1.2fr)_minmax(300px,.8fr)]">
+      <Section title="Attendance Summary" action={<span className="rounded border px-3 py-2 text-xs">{new Date().toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}</span>}><div className="grid gap-5 p-5 sm:grid-cols-[1fr_auto]"><div className="space-y-3">{[['Present', summary?.present ?? 0, '#0c5060'], ['Late', summary?.late ?? 0, '#fb6120'], ['Absent', summary?.absent ?? 0, '#e81010'], ['On Leave', summary?.onLeave ?? 0, '#ffbd08']].map(([title, value, color]) => <div key={String(title)} className="flex items-center gap-2 text-sm"><i className="h-2 w-2 rounded-full" style={{ backgroundColor: String(color) }}/><b className="text-[#142b4e]">{value}</b><span className="text-[#718096]">{title}</span></div>)}</div><ProgressRing value={summary?.totalEmployees ? Math.round(((summary.present + summary.late) / summary.totalEmployees) * 100) : 0}/></div></Section>
+      <Section title="Attendance Overview" action={<DateControls value={month} onChange={(value) => value && setMonth(value)}/>}><div className="grid grid-cols-2 gap-3 p-5"><div className="rounded border p-4 text-center"><b className="text-xl text-[#142b4e]">{summary?.present ?? present}</b><p className="mt-1 text-xs text-[#718096]">Present today</p></div><div className="rounded border p-4 text-center"><b className="text-xl text-[#142b4e]">{summary?.absent ?? absent}</b><p className="mt-1 text-xs text-[#718096]">Absent today</p></div><div className="rounded border p-4 text-center"><b className="text-xl text-[#142b4e]">{records.find((record) => record.checkInAt)?.checkInAt ? time(records.find((record) => record.checkInAt)?.checkInAt) : '—'}</b><p className="mt-1 text-xs text-[#718096]">Latest check-in</p></div><div className="rounded border p-4 text-center"><b className="text-xl text-[#142b4e]">{duration(records[0]?.actualWorkMinutes)}</b><p className="mt-1 text-xs text-[#718096]">Last recorded day</p></div></div></Section>
+    </div>
+    <Section title="Working Hours" action={<span className="text-xs text-[#718096]">Daily recorded time</span>}><div className="flex h-48 items-end gap-2 overflow-x-auto p-5">{monthly.length ? monthly.map(([day, minutes]) => <div key={day} className="flex h-full min-w-8 flex-1 flex-col items-center justify-end gap-2"><span className="text-[10px] text-[#66778c]">{(minutes / 60).toFixed(1)}h</span><div title={`${day}: ${duration(minutes)}`} className="w-full max-w-10 rounded-t bg-[#00c861]" style={{ height: `${Math.max(4, minutes / maxMinutes * 75)}%` }}/><span className="text-[10px] text-[#66778c]">{new Date(`${day}T00:00:00`).getDate()}</span></div>) : <p className="self-center text-sm text-[#718096]">No attendance hours recorded for this period.</p>}</div></Section>
+      <Section title="Your Attendance Records" action={<span className="text-xs text-[#718096]">{records.length} records</span>}>
+      {loading ? <p className="p-6 text-sm text-[#718096]">Loading attendance…</p> : records.length === 0 ? <p className="p-8 text-center text-sm text-[#718096]">No attendance records for this month.</p> : <div className="overflow-x-auto"><table className="min-w-[720px] w-full text-left text-sm"><thead className="bg-[#f1f2f4] text-xs font-semibold text-[#12294a]"><tr>{['Date', 'Check In', 'Status', 'Check Out', 'Break', 'Late', 'Overtime', 'Production Hours'].map((heading) => <th key={heading} className="px-4 py-3">{heading}</th>)}</tr></thead><tbody>{records.map((record) => <tr key={record.id} className="border-t border-[#e7e9eb]"><td className="px-4 py-3">{new Date(`${record.date.slice(0, 10)}T00:00:00`).toLocaleDateString(undefined, { day: '2-digit', month: 'short', year: 'numeric' })}</td><td className="px-4 py-3">{time(record.checkInAt)}</td><td className="px-4 py-3"><span className={`rounded px-2 py-1 text-[11px] font-semibold ${record.status === 'PRESENT' ? 'bg-[#d3f5e3] text-[#00a956]' : record.status === 'ABSENT' ? 'bg-[#ffe0e0] text-[#dc1111]' : record.status === 'LATE' ? 'bg-[#fff1d2] text-[#cb8400]' : 'bg-[#e6f0ff] text-[#2476d4]'}`}>• {label(record.status)}</span></td><td className="px-4 py-3">{time(record.checkOutAt)}</td><td className="px-4 py-3">{record.breaks.reduce((sum, item) => sum + (item.durationMinutes ?? 0), 0)} Min</td><td className="px-4 py-3">{record.lateMinutes ? `${record.lateMinutes} Min` : '—'}</td><td className="px-4 py-3">—</td><td className="px-4 py-3"><span className="rounded bg-[#d3f5e3] px-2 py-1 text-[11px] font-semibold text-[#00a956]">{duration(record.actualWorkMinutes)}</span></td></tr>)}</tbody></table></div>}
+    </Section>
+  </div>;
+}
+
+export default function AttendancePage() {
+  const [user, setUser] = useState<User | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const reportError = useCallback((value: string) => setError(value), []);
+  useEffect(() => { void fetchMe().then(setUser).catch((cause) => setError(cause instanceof Error ? cause.message : 'Your account could not be loaded.')).finally(() => setLoading(false)); }, []);
+  if (loading) return <main className="space-y-4" aria-busy="true"><div className="h-12 w-64 animate-pulse rounded bg-muted"/><div className="h-56 animate-pulse rounded-md bg-muted"/><div className="h-80 animate-pulse rounded-md bg-muted"/></main>;
+  if (!user) return <main className="rounded-md border border-red-200 bg-red-50 p-5 text-sm text-red-700">{error || 'Your account could not be loaded.'}</main>;
+  const organizationView = user.role !== 'employee' && (user.permissions.includes('attendance.view') || user.permissions.includes('attendance.manage'));
+  return <main className="min-w-0 space-y-5">{error && <div role="alert" className="flex items-center gap-2 rounded-md border border-red-200 bg-red-50 p-3 text-sm text-red-700"><AlertCircle className="h-4 w-4"/>{error}<button className="ml-auto underline" onClick={() => setError('')}>Dismiss</button></div>}{organizationView ? <AdminDashboard user={user} onError={reportError}/> : <EmployeeDashboard user={user} onError={reportError}/>}</main>;
+}

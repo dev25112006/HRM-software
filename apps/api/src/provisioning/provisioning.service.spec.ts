@@ -48,6 +48,49 @@ describe('ProvisioningService idempotency', () => {
     await expect(service.provision(dto, 'order_2026_001_hrm')).rejects.toThrow(ConflictException);
   });
 
+  it('creates a manual workspace with assigned plan, admin membership, and expiring invitation in one transaction', async () => {
+    const manualPrisma: any = {
+      subscriptionPlan: { findUnique: jest.fn().mockResolvedValue({ id: 'plan-1', isActive: true, product: { slug: 'hrm', isActive: true }, prices: [{ id: 'price-1', billingInterval: 'MONTHLY' }], entitlements: { maxUsers: 25, maxEmployees: 20 } }) },
+      $transaction: jest.fn((callback: (value: unknown) => unknown) => callback(tx)),
+    };
+    const organization = { id: 'org-manual', name: 'Manual Org', slug: 'manual-org', status: 'ACTIVE' };
+    const tx: any = {
+      organization: { findUnique: jest.fn().mockResolvedValue(null), findFirst: jest.fn().mockResolvedValue(null), create: jest.fn().mockResolvedValue(organization) },
+      user: { findFirst: jest.fn().mockResolvedValue(null), create: jest.fn().mockResolvedValue({ id: 'user-1' }) },
+      role: { create: jest.fn().mockResolvedValue({ id: 'role-1' }) },
+      permission: { findMany: jest.fn().mockResolvedValue([{ id: 'permission-1' }]) },
+      rolePermission: { createMany: jest.fn() }, tenantSubscription: { create: jest.fn().mockResolvedValue({ id: 'sub-1', status: 'TRIAL', trialEndsAt: new Date() }) },
+      organizationMembership: { create: jest.fn() }, organizationInvitation: { create: jest.fn().mockImplementation(({ data }) => ({ id: 'invite-1', email: data.email, expiresAt: data.expiresAt })) }, auditLog: { create: jest.fn() },
+    };
+    const manual = new ProvisioningService(manualPrisma);
+    const result = await manual.createManualWorkspace('platform-1', { organizationName: 'Manual Org', slug: 'manual-org', adminFullName: 'Alex Admin', adminEmail: 'ADMIN@example.com', planId: 'plan-1', status: 'TRIAL', trialDays: 14, billingInterval: 'MONTHLY', reason: 'Approved pilot access' });
+    expect(result.organization).toMatchObject({ id: 'org-manual', slug: 'manual-org' });
+    expect(result.subscription).toMatchObject({ status: 'TRIAL', planId: 'plan-1' });
+    expect(result.invitationToken).toEqual(expect.any(String));
+    expect(tx.tenantSubscription.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ planId: 'plan-1', status: 'TRIAL', priceId: 'price-1', entitlements: { maxUsers: 25, maxEmployees: 20 } }) }));
+    expect(tx.organizationMembership.create).toHaveBeenCalledWith(expect.objectContaining({ data: { userId: 'user-1', organizationId: 'org-manual', roleId: 'role-1', isActive: false } }));
+    expect(tx.organizationInvitation.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ email: 'admin@example.com', roleId: 'role-1', invitedById: 'platform-1' }) }));
+    expect(tx.auditLog.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ action: 'tenant.workspace.manually_provisioned' }) }));
+    expect(manualPrisma.$transaction).toHaveBeenCalledWith(expect.any(Function), { isolationLevel: 'Serializable' });
+  });
+
+  it('rejects a duplicate manual workspace slug before provisioning', async () => {
+    const tx: any = { organization: { findUnique: jest.fn().mockResolvedValue({ id: 'existing' }) } };
+    const manual = new ProvisioningService({ subscriptionPlan: { findUnique: jest.fn().mockResolvedValue({ id: 'plan-1', isActive: true, product: { slug: 'hrm', isActive: true } }) }, $transaction: jest.fn((callback: (value: unknown) => unknown) => callback(tx)) } as any);
+    await expect(manual.createManualWorkspace('platform-1', { organizationName: 'Manual Org', slug: 'taken', adminFullName: 'Alex Admin', adminEmail: 'alex@example.com', planId: 'plan-1', status: 'ACTIVE', reason: 'Approved access' })).rejects.toThrow('ORGANIZATION_SLUG_ALREADY_IN_USE');
+    expect(tx.organization.create).toBeUndefined();
+  });
+
+  it('rejects a conflicting admin email without creating an organization', async () => {
+    const tx: any = {
+      organization: { findUnique: jest.fn().mockResolvedValue(null), findFirst: jest.fn() },
+      user: { findFirst: jest.fn().mockResolvedValue({ id: 'existing-user' }) },
+    };
+    const manual = new ProvisioningService({ subscriptionPlan: { findUnique: jest.fn().mockResolvedValue({ id: 'plan-1', isActive: true, product: { slug: 'hrm', isActive: true }, prices: [] }) }, $transaction: jest.fn((callback: (value: unknown) => unknown) => callback(tx)) } as any);
+    await expect(manual.createManualWorkspace('platform-1', { organizationName: 'Manual Org', slug: 'fresh-slug', adminFullName: 'Alex Admin', adminEmail: 'existing@example.com', planId: 'plan-1', status: 'ACTIVE', reason: 'Approved access' })).rejects.toThrow('ADMIN_EMAIL_ALREADY_IN_USE');
+    expect(tx.organization.create).toBeUndefined();
+  });
+
   it('creates a paid organization and subscription without creating users or invitations', async () => {
     const createdOrganization = { id: 'org-2', name: 'Acme', slug: 'acme', status: 'PENDING_PROVISIONING' };
     const tx: any = {

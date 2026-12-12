@@ -4,12 +4,15 @@ import {
   GoneException,
   Injectable,
   Logger,
+  Optional,
   ServiceUnavailableException,
   UnauthorizedException,
 } from '@nestjs/common';
 import { Prisma, RoleScope } from '@prisma/client';
 import { randomUUID } from 'node:crypto';
 import { PrismaService } from '../prisma/prisma.service';
+import { EmailService } from '../email/email.service';
+import { getSubscriptionLifecycle } from './subscription-lifecycle';
 import {
   verifyPassword,
   hashPassword,
@@ -37,16 +40,12 @@ const DUMMY_PASSWORD_HASH = hashPassword(randomToken(32));
 @Injectable()
 export class AuthService {
   private readonly logger = new Logger(AuthService.name);
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(private readonly prisma: PrismaService, @Optional() private readonly email?: EmailService) {}
 
   async requestPasswordReset(email: string, meta: { ipAddress?: string; userAgent?: string } = {}) {
     const normalizedEmail = email.trim().toLowerCase();
     const user = await this.prisma.user.findUnique({ where: { email: normalizedEmail }, select: { id: true, email: true, isActive: true, deletedAt: true, passwordHash: true } });
-    const endpoint = process.env.EMAIL_PROVIDER_URL;
-    const apiKey = process.env.EMAIL_PROVIDER_API_KEY;
-    const appUrl = process.env.PUBLIC_APP_URL ?? (process.env.NODE_ENV === 'production' ? undefined : 'http://localhost:3000');
-    if (!user || !user.isActive || user.deletedAt || !user.passwordHash || !endpoint || !apiKey || !appUrl) {
-      if (user && user.isActive && !user.deletedAt && user.passwordHash && (!endpoint || !apiKey || !appUrl)) this.logger.warn('Password reset email delivery is not configured');
+    if (!user || !user.isActive || user.deletedAt || !user.passwordHash) {
       return { accepted: true };
     }
 
@@ -58,20 +57,20 @@ export class AuthService {
       await tx.$executeRaw(Prisma.sql`UPDATE "PasswordResetToken" SET "usedAt" = NOW() WHERE "userId" = ${user.id} AND "usedAt" IS NULL`);
       await tx.$executeRaw(Prisma.sql`INSERT INTO "PasswordResetToken" ("id", "userId", "tokenHash", "expiresAt") VALUES (${tokenId}, ${user.id}, ${tokenHash}, ${expiresAt})`);
       await tx.auditLog.create({ data: { userId: user.id, action: 'auth.password_reset.requested', entityType: 'User', entityId: user.id, ipAddress: meta.ipAddress, userAgent: meta.userAgent } });
+      if (this.email) {
+        const resetUrl = `${this.appUrl('/reset-password')}#token=${encodeURIComponent(rawToken)}`;
+        await this.email.enqueue(tx, { recipient: user.email, category: 'ACCOUNT_ACCESS', templateKey: 'password_reset', idempotencyKey: `password-reset:${tokenId}`, data: { employeeName: user.email, loginEmail: user.email, resetUrl } });
+      }
     });
-
-    const baseUrl = appUrl.replace(/\/$/, '');
-    // Keep the one-time bearer token in the URL fragment so it is not sent in
-    // the frontend HTTP request, proxy logs, or Referer headers.
-    const resetUrl = `${baseUrl}/reset-password#token=${encodeURIComponent(rawToken)}`;
-    try {
-      const response = await fetch(endpoint, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${apiKey}` }, body: JSON.stringify({ to: user.email, subject: 'Reset your People Pilot password', text: `Use this one-time link to set a new password. It expires in 60 minutes: ${resetUrl}` }), signal: AbortSignal.timeout(10000) });
-      if (!response.ok) throw new Error('EMAIL_PROVIDER_REJECTED');
-    } catch {
-      await this.prisma.$executeRaw(Prisma.sql`UPDATE "PasswordResetToken" SET "usedAt" = NOW() WHERE "id" = ${tokenId} AND "usedAt" IS NULL`);
-      this.logger.warn('Password reset email delivery failed');
-    }
     return { accepted: true };
+  }
+
+  private appUrl(path: string) {
+    const base = process.env.APP_URL?.trim() || process.env.PUBLIC_APP_URL?.trim() || (process.env.NODE_ENV === 'production' ? '' : 'http://localhost:3000');
+    if (!base) throw new ServiceUnavailableException('APP_URL is not configured');
+    const parsed = new URL(base);
+    if (process.env.NODE_ENV === 'production' && parsed.protocol !== 'https:') throw new ServiceUnavailableException('APP_URL must use HTTPS in production');
+    return new URL(path, parsed).toString();
   }
 
   async resetPassword(token: string, password: string, confirmPassword: string, meta: { ipAddress?: string; userAgent?: string } = {}) {
@@ -83,12 +82,13 @@ export class AuthService {
       const rows = await tx.$queryRaw<Array<{ id: string; userId: string }>>(Prisma.sql`UPDATE "PasswordResetToken" SET "usedAt" = NOW() WHERE "tokenHash" = ${tokenHash} AND "usedAt" IS NULL AND "expiresAt" > NOW() RETURNING "id", "userId"`);
       const reset = rows[0];
       if (!reset) throw new BadRequestException('RESET_TOKEN_INVALID_OR_EXPIRED');
-      const activeUser = await tx.user.findFirst({ where: { id: reset.userId, isActive: true, deletedAt: null }, select: { id: true } });
+      const activeUser = await tx.user.findFirst({ where: { id: reset.userId, isActive: true, deletedAt: null }, select: { id: true, email: true, firstName: true, lastName: true } });
       if (!activeUser) throw new BadRequestException('RESET_TOKEN_INVALID_OR_EXPIRED');
       await tx.user.update({ where: { id: reset.userId }, data: { passwordHash: hashPassword(password) } });
       await tx.session.updateMany({ where: { userId: reset.userId, revokedAt: null }, data: { revokedAt: new Date() } });
       await tx.$executeRaw(Prisma.sql`UPDATE "PasswordResetToken" SET "usedAt" = NOW() WHERE "userId" = ${reset.userId} AND "usedAt" IS NULL`);
       await tx.auditLog.create({ data: { userId: reset.userId, action: 'auth.password_reset.completed', entityType: 'User', entityId: reset.userId, ipAddress: meta.ipAddress, userAgent: meta.userAgent } });
+      if (this.email) await this.email.enqueue(tx, { recipient: activeUser.email, category: 'ACCOUNT_ACCESS', templateKey: 'password_reset_confirmation', idempotencyKey: `password-reset-confirmed:${reset.id}`, data: { employeeName: `${activeUser.firstName} ${activeUser.lastName}`, loginEmail: activeUser.email } });
     });
     return { reset: true };
   }
@@ -457,6 +457,7 @@ export class AuthService {
           firstName: user.firstName,
           lastName: user.lastName,
           avatarUrl: user.avatarUrl,
+          locale: user.locale,
         },
         organization: null,
         role: user.platformRole.key,
@@ -471,8 +472,9 @@ export class AuthService {
     );
     const subscription = await this.prisma.tenantSubscription.findUnique({
       where: { organizationId: membership.organizationId },
-      include: { plan: { select: { entitlements: true } } },
+      include: { plan: { select: { entitlements: true, key: true } } },
     });
+    const subscriptionLifecycle = subscription ? getSubscriptionLifecycle(subscription) : null;
     const snapshotValues = subscription?.entitlements && typeof subscription.entitlements === 'object' && !Array.isArray(subscription.entitlements)
       ? subscription.entitlements as Record<string, unknown> : null;
     const catalogValues = subscription?.plan.entitlements && typeof subscription.plan.entitlements === 'object' && !Array.isArray(subscription.plan.entitlements)
@@ -498,6 +500,7 @@ export class AuthService {
         firstName: user.firstName,
         lastName: user.lastName,
         avatarUrl: user.avatarUrl,
+        locale: user.locale,
       },
       organization: {
         id: membership.organization.id,
@@ -507,6 +510,9 @@ export class AuthService {
       role: membership.role?.key ?? null,
       permissions,
       planModules: Array.isArray(planModules) && planModules.every((module) => typeof module === 'string') ? planModules : null,
+      subscriptionPlanKey: subscription?.plan.key ?? null,
+      subscriptionStatus: subscriptionLifecycle?.effectiveStatus ?? null,
+      subscriptionAccessRestricted: subscriptionLifecycle?.accessRestricted ?? true,
       mustChangePassword: user.mustChangePassword,
     };
   }
@@ -610,11 +616,12 @@ export class AuthService {
 
   async activateOrganizationInvite(token: string, password: string) {
     const tokenHash = sha256(token);
-    const invitation = await this.prisma.organizationInvitation.findUnique({ where: { tokenHash }, include: { role: true } });
+    const invitation = await this.prisma.organizationInvitation.findUnique({ where: { tokenHash }, include: { role: true, organization: { include: { provisioningRequest: true } } } });
     if (!invitation || invitation.status !== 'PENDING' || invitation.revokedAt || invitation.expiresAt <= new Date()) {
       throw new BadRequestException('ACTIVATION_TOKEN_INVALID_OR_EXPIRED');
     }
-    if (invitation.role?.key === 'org_admin') throw new BadRequestException('PRIMARY_ADMIN_REQUIRES_MANUAL_PROVISIONING');
+    if (invitation.role?.key === 'org_admin' && invitation.organization?.provisioningRequest) throw new BadRequestException('PRIMARY_ADMIN_REQUIRES_MANUAL_PROVISIONING');
+    if (!invitation.organization || invitation.organization.status !== 'ACTIVE') throw new BadRequestException('ORGANIZATION_NOT_ACTIVE');
     const user = await this.prisma.user.findUnique({ where: { email: invitation.email } });
     if (!user || user.passwordHash || user.isActive) throw new BadRequestException('ACCOUNT_NOT_AWAITING_ACTIVATION');
     await this.prisma.$transaction(async (tx) => {
@@ -623,7 +630,17 @@ export class AuthService {
       const consumed = await tx.organizationInvitation.updateMany({ where: { id: current.id, status: 'PENDING', redeemedAt: null, revokedAt: null, expiresAt: { gt: new Date() } }, data: { status: 'REDEEMED', redeemedAt: new Date() } });
       if (consumed.count !== 1) throw new BadRequestException('ACTIVATION_TOKEN_INVALID_OR_EXPIRED');
       await tx.user.update({ where: { id: user.id }, data: { passwordHash: hashPassword(password), isActive: true, emailVerified: true } });
+      if (invitation.role?.key === 'org_admin') {
+        const membership = await tx.organizationMembership.updateMany({ where: { userId: user.id, organizationId: current.organizationId, roleId: current.roleId, isActive: false }, data: { isActive: true } });
+        if (membership.count !== 1) throw new BadRequestException('MANUAL_ADMIN_MEMBERSHIP_NOT_FOUND');
+      } else {
+        await tx.organizationMembership.updateMany({ where: { userId: user.id, organizationId: current.organizationId }, data: { isActive: true } });
+      }
       await tx.auditLog.create({ data: { userId: user.id, organizationId: current.organizationId, action: 'account.activated', entityType: 'User', entityId: user.id, newValues: { method: 'paid_onboarding_invitation' } as Prisma.InputJsonValue } });
+      if (this.email) {
+        const organization = await tx.organization.findUnique({ where: { id: current.organizationId }, select: { name: true } });
+        await this.email.enqueue(tx, { organizationId: current.organizationId, recipient: invitation.email, category: 'ACCOUNT_ACCESS', templateKey: 'account_activated', idempotencyKey: `account-activated:${current.id}`, data: { companyName: organization?.name ?? 'your workspace', employeeName: `${user.firstName} ${user.lastName}`, loginEmail: user.email, loginUrl: this.appUrl('/login') }, relatedEntityType: 'OrganizationInvitation', relatedEntityId: current.id });
+      }
     });
     return { activated: true };
   }

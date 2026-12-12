@@ -1,10 +1,12 @@
-import { ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
+﻿import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { randomUUID } from 'node:crypto';
 import { JwtPayload } from '../auth/crypto';
 import { PrismaService } from '../prisma/prisma.service';
 import { DocumentStorage } from '../documents/document-storage';
-import { AssetRequestDto, AssignAssetDto, CreateAssetDto, CreateSupportTicketDto, ResolveAssetRequestDto, ReturnAssetDto, TicketCommentDto, TicketManagementDto, TrainingAssignmentDto, TrainingProgramDto, UpdateAssetDto, UpdateTrainingProgramDto } from './employee-experience.dto';
+import { AssetRequestDto, AssignAssetDto, BulkAssetAssignmentDto, CreateAssetDto, CreateSupportTicketDto, ResolveAssetRequestDto, ReturnAssetDto, TicketCommentDto, TicketManagementDto, TrainingAssignmentDto, TrainingProgramDto, UpdateAssetDto, UpdateTrainingProgramDto } from './employee-experience.dto';
+import { UploadedFile } from '../common/uploaded-file';
+import { parseCsv } from '../common/tabular-files';
 
 type Db = PrismaService | Prisma.TransactionClient;
 
@@ -21,6 +23,28 @@ export class EmployeeExperienceService {
   private permission(user: JwtPayload, key: string) {
     if (!Array.isArray(user.permissions) || !user.permissions.includes(key)) throw new ForbiddenException(`Missing ${key} permission`);
   }
+  private validateTrainingVideoUrl(value?: string) {
+    if (!value?.trim()) return null;
+    let url: URL;
+    try { url = new URL(value.trim()); } catch { throw new BadRequestException('Enter a valid YouTube or Google Drive URL'); }
+    if (url.protocol !== 'https:') throw new BadRequestException('Training video links must use HTTPS');
+    const host = url.hostname.toLowerCase().replace(/^www\./, '');
+    const youtube = ['youtube.com', 'm.youtube.com', 'youtu.be'].includes(host);
+    const drive = ['drive.google.com', 'docs.google.com'].includes(host);
+    if (!youtube && !drive) throw new BadRequestException('Only YouTube and Google Drive training links are supported');
+    if (youtube) {
+      const id = host === 'youtu.be' ? url.pathname.split('/').filter(Boolean)[0] : url.pathname === '/watch' ? url.searchParams.get('v') : url.pathname.startsWith('/embed/') ? url.pathname.split('/')[2] : null;
+      if (!id || !/^[A-Za-z0-9_-]{6,20}$/.test(id)) throw new BadRequestException('The YouTube link does not contain a valid video ID');
+    } else if (!url.pathname.match(/\/(file\/d|document\/d|spreadsheets\/d|presentation\/d)\/[^/]+/) && !url.searchParams.has('id')) {
+      throw new BadRequestException('The Google Drive link does not identify a shared file');
+    }
+    return url.toString();
+  }
+  private ticketAccessPermission(user: JwtPayload) {
+    if (!Array.isArray(user.permissions) || !user.permissions.some((permission) => permission === 'helpdesk.self' || permission === 'helpdesk.manage')) {
+      throw new ForbiddenException('Missing helpdesk.self or helpdesk.manage permission');
+    }
+  }
   private async employeeProfile(user: JwtPayload) {
     const orgId = this.organization(user);
     const rows = await this.query<{ id: string }>(this.prisma, Prisma.sql`SELECT ep."id" FROM "EmployeeProfile" ep JOIN "OrganizationMembership" m ON m."userId" = ep."userId" AND m."organizationId" = ep."organizationId" AND m."isActive" = TRUE JOIN "Organization" o ON o."id" = ep."organizationId" AND o."deletedAt" IS NULL WHERE ep."userId" = ${user.sub} AND ep."organizationId" = ${orgId} AND ep."deletedAt" IS NULL LIMIT 1`);
@@ -30,12 +54,12 @@ export class EmployeeExperienceService {
 
   async myTraining(user: JwtPayload) {
     this.permission(user, 'training.self'); const orgId = this.organization(user); const employeeId = await this.employeeProfile(user);
-    return this.query(this.prisma, Prisma.sql`SELECT e."id" AS "enrollmentId", e."status", e."startedAt", e."completedAt", e."createdAt" AS "assignedAt", p."id" AS "programId", p."title", p."description", p."learningObjectives", p."provider", p."instructor", p."startsAt", p."endsAt" FROM "TrainingEnrollment" e JOIN "TrainingProgram" p ON p."id" = e."programId" AND p."organizationId" = e."organizationId" WHERE e."organizationId" = ${orgId} AND e."employeeProfileId" = ${employeeId} AND e."status" <> 'CANCELLED' AND p."archivedAt" IS NULL ORDER BY COALESCE(p."startsAt", e."createdAt") DESC`);
+    return this.query(this.prisma, Prisma.sql`SELECT e."id" AS "enrollmentId", e."status", e."startedAt", e."completedAt", e."createdAt" AS "assignedAt", p."id" AS "programId", p."title", p."description", p."learningObjectives", p."provider", p."instructor", p."category", p."videoUrl", p."startsAt", p."endsAt" FROM "TrainingEnrollment" e JOIN "TrainingProgram" p ON p."id" = e."programId" AND p."organizationId" = e."organizationId" WHERE e."organizationId" = ${orgId} AND e."employeeProfileId" = ${employeeId} AND e."status" <> 'CANCELLED' AND p."archivedAt" IS NULL ORDER BY COALESCE(p."startsAt", e."createdAt") DESC`);
   }
 
   async trainingCatalog(user: JwtPayload) {
     this.permission(user, 'training.self'); const orgId = this.organization(user); const employeeId = await this.employeeProfile(user);
-    return this.query(this.prisma, Prisma.sql`SELECT p."id", p."title", p."description", p."learningObjectives", p."provider", p."instructor", p."startsAt", p."endsAt", e."id" AS "enrollmentId", e."status" AS "enrollmentStatus" FROM "TrainingProgram" p LEFT JOIN "TrainingEnrollment" e ON e."programId" = p."id" AND e."organizationId" = p."organizationId" AND e."employeeProfileId" = ${employeeId} AND e."status" <> 'CANCELLED' WHERE p."organizationId" = ${orgId} AND p."isPublished" = TRUE AND p."archivedAt" IS NULL ORDER BY p."createdAt" DESC`);
+    return this.query(this.prisma, Prisma.sql`SELECT p."id", p."title", p."description", p."learningObjectives", p."provider", p."instructor", p."category", p."videoUrl", p."startsAt", p."endsAt", e."id" AS "enrollmentId", e."status" AS "enrollmentStatus" FROM "TrainingProgram" p LEFT JOIN "TrainingEnrollment" e ON e."programId" = p."id" AND e."organizationId" = p."organizationId" AND e."employeeProfileId" = ${employeeId} AND e."status" <> 'CANCELLED' WHERE p."organizationId" = ${orgId} AND p."isPublished" = TRUE AND p."archivedAt" IS NULL ORDER BY p."createdAt" DESC`);
   }
 
   async enrollSelfTraining(user: JwtPayload, programId: string) {
@@ -48,7 +72,7 @@ export class EmployeeExperienceService {
 
   async manageTraining(user: JwtPayload) {
     this.permission(user, 'training.manage'); const orgId = this.organization(user);
-    return this.query(this.prisma, Prisma.sql`SELECT p."id", p."title", p."description", p."learningObjectives", p."provider", p."instructor", p."startsAt", p."endsAt", p."isPublished", COUNT(e."id") FILTER (WHERE e."status" <> 'CANCELLED')::int AS "assignedCount", COUNT(e."id") FILTER (WHERE e."status" = 'COMPLETED')::int AS "completedCount" FROM "TrainingProgram" p LEFT JOIN "TrainingEnrollment" e ON e."programId" = p."id" AND e."organizationId" = p."organizationId" WHERE p."organizationId" = ${orgId} AND p."archivedAt" IS NULL GROUP BY p."id" ORDER BY p."createdAt" DESC`);
+    return this.query(this.prisma, Prisma.sql`SELECT p."id", p."title", p."description", p."learningObjectives", p."provider", p."instructor", p."category", p."videoUrl", p."startsAt", p."endsAt", p."isPublished", COUNT(e."id") FILTER (WHERE e."status" <> 'CANCELLED')::int AS "assignedCount", COUNT(e."id") FILTER (WHERE e."status" = 'COMPLETED')::int AS "completedCount" FROM "TrainingProgram" p LEFT JOIN "TrainingEnrollment" e ON e."programId" = p."id" AND e."organizationId" = p."organizationId" WHERE p."organizationId" = ${orgId} AND p."archivedAt" IS NULL GROUP BY p."id" ORDER BY p."createdAt" DESC`);
   }
 
   async trainingManagementOptions(user: JwtPayload) {
@@ -69,7 +93,7 @@ export class EmployeeExperienceService {
     this.permission(user, 'training.manage'); const orgId = this.organization(user); const id = randomUUID();
     const objectives = input.learningObjectives.map((item) => Prisma.sql`${item.trim()}`);
     const objectivesSql = objectives.length ? Prisma.sql`ARRAY[${Prisma.join(objectives)}]::text[]` : Prisma.sql`ARRAY[]::text[]`;
-    const rows = await this.query(this.prisma, Prisma.sql`INSERT INTO "TrainingProgram" ("id", "organizationId", "title", "description", "learningObjectives", "provider", "instructor", "startsAt", "endsAt", "isPublished", "createdById", "createdAt", "updatedAt") VALUES (${id}, ${orgId}, ${input.title.trim()}, ${input.description.trim()}, ${objectivesSql}, ${input.provider?.trim() ?? null}, ${input.instructor?.trim() ?? null}, ${input.startsAt ? new Date(input.startsAt) : null}, ${input.endsAt ? new Date(input.endsAt) : null}, ${input.isPublished ?? false}, ${user.sub}, NOW(), NOW()) RETURNING "id", "title", "isPublished"`);
+    const rows = await this.query(this.prisma, Prisma.sql`INSERT INTO "TrainingProgram" ("id", "organizationId", "title", "description", "category", "videoUrl", "learningObjectives", "provider", "instructor", "startsAt", "endsAt", "isPublished", "createdById", "createdAt", "updatedAt") VALUES (${id}, ${orgId}, ${input.title.trim()}, ${input.description.trim()}, ${input.category?.trim() || 'General'}, ${this.validateTrainingVideoUrl(input.videoUrl)}, ${objectivesSql}, ${input.provider?.trim() ?? null}, ${input.instructor?.trim() ?? null}, ${input.startsAt ? new Date(input.startsAt) : null}, ${input.endsAt ? new Date(input.endsAt) : null}, ${input.isPublished ?? false}, ${user.sub}, NOW(), NOW()) RETURNING "id", "title", "isPublished"`);
     return rows[0];
   }
 
@@ -80,6 +104,8 @@ export class EmployeeExperienceService {
     const rows = await this.query(this.prisma, Prisma.sql`UPDATE "TrainingProgram" SET
       "title" = CASE WHEN ${input.title !== undefined} THEN ${input.title?.trim() ?? null} ELSE "title" END,
       "description" = CASE WHEN ${input.description !== undefined} THEN ${input.description?.trim() ?? null} ELSE "description" END,
+      "category" = CASE WHEN ${input.category !== undefined} THEN ${input.category?.trim() || 'General'} ELSE "category" END,
+      "videoUrl" = CASE WHEN ${input.videoUrl !== undefined} THEN ${this.validateTrainingVideoUrl(input.videoUrl)} ELSE "videoUrl" END,
       "learningObjectives" = CASE WHEN ${objectivesSql !== null} THEN ${objectivesSql ?? Prisma.sql`ARRAY[]::text[]`} ELSE "learningObjectives" END,
       "provider" = CASE WHEN ${input.provider !== undefined} THEN ${input.provider?.trim() ?? null} ELSE "provider" END,
       "instructor" = CASE WHEN ${input.instructor !== undefined} THEN ${input.instructor?.trim() ?? null} ELSE "instructor" END,
@@ -128,17 +154,24 @@ export class EmployeeExperienceService {
 
   async myTickets(user: JwtPayload) {
     this.permission(user, 'helpdesk.self'); const orgId = this.organization(user); const employeeId = await this.employeeProfile(user);
-    return this.query(this.prisma, Prisma.sql`SELECT t."id", t."category", t."subject", t."description", t."priority", t."status", t."createdAt", t."updatedAt", t."resolvedAt", (SELECT COUNT(*)::int FROM "SupportTicketComment" c WHERE c."ticketId" = t."id" AND c."organizationId" = t."organizationId" AND c."isInternal" = FALSE) AS "replyCount" FROM "SupportTicket" t WHERE t."organizationId" = ${orgId} AND t."employeeProfileId" = ${employeeId} ORDER BY t."updatedAt" DESC`);
+    return this.query(this.prisma, Prisma.sql`SELECT t."id", t."category", t."subject", t."description", t."priority", t."status", t."departmentId", d."name" AS "departmentName", t."createdAt", t."updatedAt", t."resolvedAt", (SELECT COUNT(*)::int FROM "SupportTicketComment" c WHERE c."ticketId" = t."id" AND c."organizationId" = t."organizationId" AND c."isInternal" = FALSE) AS "replyCount" FROM "SupportTicket" t LEFT JOIN "Department" d ON d."id" = t."departmentId" AND d."organizationId" = t."organizationId" WHERE t."organizationId" = ${orgId} AND t."employeeProfileId" = ${employeeId} ORDER BY t."updatedAt" DESC`);
+  }
+
+  async helpdeskDepartments(user: JwtPayload, management = false) {
+    this.permission(user, management ? 'helpdesk.manage' : 'helpdesk.self'); const orgId = this.organization(user);
+    return this.query(this.prisma, Prisma.sql`SELECT "id", "name" FROM "Department" WHERE "organizationId" = ${orgId} AND "deletedAt" IS NULL AND "isActive" = TRUE ORDER BY "name"`);
   }
 
   async manageTickets(user: JwtPayload) {
     this.permission(user, 'helpdesk.manage'); const orgId = this.organization(user);
-    return this.query(this.prisma, Prisma.sql`SELECT t."id", t."employeeProfileId", u."firstName", u."lastName", ep."employeeId", t."category", t."subject", t."priority", t."status", t."assigneeId", t."createdAt", t."updatedAt" FROM "SupportTicket" t JOIN "EmployeeProfile" ep ON ep."id" = t."employeeProfileId" AND ep."organizationId" = t."organizationId" JOIN "User" u ON u."id" = ep."userId" WHERE t."organizationId" = ${orgId} ORDER BY CASE t."priority" WHEN 'HIGH' THEN 0 WHEN 'NORMAL' THEN 1 ELSE 2 END, t."updatedAt" DESC`);
+    return this.query(this.prisma, Prisma.sql`SELECT t."id", t."employeeProfileId", u."firstName", u."lastName", ep."employeeId", t."category", t."subject", t."priority", t."status", t."assigneeId", t."departmentId", d."name" AS "departmentName", t."createdAt", t."updatedAt", t."resolvedAt" FROM "SupportTicket" t JOIN "EmployeeProfile" ep ON ep."id" = t."employeeProfileId" AND ep."organizationId" = t."organizationId" JOIN "User" u ON u."id" = ep."userId" LEFT JOIN "Department" d ON d."id" = t."departmentId" AND d."organizationId" = t."organizationId" WHERE t."organizationId" = ${orgId} ORDER BY CASE t."priority" WHEN 'HIGH' THEN 0 WHEN 'NORMAL' THEN 1 ELSE 2 END, t."updatedAt" DESC`);
   }
 
   async createTicket(user: JwtPayload, input: CreateSupportTicketDto) {
     this.permission(user, 'helpdesk.self'); const orgId = this.organization(user); const employeeId = await this.employeeProfile(user); const id = randomUUID();
-    const rows = await this.query(this.prisma, Prisma.sql`INSERT INTO "SupportTicket" ("id", "organizationId", "employeeProfileId", "category", "subject", "description", "priority", "status", "createdAt", "updatedAt") VALUES (${id}, ${orgId}, ${employeeId}, ${input.category}, ${input.subject.trim()}, ${input.description.trim()}, ${input.priority ?? 'NORMAL'}, 'OPEN', NOW(), NOW()) RETURNING "id", "category", "subject", "priority", "status", "createdAt"`);
+    const department = await this.query<{ id: string }>(this.prisma, Prisma.sql`SELECT "id" FROM "Department" WHERE "id" = ${input.departmentId} AND "organizationId" = ${orgId} AND "deletedAt" IS NULL AND "isActive" = TRUE`);
+    if (!department[0]) throw new NotFoundException('Department not found in this organization');
+    const rows = await this.query(this.prisma, Prisma.sql`INSERT INTO "SupportTicket" ("id", "organizationId", "employeeProfileId", "departmentId", "category", "subject", "description", "priority", "status", "createdAt", "updatedAt") VALUES (${id}, ${orgId}, ${employeeId}, ${input.departmentId}, ${input.category}, ${input.subject.trim()}, ${input.description.trim()}, ${input.priority ?? 'NORMAL'}, 'OPEN', NOW(), NOW()) RETURNING "id", "category", "subject", "departmentId", "priority", "status", "createdAt"`);
     return rows[0];
   }
 
@@ -150,9 +183,9 @@ export class EmployeeExperienceService {
   }
 
   async ticketDetail(user: JwtPayload, ticketId: string) {
-    this.permission(user, 'helpdesk.self'); const ticket = await this.authorizedTicket(user, ticketId); const canSeeInternal = user.permissions.includes('helpdesk.internal');
+    this.ticketAccessPermission(user); const ticket = await this.authorizedTicket(user, ticketId); const canSeeInternal = user.permissions.includes('helpdesk.internal');
     const [details, comments, attachments] = await Promise.all([
-      this.query<Record<string, unknown>>(this.prisma, Prisma.sql`SELECT "id", "category", "subject", "description", "priority", "status", "assigneeId", "createdAt", "updatedAt", "resolvedAt" FROM "SupportTicket" WHERE "id" = ${ticket.id} AND "organizationId" = ${ticket.organizationId}`),
+      this.query<Record<string, unknown>>(this.prisma, Prisma.sql`SELECT t."id", t."category", t."subject", t."description", t."priority", t."status", t."assigneeId", t."departmentId", d."name" AS "departmentName", t."createdAt", t."updatedAt", t."resolvedAt" FROM "SupportTicket" t LEFT JOIN "Department" d ON d."id" = t."departmentId" AND d."organizationId" = t."organizationId" WHERE t."id" = ${ticket.id} AND t."organizationId" = ${ticket.organizationId}`),
       this.query(this.prisma, Prisma.sql`SELECT c."id", c."body", c."isInternal", c."createdAt", u."firstName", u."lastName" FROM "SupportTicketComment" c JOIN "User" u ON u."id" = c."authorId" WHERE c."ticketId" = ${ticket.id} AND c."organizationId" = ${ticket.organizationId} AND (${canSeeInternal ? Prisma.sql`TRUE` : Prisma.sql`c."isInternal" = FALSE`}) ORDER BY c."createdAt"`),
       this.query(this.prisma, Prisma.sql`SELECT "id", "filename", "mimeType", "fileSize", "createdAt" FROM "SupportTicketAttachment" WHERE "ticketId" = ${ticket.id} AND "organizationId" = ${ticket.organizationId} ORDER BY "createdAt"`),
     ]);
@@ -160,7 +193,7 @@ export class EmployeeExperienceService {
   }
 
   async addTicketComment(user: JwtPayload, ticketId: string, input: TicketCommentDto) {
-    this.permission(user, 'helpdesk.self'); const ticket = await this.authorizedTicket(user, ticketId);
+    this.ticketAccessPermission(user); const ticket = await this.authorizedTicket(user, ticketId);
     const isInternal = input.isInternal === true;
     if (isInternal) this.permission(user, 'helpdesk.internal');
     const id = randomUUID();
@@ -171,16 +204,20 @@ export class EmployeeExperienceService {
 
   async updateTicket(user: JwtPayload, ticketId: string, input: TicketManagementDto) {
     this.permission(user, 'helpdesk.manage'); const ticket = await this.authorizedTicket(user, ticketId); let assignee = input.assigneeId ?? null;
+    if (input.departmentId) {
+      const department = await this.query(this.prisma, Prisma.sql`SELECT 1 FROM "Department" WHERE "id" = ${input.departmentId} AND "organizationId" = ${ticket.organizationId} AND "deletedAt" IS NULL AND "isActive" = TRUE`);
+      if (!department.length) throw new NotFoundException('Department not found in this organization');
+    }
     if (assignee) {
       const member = await this.query(this.prisma, Prisma.sql`SELECT 1 FROM "OrganizationMembership" m JOIN "Role" r ON r."id" = m."roleId" WHERE m."userId" = ${assignee} AND m."organizationId" = ${ticket.organizationId} AND m."isActive" = TRUE AND r."key" IN ('org_admin','hr_manager')`);
       if (!member.length) throw new NotFoundException('Active HR assignee not found in this organization');
     }
-    const rows = await this.query(this.prisma, Prisma.sql`UPDATE "SupportTicket" SET "status" = COALESCE(${input.status ?? null}, "status"), "assigneeId" = CASE WHEN ${input.assigneeId !== undefined} THEN ${assignee} ELSE "assigneeId" END, "resolvedAt" = CASE WHEN ${input.status === 'RESOLVED' || input.status === 'CLOSED'} THEN NOW() WHEN ${input.status ? true : false} THEN NULL ELSE "resolvedAt" END, "updatedAt" = NOW() WHERE "id" = ${ticket.id} AND "organizationId" = ${ticket.organizationId} RETURNING "id", "status", "assigneeId", "updatedAt"`);
+    const rows = await this.query(this.prisma, Prisma.sql`UPDATE "SupportTicket" SET "status" = COALESCE(${input.status ?? null}, "status"), "assigneeId" = CASE WHEN ${input.assigneeId !== undefined} THEN ${assignee} ELSE "assigneeId" END, "departmentId" = COALESCE(${input.departmentId ?? null}, "departmentId"), "resolvedAt" = CASE WHEN ${input.status === 'RESOLVED' || input.status === 'CLOSED'} THEN NOW() WHEN ${input.status ? true : false} THEN NULL ELSE "resolvedAt" END, "updatedAt" = NOW() WHERE "id" = ${ticket.id} AND "organizationId" = ${ticket.organizationId} RETURNING "id", "status", "assigneeId", "departmentId", "updatedAt"`);
     return rows[0];
   }
 
   async uploadTicketAttachment(user: JwtPayload, ticketId: string, file?: { buffer: Buffer; originalname: string; mimetype: string; size: number }) {
-    this.permission(user, 'helpdesk.self'); const ticket = await this.authorizedTicket(user, ticketId); const stored = await this.storage.save(file);
+    this.ticketAccessPermission(user); const ticket = await this.authorizedTicket(user, ticketId); const stored = await this.storage.save(file, { organizationId: ticket.organizationId, ownerId: user.sub, category: 'helpdesk-attachments' });
     const id = randomUUID();
     try {
       const rows = await this.query(this.prisma, Prisma.sql`INSERT INTO "SupportTicketAttachment" ("id", "organizationId", "ticketId", "storageKey", "filename", "mimeType", "fileSize", "uploadedById", "createdAt") VALUES (${id}, ${ticket.organizationId}, ${ticket.id}, ${stored.storageKey}, ${stored.originalFilename}, ${stored.mimeType}, ${stored.fileSize}, ${user.sub}, NOW()) RETURNING "id", "filename", "mimeType", "fileSize", "createdAt"`);
@@ -189,7 +226,7 @@ export class EmployeeExperienceService {
   }
 
   async ticketAttachment(user: JwtPayload, attachmentId: string) {
-    this.permission(user, 'helpdesk.self'); const orgId = this.organization(user); const manager = user.permissions.includes('helpdesk.manage'); const employeeId = manager ? null : await this.employeeProfile(user);
+    this.ticketAccessPermission(user); const orgId = this.organization(user); const manager = user.permissions.includes('helpdesk.manage'); const employeeId = manager ? null : await this.employeeProfile(user);
     const rows = await this.query<{ storageKey: string; filename: string; mimeType: string }>(this.prisma, Prisma.sql`SELECT a."storageKey", a."filename", a."mimeType" FROM "SupportTicketAttachment" a JOIN "SupportTicket" t ON t."id" = a."ticketId" AND t."organizationId" = a."organizationId" WHERE a."id" = ${attachmentId} AND a."organizationId" = ${orgId} AND (${employeeId ? Prisma.sql`t."employeeProfileId" = ${employeeId}` : Prisma.sql`TRUE`})`);
     if (!rows[0]) throw new NotFoundException('Ticket attachment not found'); return { ...rows[0], data: await this.storage.read(rows[0].storageKey) };
   }
@@ -233,6 +270,94 @@ export class EmployeeExperienceService {
       if (!asset[0]) throw new ConflictException('Asset is not available for assignment');
       const rows = await this.query(tx, Prisma.sql`INSERT INTO "HrAssetAssignment" ("id", "organizationId", "assetId", "employeeProfileId", "assignedById", "assignedAt", "conditionAtAssignment", "status") VALUES (${assignmentId}, ${orgId}, ${assetId}, ${input.employeeProfileId}, ${user.sub}, NOW(), ${asset[0].condition}, 'ASSIGNED') RETURNING "id", "assetId", "employeeProfileId", "assignedAt", "status"`);
       return rows[0];
+    });
+  }
+
+  async bulkAssignAssets(user: JwtPayload, input: BulkAssetAssignmentDto) {
+    this.permission(user, 'assets.manage');
+    const orgId = this.organization(user);
+    if (!input.assignments.length) throw new BadRequestException('Select at least one asset assignment');
+    const assetIds = input.assignments.map(({ assetId }) => assetId);
+    if (new Set(assetIds).size !== assetIds.length) throw new BadRequestException('Each asset may appear only once in a bulk assignment');
+
+    return this.prisma.$transaction(async (tx) => {
+      const employeeIds = [...new Set(input.assignments.map(({ employeeProfileId }) => employeeProfileId))];
+      const employees = await this.query<{ id: string }>(tx, Prisma.sql`SELECT "id" FROM "EmployeeProfile" WHERE "organizationId" = ${orgId} AND "deletedAt" IS NULL AND "id" IN (${Prisma.join(employeeIds.map((id) => Prisma.sql`${id}`))})`);
+      if (employees.length !== employeeIds.length) throw new NotFoundException('One or more employees were not found in this organization');
+
+      const assigned = [];
+      for (const { assetId, employeeProfileId } of input.assignments) {
+        const asset = await this.query<{ id: string; condition: string }>(tx, Prisma.sql`UPDATE "HrAsset" SET "status" = 'ASSIGNED', "updatedAt" = NOW() WHERE "id" = ${assetId} AND "organizationId" = ${orgId} AND "status" = 'AVAILABLE' RETURNING "id", "condition"`);
+        if (!asset[0]) throw new ConflictException(`Asset ${assetId} is unavailable or outside this organization`);
+        const rows = await this.query(tx, Prisma.sql`INSERT INTO "HrAssetAssignment" ("id", "organizationId", "assetId", "employeeProfileId", "assignedById", "assignedAt", "conditionAtAssignment", "status") VALUES (${randomUUID()}, ${orgId}, ${assetId}, ${employeeProfileId}, ${user.sub}, NOW(), ${asset[0].condition}, 'ASSIGNED') RETURNING "id", "assetId", "employeeProfileId", "assignedAt", "status"`);
+        assigned.push(rows[0]);
+      }
+      return { assignedCount: assigned.length, assignments: assigned };
+    });
+  }
+
+  async importAssetsCsv(user: JwtPayload, file?: UploadedFile) {
+    this.permission(user, 'assets.manage');
+    const orgId = this.organization(user);
+    if (!file || file.size === 0 || file.size > 5 * 1024 * 1024 || !/\.csv$/i.test(file.originalname)) {
+      throw new BadRequestException('Choose a non-empty CSV file no larger than 5 MB');
+    }
+
+    const table = parseCsv(file.buffer.toString('utf8'));
+    const normalizeHeader = (value: string) => value.trim().toLowerCase().replace(/[\s/-]+/g, '');
+    const headers = table.headers.map(normalizeHeader);
+    const allowed = new Set(['name', 'category', 'tagnumber', 'serialnumber', 'condition', 'employeeid']);
+    if (new Set(headers).size !== headers.length || headers.some((header) => !allowed.has(header)) || !['name', 'category', 'tagnumber'].every((header) => headers.includes(header))) {
+      throw new BadRequestException('CSV headers must include name, category, tagNumber and may include serialNumber, condition, employeeId');
+    }
+    if (table.rows.length > 500) throw new BadRequestException('Import no more than 500 assets at a time');
+
+    const index = (name: string) => headers.indexOf(name);
+    const values = table.rows.map((row, rowIndex) => {
+      const value = (name: string) => index(name) === -1 ? '' : row[index(name)]?.trim() ?? '';
+      const name = value('name');
+      const category = value('category');
+      const tagNumber = value('tagnumber');
+      const serialNumber = value('serialnumber');
+      const condition = value('condition').toUpperCase() || 'GOOD';
+      const employeeId = value('employeeid');
+      if (name.length < 2 || name.length > 160 || category.length < 2 || category.length > 80 || tagNumber.length < 2 || tagNumber.length > 100) {
+        throw new BadRequestException(`CSV row ${rowIndex + 2} has an invalid asset name, category, or tag number`);
+      }
+      if (serialNumber.length > 160) throw new BadRequestException(`CSV row ${rowIndex + 2} has a serial number over 160 characters`);
+      if (!['NEW', 'GOOD', 'FAIR', 'DAMAGED'].includes(condition)) throw new BadRequestException(`CSV row ${rowIndex + 2} has an invalid condition`);
+      if (employeeId.length > 100) throw new BadRequestException(`CSV row ${rowIndex + 2} has an invalid employee ID`);
+      return { name, category, tagNumber, serialNumber: serialNumber || null, condition, employeeId: employeeId || null };
+    });
+    const normalizedTags = values.map(({ tagNumber }) => tagNumber.toLowerCase());
+    if (new Set(normalizedTags).size !== normalizedTags.length) throw new ConflictException('CSV contains duplicate asset tag numbers');
+
+    return this.prisma.$transaction(async (tx) => {
+      const duplicateTags = await this.query<{ tagNumber: string }>(tx, Prisma.sql`SELECT "tagNumber" FROM "HrAsset" WHERE "organizationId" = ${orgId} AND lower("tagNumber") IN (${Prisma.join(normalizedTags.map((tag) => Prisma.sql`${tag}`))})`);
+      if (duplicateTags.length) throw new ConflictException(`Asset tag already exists: ${duplicateTags[0]?.tagNumber}`);
+
+      const requestedEmployeeIds = [...new Set(values.flatMap((row) => row.employeeId ? [row.employeeId] : []))];
+      const employeeRows = requestedEmployeeIds.length
+        ? await this.query<{ id: string; employeeId: string }>(tx, Prisma.sql`SELECT "id", "employeeId" FROM "EmployeeProfile" WHERE "organizationId" = ${orgId} AND "deletedAt" IS NULL AND upper("employeeId") IN (${Prisma.join(requestedEmployeeIds.map((employeeId) => Prisma.sql`${employeeId.toUpperCase()}`))})`)
+        : [];
+      const employeeById = new Map(employeeRows.map((employee) => [employee.employeeId.toUpperCase(), employee.id]));
+      const missingEmployee = requestedEmployeeIds.find((employeeId) => !employeeById.has(employeeId.toUpperCase()));
+      if (missingEmployee) throw new NotFoundException(`Employee ${missingEmployee} was not found in this organization`);
+
+      let assignedCount = 0;
+      const created = [];
+      for (const row of values) {
+        const assetId = randomUUID();
+        const asset = await this.query<{ id: string; condition: string }>(tx, Prisma.sql`INSERT INTO "HrAsset" ("id", "organizationId", "name", "category", "tagNumber", "serialNumber", "condition", "status", "createdById", "createdAt", "updatedAt") VALUES (${assetId}, ${orgId}, ${row.name}, ${row.category}, ${row.tagNumber}, ${row.serialNumber}, ${row.condition}, 'AVAILABLE', ${user.sub}, NOW(), NOW()) RETURNING "id", "condition"`);
+        if (row.employeeId) {
+          const employeeProfileId = employeeById.get(row.employeeId.toUpperCase())!;
+          await this.execute(tx, Prisma.sql`UPDATE "HrAsset" SET "status" = 'ASSIGNED', "updatedAt" = NOW() WHERE "id" = ${assetId} AND "organizationId" = ${orgId} AND "status" = 'AVAILABLE'`);
+          await this.execute(tx, Prisma.sql`INSERT INTO "HrAssetAssignment" ("id", "organizationId", "assetId", "employeeProfileId", "assignedById", "assignedAt", "conditionAtAssignment", "status") VALUES (${randomUUID()}, ${orgId}, ${assetId}, ${employeeProfileId}, ${user.sub}, NOW(), ${asset[0]!.condition}, 'ASSIGNED')`);
+          assignedCount += 1;
+        }
+        created.push(assetId);
+      }
+      return { createdCount: created.length, assignedCount };
     });
   }
 

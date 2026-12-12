@@ -1,9 +1,11 @@
 import { Type } from 'class-transformer';
-import { ArrayMaxSize, ArrayMinSize, IsArray, IsBoolean, IsDateString, IsIn, IsOptional, IsString, IsUUID, MaxLength, MinLength } from 'class-validator';
+import { ArrayMaxSize, ArrayMinSize, ArrayUnique, IsArray, IsBoolean, IsDateString, IsIn, IsOptional, IsString, IsUUID, MaxLength, MinLength, ValidateNested } from 'class-validator';
 
 export class TrainingProgramDto {
   @IsString() @MinLength(2) @MaxLength(160) title!: string;
   @IsString() @MinLength(2) @MaxLength(5000) description!: string;
+  @IsOptional() @IsString() @MinLength(2) @MaxLength(80) category?: string;
+  @IsOptional() @IsString() @MaxLength(2048) videoUrl?: string;
   @IsArray() @ArrayMaxSize(30) @IsString({ each: true }) learningObjectives: string[] = [];
   @IsOptional() @IsString() @MaxLength(160) provider?: string;
   @IsOptional() @IsString() @MaxLength(160) instructor?: string;
@@ -15,6 +17,8 @@ export class TrainingProgramDto {
 export class UpdateTrainingProgramDto {
   @IsOptional() @IsString() @MinLength(2) @MaxLength(160) title?: string;
   @IsOptional() @IsString() @MinLength(2) @MaxLength(5000) description?: string;
+  @IsOptional() @IsString() @MinLength(2) @MaxLength(80) category?: string;
+  @IsOptional() @IsString() @MaxLength(2048) videoUrl?: string;
   @IsOptional() @IsArray() @ArrayMaxSize(30) @IsString({ each: true }) learningObjectives?: string[];
   @IsOptional() @IsString() @MaxLength(160) provider?: string;
   @IsOptional() @IsString() @MaxLength(160) instructor?: string;
@@ -30,6 +34,7 @@ export class TrainingAssignmentDto {
 }
 
 export class CreateSupportTicketDto {
+  @IsUUID() departmentId!: string;
   @IsIn(['HR', 'PAYROLL', 'IT', 'FACILITIES', 'OTHER']) category!: string;
   @IsString() @MinLength(4) @MaxLength(160) subject!: string;
   @IsString() @MinLength(10) @MaxLength(5000) description!: string;
@@ -44,6 +49,7 @@ export class TicketCommentDto {
 export class TicketManagementDto {
   @IsOptional() @IsIn(['OPEN', 'IN_PROGRESS', 'WAITING_FOR_EMPLOYEE', 'RESOLVED', 'CLOSED']) status?: string;
   @IsOptional() @IsUUID() assigneeId?: string | null;
+  @IsOptional() @IsUUID() departmentId?: string;
 }
 
 export class CreateAssetDto {
@@ -56,6 +62,16 @@ export class CreateAssetDto {
 
 export class AssignAssetDto {
   @IsUUID() employeeProfileId!: string;
+}
+
+export class BulkAssetAssignmentItemDto {
+  @IsUUID() assetId!: string;
+  @IsUUID() employeeProfileId!: string;
+}
+
+export class BulkAssetAssignmentDto {
+  @IsArray() @ArrayMinSize(1) @ArrayMaxSize(100) @ArrayUnique((item: BulkAssetAssignmentItemDto) => item.assetId) @ValidateNested({ each: true }) @Type(() => BulkAssetAssignmentItemDto)
+  assignments!: BulkAssetAssignmentItemDto[];
 }
 
 export class AssetRequestDto {

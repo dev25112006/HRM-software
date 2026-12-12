@@ -3,6 +3,7 @@ import { PlatformService } from './platform.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { PlanEntitlementService } from './plan-entitlement.service';
 import { CommerceService } from '../commerce/commerce.service';
+import { ProvisioningService } from '../provisioning/provisioning.service';
 import { PLAN_MODULES } from './plan-configuration';
 
 describe('PlatformService', () => {
@@ -95,12 +96,29 @@ describe('PlatformService', () => {
       providers: [
         PlatformService,
         { provide: PrismaService, useValue: prisma },
-        { provide: CommerceService, useValue: { sendProvisioningWelcomeEmail: jest.fn().mockResolvedValue({ status: 'SENT', sent: true }) } },
+        { provide: CommerceService, useValue: { sendProvisioningWelcomeEmail: jest.fn().mockResolvedValue({ status: 'SENT', sent: true }), sendManualWorkspaceInvitation: jest.fn().mockResolvedValue({ status: 'SENT', sent: true }) } },
+        { provide: ProvisioningService, useValue: { createManualWorkspace: jest.fn() } },
         { provide: PlanEntitlementService, useValue: { getPlanEntitlement: jest.fn().mockResolvedValue({ isActive: true, employeeLimit: null }), countBillableUsers: jest.fn().mockResolvedValue(0), countBillableEmployees: jest.fn().mockResolvedValue(0), enforceRegisteredUserLimit: jest.fn().mockResolvedValue(undefined) } },
       ],
     }).compile();
 
     service = module.get<PlatformService>(PlatformService);
+  });
+
+  it('allows an authorized platform tenant manager to create a manual workspace without returning the invite token', async () => {
+    prisma.user.findUnique.mockResolvedValue({ id: 'platform-user', isActive: true, platformRole: { scope: 'PLATFORM', permissions: [{ permission: { key: 'platform.tenants.manage' } }] } });
+    const provisioning = (service as any).provisioning;
+    provisioning.createManualWorkspace.mockResolvedValue({ organization: { id: 'org-manual', name: 'Manual', slug: 'manual', status: 'ACTIVE' }, subscription: { status: 'TRIAL', planId: 'plan-1' }, invitation: { id: 'invite-1', email: 'admin@example.com', expiresAt: new Date() }, invitationToken: 'secret-token' });
+    const result = await service.createManualWorkspace(platformUser, { organizationName: 'Manual', slug: 'manual', adminFullName: 'Admin User', adminEmail: 'admin@example.com', planId: 'plan-1', status: 'TRIAL', trialDays: 14, reason: 'Approved pilot' } as any);
+    expect(result).not.toHaveProperty('invitationToken');
+    expect(result.emailDelivery).toEqual({ status: 'SENT', sent: true });
+    expect(provisioning.createManualWorkspace).toHaveBeenCalledWith('platform-user', expect.objectContaining({ slug: 'manual' }));
+  });
+
+  it('forbids non-platform users from manually creating workspaces', async () => {
+    prisma.user.findUnique.mockResolvedValue({ id: 'platform-user', isActive: true, platformRole: null });
+    await expect(service.createManualWorkspace(platformUser, { organizationName: 'Manual', slug: 'manual', adminFullName: 'Admin User', adminEmail: 'admin@example.com', planId: 'plan-1', status: 'ACTIVE', reason: 'Approved access' } as any)).rejects.toThrow('Insufficient permissions');
+    expect((service as any).provisioning.createManualWorkspace).not.toHaveBeenCalled();
   });
 
   it('rejects users without a platform role', async () => {

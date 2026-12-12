@@ -24,6 +24,7 @@ import { RejectLeaveDto } from './dto/reject-leave.dto';
 import { CancelLeaveDto } from './dto/cancel-leave.dto';
 import { CreateLeaveApplicationDto } from './dto/create-leave-application.dto';
 import { QueryLeaveApplicationsDto } from './dto/query-leave-applications.dto';
+import { DepartmentLeavePolicyDto } from './dto/department-leave-policy.dto';
 
 @Controller('leave')
 export class LeaveController {
@@ -88,6 +89,18 @@ export class LeaveController {
   @Permissions('leave.manage.balances')
   adjustBalance(@Req() req: AuthenticatedRequest, @Body() dto: AdjustBalanceDto) {
     return this.service.adjustBalance(req.user as JwtPayload, dto);
+  }
+
+  @Get('department-policies')
+  @Permissions('leave.manage.balances')
+  listDepartmentPolicies(@Req() req: AuthenticatedRequest, @Query('year') year?: string) {
+    return this.service.listDepartmentPolicies(req.user as JwtPayload, year ? Number(year) : new Date().getFullYear());
+  }
+
+  @Post('department-policies')
+  @Permissions('leave.manage.balances')
+  setDepartmentPolicy(@Req() req: AuthenticatedRequest, @Body() dto: DepartmentLeavePolicyDto) {
+    return this.service.setDepartmentPolicy(req.user as JwtPayload, dto);
   }
 
   // ---- Leave applications ----

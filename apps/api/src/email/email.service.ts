@@ -1,0 +1,338 @@
+import { BadRequestException, ForbiddenException, Injectable, Logger, OnModuleDestroy, OnModuleInit, ServiceUnavailableException } from '@nestjs/common';
+import { EmailNotificationStatus, Prisma } from '@prisma/client';
+import { createCipheriv, createDecipheriv, randomBytes, randomUUID } from 'node:crypto';
+import nodemailer, { type Transporter } from 'nodemailer';
+import { PrismaService } from '../prisma/prisma.service';
+import { JwtPayload } from '../auth/crypto';
+
+export type EmailTemplate = 'employee_welcome' | 'account_access' | 'account_activated' | 'password_reset' | 'password_reset_confirmation' | 'interview_invitation' | 'interview_rescheduled' | 'interview_cancelled' | 'payslip_available';
+type TemplateData = Record<string, string>;
+type QueueClient = Prisma.TransactionClient | PrismaService;
+type QueuedEmail = { organizationId?: string | null; recipient: string; category: string; templateKey: EmailTemplate; data: TemplateData; relatedEntityType?: string; relatedEntityId?: string; idempotencyKey: string; };
+type RenderedEmail = { subject: string; text: string; html: string };
+
+const escapeHtml = (value: string) => value.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!);
+
+@Injectable()
+export class EmailService implements OnModuleInit, OnModuleDestroy {
+  private readonly logger = new Logger(EmailService.name);
+  private timer?: NodeJS.Timeout;
+  private processing = false;
+  private stopping = false;
+  private consecutiveQueueFailures = 0;
+  private lastQueueErrorAt = 0;
+
+  constructor(private readonly prisma: PrismaService) {}
+
+  onModuleInit() {
+    if (process.env.NODE_ENV !== 'test') this.schedule(1500);
+  }
+
+  onModuleDestroy() {
+    this.stopping = true;
+    if (this.timer) clearTimeout(this.timer);
+  }
+
+  private schedule(ms: number) {
+    if (this.stopping) return;
+    this.timer = setTimeout(() => void this.processQueue(), ms);
+    this.timer.unref?.();
+  }
+
+  private encryptionKey() {
+    const value = process.env.FILE_STORAGE_ENCRYPTION_KEY?.trim();
+    if (!value || !/^[a-f\d]{64}$/i.test(value)) throw new ServiceUnavailableException('Secure email payload encryption is not configured');
+    return Buffer.from(value, 'hex');
+  }
+
+  private encrypt(payload: RenderedEmail) {
+    const iv = randomBytes(12);
+    const cipher = createCipheriv('aes-256-gcm', this.encryptionKey(), iv);
+    const ciphertext = Buffer.concat([cipher.update(JSON.stringify(payload), 'utf8'), cipher.final()]);
+    return `${iv.toString('base64')}.${cipher.getAuthTag().toString('base64')}.${ciphertext.toString('base64')}`;
+  }
+
+  private decrypt(payload: string): RenderedEmail {
+    const [ivText, tagText, bodyText] = payload.split('.');
+    if (!ivText || !tagText || !bodyText) throw new Error('EMAIL_PAYLOAD_INVALID');
+    const decipher = createDecipheriv('aes-256-gcm', this.encryptionKey(), Buffer.from(ivText, 'base64'));
+    decipher.setAuthTag(Buffer.from(tagText, 'base64'));
+    return JSON.parse(Buffer.concat([decipher.update(Buffer.from(bodyText, 'base64')), decipher.final()]).toString('utf8')) as RenderedEmail;
+  }
+
+  private encryptSecret(value: string) {
+    const iv = randomBytes(12);
+    const cipher = createCipheriv('aes-256-gcm', this.encryptionKey(), iv);
+    const encrypted = Buffer.concat([cipher.update(value, 'utf8'), cipher.final()]);
+    return `${iv.toString('base64')}.${cipher.getAuthTag().toString('base64')}.${encrypted.toString('base64')}`;
+  }
+
+  private decryptSecret(value: string) {
+    const [ivText, tagText, bodyText] = value.split('.');
+    if (!ivText || !tagText || !bodyText) throw new Error('EMAIL_SECRET_INVALID');
+    const decipher = createDecipheriv('aes-256-gcm', this.encryptionKey(), Buffer.from(ivText, 'base64'));
+    decipher.setAuthTag(Buffer.from(tagText, 'base64'));
+    return Buffer.concat([decipher.update(Buffer.from(bodyText, 'base64')), decipher.final()]).toString('utf8');
+  }
+
+  private render(template: EmailTemplate, d: TemplateData): RenderedEmail {
+    const company = d.companyName || 'People Pilot';
+    const name = d.employeeName || d.candidateName || 'there';
+    const login = d.loginUrl || this.appUrl('/login');
+    const link = (label: string, url: string) => `<p style="margin:28px 0"><a href="${escapeHtml(url)}" style="display:inline-block;background:#f76522;color:#fff;text-decoration:none;padding:12px 18px;border-radius:7px;font-weight:700">${escapeHtml(label)}</a></p>`;
+    const shell = (title: string, content: string) => `<!doctype html><html><body style="margin:0;background:#f4f6f8;font-family:Arial,sans-serif;color:#172033"><table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="padding:24px 10px"><tr><td align="center"><table role="presentation" width="600" cellspacing="0" cellpadding="0" style="max-width:600px;background:#fff;border:1px solid #e2e8f0;border-radius:12px"><tr><td style="padding:30px"><p style="margin:0;color:#f76522;font-size:18px;font-weight:700">${escapeHtml(company)} · People Pilot</p><h1 style="font-size:23px;margin:22px 0 10px">${escapeHtml(title)}</h1>${content}<hr style="border:0;border-top:1px solid #e2e8f0;margin:26px 0"><p style="font-size:12px;color:#64748b">This message was sent by People Pilot for ${escapeHtml(company)}. ${d.supportEmail ? `Support: ${escapeHtml(d.supportEmail)}` : 'Contact your organization administrator for help.'}</p></td></tr></table></td></tr></table></body></html>`;
+    const plain = (subject: string, lines: string[]) => ({ subject, text: `${subject}\n\n${lines.join('\n')}\n\nSign in: ${login}\n${d.supportEmail ? `Support: ${d.supportEmail}` : ''}`, html: '' });
+    let result: RenderedEmail;
+    switch (template) {
+      case 'employee_welcome':
+      case 'account_access': {
+        const subject = 'Welcome to People Pilot – Your Employee Account Is Ready';
+        const body = `<p>Hello ${escapeHtml(name)},</p><p>Your employee account for <strong>${escapeHtml(company)}</strong> is ready. Your employee ID is <strong>${escapeHtml(d.employeeId || 'Not provided')}</strong>.</p><p>Login ID: <strong>${escapeHtml(d.loginEmail || '')}</strong></p><p>Use the secure link below to create your password. This link is single-use and expires in ${escapeHtml(d.expiry || '30 days')}.</p>${link('Activate account', d.activationUrl || '')}<p><a href="${escapeHtml(login)}">Open People Pilot login</a></p>`;
+        result = plain(subject, [`Hello ${name},`, `Your ${company} employee account is ready.`, `Employee ID: ${d.employeeId || 'Not provided'}`, `Login ID: ${d.loginEmail || ''}`, `Create a password using this single-use link: ${d.activationUrl || ''}`]); result.html = shell('Welcome to People Pilot', body); return result;
+      }
+      case 'password_reset': {
+        const subject = 'Reset your People Pilot password'; const body = `<p>Hello ${escapeHtml(name)},</p><p>A password reset was requested for ${escapeHtml(d.loginEmail || '')}. This link expires in 60 minutes and can only be used once.</p>${link('Set a new password', d.resetUrl || '')}<p>If you did not request this, you can ignore this email.</p>`;
+        result = plain(subject, [`A password reset was requested for ${d.loginEmail || ''}.`, `Reset link (expires in 60 minutes): ${d.resetUrl || ''}`]); result.html = shell(subject, body); return result;
+      }
+      case 'password_reset_confirmation': {
+        const subject = 'Your People Pilot password was changed'; const body = `<p>Hello ${escapeHtml(name)},</p><p>Your password was changed successfully. If you did not make this change, contact your administrator immediately.</p>${link('Sign in', login)}`;
+        result = plain(subject, [`Your password was changed successfully.`, `Sign in: ${login}`, `If this was not you, contact your administrator.`]); result.html = shell(subject, body); return result;
+      }
+      case 'account_activated': {
+        const subject = 'Your People Pilot account is active'; const body = `<p>Hello ${escapeHtml(name)},</p><p>Your account for ${escapeHtml(company)} is active. You can now sign in with ${escapeHtml(d.loginEmail || '')}.</p>${link('Sign in to People Pilot', login)}`;
+        result = plain(subject, [`Your ${company} account is active.`, `Login ID: ${d.loginEmail || ''}`, `Sign in: ${login}`]); result.html = shell(subject, body); return result;
+      }
+      case 'interview_invitation':
+      case 'interview_rescheduled':
+      case 'interview_cancelled': {
+        const cancelled = template === 'interview_cancelled'; const moved = template === 'interview_rescheduled'; const subject = cancelled ? `Interview cancelled: ${d.jobTitle || 'position'}` : `${moved ? 'Interview rescheduled' : 'Interview invitation'}: ${d.jobTitle || 'position'}`;
+        const video = d.mode === 'video'; const body = `<p>Hello ${escapeHtml(name)},</p><p>${cancelled ? 'Your interview has been cancelled.' : `${moved ? 'Your interview has been rescheduled.' : 'You are invited to interview for'} <strong>${escapeHtml(d.jobTitle || '')}</strong>.`}</p>${!cancelled ? `<p>Date and time: ${escapeHtml(d.interviewDate || '')} ${escapeHtml(d.interviewTime || '')} (${escapeHtml(d.timeZone || 'UTC')})<br>Mode: ${escapeHtml(d.mode || '')}<br>${video ? `Meeting: <a href="${escapeHtml(d.meetingUrl || '')}">${escapeHtml(d.meetingUrl || '')}</a>` : d.mode === 'in-person' ? `Location: ${escapeHtml(d.location || '')}` : 'Phone interview'}<br>Interviewer: ${escapeHtml(d.interviewer || 'Hiring team')}</p>` : ''}<p>${escapeHtml(d.instructions || '')}</p>`;
+        result = plain(subject, [cancelled ? 'Your interview has been cancelled.' : `Position: ${d.jobTitle || ''}`, `Date/time: ${d.interviewDate || ''} ${d.interviewTime || ''} (${d.timeZone || 'UTC'})`, `Mode: ${d.mode || ''}`, `Location/meeting: ${d.meetingUrl || d.location || ''}`, `Interviewer: ${d.interviewer || ''}`, d.instructions || '']); result.html = shell(subject, body); return result;
+      }
+      case 'payslip_available': {
+        const subject = `Your payslip is available - ${d.payrollMonth || ''} ${d.payrollYear || ''}`; const body = `<p>Hello ${escapeHtml(name)},</p><p>Your approved payslip for <strong>${escapeHtml(d.payrollMonth || '')} ${escapeHtml(d.payrollYear || '')}</strong> is available in People Pilot Payroll.</p><p>Employee ID: ${escapeHtml(d.employeeId || '')}<br>Generated: ${escapeHtml(d.generatedAt || '')}</p>${link('View payslip securely', d.payslipUrl || login)}`;
+        result = plain(subject, [`Your approved payslip for ${d.payrollMonth || ''} ${d.payrollYear || ''} is available.`, `Employee ID: ${d.employeeId || ''}`, `View securely: ${d.payslipUrl || login}`]); result.html = shell('Your payslip is available', body); return result;
+      }
+    }
+  }
+
+  private appUrl(path: string) {
+    const base = process.env.APP_URL?.trim() || process.env.PUBLIC_APP_URL?.trim() || (process.env.NODE_ENV === 'production' ? '' : 'http://localhost:3000');
+    if (!base) throw new ServiceUnavailableException('APP_URL is not configured');
+    const parsed = new URL(base);
+    if (process.env.NODE_ENV === 'production' && parsed.protocol !== 'https:') throw new ServiceUnavailableException('APP_URL must use HTTPS in production');
+    return new URL(path, parsed).toString();
+  }
+
+  async enqueue(client: QueueClient, input: QueuedEmail) {
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(input.recipient)) throw new BadRequestException('Email recipient is invalid');
+    if (input.organizationId && input.templateKey !== 'password_reset' && input.templateKey !== 'password_reset_confirmation') {
+      const config = await client.emailConfiguration.findUnique({ where: { organizationId: input.organizationId }, select: { notificationSettings: true } });
+      const prefs = config?.notificationSettings && typeof config.notificationSettings === 'object' && !Array.isArray(config.notificationSettings) ? config.notificationSettings as Record<string, boolean> : {};
+      const prefKey = input.templateKey === 'employee_welcome' ? 'employeeWelcome' : input.templateKey === 'account_access' ? 'accountAccess' : input.templateKey.startsWith('interview_') ? 'interviewNotifications' : input.templateKey === 'payslip_available' ? 'payslipNotifications' : undefined;
+      if (prefKey && prefs[prefKey] === false) return null;
+    }
+    const rendered = this.render(input.templateKey, input.data);
+    const appBase = process.env.APP_URL?.trim() || process.env.PUBLIC_APP_URL?.trim();
+    const payload = this.encrypt({ ...rendered, text: `${rendered.text}\n\nLogin: ${appBase ? new URL('/login', appBase).toString() : 'http://localhost:3000/login'}` });
+    return client.emailNotification.upsert({ where: { idempotencyKey: input.idempotencyKey }, create: { organizationId: input.organizationId ?? null, recipient: input.recipient.trim().toLowerCase(), category: input.category, templateKey: input.templateKey, subject: rendered.subject.slice(0, 255), relatedEntityType: input.relatedEntityType, relatedEntityId: input.relatedEntityId, idempotencyKey: input.idempotencyKey, encryptedPayload: payload }, update: {} });
+  }
+
+  private async organizationConfig(organizationId?: string | null) {
+    if (organizationId) {
+      const stored = await this.prisma.emailConfiguration.findUnique({ where: { organizationId } });
+      if (stored) return { host: stored.host, port: stored.port, secure: stored.secure, auth: stored.username ? { user: stored.username, pass: stored.encryptedPassword ? this.decryptSecret(stored.encryptedPassword) : '' } : undefined, from: stored.senderName ? `"${stored.senderName.replace(/["\\r\\n]/g, '')}" <${stored.senderEmail}>` : stored.senderEmail };
+    }
+    return this.smtpConfig();
+  }
+
+  async saveConfiguration(actor: JwtPayload, input: { host: string; port: number; secure: boolean; username?: string; password?: string; senderEmail: string; senderName?: string; notificationSettings?: Record<string, boolean> }) {
+    this.assertAdmin(actor);
+    const previous = await this.prisma.emailConfiguration.findUnique({ where: { organizationId: actor.orgId! } });
+    const username = input.username?.trim() || null;
+    if (username && !input.password?.trim() && !previous?.encryptedPassword) throw new BadRequestException('SMTP password is required when authentication is enabled');
+    const data = { host: input.host.trim(), port: input.port, secure: input.secure, username, encryptedPassword: input.password?.trim() ? this.encryptSecret(input.password.trim()) : previous?.encryptedPassword ?? null, senderEmail: input.senderEmail.trim().toLowerCase(), senderName: input.senderName?.trim() || null, ...(input.notificationSettings ? { notificationSettings: input.notificationSettings } : {}) };
+    const saved = await this.prisma.$transaction(async (tx) => {
+      const value = await tx.emailConfiguration.upsert({ where: { organizationId: actor.orgId! }, create: { organizationId: actor.orgId!, ...data }, update: data });
+      await tx.auditLog.create({ data: { userId: actor.sub, organizationId: actor.orgId, action: 'email.configuration.updated', entityType: 'EmailConfiguration', entityId: value.id } });
+      return value;
+    });
+    return this.getConfiguration(actor);
+  }
+
+  async updateNotificationSettings(actor: JwtPayload, settings: Record<string, boolean>) {
+    this.assertAdmin(actor);
+    const allowed = ['employeeWelcome', 'accountAccess', 'interviewNotifications', 'payslipNotifications'];
+    if (Object.keys(settings).some((key) => !allowed.includes(key)) || Object.values(settings).some((value) => typeof value !== 'boolean')) throw new BadRequestException('Notification settings are invalid');
+    const current = await this.prisma.emailConfiguration.findUnique({ where: { organizationId: actor.orgId! } });
+    if (!current) throw new BadRequestException('Save SMTP configuration before updating notification settings');
+    const prior = current.notificationSettings && typeof current.notificationSettings === 'object' && !Array.isArray(current.notificationSettings) ? current.notificationSettings as Record<string, boolean> : {};
+    await this.prisma.$transaction(async (tx) => {
+      await tx.emailConfiguration.update({ where: { organizationId: actor.orgId! }, data: { notificationSettings: { ...prior, ...settings } } });
+      await tx.auditLog.create({ data: { userId: actor.sub, organizationId: actor.orgId, action: 'email.notification-settings.updated', entityType: 'EmailConfiguration', entityId: current.id } });
+    });
+    return this.getConfiguration(actor);
+  }
+
+  private smtpConfig() {
+    const host = process.env.SMTP_HOST?.trim(); const port = Number(process.env.SMTP_PORT || 587); const fromEmail = process.env.SMTP_FROM_EMAIL?.trim();
+    if (!host || !Number.isInteger(port) || port < 1 || port > 65535 || !fromEmail) return null;
+    return { host, port, secure: /^(1|true|yes)$/i.test(process.env.SMTP_SECURE || ''), auth: process.env.SMTP_USER ? { user: process.env.SMTP_USER, pass: process.env.SMTP_PASSWORD || '' } : undefined, from: process.env.SMTP_FROM_NAME ? `"${process.env.SMTP_FROM_NAME.replace(/["\r\n]/g, '')}" <${fromEmail}>` : fromEmail };
+  }
+
+  async getConfiguration(actor: JwtPayload) {
+    this.assertAdmin(actor);
+    const organization = await this.prisma.emailConfiguration.findUnique({ where: { organizationId: actor.orgId! } });
+    const smtp = this.smtpConfig();
+    const provider = Boolean(process.env.EMAIL_PROVIDER_URL && process.env.EMAIL_PROVIDER_API_KEY);
+    const settings = organization?.notificationSettings && typeof organization.notificationSettings === 'object' && !Array.isArray(organization.notificationSettings) ? organization.notificationSettings as Record<string, boolean> : {};
+    return { source: organization ? 'ORGANIZATION' : smtp ? 'SMTP_ENV' : provider ? 'HTTP_PROVIDER_ENV' : 'UNCONFIGURED', configured: Boolean(organization || smtp || provider), smtp: organization ? { host: organization.host, port: organization.port, secure: organization.secure, username: organization.username, fromEmail: organization.senderEmail, fromName: organization.senderName, passwordConfigured: Boolean(organization.encryptedPassword) } : smtp ? { host: smtp.host, port: smtp.port, secure: smtp.secure, username: smtp.auth?.user ?? null, fromEmail: process.env.SMTP_FROM_EMAIL, fromName: process.env.SMTP_FROM_NAME ?? null, passwordConfigured: Boolean(process.env.SMTP_PASSWORD) } : null, notificationSettings: { employeeWelcome: true, accountAccess: true, interviewNotifications: true, payslipNotifications: true, ...settings }, delivery: 'SMTP accepted; inbox delivery/bounce requires provider feedback' };
+  }
+
+  private assertAdmin(actor: JwtPayload) {
+    if (!actor.orgId || !['org_admin', 'hr_manager'].includes(actor.role ?? '') || (actor.role === 'hr_manager' && !actor.permissions?.includes('settings.hr.manage'))) throw new ForbiddenException('Email administration is not available to this account');
+  }
+
+  async verifyConnection(actor: JwtPayload) {
+    this.assertAdmin(actor);
+    const config = await this.organizationConfig(actor.orgId); if (!config) throw new ServiceUnavailableException('SMTP is not configured on the API server or organization');
+    const transport = nodemailer.createTransport({ host: config.host, port: config.port, secure: config.secure, auth: config.auth, connectionTimeout: 10000, greetingTimeout: 10000, socketTimeout: 15000 });
+    try { await transport.verify(); return { verified: true, host: config.host, port: config.port }; }
+    catch { return { verified: false, host: config.host, port: config.port, message: 'SMTP connection verification failed. Check server configuration and network access.' }; }
+    finally { transport.close(); }
+  }
+
+  async sendTest(actor: JwtPayload, recipient: string) {
+    this.assertAdmin(actor);
+    const org = await this.prisma.organization.findUnique({ where: { id: actor.orgId! }, select: { name: true } });
+    const id = randomUUID();
+    await this.prisma.$transaction(async (tx) => {
+      await this.enqueue(tx, { organizationId: actor.orgId!, recipient, category: 'SYSTEM_TEST', templateKey: 'account_access', idempotencyKey: `email-test:${id}`, data: { companyName: org?.name || 'People Pilot', employeeName: 'Administrator', loginEmail: recipient, activationUrl: this.appUrl('/login'), loginUrl: this.appUrl('/login') }, relatedEntityType: 'EmailTest', relatedEntityId: id });
+      await tx.auditLog.create({ data: { userId: actor.sub, organizationId: actor.orgId, action: 'email.test.queued', entityType: 'EmailTest', entityId: id } });
+    });
+    return { queued: true, id };
+  }
+
+  preview(actor: JwtPayload, template: EmailTemplate) {
+    this.assertAdmin(actor);
+    const allowed: EmailTemplate[] = ['employee_welcome', 'account_access', 'account_activated', 'password_reset', 'password_reset_confirmation', 'interview_invitation', 'interview_rescheduled', 'interview_cancelled', 'payslip_available'];
+    if (!allowed.includes(template)) throw new BadRequestException('Email template is not available');
+    return this.render(template, { companyName: 'Your organization', employeeName: 'Sample employee', candidateName: 'Sample candidate', employeeId: 'EMP-001', loginEmail: 'person@example.com', activationUrl: this.appUrl('/activate-account'), resetUrl: this.appUrl('/reset-password'), loginUrl: this.appUrl('/login'), payrollMonth: 'January', payrollYear: '2026', generatedAt: 'Sample date', payslipUrl: this.appUrl('/payroll'), jobTitle: 'Sample position', interviewDate: 'Sample date', interviewTime: 'Sample time', timeZone: 'Organization time zone', mode: 'video', meetingUrl: 'https://example.com/meeting', interviewer: 'Hiring team', instructions: 'Sample instructions' });
+  }
+
+  async list(actor: JwtPayload, page = 1, pageSize = 25, category?: string, status?: EmailNotificationStatus, search?: string) {
+    this.assertAdmin(actor); page = Math.max(1, Math.min(100000, Math.floor(page))); pageSize = Math.max(1, Math.min(100, Math.floor(pageSize)));
+    const where: Prisma.EmailNotificationWhereInput = { organizationId: actor.orgId, ...(category ? { category } : {}), ...(status ? { status } : {}), ...(search ? { recipient: { contains: search.trim().slice(0, 160), mode: 'insensitive' } } : {}) };
+    const [data, total] = await this.prisma.$transaction([this.prisma.emailNotification.findMany({ where, orderBy: { createdAt: 'desc' }, skip: (page - 1) * pageSize, take: pageSize, select: { id: true, recipient: true, category: true, templateKey: true, subject: true, relatedEntityType: true, relatedEntityId: true, status: true, attempts: true, maxAttempts: true, failureReason: true, createdAt: true, sentAt: true, nextAttemptAt: true, idempotencyKey: true } }), this.prisma.emailNotification.count({ where })]);
+    return { data, page, pageSize, total, totalPages: Math.ceil(total / pageSize) };
+  }
+
+  async retry(actor: JwtPayload, id: string) {
+    this.assertAdmin(actor);
+    await this.prisma.$transaction(async (tx) => {
+      const updated = await tx.emailNotification.updateMany({ where: { id, organizationId: actor.orgId, status: EmailNotificationStatus.FAILED }, data: { status: EmailNotificationStatus.RETRYING, attempts: 0, nextAttemptAt: new Date(), failureReason: null, lockedAt: null } });
+      if (updated.count !== 1) throw new BadRequestException('Email is not eligible for retry');
+      await tx.auditLog.create({ data: { userId: actor.sub, organizationId: actor.orgId, action: 'email.notification.retry', entityType: 'EmailNotification', entityId: id } });
+    });
+    return { queued: true };
+  }
+
+  private async deliver(organizationId: string | null, recipient: string, payload: RenderedEmail) {
+    const config = await this.organizationConfig(organizationId);
+    if (config) {
+      const transporter: Transporter = nodemailer.createTransport({ host: config.host, port: config.port, secure: config.secure, auth: config.auth, connectionTimeout: 10000, greetingTimeout: 10000, socketTimeout: 20000 });
+      try { await transporter.sendMail({ from: config.from, to: recipient, subject: payload.subject, text: payload.text, html: payload.html }); }
+      finally { transporter.close(); }
+      return;
+    }
+    const endpoint = process.env.EMAIL_PROVIDER_URL; const key = process.env.EMAIL_PROVIDER_API_KEY;
+    if (!endpoint || !key) throw new Error('EMAIL_TRANSPORT_NOT_CONFIGURED');
+    const response = await fetch(endpoint, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${key}` }, body: JSON.stringify({ to: recipient, subject: payload.subject, text: payload.text, html: payload.html }), signal: AbortSignal.timeout(15000) });
+    if (!response.ok) throw new Error(`EMAIL_PROVIDER_HTTP_${response.status}`);
+  }
+
+  private async claimNext() {
+    const now = new Date();
+    const staleBefore = new Date(now.getTime() - 5 * 60_000);
+    const candidates = await this.prisma.emailNotification.findMany({
+      where: { OR: [
+        { status: { in: [EmailNotificationStatus.PENDING, EmailNotificationStatus.RETRYING] }, nextAttemptAt: { lte: now } },
+        { status: EmailNotificationStatus.PROCESSING, lockedAt: { lt: staleBefore } },
+      ] },
+      orderBy: { createdAt: 'asc' },
+      take: 50,
+      select: { id: true, organizationId: true, status: true, attempts: true, maxAttempts: true },
+    });
+
+    for (const candidate of candidates) {
+      const eligibility = candidate.status === EmailNotificationStatus.PROCESSING
+        ? { status: EmailNotificationStatus.PROCESSING, lockedAt: { lt: staleBefore } }
+        : { status: candidate.status, nextAttemptAt: { lte: now } };
+      const where = { id: candidate.id, organizationId: candidate.organizationId, attempts: candidate.attempts, maxAttempts: candidate.maxAttempts, ...eligibility };
+
+      if (candidate.attempts >= candidate.maxAttempts) {
+        await this.prisma.$transaction(async (tx) => {
+          const failed = await tx.emailNotification.updateMany({ where, data: { status: EmailNotificationStatus.FAILED, failureReason: 'MAX_ATTEMPTS_EXCEEDED', lockedAt: null } });
+          if (failed.count === 1) await tx.emailDeliveryAttempt.create({ data: { emailNotificationId: candidate.id, status: EmailNotificationStatus.FAILED, errorCode: 'MAX_ATTEMPTS_EXCEEDED' } });
+        });
+        continue;
+      }
+
+      // A conditional update is an atomic compare-and-set: only one worker can
+      // transition an eligible row to PROCESSING, including across API replicas.
+      const claimed = await this.prisma.emailNotification.updateMany({ where, data: { status: EmailNotificationStatus.PROCESSING, lockedAt: now, attempts: { increment: 1 } } });
+      if (claimed.count !== 1) continue;
+      return this.prisma.emailNotification.findFirst({ where: { id: candidate.id, organizationId: candidate.organizationId, status: EmailNotificationStatus.PROCESSING } });
+    }
+    return null;
+  }
+
+  private queueErrorDetails(error: unknown) {
+    const known = error instanceof Prisma.PrismaClientKnownRequestError ? error : null;
+    const meta = known?.meta as Record<string, unknown> | undefined;
+    const rawMessage = typeof meta?.message === 'string' ? meta.message : error instanceof Error ? error.message : 'Unknown queue error';
+    const message = rawMessage
+      .replace(/postgres(?:ql)?:\/\/[^\s"']+/gi, '[redacted database URL]')
+      .replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi, '[redacted email]')
+      .replace(/https?:\/\/[^\s"']+/gi, '[redacted URL]')
+      .slice(0, 500);
+    return { code: known?.code ?? 'QUEUE_ERROR', sqlState: typeof meta?.code === 'string' ? meta.code : undefined, message };
+  }
+
+  async processQueue() {
+    if (this.processing || this.stopping) return;
+    this.processing = true;
+    let failed = false;
+    try {
+      for (let i = 0; i < 10; i += 1) {
+        const item = await this.claimNext();
+        if (!item) break;
+        let status: EmailNotificationStatus = EmailNotificationStatus.SENT; let errorCode: string | null = null;
+        try { await this.deliver(item.organizationId, item.recipient, this.decrypt(item.encryptedPayload)); }
+        catch (error) {
+          errorCode = error instanceof Error && /^[A-Z0-9_]{3,120}$/.test(error.message) ? error.message : 'EMAIL_DELIVERY_FAILED';
+          status = errorCode === 'EMAIL_TRANSPORT_NOT_CONFIGURED' || item.attempts >= item.maxAttempts ? EmailNotificationStatus.FAILED : EmailNotificationStatus.RETRYING;
+        }
+        const backoffSeconds = Math.min(21600, 30 * (2 ** Math.min(item.attempts - 1, 10)));
+        await this.prisma.$transaction([
+          this.prisma.emailDeliveryAttempt.create({ data: { emailNotificationId: item.id, status, errorCode } }),
+          this.prisma.emailNotification.update({ where: { id: item.id }, data: { status, sentAt: status === EmailNotificationStatus.SENT ? new Date() : undefined, encryptedPayload: status === EmailNotificationStatus.SENT ? '' : undefined, failureReason: errorCode, nextAttemptAt: status === EmailNotificationStatus.RETRYING ? new Date(Date.now() + backoffSeconds * 1000) : undefined, lockedAt: null } }),
+        ]);
+      }
+      this.consecutiveQueueFailures = 0;
+    } catch (error) {
+      failed = true;
+      this.consecutiveQueueFailures += 1;
+      const now = Date.now();
+      if (this.consecutiveQueueFailures === 1 || now - this.lastQueueErrorAt >= 5 * 60_000) {
+        this.logger.error(JSON.stringify({ event: 'email.queue.failed', query: 'email_notification_claim_or_update', failures: this.consecutiveQueueFailures, ...this.queueErrorDetails(error) }));
+        this.lastQueueErrorAt = now;
+      }
+    } finally {
+      this.processing = false;
+      const base = Math.max(1000, Math.min(60000, Number(process.env.OUTBOX_POLL_INTERVAL_MS || 3000)));
+      const delay = failed ? Math.min(300000, base * (2 ** Math.min(this.consecutiveQueueFailures - 1, 7))) : base;
+      this.schedule(delay);
+    }
+  }
+}

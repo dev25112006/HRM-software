@@ -16,6 +16,7 @@ import { QueryLeaveBalancesDto } from './dto/query-leave-balances.dto';
 import { AdjustBalanceDto } from './dto/adjust-balance.dto';
 import { CreateLeaveApplicationDto } from './dto/create-leave-application.dto';
 import { QueryLeaveApplicationsDto } from './dto/query-leave-applications.dto';
+import { DepartmentLeavePolicyDto } from './dto/department-leave-policy.dto';
 import { NotificationsService } from '../notifications/notifications.service';
 
 export interface LeavePaginatedResult<T> {
@@ -315,6 +316,7 @@ export class LeaveService {
 
     const where: Prisma.LeaveBalanceWhereInput = { organizationId: orgId };
     const canViewOrganization = user.permissions?.includes('leave.manage.balances') ?? false;
+    let targetEmployeeId: string | undefined;
 
     if (query.employeeId || !canViewOrganization) {
       const { employee } = await this.resolveEmployee(
@@ -323,6 +325,12 @@ export class LeaveService {
         'leave.manage.balances',
       );
       where.employeeProfileId = employee.id;
+      targetEmployeeId = employee.id;
+    }
+
+    if (targetEmployeeId) {
+      const year = query.periodStart ? this.toDateOnly(query.periodStart).getUTCFullYear() : new Date().getUTCFullYear();
+      await this.syncEmployeeDepartmentPolicies(user, orgId, targetEmployeeId, year);
     }
 
     if (query.leaveTypeId) {
@@ -359,7 +367,55 @@ export class LeaveService {
     return this.listBalances(user, { employeeId, page: 1, pageSize: 50 } as any);
   }
 
-  private async currentBalance(tx: any, orgId: string, employeeId: string, leaveTypeId: string, onDate: Date) {
+  async listDepartmentPolicies(user: JwtPayload, year: number) {
+    if (!Number.isInteger(year) || year < 2000 || year > 2100) throw new BadRequestException('Policy year must be between 2000 and 2100');
+    return this.prisma.departmentLeavePolicy.findMany({
+      where: { organizationId: this.getOrgId(user), year },
+      include: { department: { select: { id: true, name: true } }, leaveType: { select: { id: true, name: true, code: true } } },
+      orderBy: [{ department: { name: 'asc' } }, { leaveType: { name: 'asc' } }],
+    });
+  }
+
+  async setDepartmentPolicy(user: JwtPayload, dto: DepartmentLeavePolicyDto) {
+    const orgId = this.getOrgId(user);
+    const department = await this.prisma.department.findFirst({ where: { id: dto.departmentId, organizationId: orgId, deletedAt: null }, select: { id: true } });
+    if (!department) throw new NotFoundException('Department not found in this organization');
+    const leaveType = await this.resolveLeaveType(orgId, dto.leaveTypeId);
+    const periodStart = new Date(Date.UTC(dto.year, 0, 1));
+    const periodEnd = new Date(Date.UTC(dto.year, 11, 31));
+    const entitlement = Number(dto.entitlementDays);
+    const policy = await this.prisma.$transaction(async (tx) => {
+      const saved = await tx.departmentLeavePolicy.upsert({
+        where: { organizationId_departmentId_leaveTypeId_year: { organizationId: orgId, departmentId: department.id, leaveTypeId: leaveType.id, year: dto.year } },
+        create: { organizationId: orgId, departmentId: department.id, leaveTypeId: leaveType.id, year: dto.year, entitlementDays: entitlement },
+        update: { entitlementDays: entitlement },
+        include: { department: { select: { id: true, name: true } }, leaveType: { select: { id: true, name: true, code: true } } },
+      });
+      const employees = await tx.employeeProfile.findMany({ where: { organizationId: orgId, departmentId: department.id, deletedAt: null }, select: { id: true } });
+      for (const employee of employees) {
+        const balance = await tx.leaveBalance.findUnique({
+          where: { organizationId_employeeProfileId_leaveTypeId_periodStart_periodEnd: { organizationId: orgId, employeeProfileId: employee.id, leaveTypeId: leaveType.id, periodStart, periodEnd } },
+        });
+        const adjustment = Number(balance?.adjustmentDays ?? 0);
+        const accrued = Number(balance?.accruedDays ?? 0);
+        const used = Number(balance?.usedDays ?? 0);
+        const pending = Number(balance?.pendingDays ?? 0);
+        const available = entitlement + accrued + adjustment - used - pending;
+        const updated = balance
+          ? await tx.leaveBalance.update({ where: { id: balance.id }, data: { entitlementDays: entitlement, availableDays: available } })
+          : await tx.leaveBalance.create({ data: { organizationId: orgId, employeeProfileId: employee.id, leaveTypeId: leaveType.id, periodStart, periodEnd, entitlementDays: entitlement, availableDays: available } });
+        const entitlementChange = entitlement - Number(balance?.entitlementDays ?? 0);
+        if (!balance || entitlementChange !== 0) {
+          await tx.leaveBalanceLedger.create({ data: { organizationId: orgId, leaveBalanceId: updated.id, employeeProfileId: employee.id, leaveTypeId: leaveType.id, transactionType: LeaveTransactionType.ENTITLEMENT, days: entitlementChange || entitlement, balanceAfter: available, reason: `Department policy allocation for ${dto.year}`, createdById: user.sub } });
+        }
+      }
+      return saved;
+    });
+    await this.audit(user, 'leave.department-policy.set', 'DepartmentLeavePolicy', policy.id, { departmentId: department.id, leaveTypeId: leaveType.id, year: dto.year, entitlementDays: entitlement });
+    return policy;
+  }
+
+  private async currentBalance(tx: Prisma.TransactionClient, orgId: string, employeeId: string, leaveTypeId: string, onDate: Date) {
     return tx.leaveBalance.findFirst({
       where: {
         organizationId: orgId,
@@ -368,6 +424,49 @@ export class LeaveService {
         periodStart: { lte: onDate },
         periodEnd: { gte: onDate },
       },
+    });
+  }
+
+  private async balanceForDepartmentPolicy(tx: Prisma.TransactionClient, user: JwtPayload, orgId: string, employeeId: string, leaveTypeId: string, onDate: Date) {
+    const year = onDate.getUTCFullYear();
+    const periodStart = new Date(Date.UTC(year, 0, 1));
+    const periodEnd = new Date(Date.UTC(year, 11, 31));
+    const employee = await tx.employeeProfile.findFirst({ where: { id: employeeId, organizationId: orgId, deletedAt: null }, select: { departmentId: true } });
+    if (!employee?.departmentId) return this.currentBalance(tx, orgId, employeeId, leaveTypeId, onDate);
+    const policy = await tx.departmentLeavePolicy.findUnique({
+      where: { organizationId_departmentId_leaveTypeId_year: { organizationId: orgId, departmentId: employee.departmentId, leaveTypeId, year } },
+      select: { entitlementDays: true },
+    });
+    if (!policy) return this.currentBalance(tx, orgId, employeeId, leaveTypeId, onDate);
+
+    const balance = await tx.leaveBalance.findUnique({
+      where: { organizationId_employeeProfileId_leaveTypeId_periodStart_periodEnd: { organizationId: orgId, employeeProfileId: employeeId, leaveTypeId, periodStart, periodEnd } },
+    });
+    const entitlement = Number(policy.entitlementDays);
+    const accrued = Number(balance?.accruedDays ?? 0);
+    const adjustment = Number(balance?.adjustmentDays ?? 0);
+    const used = Number(balance?.usedDays ?? 0);
+    const pending = Number(balance?.pendingDays ?? 0);
+    const available = entitlement + accrued + adjustment - used - pending;
+    const saved = balance
+      ? await tx.leaveBalance.update({ where: { id: balance.id }, data: { entitlementDays: entitlement, availableDays: available } })
+      : await tx.leaveBalance.create({ data: { organizationId: orgId, employeeProfileId: employeeId, leaveTypeId, periodStart, periodEnd, entitlementDays: entitlement, availableDays: available } });
+    const entitlementChange = entitlement - Number(balance?.entitlementDays ?? 0);
+    if (!balance || entitlementChange !== 0) {
+      await tx.leaveBalanceLedger.create({ data: { organizationId: orgId, leaveBalanceId: saved.id, employeeProfileId: employeeId, leaveTypeId, transactionType: LeaveTransactionType.ENTITLEMENT, days: entitlementChange || entitlement, balanceAfter: available, reason: `Department policy allocation for ${year}`, createdById: user.sub } });
+    }
+    return saved;
+  }
+
+  private async syncEmployeeDepartmentPolicies(user: JwtPayload, orgId: string, employeeId: string, year: number) {
+    const periodStart = new Date(Date.UTC(year, 0, 1));
+    await this.prisma.$transaction(async (tx) => {
+      const employee = await tx.employeeProfile.findFirst({ where: { id: employeeId, organizationId: orgId, deletedAt: null }, select: { departmentId: true } });
+      if (!employee?.departmentId) return;
+      const policies = await tx.departmentLeavePolicy.findMany({ where: { organizationId: orgId, departmentId: employee.departmentId, year }, select: { leaveTypeId: true } });
+      for (const policy of policies) {
+        await this.balanceForDepartmentPolicy(tx, user, orgId, employeeId, policy.leaveTypeId, periodStart);
+      }
     });
   }
 
@@ -388,7 +487,20 @@ export class LeaveService {
         where: { organizationId: orgId, employeeProfileId: employee.id, leaveTypeId: leaveType.id },
         orderBy: { periodStart: 'desc' },
       });
-      if (!balance) throw new NotFoundException('No leave balance found for employee and leave type');
+      if (!balance) {
+        if (amount <= 0) throw new NotFoundException('No leave allocation exists to adjust. Create a positive initial allocation first.');
+        const today = this.todayUtcStart();
+        const periodStart = new Date(Date.UTC(today.getUTCFullYear(), 0, 1));
+        const periodEnd = new Date(Date.UTC(today.getUTCFullYear(), 11, 31));
+        const initialized = await tx.leaveBalance.upsert({
+          where: { organizationId_employeeProfileId_leaveTypeId_periodStart_periodEnd: { organizationId: orgId, employeeProfileId: employee.id, leaveTypeId: leaveType.id, periodStart, periodEnd } },
+          create: { organizationId: orgId, employeeProfileId: employee.id, leaveTypeId: leaveType.id, periodStart, periodEnd, entitlementDays: 0, adjustmentDays: amount, availableDays: amount },
+          update: { adjustmentDays: { increment: amount }, availableDays: { increment: amount } },
+        });
+        await tx.leaveBalanceLedger.create({ data: { organizationId: orgId, leaveBalanceId: initialized.id, employeeProfileId: employee.id, leaveTypeId: leaveType.id, transactionType: dto.transactionType ?? LeaveTransactionType.ADJUSTMENT, days: amount, balanceAfter: initialized.availableDays, reason: dto.reason, createdById: user.sub } });
+        await this.audit(user, 'leave.balance.initialize', 'LeaveBalance', initialized.id, { amount, balanceAfter: Number(initialized.availableDays), leaveTypeId: leaveType.id, employeeId: employee.id });
+        return initialized;
+      }
 
       const available = Number(balance.availableDays);
       if (amount < 0 && available + amount < 0) {
@@ -555,8 +667,8 @@ export class LeaveService {
           select: { id: true },
         });
         if (overlapping) throw new ConflictException('This request overlaps an existing pending or approved leave application');
-        const balance = await this.currentBalance(tx, orgId, employee.id, leaveType.id, start);
-        if (!balance) throw new NotFoundException('No leave balance found for the requested leave period');
+        const balance = await this.balanceForDepartmentPolicy(tx, user, orgId, employee.id, leaveType.id, start);
+        if (!balance) throw new NotFoundException('No leave allocation is configured for this leave type and period. Ask your organization administrator to initialize your leave balance from the organization policy.');
 
         const available = Number(balance.availableDays);
         if (available < daysRequested) throw new BadRequestException('Insufficient leave balance');

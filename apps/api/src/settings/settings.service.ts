@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ConflictException,
   ForbiddenException,
   Injectable,
   NotFoundException,
@@ -11,10 +12,252 @@ import { hashPassword, verifyPassword } from '../auth/crypto';
 import { OrganizationSettingsDto } from './organization-settings.dto';
 import { PersonalSettingsDto } from './personal-settings.dto';
 import { PlatformSettingsDto } from './platform-settings.dto';
+import { CreateDepartmentDto, UpdateDepartmentDto } from './department.dto';
+import { DocumentStorage } from '../documents/document-storage';
+import { UploadedFile } from '../common/uploaded-file';
+
+export const PROFILE_PHOTO_MAX_BYTES = 5 * 1024 * 1024;
 
 @Injectable()
 export class SettingsService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(private readonly prisma: PrismaService, private readonly documentStorage?: DocumentStorage) {}
+
+  private getDocumentStorage(): DocumentStorage {
+    if (!this.documentStorage) throw new BadRequestException('Secure profile photo storage is unavailable');
+    return this.documentStorage;
+  }
+
+  getUploadLimitBytes(): number { return this.getDocumentStorage().maxFileSizeBytes('company-branding'); }
+  getProfilePhotoLimitBytes(): number { return Math.min(PROFILE_PHOTO_MAX_BYTES, this.getDocumentStorage().maxFileSizeBytes('profile-photos')); }
+
+  async uploadOwnProfilePhoto(userId: string, organizationId: string | null, file?: UploadedFile) {
+    const storage = this.getDocumentStorage();
+    if (!file?.buffer?.length) throw new BadRequestException('Select a PNG or JPG profile image');
+    if (file.buffer.length > this.getProfilePhotoLimitBytes()) throw new BadRequestException(`Profile images must be ${(this.getProfilePhotoLimitBytes() / (1024 * 1024)).toFixed(0)} MB or smaller`);
+    const extension = /\.([a-z0-9]+)$/i.exec(file.originalname)?.[1]?.toLowerCase();
+    if (!['image/png', 'image/jpeg'].includes(file.mimetype) || !['png', 'jpg', 'jpeg'].includes(extension ?? '') || (file.mimetype === 'image/png' && extension !== 'png') || (file.mimetype === 'image/jpeg' && !['jpg', 'jpeg'].includes(extension ?? ''))) throw new BadRequestException('Profile images must be PNG or JPG/JPEG files with a matching extension');
+    const stored = await storage.save(file, { organizationId, ownerId: userId, category: 'profile-photos' });
+    const reference = `profile-photo:${file.mimetype}:${stored.storageKey}`;
+    const previousAvatarRef: { value: string | null } = { value: null };
+    try {
+      await this.prisma.$transaction(async (tx) => {
+        const user = await tx.user.findFirst({ where: { id: userId, isActive: true }, select: { avatarUrl: true } });
+        if (!user) throw new NotFoundException('Active user not found');
+        previousAvatarRef.value = user.avatarUrl;
+        await tx.user.update({ where: { id: userId }, data: { avatarUrl: reference } });
+        await tx.auditLog.create({ data: { userId, organizationId, action: 'profile.photo.upload', entityType: 'User', entityId: userId, newValues: { mimeType: file.mimetype, size: file.buffer.length } } });
+      });
+      if (previousAvatarRef.value?.startsWith('profile-photo:')) await storage.remove(previousAvatarRef.value.split(':').at(-1)!);
+      return { profilePhoto: reference };
+    } catch (error) { await storage.remove(stored.storageKey); throw error; }
+  }
+
+  async removeOwnProfilePhoto(userId: string, organizationId: string | null) {
+    const storage = this.getDocumentStorage();
+    const user = await this.prisma.user.findFirst({ where: { id: userId, isActive: true }, select: { avatarUrl: true } });
+    if (!user) throw new NotFoundException('Active user not found');
+    await this.prisma.$transaction(async (tx) => {
+      await tx.user.update({ where: { id: userId }, data: { avatarUrl: null } });
+      await tx.auditLog.create({ data: { userId, organizationId, action: 'profile.photo.remove', entityType: 'User', entityId: userId } });
+    });
+    if (user.avatarUrl?.startsWith('profile-photo:')) await storage.remove(user.avatarUrl.split(':').at(-1)!);
+    return { success: true };
+  }
+
+  async readProfilePhoto(actor: { sub: string; orgId?: string | null; role?: string | null; permissions?: string[] }, targetUserId: string) {
+    if (actor.sub !== targetUserId) {
+      if (!actor.orgId || (actor.role !== 'org_admin' && !actor.permissions?.includes('employees.view'))) throw new ForbiddenException('You cannot view this profile image');
+      const [actorMembership, target] = await Promise.all([
+        this.prisma.organizationMembership.findFirst({ where: { organizationId: actor.orgId, userId: actor.sub, isActive: true }, select: { id: true } }),
+        this.prisma.user.findFirst({ where: { id: targetUserId, isActive: true, memberships: { some: { organizationId: actor.orgId, isActive: true } } }, select: { avatarUrl: true } }),
+      ]);
+      if (!actorMembership || !target) throw new NotFoundException('Profile image not found');
+      return this.readStoredProfilePhoto(target.avatarUrl);
+    }
+    const target = await this.prisma.user.findFirst({ where: { id: targetUserId, isActive: true }, select: { avatarUrl: true } });
+    if (!target) throw new NotFoundException('Profile image not found');
+    return this.readStoredProfilePhoto(target.avatarUrl);
+  }
+
+  async uploadOrganizationLogo(organizationId: string, userId: string, file?: UploadedFile) {
+    const storage = this.getDocumentStorage();
+    const membership = await this.getAuthorizedMembership(organizationId, userId);
+    if (membership.role?.key !== 'org_admin') throw new ForbiddenException('Only the organization administrator can change company branding');
+    if (!file?.buffer?.length) throw new BadRequestException('Select a PNG or JPG company logo');
+    const extension = /\.([a-z0-9]+)$/i.exec(file.originalname)?.[1]?.toLowerCase();
+    if (!['image/png', 'image/jpeg'].includes(file.mimetype) || !['png', 'jpg', 'jpeg'].includes(extension ?? '') || (file.mimetype === 'image/png' && extension !== 'png') || (file.mimetype === 'image/jpeg' && !['jpg', 'jpeg'].includes(extension ?? ''))) throw new BadRequestException('Company logos must be PNG or JPG/JPEG files with a matching extension');
+    const stored = await storage.save(file, { organizationId, ownerId: userId, category: 'company-branding' });
+    const reference = `company-logo:${file.mimetype}:${stored.storageKey}`;
+    const current = this.getSettingsObject(membership.organization.settings);
+    try {
+      await this.prisma.$transaction(async (tx) => {
+        await tx.organization.update({ where: { id: organizationId }, data: { settings: { ...current, companyLogoRef: reference } as Prisma.InputJsonValue } });
+        await tx.auditLog.create({ data: { organizationId, userId, action: 'settings.organization.logo.upload', entityType: 'Organization', entityId: organizationId, newValues: { mimeType: file.mimetype, size: file.buffer.length } } });
+      });
+    } catch (error) { await storage.remove(stored.storageKey); throw error; }
+    if (typeof current.companyLogoRef === 'string' && current.companyLogoRef.startsWith('company-logo:')) await storage.remove(current.companyLogoRef.split(':').at(-1)!);
+    return { companyLogoRef: reference };
+  }
+
+  async removeOrganizationLogo(organizationId: string, userId: string) {
+    const storage = this.getDocumentStorage();
+    const membership = await this.getAuthorizedMembership(organizationId, userId);
+    if (membership.role?.key !== 'org_admin') throw new ForbiddenException('Only the organization administrator can change company branding');
+    const current = this.getSettingsObject(membership.organization.settings);
+    await this.prisma.$transaction(async (tx) => {
+      const updated = { ...current }; delete updated.companyLogoRef;
+      await tx.organization.update({ where: { id: organizationId }, data: { settings: updated as Prisma.InputJsonValue } });
+      await tx.auditLog.create({ data: { organizationId, userId, action: 'settings.organization.logo.remove', entityType: 'Organization', entityId: organizationId } });
+    });
+    if (typeof current.companyLogoRef === 'string' && current.companyLogoRef.startsWith('company-logo:')) await storage.remove(current.companyLogoRef.split(':').at(-1)!);
+    return { success: true };
+  }
+
+  async readOrganizationLogo(organizationId: string, userId: string) {
+    const membership = await this.prisma.organizationMembership.findFirst({ where: { organizationId, userId, isActive: true, organization: { deletedAt: null } }, select: { organization: { select: { settings: true } } } });
+    if (!membership) throw new ForbiddenException('Organization membership is required');
+    const settings = this.getSettingsObject(membership.organization.settings);
+    return this.readStoredOrganizationLogo(typeof settings.companyLogoRef === 'string' ? settings.companyLogoRef : null);
+  }
+
+  async readPublicOrganizationLogo(slug: string) {
+    const organization = await this.prisma.organization.findFirst({ where: { slug, deletedAt: null, status: 'ACTIVE' }, select: { settings: true } });
+    if (!organization) throw new NotFoundException('Organization branding not found');
+    const settings = this.getSettingsObject(organization.settings);
+    return this.readStoredOrganizationLogo(typeof settings.companyLogoRef === 'string' ? settings.companyLogoRef : null);
+  }
+
+  async readPublicOrganizationBranding(slug: string) {
+    const organization = await this.prisma.organization.findFirst({ where: { slug, deletedAt: null, status: 'ACTIVE' }, select: { id: true, name: true, settings: true } });
+    if (!organization) throw new NotFoundException('Organization branding not found');
+    const settings = this.getSettingsObject(organization.settings);
+    return { companyName: typeof settings.companyName === 'string' ? settings.companyName : organization.name, hasLogo: typeof settings.companyLogoRef === 'string' && settings.companyLogoRef.startsWith('company-logo:') };
+  }
+
+  private async readStoredOrganizationLogo(reference: string | null) {
+    const storage = this.getDocumentStorage();
+    const match = /^company-logo:(image\/(?:png|jpeg)):([0-9a-f-]{36}\.enc)$/i.exec(reference ?? '');
+    if (!match) throw new NotFoundException('Company logo not found');
+    return { buffer: await storage.read(match[2]!), mimeType: match[1]! };
+  }
+
+  private async readStoredProfilePhoto(reference: string | null) {
+    const storage = this.getDocumentStorage();
+    const match = /^profile-photo:(image\/(?:png|jpeg)):([0-9a-f-]{36}\.enc)$/i.exec(reference ?? '');
+    if (!match) throw new NotFoundException('Profile image not found');
+    return { buffer: await storage.read(match[2]!), mimeType: match[1]! };
+  }
+
+  private async validateDepartmentRelations(
+    client: Prisma.TransactionClient,
+    organizationId: string,
+    input: { branchId?: string | null; headId?: string | null; parentId?: string | null },
+    departmentId?: string,
+  ) {
+    if (input.branchId && !await client.branch.findFirst({ where: { id: input.branchId, organizationId, deletedAt: null }, select: { id: true } })) throw new BadRequestException('Branch not found in this organization');
+    if (input.headId && !await client.employeeProfile.findFirst({ where: { id: input.headId, organizationId, deletedAt: null }, select: { id: true } })) throw new BadRequestException('Department head not found in this organization');
+    if (input.parentId && (input.parentId === departmentId || !await client.department.findFirst({ where: { id: input.parentId, organizationId, deletedAt: null }, select: { id: true } }))) throw new BadRequestException('Parent department not found in this organization');
+  }
+
+  private async enforceDepartmentLimit(client: Prisma.TransactionClient, organizationId: string) {
+    // Serialize creates per tenant so concurrent requests cannot both pass the final-slot check.
+    // A raw SELECT of the lock function itself returns PostgreSQL `void`, which
+    // Prisma cannot deserialize. Test the result for NULL so the query returns a
+    // supported boolean while still invoking the lock inside this transaction.
+    await client.$queryRaw<Array<{ acquired: boolean }>>`SELECT pg_advisory_xact_lock(hashtext(${organizationId})) IS NULL AS acquired`;
+    const subscription = await client.tenantSubscription.findUnique({ where: { organizationId }, include: { plan: { select: { key: true, entitlements: true } } } });
+    if (!subscription) return; // Preserve legacy organizations that have not been assigned a plan.
+    const snapshot = subscription.entitlements && typeof subscription.entitlements === 'object' && !Array.isArray(subscription.entitlements) ? subscription.entitlements as Record<string, unknown> : {};
+    const catalog = subscription.plan.entitlements && typeof subscription.plan.entitlements === 'object' && !Array.isArray(subscription.plan.entitlements) ? subscription.plan.entitlements as Record<string, unknown> : {};
+    if (subscription.plan.key.toLowerCase() === 'enterprise') return;
+    const limit = typeof snapshot.maxDepartments === 'number' ? snapshot.maxDepartments : catalog.maxDepartments;
+    if (typeof limit !== 'number') return;
+    const count = await client.department.count({ where: { organizationId, deletedAt: null } });
+    if (count >= limit) throw new BadRequestException({ code: 'DEPARTMENT_LIMIT_REACHED', currentCount: count, limit, message: `Department limit reached (${count}/${limit}). Upgrade your plan to create more departments.` });
+  }
+
+  async listDepartments(organizationId: string, userId: string) {
+    const membership = await this.getAuthorizedMembership(organizationId, userId);
+    if (membership.role?.key !== 'org_admin' && !membership.role?.permissions.some(({ permission }) => ['employees.view', 'employees.create', 'employees.update'].includes(permission.key))) throw new ForbiddenException('Department access requires employee management permission');
+    const [departments, activeCount, subscription] = await Promise.all([
+      this.prisma.department.findMany({
+        where: { organizationId, deletedAt: null },
+        orderBy: [{ isActive: 'desc' }, { name: 'asc' }],
+        include: {
+          branch: { select: { id: true, name: true } },
+          head: { select: { id: true, employeeId: true, user: { select: { firstName: true, lastName: true, email: true } } } },
+          parent: { select: { id: true, name: true } },
+          employeeProfiles: { where: { deletedAt: null }, select: { id: true, employeeId: true, employmentStatus: true, user: { select: { firstName: true, lastName: true, email: true } } }, orderBy: { employeeId: 'asc' } },
+        },
+      }),
+      this.prisma.department.count({ where: { organizationId, deletedAt: null } }),
+      this.prisma.tenantSubscription.findUnique({ where: { organizationId }, include: { plan: { select: { key: true, entitlements: true } } } }),
+    ]);
+    const snapshot = subscription?.entitlements && typeof subscription.entitlements === 'object' && !Array.isArray(subscription.entitlements) ? subscription.entitlements as Record<string, unknown> : {};
+    const catalog = subscription?.plan.entitlements && typeof subscription.plan.entitlements === 'object' && !Array.isArray(subscription.plan.entitlements) ? subscription.plan.entitlements as Record<string, unknown> : {};
+    if (subscription?.plan.key.toLowerCase() === 'enterprise') return { data: departments, count: activeCount, limit: null, reached: false };
+    const configuredLimit = typeof snapshot.maxDepartments === 'number' ? snapshot.maxDepartments : catalog.maxDepartments;
+    const limit = typeof configuredLimit === 'number' ? configuredLimit : null;
+    return { data: departments, count: activeCount, limit, reached: limit !== null && activeCount >= limit };
+  }
+
+  async createDepartment(organizationId: string, userId: string, dto: CreateDepartmentDto) {
+    await this.getAuthorizedMembership(organizationId, userId);
+    const name = dto.name.trim();
+    if (name.length < 2) throw new BadRequestException('Department name must contain at least 2 non-space characters');
+    try {
+      return await this.prisma.$transaction(async (tx) => {
+        await this.enforceDepartmentLimit(tx, organizationId);
+        await this.validateDepartmentRelations(tx, organizationId, dto);
+        const duplicate = await tx.department.findFirst({ where: { organizationId, deletedAt: null, name: { equals: name, mode: 'insensitive' } }, select: { id: true } });
+        if (duplicate) throw new ConflictException('A department with this name already exists');
+        const department = await tx.department.create({ data: { organizationId, name, code: dto.code?.trim() || null, description: dto.description?.trim() || null, branchId: dto.branchId ?? null, headId: dto.headId ?? null, parentId: dto.parentId ?? null } });
+        await tx.auditLog.create({ data: { organizationId, userId, action: 'settings.department.create', entityType: 'Department', entityId: department.id, newValues: { name, code: department.code, branchId: department.branchId, headId: department.headId, parentId: department.parentId } } });
+        return department;
+      }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+    } catch (error) {
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') throw new ConflictException('Department code already exists in this organization');
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2003') throw new BadRequestException('The selected branch, department head, or parent department is no longer available in this organization');
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2034') throw new ConflictException('Department data changed at the same time. Refresh the list and retry.');
+      throw error;
+    }
+  }
+
+  async updateDepartment(organizationId: string, userId: string, departmentId: string, dto: UpdateDepartmentDto) {
+    await this.getAuthorizedMembership(organizationId, userId);
+    try {
+      return await this.prisma.$transaction(async (tx) => {
+        const existing = await tx.department.findFirst({ where: { id: departmentId, organizationId, deletedAt: null } });
+        if (!existing) throw new NotFoundException('Department not found');
+        await this.validateDepartmentRelations(tx, organizationId, { branchId: dto.branchId === undefined ? existing.branchId : dto.branchId, headId: dto.headId === undefined ? existing.headId : dto.headId, parentId: dto.parentId === undefined ? existing.parentId : dto.parentId }, departmentId);
+        const name = dto.name?.trim();
+        if (name && name.toLowerCase() !== existing.name.toLowerCase()) {
+          const duplicate = await tx.department.findFirst({ where: { organizationId, deletedAt: null, id: { not: departmentId }, name: { equals: name, mode: 'insensitive' } }, select: { id: true } });
+          if (duplicate) throw new ConflictException('A department with this name already exists');
+        }
+        const updated = await tx.department.update({ where: { id: departmentId }, data: { name, code: dto.code === undefined ? undefined : dto.code?.trim() || null, description: dto.description === undefined ? undefined : dto.description?.trim() || null, branchId: dto.branchId === undefined ? undefined : dto.branchId, headId: dto.headId === undefined ? undefined : dto.headId, parentId: dto.parentId === undefined ? undefined : dto.parentId, isActive: dto.isActive } });
+        await tx.auditLog.create({ data: { organizationId, userId, action: 'settings.department.update', entityType: 'Department', entityId: updated.id, oldValues: { name: existing.name, code: existing.code, branchId: existing.branchId, headId: existing.headId, parentId: existing.parentId, isActive: existing.isActive }, newValues: { name: updated.name, code: updated.code, branchId: updated.branchId, headId: updated.headId, parentId: updated.parentId, isActive: updated.isActive } } });
+        return updated;
+      }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+    } catch (error) {
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') throw new ConflictException('Department code already exists in this organization');
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2003') throw new BadRequestException('The selected branch, department head, or parent department is no longer available in this organization');
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2034') throw new ConflictException('Department data changed at the same time. Refresh the list and retry.');
+      throw error;
+    }
+  }
+
+  async deleteDepartment(organizationId: string, userId: string, departmentId: string) {
+    await this.getAuthorizedMembership(organizationId, userId);
+    return this.prisma.$transaction(async (tx) => {
+      const existing = await tx.department.findFirst({ where: { id: departmentId, organizationId, deletedAt: null } });
+      if (!existing) throw new NotFoundException('Department not found');
+      const deletedAt = new Date();
+      const updated = await tx.department.update({ where: { id: departmentId }, data: { isActive: false, deletedAt } });
+      await tx.auditLog.create({ data: { organizationId, userId, action: 'settings.department.delete', entityType: 'Department', entityId: departmentId, oldValues: { name: existing.name, isActive: existing.isActive }, newValues: { name: existing.name, deletedAt: deletedAt.toISOString() } } });
+      return { id: updated.id, deleted: true };
+    });
+  }
 
   private async requirePlatformAdmin(role: string | null, userId: string) {
     if (role !== 'platform_admin') throw new ForbiddenException('Platform administrator access required');
@@ -76,6 +319,7 @@ export class SettingsService {
             select: {
               id: true,
               name: true,
+              email: true,
               settings: true,
             },
           },
@@ -143,7 +387,17 @@ export class SettingsService {
       organizationId: membership.organization.id,
       companyName:
         settings.companyName ?? membership.organization.name,
+      companyEmail: membership.organization.email ?? '',
+      companyPhone: typeof settings.companyPhone === 'string' ? settings.companyPhone : '',
+      companyAddress: typeof settings.companyAddress === 'string' ? settings.companyAddress : '',
+      companyCity: typeof settings.companyCity === 'string' ? settings.companyCity : '',
+      companyState: typeof settings.companyState === 'string' ? settings.companyState : '',
+      companyCountry: typeof settings.companyCountry === 'string' ? settings.companyCountry : '',
+      companyPostalCode: typeof settings.companyPostalCode === 'string' ? settings.companyPostalCode : '',
+      companyWebsite: typeof settings.companyWebsite === 'string' ? settings.companyWebsite : '',
+      companyLogoRef: typeof settings.companyLogoRef === 'string' ? settings.companyLogoRef : null,
       timezone: settings.timezone ?? 'UTC',
+      currency: typeof settings.currency === 'string' ? settings.currency : 'USD',
       locale: settings.locale ?? 'en',
       branchManagement: settings.branchManagement ?? true,
       departmentManagement: settings.departmentManagement ?? true,
@@ -152,6 +406,7 @@ export class SettingsService {
       workSchedules: settings.workSchedules ?? true,
       shiftManagement: settings.shiftManagement ?? true,
       attendancePolicies: settings.attendancePolicies ?? true,
+      attendancePolicy: settings.attendancePolicy ?? {},
       leavePolicies: settings.leavePolicies ?? true,
       holidayCalendar: settings.holidayCalendar ?? true,
       payrollConfiguration: settings.payrollConfiguration ?? true,
@@ -172,11 +427,21 @@ export class SettingsService {
     return {
       organizationId: result.organizationId,
       companyName: result.companyName,
+      companyEmail: result.companyEmail,
+      companyPhone: result.companyPhone,
+      companyAddress: result.companyAddress,
+      companyCity: result.companyCity,
+      companyState: result.companyState,
+      companyCountry: result.companyCountry,
+      companyPostalCode: result.companyPostalCode,
+      companyWebsite: result.companyWebsite,
+      companyLogoRef: result.companyLogoRef,
       timezone: result.timezone,
       locale: result.locale,
       ...(keys.has('attendance.manage') || keys.has('attendance.view') ? { workSchedules: result.workSchedules, shiftManagement: result.shiftManagement, attendancePolicies: result.attendancePolicies } : {}),
+      ...(keys.has('attendance.manage') || keys.has('settings.attendance.manage') ? { attendancePolicy: result.attendancePolicy } : {}),
       ...(keys.has('leave.manage') || keys.has('leave.view') ? { leavePolicies: result.leavePolicies, holidayCalendar: result.holidayCalendar } : {}),
-      ...(keys.has('payroll.manage.salary') || keys.has('payroll.view') ? { payrollConfiguration: result.payrollConfiguration } : {}),
+      ...(keys.has('payroll.manage.salary') || keys.has('payroll.view') || keys.has('settings.payroll.manage') ? { payrollConfiguration: result.payrollConfiguration, currency: result.currency } : {}),
       ...(keys.has('recruitment.manage.job-openings') || keys.has('recruitment.view.dashboard') ? { recruitmentConfiguration: result.recruitmentConfiguration } : {}),
     };
   }
@@ -203,6 +468,9 @@ export class SettingsService {
       workSchedules: ['attendance.manage', 'settings.attendance.manage'],
       shiftManagement: ['attendance.manage', 'settings.attendance.manage'],
       attendancePolicies: ['attendance.manage', 'settings.attendance.manage'],
+      attendancePolicy: ['attendance.manage', 'settings.attendance.manage'],
+      timezone: ['payroll.manage.salary', 'settings.payroll.manage'],
+      currency: ['payroll.manage.salary', 'settings.payroll.manage'],
       leavePolicies: ['leave.manage', 'settings.leave.manage'],
       holidayCalendar: ['leave.manage', 'settings.leave.manage'],
       payrollConfiguration: ['payroll.manage.salary', 'settings.payroll.manage'],
@@ -217,13 +485,25 @@ export class SettingsService {
       }
       return true;
     }));
+    if (dto.currency !== undefined) {
+      const supportedCurrencies = Intl.supportedValuesOf('currency');
+      if (!supportedCurrencies.includes(dto.currency)) throw new BadRequestException('Select a supported ISO 4217 currency');
+    }
+    if (dto.timezone !== undefined) {
+      try {
+        new Intl.DateTimeFormat('en', { timeZone: dto.timezone });
+      } catch {
+        throw new BadRequestException('Select a valid IANA time zone');
+      }
+    }
     if (!isOrganizationAdmin && typeof dto.companyName === 'string') {
       throw new ForbiddenException('Only organization administrators can change the organization profile');
     }
 
+    const { companyEmail, ...settingUpdates } = updates;
     const updatedSettings = {
       ...currentSettings,
-      ...updates,
+      ...settingUpdates,
     };
 
     const changedKeys = Object.keys(updates);
@@ -233,8 +513,12 @@ export class SettingsService {
       changedBefore.companyName = membership.organization.name;
       changedAfter.companyName = dto.companyName;
     }
+    if (typeof dto.companyEmail === 'string' || dto.companyEmail === null) {
+      changedBefore.companyEmail = membership.organization.email;
+      changedAfter.companyEmail = dto.companyEmail;
+    }
     await this.prisma.$transaction(async (tx) => {
-      await tx.organization.update({ where: { id: organizationId }, data: { name: isOrganizationAdmin && typeof dto.companyName === 'string' ? dto.companyName : undefined, settings: updatedSettings as Prisma.InputJsonValue } });
+      await tx.organization.update({ where: { id: organizationId }, data: { name: isOrganizationAdmin && typeof dto.companyName === 'string' ? dto.companyName : undefined, email: isOrganizationAdmin ? companyEmail as string | null | undefined : undefined, settings: updatedSettings as Prisma.InputJsonValue } });
       await tx.auditLog.create({ data: { organizationId, userId, action: 'settings.organization.update', entityType: 'Organization', entityId: organizationId, oldValues: changedBefore as Prisma.InputJsonValue, newValues: changedAfter as Prisma.InputJsonValue } });
     });
 
@@ -355,7 +639,6 @@ export class SettingsService {
       phone: dto.phone,
       timeZone: dto.timeZone,
       locale: dto.locale,
-      avatarUrl: dto.profilePhoto,
     };
     const changedFields = Object.keys(updates).filter((key) => updates[key as keyof typeof updates] !== undefined);
     await this.prisma.$transaction(async (tx) => {

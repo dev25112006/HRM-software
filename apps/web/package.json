@@ -4,6 +4,8 @@
   "private": true,
   "scripts": {
     "dev": "next dev --turbopack -H 127.0.0.1 -p 3000",
+    "dev:demo-accounts": "node scripts/start-demo-web.mjs accounts",
+    "dev:demo-subscriptions": "node scripts/start-demo-web.mjs subscriptions",
     "build": "next build",
     "build:turbo": "next build --turbopack",
     "start": "next start -p 3000",

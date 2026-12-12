@@ -3,24 +3,26 @@ import { PHASE_DEVELOPMENT_SERVER } from 'next/constants';
 import path from 'node:path';
 
 const nextConfig = (phase: string): NextConfig => {
+  const configuredApiUrl = process.env.API_INTERNAL_URL?.trim() || 'http://127.0.0.1:4000';
+  let apiInternalOrigin: string;
+  try {
+    const apiUrl = new URL(configuredApiUrl);
+    if (apiUrl.protocol !== 'http:' || apiUrl.username || apiUrl.password || apiUrl.pathname !== '/' || apiUrl.search || apiUrl.hash) throw new Error();
+    apiInternalOrigin = apiUrl.origin;
+  } catch {
+    throw new Error('API_INTERNAL_URL must be an internal HTTP origin without credentials, path, query, or fragment.');
+  }
+
+  let publicOrigin: string | undefined;
   if (phase !== PHASE_DEVELOPMENT_SERVER) {
-    const configuredApiUrl = process.env.NEXT_PUBLIC_API_BASE_URL?.trim();
-    const configuredAppUrl = process.env.NEXT_PUBLIC_URL?.trim();
-    if (!configuredApiUrl) {
-      throw new Error('NEXT_PUBLIC_API_BASE_URL must be set for production builds.');
-    }
+    const configuredAppUrl = process.env.NEXT_PUBLIC_URL?.trim() || process.env.RENDER_EXTERNAL_URL?.trim();
     if (!configuredAppUrl) {
-      throw new Error('NEXT_PUBLIC_URL must be set for production builds.');
-    }
-    try {
-      const apiUrl = new URL(configuredApiUrl);
-      if (apiUrl.protocol !== 'https:' || apiUrl.username || apiUrl.password || apiUrl.pathname !== '/' || apiUrl.search || apiUrl.hash) throw new Error();
-    } catch {
-      throw new Error('NEXT_PUBLIC_API_BASE_URL must be an HTTPS API origin without credentials, path, query, or fragment for production builds.');
+      throw new Error('Set NEXT_PUBLIC_URL or use a Render build that provides RENDER_EXTERNAL_URL.');
     }
     try {
       const appUrl = new URL(configuredAppUrl);
       if (appUrl.protocol !== 'https:' || appUrl.username || appUrl.password || appUrl.pathname !== '/' || appUrl.search || appUrl.hash) throw new Error();
+      publicOrigin = appUrl.origin;
     } catch {
       throw new Error('NEXT_PUBLIC_URL must be an HTTPS app origin without credentials, path, query, or fragment for production builds.');
     }
@@ -31,6 +33,7 @@ const nextConfig = (phase: string): NextConfig => {
     : '';
 
   return {
+    ...(publicOrigin ? { env: { NEXT_PUBLIC_URL: publicOrigin, NEXT_PUBLIC_API_BASE_URL: `${publicOrigin}/api-backend` } } : {}),
     reactStrictMode: true,
     poweredByHeader: false,
     compress: true,
@@ -57,6 +60,12 @@ const nextConfig = (phase: string): NextConfig => {
     // Isolate both modes from stale, unreadable Next output on this OneDrive path.
     distDir: process.env.HRM_NEXT_DIST_DIR ?? (phase === PHASE_DEVELOPMENT_SERVER ? '.next-development' : '.next-production'),
     outputFileTracingRoot: path.join(__dirname, '../..'),
+    async rewrites() {
+      return [
+        { source: '/api-backend/:path*', destination: `${apiInternalOrigin}/:path*` },
+        { source: '/socket.io/:path*', destination: `${apiInternalOrigin}/socket.io/:path*` },
+      ];
+    },
   };
 };
 

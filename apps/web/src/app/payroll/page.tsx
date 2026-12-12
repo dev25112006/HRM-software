@@ -1,18 +1,23 @@
 'use client';
 
-import { FormEvent, useCallback, useEffect, useState } from 'react';
+import { FormEvent, useCallback, useEffect, useMemo, useState } from 'react';
 import { apiFetch } from '@/lib/http';
 import { fetchMe } from '@/lib/auth';
+import { COMMON_CURRENCIES, currencyLabel, formatCurrency } from '@/lib/currency';
+import { localDateInputValue, localMonthInputValue } from '@/lib/date-input';
+import { PrivateImage } from '@/components/PrivateImage';
+import { resolveAvatarUrl } from '@/lib/http';
+import { fetchEmployeePayrollProfile, type EmployeePayrollProfile } from '@/lib/payroll';
 
-interface Employee { id: string; employeeId: string; user: { firstName: string; lastName: string }; }
+interface Employee { id: string; employeeId: string; hireDate: string; department: { id: string; name: string } | null; designation: { id: string; name: string } | null; user: { id: string; firstName: string; lastName: string; email: string; phone: string | null; avatarUrl: string | null }; }
 interface Component { id: string; code: string; name: string; type: string; calculation: string; }
 interface Structure { id: string; name: string; currency: string; monthlyBaseSalary: string; components: Array<{ salaryComponent: Component; amount: string }>; }
 interface Assignment {
   id: string;
   effectiveFrom: string;
   effectiveTo: string | null;
-  employeeProfile: { employeeId: string; user: { firstName: string; lastName: string }; };
-  salaryStructure: { name: string; currency: string; };
+  employeeProfile: { id: string; employeeId: string; user: { firstName: string; lastName: string }; };
+  salaryStructure: { name: string; currency: string; monthlyBaseSalary: string; };
 }
 interface Period { id: string; startDate: string; endDate: string; status: string; _count: { records: number }; }
 interface PayrollRecord {
@@ -24,15 +29,21 @@ interface PayrollRecord {
   basePay?: string;
   monthlyBaseSalary?: string;
   payslipDetailLevel?: 'STANDARD' | 'DETAILED';
-  calculationDetails?: { components?: Array<{ code: string; type: string; amount: string }> };
+  calculationDetails?: { components?: Array<{ code: string; type: string; amount: string }>; attendanceDeduction?: { days: number; basePayReduction: string; dates: string[]; includedInBasePayProration: boolean }; attendanceEvents?: Array<{ date: string; status: string; lateMinutes: number; shiftId: string | null; checkInAt: string | null; checkOutAt: string | null; deductionDays: number; deductionApplied: boolean; payrollReview: boolean }> };
   unpaidDays: string;
-  employeeProfile?: { employeeId: string; user: { firstName: string; lastName: string; email?: string } };
+  employeeProfile?: { id: string; employeeId: string; user: { firstName: string; lastName: string; email?: string } };
   payrollPeriod: { startDate: string; endDate: string; status: string };
 }
 interface Dashboard {
   activeSalaryAssignments: number;
+  totalActiveEmployees: number;
   periods: Record<string, number>;
   latestPeriod: { id: string; startDate: string; endDate: string; status: string } | null;
+}
+interface PeriodSummary {
+  period: { id: string; status: string; startDate: string; endDate: string };
+  employeeCount: number;
+  totals: Array<{ currency: string; grossEarnings: string; deductions: string; netPay: string; unpaidDays: string }>;
 }
 
 function messageFrom(body: unknown, fallback: string) {
@@ -42,6 +53,11 @@ function messageFrom(body: unknown, fallback: string) {
     if (Array.isArray(message)) return message.join(', ');
   }
   return fallback;
+}
+
+function formatPayrollDate(value: string) {
+  const dateOnly = value.slice(0, 10);
+  return new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeZone: 'UTC' }).format(new Date(`${dateOnly}T00:00:00.000Z`));
 }
 
 async function jsonRequest(path: string, method = 'GET', data?: unknown) {
@@ -67,14 +83,34 @@ export default function PayrollPage() {
   const [ownRecords, setOwnRecords] = useState<PayrollRecord[]>([]);
   const [selectedPeriodId, setSelectedPeriodId] = useState('');
   const [periodRecords, setPeriodRecords] = useState<PayrollRecord[]>([]);
+  const [recordsLoading, setRecordsLoading] = useState(false);
+  const [periodStatusFilter, setPeriodStatusFilter] = useState('ALL');
+  const [periodSearch, setPeriodSearch] = useState('');
+  const [recordSearch, setRecordSearch] = useState('');
+  const [periodSummary, setPeriodSummary] = useState<PeriodSummary | null>(null);
+  const [salaryModalOpen, setSalaryModalOpen] = useState(false);
   const [accessMode, setAccessMode] = useState<'loading' | 'manager' | 'employee' | 'denied'>('loading');
   const [permissions, setPermissions] = useState<string[]>([]);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [bulkReport, setBulkReport] = useState('');
+  const [activePanel, setActivePanel] = useState<'dashboard' | 'salaries' | 'operations'>('dashboard');
+  const [salarySearch, setSalarySearch] = useState('');
+  const [salaryDepartment, setSalaryDepartment] = useState('ALL');
+  const [salaryPageSize, setSalaryPageSize] = useState(10);
+  const [salaryPage, setSalaryPage] = useState(1);
+  const [salaryDetailEmployeeId, setSalaryDetailEmployeeId] = useState('');
+  const [salaryDetail, setSalaryDetail] = useState<EmployeePayrollProfile | null>(null);
+  const [salaryDetailLoading, setSalaryDetailLoading] = useState(false);
+  const [previewRecord, setPreviewRecord] = useState<PayrollRecord | null>(null);
+  const [previewBusy, setPreviewBusy] = useState(false);
+  const [organizationProfile, setOrganizationProfile] = useState<{ companyName?: string; companyAddress?: string; companyEmail?: string; companyPhone?: string; companyLogoRef?: string | null }>({});
+  const [historicalSummaries, setHistoricalSummaries] = useState<PeriodSummary[]>([]);
 
   const [structureName, setStructureName] = useState('');
   const [currency, setCurrency] = useState('USD');
+  const [organizationTimeZone, setOrganizationTimeZone] = useState('UTC');
   const [monthlyBaseSalary, setMonthlyBaseSalary] = useState('');
   const [componentName, setComponentName] = useState('');
   const [componentCode, setComponentCode] = useState('');
@@ -83,8 +119,8 @@ export default function PayrollPage() {
   const [componentAmount, setComponentAmount] = useState('');
   const [assignmentEmployeeId, setAssignmentEmployeeId] = useState('');
   const [assignmentStructureId, setAssignmentStructureId] = useState('');
-  const [assignmentStart, setAssignmentStart] = useState('');
-  const [periodMonth, setPeriodMonth] = useState('');
+  const [assignmentStart, setAssignmentStart] = useState(localDateInputValue());
+  const [periodMonth, setPeriodMonth] = useState(localMonthInputValue());
   const [attachStructureId, setAttachStructureId] = useState('');
   const [attachComponentId, setAttachComponentId] = useState('');
   const [attachAmount, setAttachAmount] = useState('');
@@ -98,13 +134,20 @@ export default function PayrollPage() {
         const selfResponse = await apiFetch('/payroll/my/records');
         const selfBody: unknown = await selfResponse.json();
         if (!selfResponse.ok) {
-          setAccessMode('denied');
-          throw new Error(messageFrom(selfBody, `Access denied (${selfResponse.status})`));
+          if (selfResponse.status === 403) setAccessMode('denied');
+          const message = selfResponse.status >= 500
+            ? 'Employee payslips could not be loaded. Please try again.'
+            : messageFrom(selfBody, `Access denied (${selfResponse.status})`);
+          throw new Error(message);
         }
         setOwnRecords(selfBody as PayrollRecord[]);
         setAccessMode('employee');
         return;
       }
+      const settings = await jsonRequest('/settings/organization') as { currency?: string; timezone?: string; companyName?: string; companyAddress?: string; companyEmail?: string; companyPhone?: string; companyLogoRef?: string | null };
+      setCurrency(settings.currency ?? 'USD');
+      setOrganizationTimeZone(settings.timezone ?? 'UTC');
+      setOrganizationProfile(settings);
       const dashboardResponse = await apiFetch('/payroll/dashboard');
       const dashboardBody: unknown = await dashboardResponse.json();
       if (!dashboardResponse.ok) {
@@ -123,8 +166,28 @@ export default function PayrollPage() {
       setPeriods(periodBody as Period[]);
       setStructures(structureBody as Structure[]);
       setComponents(componentBody as Component[]);
-      setEmployees((employeeBody as { data: Employee[] }).data);
+      const employeePage = employeeBody as { data: Employee[]; meta?: { totalPages?: number } };
+      const remainingEmployeePages = await Promise.all(Array.from({ length: Math.max(0, (employeePage.meta?.totalPages ?? 1) - 1) }, (_, index) => jsonRequest(`/employees?page=${index + 2}&pageSize=100`) as Promise<{ data: Employee[] }>));
+      setEmployees([...employeePage.data, ...remainingEmployeePages.flatMap((page) => page.data)]);
       setAssignments(assignmentBody as Assignment[]);
+      const periodList = periodBody as Period[];
+      const history = await Promise.all(periodList.slice(0, 6).map((period) => jsonRequest(`/payroll/periods/${period.id}/summary`).catch(() => null)));
+      setHistoricalSummaries(history.filter((item): item is PeriodSummary => Boolean(item)));
+      const latestPeriod = periodList.find((period) => period.status === 'FINALIZED')
+        ?? periodList.find((period) => period.status === 'APPROVED')
+        ?? periodList.find((period) => period.status === 'REVIEWED')
+        ?? periodList[0];
+      if (latestPeriod) {
+        setSelectedPeriodId(latestPeriod.id);
+        const [summaryBody, recordsBody] = await Promise.all([
+          jsonRequest(`/payroll/periods/${latestPeriod.id}/summary`),
+          latestPeriod.status === 'DRAFT'
+            ? Promise.resolve([])
+            : jsonRequest(`/payroll/periods/${latestPeriod.id}/records`),
+        ]);
+        setPeriodSummary(summaryBody as PeriodSummary);
+        setPeriodRecords(recordsBody as PayrollRecord[]);
+      }
       setAccessMode('manager');
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : 'Unable to load payroll data.');
@@ -134,6 +197,85 @@ export default function PayrollPage() {
   }, []);
 
   useEffect(() => { void load(); }, [load]);
+
+  const visiblePeriods = useMemo(() => periods.filter((period) => {
+    const matchesStatus = periodStatusFilter === 'ALL' || period.status === periodStatusFilter;
+    const search = periodSearch.trim().toLowerCase();
+    const matchesSearch = !search || `${period.startDate} ${period.endDate} ${period.status}`.toLowerCase().includes(search);
+    return matchesStatus && matchesSearch;
+  }), [periods, periodSearch, periodStatusFilter]);
+  const visiblePayrollRecords = useMemo(() => periodRecords.filter((record) => {
+    const search = recordSearch.trim().toLowerCase();
+    return !search || [
+      record.employeeProfile?.employeeId,
+      record.employeeProfile?.user.firstName,
+      record.employeeProfile?.user.lastName,
+      record.employeeProfile?.user.email,
+    ].some((value) => value?.toLowerCase().includes(search));
+  }), [periodRecords, recordSearch]);
+  const activeAssignments = useMemo(() => {
+    const current = new Map<string, Assignment>();
+    assignments.filter((item) => !item.effectiveTo).forEach((item) => current.set(item.employeeProfile.id, item));
+    return current;
+  }, [assignments]);
+  const visibleSalaryRows = useMemo(() => {
+    const search = salarySearch.trim().toLowerCase();
+    return employees.filter((employee) => {
+      const text = `${employee.employeeId} ${employee.user.firstName} ${employee.user.lastName} ${employee.user.email} ${employee.department?.name ?? ''} ${employee.designation?.name ?? ''}`.toLowerCase();
+      return (!search || text.includes(search)) && (salaryDepartment === 'ALL' || employee.department?.id === salaryDepartment);
+    });
+  }, [employees, salarySearch, salaryDepartment]);
+  const salaryPages = Math.max(1, Math.ceil(visibleSalaryRows.length / salaryPageSize));
+  const pagedSalaryRows = visibleSalaryRows.slice((salaryPage - 1) * salaryPageSize, salaryPage * salaryPageSize);
+  const salaryStats = useMemo(() => {
+    const byCurrency = new Map<string, number[]>();
+    activeAssignments.forEach((assignment) => {
+      const salaries = byCurrency.get(assignment.salaryStructure.currency) ?? [];
+      salaries.push(Number(assignment.salaryStructure.monthlyBaseSalary || 0));
+      byCurrency.set(assignment.salaryStructure.currency, salaries);
+    });
+    return [...byCurrency.entries()].map(([code, salaries]) => ({ code, salaries, count: salaries.length, average: salaries.length ? salaries.reduce((sum, value) => sum + value, 0) / salaries.length : 0, highest: Math.max(0, ...salaries) }));
+  }, [activeAssignments]);
+  const departmentPayrollStats = useMemo(() => {
+    const totals = new Map<string, number>();
+    activeAssignments.forEach((assignment, employeeId) => {
+      if (assignment.salaryStructure.currency !== currency) return;
+      const department = employees.find((employee) => employee.id === employeeId)?.department?.name ?? 'Unassigned';
+      totals.set(department, (totals.get(department) ?? 0) + Number(assignment.salaryStructure.monthlyBaseSalary || 0));
+    });
+    return [...totals.entries()].map(([name, amount]) => ({ name, amount })).sort((a, b) => b.amount - a.amount).slice(0, 6);
+  }, [activeAssignments, currency, employees]);
+  const selectedCurrencyTotals = periodSummary?.totals.find((item) => item.currency === currency);
+  const payrollHistorySeries = [...historicalSummaries].reverse().map((summary) => ({
+    id: summary.period.id,
+    month: new Intl.DateTimeFormat(undefined, { month: 'short', timeZone: 'UTC' }).format(new Date(summary.period.startDate)),
+    totals: summary.totals.find((item) => item.currency === currency),
+  })).filter((item) => item.totals);
+  const recordSummary = useMemo(() => ({
+    employeeCount: new Set(visiblePayrollRecords.map((record) => record.employeeProfile?.employeeId ?? record.id)).size,
+    unpaidDays: visiblePayrollRecords.reduce((sum, record) => sum + Number(record.unpaidDays || 0), 0),
+  }), [visiblePayrollRecords]);
+  const approvalCount = (dashboard?.periods.REVIEWED ?? 0) + (dashboard?.periods.APPROVED ?? 0);
+  const pipelineSteps = ['Data Validation', 'Attendance Calculation', 'Salary Computation', 'Deductions Processing', 'Final Verification', 'Payment Generation'];
+  const selectedLifecycleStatus = periodSummary?.period.status ?? 'DRAFT';
+  const pipelineCompleted = selectedLifecycleStatus === 'CALCULATED' ? 4 : ['REVIEWED', 'APPROVED', 'FINALIZED'].includes(selectedLifecycleStatus) ? 5 : 0;
+  const pipelinePercent = Math.round((pipelineCompleted / 5) * 100);
+
+  async function showSalaryDetails(employeeProfileId: string) {
+    setSalaryDetailEmployeeId(employeeProfileId);
+    setSalaryDetail(null);
+    setSalaryDetailLoading(true);
+    try { setSalaryDetail(await fetchEmployeePayrollProfile(employeeProfileId)); }
+    catch (reason) { setError(reason instanceof Error ? reason.message : 'Salary details could not be loaded.'); }
+    finally { setSalaryDetailLoading(false); }
+  }
+
+  async function showPayslip(recordId: string) {
+    setPreviewBusy(true);
+    try { setPreviewRecord(await jsonRequest(`/payroll/records/${recordId}`) as PayrollRecord); }
+    catch (reason) { setError(reason instanceof Error ? reason.message : 'Payslip could not be loaded.'); }
+    finally { setPreviewBusy(false); }
+  }
 
   async function submitRequest(path: string, method: string, data: unknown, success: () => void) {
     setBusy(true);
@@ -189,7 +331,7 @@ export default function PayrollPage() {
     }, () => {
       setAssignmentEmployeeId('');
       setAssignmentStructureId('');
-      setAssignmentStart('');
+      setAssignmentStart(localDateInputValue());
     });
   }
 
@@ -206,19 +348,89 @@ export default function PayrollPage() {
     }, () => setPeriodMonth(''));
   }
 
+  async function startPayrollForMonth(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!permissions.includes('payroll.calculate') || !permissions.includes('payroll.manage.periods')) return;
+    const [yearText, monthText] = periodMonth.split('-');
+    const year = Number(yearText);
+    const month = Number(monthText);
+    const startDate = new Date(Date.UTC(year, month - 1, 1));
+    const endDate = new Date(Date.UTC(year, month, 0));
+    setBusy(true);
+    setError('');
+    try {
+      let period = periods.find((item) => item.startDate.slice(0, 10) === startDate.toISOString().slice(0, 10));
+      if (!period) {
+        try {
+          period = await jsonRequest('/payroll/periods', 'POST', {
+            startDate: startDate.toISOString(),
+            endDate: endDate.toISOString(),
+          }) as Period;
+        } catch (createError) {
+          if (!(createError instanceof Error) || !createError.message.toLowerCase().includes('already exists')) throw createError;
+          const refreshedPeriods = await jsonRequest('/payroll/periods') as Period[];
+          setPeriods(refreshedPeriods);
+          period = refreshedPeriods.find((item) => item.startDate.slice(0, 10) === startDate.toISOString().slice(0, 10));
+          if (!period) throw createError;
+        }
+      }
+      if (period.status !== 'DRAFT' && period.status !== 'CALCULATED') {
+        throw new Error(`This period is already ${period.status.toLowerCase().replaceAll('_', ' ')}. Open Payroll Operations to continue its approval workflow.`);
+      }
+      await jsonRequest(`/payroll/periods/${period.id}/calculate`, 'POST', {});
+      setSelectedPeriodId(period.id);
+      setActivePanel('operations');
+      await load();
+      await showRecords(period.id);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : 'Payroll could not be started.');
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function periodAction(id: string, action: 'calculate' | 'review' | 'approve' | 'finalize') {
     await submitRequest(`/payroll/periods/${id}/${action}`, 'POST', {}, () => undefined);
   }
 
   async function showRecords(id: string) {
     setSelectedPeriodId(id);
+    setRecordsLoading(true);
+    setRecordSearch('');
     setError('');
     try {
-      const result = await jsonRequest(`/payroll/periods/${id}/records`);
+      const [summaryResult, result] = await Promise.all([
+        jsonRequest(`/payroll/periods/${id}/summary`),
+        jsonRequest(`/payroll/periods/${id}/records`),
+      ]);
+      setPeriodSummary(summaryResult as PeriodSummary);
       setPeriodRecords(result as PayrollRecord[]);
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : 'Unable to load payroll records.');
+    } finally {
+      setRecordsLoading(false);
     }
+  }
+
+  async function downloadPayslip(recordId: string) {
+    const response = await apiFetch(`/payroll/records/${recordId}/pdf`);
+    if (!response.ok) {
+      let message = 'Payslip PDF could not be generated.';
+      try { const body = await response.json() as { message?: string | string[] }; if (body.message) message = Array.isArray(body.message) ? body.message.join(', ') : body.message; } catch { /* response was not JSON */ }
+      throw new Error(message);
+    }
+    const objectUrl = URL.createObjectURL(await response.blob()); const anchor = document.createElement('a'); anchor.href = objectUrl; anchor.download = `payslip-${recordId}.pdf`; anchor.click(); URL.revokeObjectURL(objectUrl);
+  }
+
+  async function downloadBulkPayslips(periodId: string) {
+    setBulkReport('Preparing payslip archiveâ€¦'); const response = await apiFetch(`/payroll/periods/${periodId}/payslips.zip`);
+    if (!response.ok) {
+      let message = 'Bulk payslip archive could not be generated.';
+      try { const body = await response.json() as { message?: string | string[] }; if (body.message) message = Array.isArray(body.message) ? body.message.join(', ') : body.message; } catch { /* response was not JSON */ }
+      throw new Error(message);
+    }
+    const objectUrl = URL.createObjectURL(await response.blob()); const anchor = document.createElement('a'); anchor.href = objectUrl; anchor.download = `payslips-${periodId}.zip`; anchor.click(); URL.revokeObjectURL(objectUrl);
+    setBulkReport(`Bulk payslip archive generated. ${response.headers.get('X-Payslip-Success') ?? '0'} succeeded; ${response.headers.get('X-Payslip-Failed') ?? '0'} failed. See generation-report.csv in the archive.`);
   }
 
   async function endAssignment(assignment: Assignment) {
@@ -232,59 +444,140 @@ export default function PayrollPage() {
     );
   }
 
-  if (loading) return <main className="p-6 text-sm text-slate-500">Loading payroll…</main>;
+  if (loading) return <main aria-busy="true" className="p-6 text-sm text-muted-foreground">Loading payrollâ€¦</main>;
 
   return (
     <main className="space-y-6">
-      <header>
-        <h1 className="text-2xl font-semibold tracking-tight text-slate-900">Payroll</h1>
-        <p className="mt-1 text-sm text-slate-500">Monthly payroll processing, review, approval and payslip access.</p>
+      <header className="flex flex-wrap items-end justify-between gap-4">
+        <div>
+        {accessMode !== 'manager' && <p className="text-sm text-muted-foreground">Home <span className="mx-2">›</span> Payroll <span className="mx-2">›</span> Payroll Dashboard</p>}
+        <h1 className={`${accessMode === 'manager' ? '' : 'mt-2 '}text-3xl font-semibold tracking-tight text-foreground`}>{accessMode === 'manager' && activePanel === 'salaries' ? 'Employee Salary' : accessMode === 'manager' && activePanel === 'operations' ? 'Payroll Operations' : 'Payroll Dashboard'}</h1>
+        <p className="mt-1 text-sm text-muted-foreground">Payroll period, salary records and employee pay</p></div>
+        {accessMode === 'manager' && permissions.includes('payroll.manage.salary') && <button type="button" onClick={() => setSalaryModalOpen(true)} className="h-10 rounded-lg bg-primary px-4 text-sm font-semibold text-primary-foreground hover:opacity-90">Add Salary</button>}
+        {accessMode !== 'manager' && <p className="w-full text-xs text-muted-foreground">Organization defaults: {currencyLabel(currency)} · {organizationTimeZone}</p>}
       </header>
-      {error && <p role="alert" className="rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-700">{error}</p>}
+      {error && <p role="alert" className="rounded-lg border border-danger/30 bg-danger/5 p-3 text-sm text-danger">{error}</p>}
 
       {accessMode === 'employee' ? (
-        <section className="overflow-hidden rounded-xl border border-slate-200 bg-white">
-          <h2 className="border-b p-5 font-semibold">My payslips</h2>
-          {ownRecords.length === 0 ? <p className="p-5 text-sm text-slate-500">No payslips are available.</p> : (
-            <ul className="divide-y divide-slate-100">
+        <>
+          <section className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4" aria-label="My salary summary">
+            {(() => {
+              const latest = ownRecords[0];
+              const totalsByCurrency = ownRecords.reduce<Record<string, { gross: number; deductions: number }>>((totals, record) => {
+                const total = totals[record.currency] ?? { gross: 0, deductions: 0 };
+                total.gross += Number(record.grossEarnings || 0);
+                total.deductions += Number(record.totalDeductions || 0);
+                totals[record.currency] = total;
+                return totals;
+              }, {});
+              const historyTotal = Object.entries(totalsByCurrency).map(([code, total]) => `${formatCurrency(total.gross, code)} gross Â· ${formatCurrency(total.deductions, code)} deductions`).join(' Â· ');
+              return [
+                { label: 'Latest net pay', value: latest ? formatCurrency(latest.netPay, latest.currency) : 'â€”', accent: 'border-success/20 bg-success/5' },
+                { label: 'Latest gross pay', value: latest ? formatCurrency(latest.grossEarnings, latest.currency) : 'â€”', accent: 'border-primary/20 bg-primary/5' },
+                { label: 'Recorded deductions', value: latest ? formatCurrency(latest.totalDeductions, latest.currency) : 'â€”', accent: 'border-danger/20 bg-danger/5' },
+                { label: 'Payslip history total', value: ownRecords.length ? historyTotal : 'No records', accent: 'border-info/20 bg-info/5' },
+              ].map((card) => <article key={card.label} className={`rounded-2xl border p-4 shadow-sm ${card.accent} bg-card`}><p className="text-sm text-muted-foreground">{card.label}</p><p className="mt-2 text-xl font-semibold text-foreground">{card.value}</p></article>);
+            })()}
+          </section>
+          <section className="overflow-hidden rounded-2xl border border-border bg-card shadow-sm">
+          <h2 className="border-b border-border p-5 font-semibold">My payslips</h2>
+          {ownRecords.length === 0 ? <p className="p-5 text-sm text-muted-foreground">No finalized payslips are available.</p> : (
+            <ul className="divide-y divide-border">
               {ownRecords.map((record) => (
                 <li key={record.id} className="flex flex-wrap items-center justify-between gap-3 p-5">
                   <div>
-                    <p className="font-medium">{new Date(record.payrollPeriod.startDate).toLocaleDateString()} – {new Date(record.payrollPeriod.endDate).toLocaleDateString()}</p>
-                    <p className="text-sm text-slate-500">{record.payrollPeriod.status} · {record.unpaidDays} unpaid days</p>
+                    <p className="font-medium">{formatPayrollDate(record.payrollPeriod.startDate)} â€“ {formatPayrollDate(record.payrollPeriod.endDate)}</p>
+                    <p className="text-sm text-muted-foreground">{record.payrollPeriod.status} Â· {record.unpaidDays} unpaid days</p>
                   </div>
                   <div className="text-right">
-                    <p className="text-xs text-slate-500">Basic pay {record.currency} {record.basePay ?? record.monthlyBaseSalary ?? '—'}</p>
-                    <p className="font-semibold">{record.currency} {record.netPay}</p>
-                    {record.payslipDetailLevel === 'DETAILED' && !!record.calculationDetails?.components?.length && <ul className="mt-2 space-y-1 border-t pt-2 text-left text-xs text-slate-600">{record.calculationDetails.components.map((component, index) => <li key={`${component.code}-${index}`} className="flex justify-between gap-3"><span>{component.code} ({component.type.toLowerCase()})</span><span>{record.currency} {component.amount}</span></li>)}</ul>}
-                    <p className="text-xs text-slate-500">Gross {record.grossEarnings} · Deductions {record.totalDeductions}</p>
+                    <p className="text-xs text-muted-foreground">Basic pay {formatCurrency(record.basePay ?? record.monthlyBaseSalary ?? 'â€”', record.currency)}</p>
+                    <p className="font-semibold">{formatCurrency(record.netPay, record.currency)}</p>
+                    <button type="button" onClick={() => void downloadPayslip(record.id).catch((reason) => setError(reason instanceof Error ? reason.message : 'Payslip download failed.'))} className="mt-2 rounded-md border border-border px-3 py-1.5 text-xs font-medium hover:bg-muted">Download PDF</button>
+                    {record.payslipDetailLevel === 'DETAILED' && !!record.calculationDetails?.components?.length && <ul className="mt-2 space-y-1 border-t border-border pt-2 text-left text-xs text-muted-foreground">{record.calculationDetails.components.map((component, index) => <li key={`${component.code}-${index}`} className="flex justify-between gap-3"><span>{component.code} ({component.type.toLowerCase()})</span><span>{formatCurrency(component.amount, record.currency)}</span></li>)}</ul>}
+                    <p className="text-xs text-muted-foreground">Gross {formatCurrency(record.grossEarnings, record.currency)} Â· Deductions {formatCurrency(record.totalDeductions, record.currency)}</p>
                   </div>
                 </li>
               ))}
             </ul>
           )}
-        </section>
+          </section>
+        </>
       ) : accessMode === 'manager' ? (
         <>
-          <section className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
-            <div className="rounded-xl border bg-white p-4"><p className="text-sm text-slate-500">Active salary assignments</p><p className="mt-2 text-2xl font-semibold">{dashboard?.activeSalaryAssignments ?? 0}</p></div>
-            <div className="rounded-xl border bg-white p-4"><p className="text-sm text-slate-500">Draft periods</p><p className="mt-2 text-2xl font-semibold">{dashboard?.periods.DRAFT ?? 0}</p></div>
-            <div className="rounded-xl border bg-white p-4"><p className="text-sm text-slate-500">Awaiting approval</p><p className="mt-2 text-2xl font-semibold">{(dashboard?.periods.REVIEWED ?? 0) + (dashboard?.periods.APPROVED ?? 0)}</p></div>
-            <div className="rounded-xl border bg-white p-4"><p className="text-sm text-slate-500">Finalized periods</p><p className="mt-2 text-2xl font-semibold">{dashboard?.periods.FINALIZED ?? 0}</p></div>
+          <nav aria-label="Payroll sections" className="flex flex-wrap gap-2 rounded-xl border border-border bg-card p-2">
+            {([['dashboard', 'Overview'], ['salaries', 'Employee Salary'], ['operations', 'Payroll Operations']] as const).map(([key, label]) => <button key={key} type="button" onClick={() => setActivePanel(key)} aria-current={activePanel === key ? 'page' : undefined} className={`rounded-lg px-4 py-2 text-sm font-medium ${activePanel === key ? 'bg-primary text-primary-foreground' : 'text-muted-foreground hover:bg-muted'}`}>{label}</button>)}
+          </nav>
+          {activePanel === 'dashboard' && <div className="space-y-5">
+          <section className="overflow-hidden rounded-2xl bg-[#202427] p-5 text-white shadow-sm md:p-6" aria-label="Start payroll">
+            <div className="flex flex-wrap items-center justify-between gap-4"><div><p className="text-sm text-white/65">Payroll workspace</p><h2 className="mt-1 text-xl font-semibold">Run payroll with confidence</h2><p className="mt-1 text-sm text-white/70">Choose a period, then validate, retrieve attendance and calculate pay using your configured rules.</p></div>
+              {permissions.includes('payroll.manage.periods') && permissions.includes('payroll.calculate') && <form onSubmit={startPayrollForMonth} className="flex flex-wrap items-center gap-2"><label className="sr-only" htmlFor="payroll-month">Payroll month</label><input id="payroll-month" required type="month" value={periodMonth} onChange={(event) => setPeriodMonth(event.target.value)} className="h-10 rounded-lg border border-white/20 bg-white px-3 text-sm text-slate-900"/><button disabled={busy || !periodMonth} className="h-10 rounded-lg bg-primary px-4 text-sm font-semibold text-primary-foreground disabled:opacity-60">{busy ? 'Calculating…' : 'Start Payroll'}</button></form>}
+            </div><p className="mt-4 border-t border-white/15 pt-3 text-xs text-white/60">Finalization creates payroll records and payslips. Bank transfer execution is not connected.</p>
+          </section>
+          <section aria-label="Payroll overview" className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+            {[
+              { label: 'Active employees', value: String(dashboard?.totalActiveEmployees ?? '—'), note: 'Current organization headcount', tone: 'text-foreground' },
+              { label: 'Active salary assignments', value: String(dashboard?.activeSalaryAssignments ?? '—'), note: 'Current open-ended assignments', tone: 'text-info' },
+              { label: 'Gross salary', value: selectedCurrencyTotals ? formatCurrency(selectedCurrencyTotals.grossEarnings, currency) : '—', note: 'Selected payroll period', tone: 'text-primary' },
+              { label: 'Total deductions', value: selectedCurrencyTotals ? formatCurrency(selectedCurrencyTotals.deductions, currency) : '—', note: 'Configured components only', tone: 'text-warning' },
+              { label: 'Net payroll', value: selectedCurrencyTotals ? formatCurrency(selectedCurrencyTotals.netPay, currency) : '—', note: 'Selected payroll period', tone: 'text-success' },
+              { label: 'Pending approvals', value: String(approvalCount), note: 'Periods awaiting review or approval', tone: 'text-foreground' },
+              { label: 'Pending payroll', value: String((dashboard?.periods.DRAFT ?? 0) + (dashboard?.periods.CALCULATED ?? 0)), note: 'Draft or calculated periods', tone: 'text-warning' },
+              { label: 'Processed payroll', value: String(dashboard?.periods.FINALIZED ?? 0), note: 'Finalized periods; transfer is separate', tone: 'text-success' },
+            ].map((card) => <article key={card.label} className="rounded-xl border border-border bg-card p-5 shadow-sm"><p className="text-sm text-muted-foreground">{card.label}</p><p className={`mt-3 text-2xl font-semibold tabular-nums ${card.tone}`}>{card.value}</p><p className="mt-2 text-xs text-muted-foreground">{card.note}</p></article>)}
+          </section>
+          <section className="grid gap-4 xl:grid-cols-[1.4fr_0.8fr]">
+            <article className="rounded-xl border border-border bg-card p-5 shadow-sm"><div className="flex flex-wrap items-center justify-between gap-2"><div><h2 className="font-semibold">Monthly payroll trend</h2><p className="mt-1 text-sm text-muted-foreground">Gross and net totals from recorded payroll periods · {currency}</p></div><span className="text-xs text-muted-foreground">Last six available periods</span></div>
+              {payrollHistorySeries.length ? <div className="mt-5 grid h-44 grid-cols-6 items-end gap-3 border-b border-border pb-2">{payrollHistorySeries.map(({ id, month, totals }) => { const max = Math.max(1, ...payrollHistorySeries.map((item) => Number(item.totals?.grossEarnings ?? 0))); const gross = Number(totals?.grossEarnings ?? 0); const net = Number(totals?.netPay ?? 0); return <div key={id} className="flex h-full flex-col items-center justify-end gap-2"><div className="flex h-full w-full items-end justify-center gap-1" title={`Gross ${formatCurrency(gross, currency)} · Net ${formatCurrency(net, currency)}`}><span className="w-3 rounded-t bg-primary" style={{ height: `${gross ? Math.max(5, gross / max * 100) : 0}%` }}/><span className="w-3 rounded-t bg-success" style={{ height: `${net ? Math.max(5, net / max * 100) : 0}%` }}/></div><span className="text-xs text-muted-foreground">{month}</span></div>; })}</div> : <p className="mt-6 rounded-lg bg-muted/40 p-4 text-sm text-muted-foreground">Payroll trends will appear after periods are calculated.</p>}
+              <div className="mt-3 flex gap-4 text-xs text-muted-foreground"><span><i className="mr-1 inline-block h-2 w-2 rounded-full bg-primary"/>Gross</span><span><i className="mr-1 inline-block h-2 w-2 rounded-full bg-success"/>Net</span></div>
+            </article>
+            <article className="rounded-xl border border-border bg-card p-5 shadow-sm"><h2 className="font-semibold">Department salary distribution</h2><p className="mt-1 text-sm text-muted-foreground">Active assigned monthly base · {currency}</p>{departmentPayrollStats.length ? <div className="mt-5 space-y-4">{departmentPayrollStats.map(({name,amount}) => { const max = Math.max(...departmentPayrollStats.map((item) => item.amount), 1); return <div key={name}><div className="mb-1 flex justify-between gap-2 text-xs"><span className="truncate">{name}</span><span>{formatCurrency(amount, currency)}</span></div><div className="h-2 rounded-full bg-muted"><div className="h-full rounded-full bg-[#0e4b5a]" style={{width:`${Math.max(3, amount / max * 100)}%`}}/></div></div>; })}</div> : <p className="mt-5 rounded-lg bg-muted/40 p-4 text-sm text-muted-foreground">Department distribution is available when employees have active salary assignments.</p>}</article>
+          </section>
+          <section className="grid gap-4 xl:grid-cols-[minmax(0,1.2fr)_minmax(300px,0.8fr)]">
+            <article className="rounded-xl border border-border bg-card p-5 shadow-sm"><div className="flex items-start justify-between"><div><h2 className="font-semibold">Salary Range Distribution</h2><p className="mt-2 text-sm text-muted-foreground">Monthly base salaries Â· active assignments</p></div><span className="rounded-full bg-primary/10 px-3 py-1 text-xs font-medium text-primary">{dashboard?.activeSalaryAssignments ?? 0} employees</span></div>
+              {salaryStats.length ? <div className="mt-6 space-y-3">{salaryStats.map((group) => { const maximum = Math.max(1, ...group.salaries); const ranges = [{ label: 'Under 25%', count: group.salaries.filter((v) => v < maximum * .25).length }, { label: '25â€“50%', count: group.salaries.filter((v) => v >= maximum * .25 && v < maximum * .5).length }, { label: '50â€“75%', count: group.salaries.filter((v) => v >= maximum * .5 && v < maximum * .75).length }, { label: '75â€“100%', count: group.salaries.filter((v) => v >= maximum * .75).length }]; return <div key={group.code} className="space-y-3">{ranges.map((range, index) => <div key={range.label}><div className="mb-1 flex justify-between text-xs"><span>{range.label} of highest salary</span><span>{range.count} Â· {group.code}</span></div><div className="h-2 rounded-full bg-muted"><div className={`h-full rounded-full ${index === 3 ? 'bg-primary' : 'bg-primary/40'}`} style={{ width: `${group.count ? Math.max(5, (range.count / group.count) * 100) : 0}%` }} /></div></div>)}</div>; })}</div> : <p className="mt-6 rounded-lg bg-muted/40 p-4 text-sm text-muted-foreground">Salary distribution will appear when active salary assignments are available.</p>}
+            </article>
+            <article className="rounded-xl border border-border bg-card p-5 shadow-sm"><h2 className="font-semibold">Payroll highlights</h2><div className="mt-4 grid gap-3 sm:grid-cols-2 xl:grid-cols-1">{[
+              { label: 'Highest salary', value: salaryStats.map((g) => formatCurrency(g.highest, g.code)).join(' Â· ') || 'â€”', note: 'Highest active monthly base' },
+              { label: 'Average salary', value: salaryStats.map((g) => formatCurrency(g.average, g.code)).join(' Â· ') || 'â€”', note: 'Active monthly base average' },
+              { label: 'After deduction', value: periodSummary?.totals.map((item) => formatCurrency(item.netPay, item.currency)).join(' Â· ') || 'â€”', note: 'Selected payroll period net payable' },
+              { label: 'Variable pay', value: 'Unavailable', note: 'Not returned by the current payroll summary API' },
+            ].map((item) => <div key={item.label} className="rounded-lg border border-border p-3"><p className="text-xs text-muted-foreground">{item.label}</p><p className="mt-1 font-semibold">{item.value}</p><p className="mt-1 text-xs text-muted-foreground">{item.note}</p></div>)}</div></article>
+          </section>
+          <section className="grid gap-4 xl:grid-cols-2">
+            <article className="rounded-xl border border-border bg-card p-5 shadow-sm"><div className="flex items-center justify-between"><h2 className="font-semibold">Batch Processing Status</h2><span className="text-xs text-muted-foreground">Payroll periods</span></div><p className="mt-4 text-sm text-muted-foreground">Periods by current lifecycle status</p><div className="mt-4 space-y-3">{['DRAFT','CALCULATED','REVIEWED','APPROVED','FINALIZED'].map((status) => { const count = dashboard?.periods[status] ?? 0; const total = periods.length || 1; return <div key={status}><div className="mb-1 flex justify-between text-sm"><span>{status.replaceAll('_',' ')}</span><span>{count}</span></div><div className="h-2 rounded-full bg-muted"><div className="h-full rounded-full bg-primary" style={{width:`${count ? Math.max(4, count / total * 100) : 0}%`}} /></div></div>})}</div></article>
+            <article className="rounded-xl border border-border bg-card p-5 shadow-sm"><h2 className="font-semibold">6 Months Deduction Trend</h2><p className="mt-1 text-sm text-muted-foreground">From payroll period summaries</p>{historicalSummaries.length ? <div className="mt-5 flex h-40 items-end gap-3 border-b border-border pb-1">{[...historicalSummaries].reverse().map((summary) => { const total = summary.totals.reduce((sum, item) => sum + Number(item.deductions), 0); const max = Math.max(1, ...historicalSummaries.flatMap((s) => s.totals.map((item) => Number(item.deductions)))); return <div key={summary.period.id} className="flex h-full flex-1 flex-col items-center justify-end gap-2"><div title={summary.totals.map((item) => `${item.currency} ${item.deductions}`).join(', ')} className="w-5 rounded-t-md bg-primary" style={{height:`${Math.max(total ? 8 : 0, total / max * 100)}%`}}/><span className="text-[10px] text-muted-foreground">{new Intl.DateTimeFormat(undefined,{month:'short',timeZone:'UTC'}).format(new Date(summary.period.startDate))}</span></div>})}</div> : <p className="mt-5 rounded-lg bg-muted/40 p-4 text-sm text-muted-foreground">No payroll period history is available yet.</p>}</article>
+          </section>
+          <section className="rounded-xl border border-border bg-card p-5 shadow-sm"><div className="flex flex-wrap items-center justify-between gap-3"><div><h2 className="font-semibold">Payroll Processing Pipeline</h2><p className="mt-1 text-sm text-muted-foreground">Lifecycle stages for the selected period</p></div><span className="rounded-full bg-primary/10 px-3 py-1 text-xs font-semibold text-primary">{periodSummary?.period.status ?? 'No period'}</span></div><div className="mt-4 flex justify-between text-xs text-muted-foreground"><span>Overall progress</span><span>{pipelinePercent}% of tracked lifecycle</span></div><div className="mt-2 h-2 overflow-hidden rounded-full bg-muted"><div className="h-full rounded-full bg-primary" style={{width:`${pipelinePercent}%`}} /></div><ol className="mt-4 grid gap-2 sm:grid-cols-2 xl:grid-cols-3">{pipelineSteps.map((step,index) => { const isPayment = index === 5; const complete = index < pipelineCompleted; const current = index === 4 && selectedLifecycleStatus === 'CALCULATED'; const status = isPayment ? 'Not tracked' : complete ? 'Completed' : current ? 'Current' : 'Pending'; return <li key={step} className="rounded-lg border border-border p-3"><p className="text-sm font-medium">{step}</p><p className={`mt-2 text-xs ${complete ? 'text-success' : current ? 'text-primary' : 'text-muted-foreground'}`}>{status}</p></li>; })}</ol><p className="mt-3 text-xs text-muted-foreground">The API tracks calculation, review, approval and finalization as payroll lifecycle states. Individual stage timing and payment generation are not recorded; payment is not marked complete.</p></section>
+          </div>}
+
+          {activePanel === 'salaries' && permissions.includes('payroll.manage.salary') && <section className="overflow-hidden rounded-xl border border-border bg-card shadow-sm">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border p-5"><h2 className="font-semibold">Employee Salary List</h2><div className="flex flex-wrap gap-2"><label><span className="sr-only">Search employees</span><input value={salarySearch} onChange={(event) => {setSalarySearch(event.target.value);setSalaryPage(1);}} placeholder="Search" className="h-10 rounded-lg border border-border bg-background px-3 text-sm" /></label><label><span className="sr-only">Filter by department</span><select value={salaryDepartment} onChange={(event) => {setSalaryDepartment(event.target.value);setSalaryPage(1);}} className="h-10 rounded-lg border border-border bg-background px-3 text-sm"><option value="ALL">All departments</option>{[...new Map(employees.filter((item) => item.department).map((item) => [item.department!.id,item.department!.name])).entries()].map(([id,name]) => <option key={id} value={id}>{name}</option>)}</select></label></div></div>
+            <div className="flex items-center justify-between border-b border-border px-5 py-3 text-sm"><label>Rows per page <select value={salaryPageSize} onChange={(event) => {setSalaryPageSize(Number(event.target.value));setSalaryPage(1);}} className="ml-2 rounded-md border border-border bg-background px-2 py-1"><option>10</option><option>25</option><option>50</option></select></label><span className="text-muted-foreground">{visibleSalaryRows.length} employees</span></div>
+            {pagedSalaryRows.length ? <div className="overflow-x-auto"><table className="min-w-[1350px] w-full text-left text-sm"><thead className="bg-muted/50 text-muted-foreground"><tr>{['Emp ID','Employee','Department','Designation','Salary Structure','Basic Salary','Gross Salary','Deductions','Net Salary','Payroll Month','Payment Status','Actions'].map((title) => <th key={title} className="px-4 py-3 font-semibold">{title}</th>)}</tr></thead><tbody className="divide-y divide-border">{pagedSalaryRows.map((employee) => { const assignment=activeAssignments.get(employee.id); const record=periodRecords.find((item)=>item.employeeProfile?.id===employee.id); const selectedPeriod=periods.find((item)=>item.id===selectedPeriodId); return <tr key={employee.id} className="hover:bg-muted/30"><td className="whitespace-nowrap px-4 py-3">{employee.employeeId}</td><td className="px-4 py-3"><div className="flex items-center gap-3">{employee.user.avatarUrl ? <PrivateImage src={resolveAvatarUrl(employee.user.avatarUrl) ?? ''} alt="" className="h-10 w-10 rounded-full object-cover"/> : <span className="grid h-10 w-10 place-items-center rounded-full bg-primary/10 font-semibold text-primary">{employee.user.firstName[0]}{employee.user.lastName[0]}</span>}<div><p className="whitespace-nowrap font-medium">{employee.user.firstName} {employee.user.lastName}</p><p className="text-xs text-muted-foreground">{employee.user.email}</p></div></div></td><td className="px-4 py-3">{employee.department?.name ?? '—'}</td><td className="px-4 py-3">{employee.designation?.name ?? '—'}</td><td className="px-4 py-3">{assignment?.salaryStructure.name ?? <span className="text-warning">Not assigned</span>}</td><td className="whitespace-nowrap px-4 py-3">{assignment ? formatCurrency(assignment.salaryStructure.monthlyBaseSalary,currency) : '—'}</td><td className="whitespace-nowrap px-4 py-3">{record ? formatCurrency(record.grossEarnings,record.currency) : '—'}</td><td className="whitespace-nowrap px-4 py-3">{record ? formatCurrency(record.totalDeductions,record.currency) : '—'}</td><td className="whitespace-nowrap px-4 py-3 font-semibold">{record ? formatCurrency(record.netPay,record.currency) : '—'}</td><td className="whitespace-nowrap px-4 py-3">{selectedPeriod ? new Intl.DateTimeFormat(undefined,{month:'short',year:'numeric',timeZone:'UTC'}).format(new Date(selectedPeriod.startDate)) : '—'}</td><td className="px-4 py-3"><span className="rounded-full bg-muted px-2.5 py-1 text-xs text-muted-foreground">{selectedPeriod?.status === 'FINALIZED' ? 'Finalized · transfer not tracked' : selectedPeriod?.status ?? 'No payroll'}</span></td><td className="whitespace-nowrap px-4 py-3"><div className="flex gap-2"><button type="button" onClick={()=>void showSalaryDetails(employee.id)} className="rounded-md border border-border px-2.5 py-1.5 text-xs hover:bg-muted">Salary details</button>{record && selectedPeriod?.status==='FINALIZED' && <button type="button" disabled={previewBusy} onClick={()=>void showPayslip(record.id)} className="rounded-md bg-foreground px-2.5 py-1.5 text-xs font-semibold text-background">Payslip</button>}</div></td></tr>; })}</tbody></table></div> : <p className="p-8 text-center text-sm text-muted-foreground">{employees.length ? 'No employees match these filters.' : 'No employee salary records are available.'}</p>}
+            <div className="flex items-center justify-between border-t border-border px-5 py-3 text-sm"><span className="text-muted-foreground">Page {salaryPage} of {salaryPages}</span><div className="flex gap-2"><button type="button" disabled={salaryPage<=1} onClick={()=>setSalaryPage((page)=>page-1)} className="rounded-md border border-border px-3 py-1.5 disabled:opacity-50">Previous</button><button type="button" disabled={salaryPage>=salaryPages} onClick={()=>setSalaryPage((page)=>page+1)} className="rounded-md border border-border px-3 py-1.5 disabled:opacity-50">Next</button></div></div>
+          </section>}
+
+          {activePanel === 'operations' && <div className="space-y-5">
+          <section className="grid gap-4 lg:grid-cols-[minmax(0,1.35fr)_minmax(280px,0.65fr)]">
+            <article className="rounded-xl border border-border bg-card p-5 shadow-sm"><div className="flex flex-wrap items-center justify-between gap-3"><div><h2 className="font-semibold">Payroll processing pipeline</h2><p className="mt-1 text-sm text-muted-foreground">Progress follows the selected period status</p></div><span className="rounded-full bg-primary/10 px-3 py-1 text-xs font-semibold text-primary">{periodSummary?.period.status ?? 'No period'}</span></div>
+              <div className="mt-5 h-2 overflow-hidden rounded-full bg-muted"><div className="h-full rounded-full bg-primary transition-all" style={{ width: `${pipelinePercent}%` }} /></div>
+              <ol className="mt-5 grid gap-2 sm:grid-cols-3">{pipelineSteps.map((step, index) => { const complete = index < pipelineCompleted; const current = index === 4 && selectedLifecycleStatus === 'CALCULATED'; return <li key={step} className={`rounded-lg border p-3 ${complete ? 'border-primary/30 bg-primary/5' : 'border-border bg-background'}`}><p className="text-xs text-muted-foreground">Step {index + 1}</p><p className="mt-1 text-sm font-medium">{step}</p><p className={`mt-2 text-xs ${complete ? 'text-success' : current ? 'text-primary' : 'text-muted-foreground'}`}>{index === 5 ? 'Not tracked' : complete ? 'Completed' : current ? 'Current' : 'Pending'}</p></li>; })}</ol>
+            </article>
+            <article className="rounded-xl border border-border bg-card p-5 shadow-sm"><h2 className="font-semibold">Payroll activity</h2><div className="mt-4 space-y-4">{[{ label: 'Active salary assignments', value: dashboard?.activeSalaryAssignments ?? 0 }, { label: 'Draft periods', value: dashboard?.periods.DRAFT ?? 0 }, { label: 'Awaiting approval', value: approvalCount }, { label: 'Finalized periods', value: dashboard?.periods.FINALIZED ?? 0 }].map((item) => <div key={item.label} className="flex items-center justify-between border-b border-border pb-3 text-sm"><span className="text-muted-foreground">{item.label}</span><span className="font-semibold tabular-nums">{item.value}</span></div>)}</div></article>
           </section>
 
           {permissions.includes('payroll.manage.salary') && <section className="grid gap-4 xl:grid-cols-2">
-            <form onSubmit={createStructure} className="grid gap-3 rounded-xl border bg-white p-5">
+            <form onSubmit={createStructure} className="grid gap-3 rounded-xl border border-border bg-card p-5">
               <h2 className="font-semibold">Salary structure</h2>
               <input required placeholder="Structure name" value={structureName} onChange={(event) => setStructureName(event.target.value)} className="rounded-md border px-3 py-2" />
               <div className="grid grid-cols-2 gap-3">
-                <input required maxLength={3} pattern="[A-Z]{3}" placeholder="ISO currency" value={currency} onChange={(event) => setCurrency(event.target.value.toUpperCase())} className="rounded-md border px-3 py-2" />
+                <select required value={currency} onChange={(event) => setCurrency(event.target.value)} className="rounded-md border px-3 py-2">{COMMON_CURRENCIES.map(({ code, symbol, name }) => <option key={code} value={code}>{symbol ?? code} — {name}</option>)}</select>
                 <input required type="number" min="0" step="0.01" placeholder="Monthly base salary" value={monthlyBaseSalary} onChange={(event) => setMonthlyBaseSalary(event.target.value)} className="rounded-md border px-3 py-2" />
               </div>
-              <button disabled={busy} className="rounded-md bg-blue-700 px-4 py-2 text-sm text-white disabled:opacity-50">Create structure</button>
+              <button disabled={busy} className="rounded-md bg-primary px-4 py-2 text-sm text-primary-foreground disabled:opacity-50">Create structure</button>
             </form>
 
-            <form onSubmit={createComponent} className="grid gap-3 rounded-xl border bg-white p-5">
+            <form onSubmit={createComponent} className="grid gap-3 rounded-xl border border-border bg-card p-5">
               <h2 className="font-semibold">Salary component</h2>
               <div className="grid grid-cols-2 gap-3">
                 <input required placeholder="Code" value={componentCode} onChange={(event) => setComponentCode(event.target.value)} className="rounded-md border px-3 py-2" />
@@ -293,36 +586,36 @@ export default function PayrollPage() {
                 <select value={componentCalculation} onChange={(event) => setComponentCalculation(event.target.value as 'FIXED' | 'PERCENT_OF_BASE')} className="rounded-md border px-3 py-2"><option value="FIXED">Fixed monthly amount</option><option value="PERCENT_OF_BASE">Percent of base</option></select>
               </div>
               <input required type="number" min="0" step="0.0001" placeholder="Default amount / percent" value={componentAmount} onChange={(event) => setComponentAmount(event.target.value)} className="rounded-md border px-3 py-2" />
-              <button disabled={busy} className="rounded-md bg-blue-700 px-4 py-2 text-sm text-white disabled:opacity-50">Create component</button>
+              <button disabled={busy} className="rounded-md bg-primary px-4 py-2 text-sm text-primary-foreground disabled:opacity-50">Create component</button>
             </form>
 
-            <form onSubmit={attachComponent} className="grid gap-3 rounded-xl border bg-white p-5">
+            <form onSubmit={attachComponent} className="grid gap-3 rounded-xl border border-border bg-card p-5">
               <h2 className="font-semibold">Add component to structure</h2>
-              <select required value={attachStructureId} onChange={(event) => setAttachStructureId(event.target.value)} className="rounded-md border px-3 py-2"><option value="">Select structure</option>{structures.map((item) => <option key={item.id} value={item.id}>{item.name} ({item.currency})</option>)}</select>
-              <select required value={attachComponentId} onChange={(event) => setAttachComponentId(event.target.value)} className="rounded-md border px-3 py-2"><option value="">Select component</option>{components.map((item) => <option key={item.id} value={item.id}>{item.name} · {item.type}</option>)}</select>
+              <select required value={attachStructureId} onChange={(event) => setAttachStructureId(event.target.value)} className="rounded-md border px-3 py-2"><option value="">Select structure</option>{structures.map((item) => <option key={item.id} value={item.id}>{item.name} ({currencyLabel(item.currency)})</option>)}</select>
+              <select required value={attachComponentId} onChange={(event) => setAttachComponentId(event.target.value)} className="rounded-md border px-3 py-2"><option value="">Select component</option>{components.map((item) => <option key={item.id} value={item.id}>{item.name} Â· {item.type}</option>)}</select>
               <input required type="number" min="0" step="0.0001" placeholder="Amount / percent" value={attachAmount} onChange={(event) => setAttachAmount(event.target.value)} className="rounded-md border px-3 py-2" />
               <button disabled={busy} className="rounded-md border px-4 py-2 text-sm disabled:opacity-50">Add component</button>
             </form>
 
-            <form onSubmit={assignStructure} className="grid gap-3 rounded-xl border bg-white p-5">
+            <form onSubmit={assignStructure} className="grid gap-3 rounded-xl border border-border bg-card p-5">
               <h2 className="font-semibold">Assign salary structure</h2>
-              <select required value={assignmentEmployeeId} onChange={(event) => setAssignmentEmployeeId(event.target.value)} className="rounded-md border px-3 py-2"><option value="">Select employee</option>{employees.map((employee) => <option key={employee.id} value={employee.id}>{employee.employeeId} · {employee.user.firstName} {employee.user.lastName}</option>)}</select>
-              <select required value={assignmentStructureId} onChange={(event) => setAssignmentStructureId(event.target.value)} className="rounded-md border px-3 py-2"><option value="">Select structure</option>{structures.map((item) => <option key={item.id} value={item.id}>{item.name} ({item.currency})</option>)}</select>
+              <select required value={assignmentEmployeeId} onChange={(event) => setAssignmentEmployeeId(event.target.value)} className="rounded-md border px-3 py-2"><option value="">Select employee</option>{employees.map((employee) => <option key={employee.id} value={employee.id}>{employee.employeeId} Â· {employee.user.firstName} {employee.user.lastName}</option>)}</select>
+              <select required value={assignmentStructureId} onChange={(event) => setAssignmentStructureId(event.target.value)} className="rounded-md border px-3 py-2"><option value="">Select structure</option>{structures.map((item) => <option key={item.id} value={item.id}>{item.name} ({currencyLabel(item.currency)})</option>)}</select>
               <input required type="date" value={assignmentStart} onChange={(event) => setAssignmentStart(event.target.value)} className="rounded-md border px-3 py-2" />
               <button disabled={busy} className="rounded-md border px-4 py-2 text-sm disabled:opacity-50">Assign structure</button>
             </form>
           </section>}
 
           {permissions.includes('payroll.manage.salary') && (
-            <section className="overflow-hidden rounded-xl border bg-white">
-              <h2 className="border-b p-5 font-semibold">Salary assignments</h2>
-              {assignments.length === 0 ? <p className="p-5 text-sm text-slate-500">No salary assignments found.</p> : (
-                <ul className="divide-y divide-slate-100">
+            <section className="overflow-hidden rounded-xl border border-border bg-card">
+              <h2 className="border-b border-border p-5 font-semibold">Salary assignments</h2>
+              {assignments.length === 0 ? <p className="p-5 text-sm text-muted-foreground">No salary assignments found.</p> : (
+                <ul className="divide-y divide-border">
                   {assignments.map((assignment) => (
                     <li key={assignment.id} className="flex flex-col gap-3 p-4 sm:flex-row sm:items-center sm:justify-between">
                       <div>
-                        <p className="font-medium">{assignment.employeeProfile.employeeId} · {assignment.employeeProfile.user.firstName} {assignment.employeeProfile.user.lastName}</p>
-                        <p className="text-sm text-slate-500">{assignment.salaryStructure.name} ({assignment.salaryStructure.currency}) · from {new Date(assignment.effectiveFrom).toLocaleDateString()}{assignment.effectiveTo ? ` to ${new Date(assignment.effectiveTo).toLocaleDateString()}` : ' · active'}</p>
+                        <p className="font-medium">{assignment.employeeProfile.employeeId} Â· {assignment.employeeProfile.user.firstName} {assignment.employeeProfile.user.lastName}</p>
+                        <p className="text-sm text-muted-foreground">{assignment.salaryStructure.name} ({assignment.salaryStructure.currency}) Â· from {new Date(assignment.effectiveFrom).toLocaleDateString()}{assignment.effectiveTo ? ` to ${new Date(assignment.effectiveTo).toLocaleDateString()}` : ' Â· active'}</p>
                       </div>
                       {!assignment.effectiveTo && <button disabled={busy} onClick={() => void endAssignment(assignment)} className="rounded-md border px-3 py-1.5 text-sm disabled:opacity-50">End assignment</button>}
                     </li>
@@ -332,22 +625,29 @@ export default function PayrollPage() {
             </section>
           )}
 
-          {permissions.includes('payroll.manage.periods') && <form onSubmit={createPeriod} className="flex flex-col gap-3 rounded-xl border bg-white p-5 sm:flex-row sm:items-end">
+          {permissions.includes('payroll.manage.periods') && <form onSubmit={createPeriod} className="flex flex-col gap-3 rounded-xl border border-border bg-card p-5 sm:flex-row sm:items-end">
             <label className="grid gap-1 text-sm">Create monthly payroll period
               <input required type="month" value={periodMonth} onChange={(event) => setPeriodMonth(event.target.value)} className="rounded-md border px-3 py-2" />
             </label>
-            <button disabled={busy || !periodMonth} className="rounded-md bg-blue-700 px-4 py-2 text-sm text-white disabled:opacity-50">Create draft period</button>
+            <button disabled={busy || !periodMonth} className="rounded-md bg-primary px-4 py-2 text-sm text-primary-foreground disabled:opacity-50">Create draft period</button>
           </form>}
 
-          <section className="overflow-hidden rounded-xl border bg-white">
-            <h2 className="border-b p-5 font-semibold">Payroll history</h2>
-            {periods.length === 0 ? <p className="p-5 text-sm text-slate-500">No payroll periods created.</p> : (
-              <ul className="divide-y divide-slate-100">
-                {periods.map((period) => (
+          {bulkReport && <p role="status" className="rounded-lg border border-success/30 bg-success/5 p-3 text-sm text-success">{bulkReport}</p>}
+          <section className="overflow-hidden rounded-xl border border-border bg-card">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border p-5">
+              <div><h2 className="font-semibold">Payroll history</h2><p className="mt-1 text-xs text-muted-foreground">{visiblePeriods.length} of {periods.length} periods</p></div>
+              <div className="grid w-full gap-2 sm:w-auto sm:grid-cols-2">
+                <label><span className="sr-only">Search payroll periods</span><input value={periodSearch} onChange={(event) => setPeriodSearch(event.target.value)} placeholder="Search period or status" className="h-10 w-full rounded-lg border border-border bg-background px-3 text-sm" /></label>
+                <label><span className="sr-only">Filter payroll periods by status</span><select value={periodStatusFilter} onChange={(event) => setPeriodStatusFilter(event.target.value)} className="h-10 w-full rounded-lg border border-border bg-background px-3 text-sm"><option value="ALL">All statuses</option>{['DRAFT', 'CALCULATED', 'REVIEWED', 'APPROVED', 'FINALIZED'].map((status) => <option key={status} value={status}>{status}</option>)}</select></label>
+              </div>
+            </div>
+            {periods.length === 0 ? <p className="p-5 text-sm text-muted-foreground">No payroll periods created.</p> : visiblePeriods.length === 0 ? <p className="p-5 text-sm text-muted-foreground">No periods match these filters.</p> : (
+              <ul className="divide-y divide-border">
+                {visiblePeriods.map((period) => (
                   <li key={period.id} className="flex flex-col gap-3 p-5 xl:flex-row xl:items-center xl:justify-between">
                     <div>
-                      <p className="font-medium">{new Date(period.startDate).toLocaleDateString()} – {new Date(period.endDate).toLocaleDateString()}</p>
-                      <p className="text-sm text-slate-500">{period.status} · {period._count.records} employees</p>
+                      <p className="font-medium">{formatPayrollDate(period.startDate)} â€“ {formatPayrollDate(period.endDate)}</p>
+                      <p className="text-sm text-muted-foreground">{period.status} Â· {period._count.records} payroll records</p>
                     </div>
                     <div className="flex flex-wrap gap-2">
                       {(period.status === 'DRAFT' || period.status === 'CALCULATED') && permissions.includes('payroll.calculate') ? <button disabled={busy} onClick={() => void periodAction(period.id, 'calculate')} className="rounded-md border px-3 py-1.5 text-sm">Calculate</button> : null}
@@ -355,6 +655,7 @@ export default function PayrollPage() {
                       {period.status === 'REVIEWED' && permissions.includes('payroll.approve') ? <button disabled={busy} onClick={() => void periodAction(period.id, 'approve')} className="rounded-md border px-3 py-1.5 text-sm">Approve</button> : null}
                       {period.status === 'APPROVED' && permissions.includes('payroll.finalize') ? <button disabled={busy} onClick={() => void periodAction(period.id, 'finalize')} className="rounded-md border px-3 py-1.5 text-sm">Finalize</button> : null}
                       {period.status !== 'DRAFT' && <button onClick={() => void showRecords(period.id)} className="rounded-md border px-3 py-1.5 text-sm">View payroll report</button>}
+                      {period.status === 'FINALIZED' && <button onClick={() => void downloadBulkPayslips(period.id).catch((reason) => setError(reason instanceof Error ? reason.message : 'Bulk payslip generation failed.'))} className="rounded-md border px-3 py-1.5 text-sm">Download all payslips</button>}
                     </div>
                   </li>
                 ))}
@@ -363,25 +664,88 @@ export default function PayrollPage() {
           </section>
 
           {selectedPeriodId && (
-            <section className="overflow-hidden rounded-xl border bg-white">
-              <h2 className="border-b p-5 font-semibold">Payroll records</h2>
-              {periodRecords.length === 0 ? <p className="p-5 text-sm text-slate-500">No records for this period.</p> : (
+            <section className="overflow-hidden rounded-xl border border-border bg-card">
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border p-5">
+                <div><h2 className="font-semibold">Payroll records</h2><p className="mt-1 text-xs text-muted-foreground">Actual calculated records for the selected period.</p></div>
+                <label><span className="sr-only">Search payroll records by employee</span><input value={recordSearch} onChange={(event) => setRecordSearch(event.target.value)} placeholder="Search employee or ID" className="h-10 w-full rounded-lg border border-border bg-background px-3 text-sm sm:w-64" /></label>
+              </div>
+              <div className="grid gap-3 border-b border-border p-4 sm:grid-cols-3">
+                <div className="rounded-xl bg-muted/40 p-3"><p className="text-xs text-muted-foreground">Matching employees</p><p className="mt-1 text-lg font-semibold">{recordSummary.employeeCount}</p></div>
+                <div className="rounded-xl bg-muted/40 p-3"><p className="text-xs text-muted-foreground">Matching payroll records</p><p className="mt-1 text-lg font-semibold">{visiblePayrollRecords.length}</p></div>
+                <div className="rounded-xl bg-muted/40 p-3"><p className="text-xs text-muted-foreground">Recorded unpaid days</p><p className="mt-1 text-lg font-semibold">{recordSummary.unpaidDays.toLocaleString(undefined, { maximumFractionDigits: 2 })}</p></div>
+              </div>
+              {recordsLoading ? <p className="p-5 text-sm text-muted-foreground">Loading payroll recordsâ€¦</p> : periodRecords.length === 0 ? <p className="p-5 text-sm text-muted-foreground">No records for this period.</p> : visiblePayrollRecords.length === 0 ? <p className="p-5 text-sm text-muted-foreground">No employees match this search.</p> : (
                 <div className="overflow-x-auto">
-                  <table className="w-full text-left text-sm">
-                    <thead className="bg-slate-50 text-slate-500"><tr><th className="p-3">Employee</th><th className="p-3">Gross</th><th className="p-3">Deductions</th><th className="p-3">Net</th><th className="p-3">Unpaid days</th></tr></thead>
-                    <tbody className="divide-y">{periodRecords.map((record) => <tr key={record.id}><td className="p-3">{record.employeeProfile?.employeeId} · {record.employeeProfile?.user.firstName} {record.employeeProfile?.user.lastName}</td><td className="p-3">{record.currency} {record.grossEarnings}</td><td className="p-3">{record.totalDeductions}</td><td className="p-3 font-medium">{record.netPay}</td><td className="p-3">{record.unpaidDays}</td></tr>)}</tbody>
+                  <table className="min-w-[760px] w-full text-left text-sm">
+                    <thead className="bg-muted/50 text-muted-foreground"><tr><th className="p-3">Employee</th><th className="p-3">Gross</th><th className="p-3">Deductions</th><th className="p-3">Net</th><th className="p-3">Unpaid days</th><th className="p-3">Payslip</th></tr></thead>
+                    <tbody className="divide-y divide-border">{visiblePayrollRecords.map((record) => <tr key={record.id} className="hover:bg-muted/30"><td className="p-3"><span className="font-medium">{record.employeeProfile?.employeeId} Â· {record.employeeProfile?.user.firstName} {record.employeeProfile?.user.lastName}</span>{record.calculationDetails?.attendanceDeduction && record.calculationDetails.attendanceDeduction.days > 0 && <p className="mt-1 text-xs text-warning">Attendance base-pay reduction: {formatCurrency(record.calculationDetails.attendanceDeduction.basePayReduction, record.currency)} ({record.calculationDetails.attendanceDeduction.days} days; included in base-pay proration)</p>}{Boolean(record.calculationDetails?.attendanceEvents?.length) && <details className="mt-2"><summary className="cursor-pointer text-xs text-primary">Attendance review ({record.calculationDetails?.attendanceEvents?.length})</summary><ul className="mt-2 space-y-1 text-xs text-muted-foreground">{record.calculationDetails?.attendanceEvents?.map((event) => <li key={`${event.date}-${event.status}`}>{event.date} Â· {event.status.replaceAll('_', ' ')} Â· {event.deductionApplied ? `${event.deductionDays} deduction days applied` : event.payrollReview ? 'flagged for payroll review' : 'no attendance deduction'} Â· {event.lateMinutes} late minutes</li>)}</ul></details>}</td><td className="p-3">{formatCurrency(record.grossEarnings, record.currency)}</td><td className="p-3">{formatCurrency(record.totalDeductions, record.currency)}</td><td className="p-3 font-medium">{formatCurrency(record.netPay, record.currency)}</td><td className="p-3">{record.unpaidDays}</td><td className="p-3">{periods.find((period) => period.id === selectedPeriodId)?.status === 'FINALIZED' && <button type="button" onClick={() => void downloadPayslip(record.id).catch((reason) => setError(reason instanceof Error ? reason.message : 'Payslip download failed.'))} className="rounded-md border border-border px-2 py-1 text-xs hover:bg-muted">Download PDF</button>}</td></tr>)}</tbody>
                   </table>
                 </div>
               )}
             </section>
           )}
-          <p className="text-xs text-slate-500">Calculations use monthly calendar-day proration, approved unpaid leave and recorded ABSENT/HALF_DAY attendance. Deductions are only those configured in salary structures; statutory tax rules are not inferred.</p>
+          <p className="text-xs text-muted-foreground">Calculations use monthly calendar-day proration, approved unpaid leave and recorded ABSENT/HALF_DAY attendance. Deductions are only those configured in salary structures; statutory tax rules are not inferred.</p>
+          </div>}
         </>
       ) : accessMode === 'denied' ? (
-        <section className="rounded-xl border border-amber-200 bg-amber-50 p-5 text-sm text-amber-900">
+        <section className="rounded-xl border border-warning/30 bg-warning/5 p-5 text-sm text-foreground">
           Payroll access is restricted. Employee payslips are available only to the employee and users with payroll viewing permission.
         </section>
       ) : null}
+      {salaryModalOpen && permissions.includes('payroll.manage.salary') && (
+        <div role="dialog" aria-modal="true" aria-labelledby="salary-modal-title" className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
+          <form onSubmit={(event) => {
+            event.preventDefault();
+            void submitRequest('/payroll/salary-assignments', 'POST', {
+              employeeProfileId: assignmentEmployeeId,
+              salaryStructureId: assignmentStructureId,
+              effectiveFrom: new Date(`${assignmentStart}T00:00:00`).toISOString(),
+            }, () => {
+              setAssignmentEmployeeId('');
+              setAssignmentStructureId('');
+              setAssignmentStart(localDateInputValue());
+              setSalaryModalOpen(false);
+            });
+          }} className="w-full max-w-lg rounded-2xl border border-border bg-card p-5 shadow-xl">
+            <div className="flex items-start justify-between gap-3">
+              <div><p className="text-xs font-semibold uppercase tracking-widest text-primary">Salary setup</p><h2 id="salary-modal-title" className="mt-1 text-lg font-semibold">Add employee salary</h2></div>
+              <button type="button" aria-label="Close salary dialog" onClick={() => setSalaryModalOpen(false)} className="rounded-lg p-2 text-muted-foreground hover:bg-muted">Ã—</button>
+            </div>
+            <div className="mt-5 grid gap-3 sm:grid-cols-2">
+              <label className="text-sm">Employee
+                <select required value={assignmentEmployeeId} onChange={(event) => setAssignmentEmployeeId(event.target.value)} className="mt-1 h-10 w-full rounded-lg border border-border bg-background px-3 text-sm">
+                  <option value="">Select employee</option>{employees.map((employee) => <option key={employee.id} value={employee.id}>{employee.employeeId} Â· {employee.user.firstName} {employee.user.lastName}</option>)}
+                </select>
+              </label>
+              <label className="text-sm">Salary structure
+                <select required value={assignmentStructureId} onChange={(event) => setAssignmentStructureId(event.target.value)} className="mt-1 h-10 w-full rounded-lg border border-border bg-background px-3 text-sm">
+                  <option value="">Select structure</option>{structures.map((item) => <option key={item.id} value={item.id}>{item.name} ({currencyLabel(item.currency)})</option>)}
+                </select>
+              </label>
+              <label className="text-sm sm:col-span-2">Effective from
+                <input required type="date" value={assignmentStart} onChange={(event) => setAssignmentStart(event.target.value)} className="mt-1 h-10 w-full rounded-lg border border-border bg-background px-3 text-sm" />
+              </label>
+            </div>
+            <div className="mt-5 flex justify-end gap-2">
+              <button type="button" onClick={() => setSalaryModalOpen(false)} className="h-10 rounded-lg border border-border px-4 text-sm">Cancel</button>
+              <button type="submit" disabled={busy} className="h-10 rounded-lg bg-primary px-4 text-sm font-semibold text-primary-foreground disabled:opacity-50">Assign salary</button>
+            </div>
+          </form>
+        </div>
+      )}
+      {salaryDetailEmployeeId && <div role="dialog" aria-modal="true" aria-labelledby="salary-detail-title" className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4" onMouseDown={(event) => { if (event.target === event.currentTarget) { setSalaryDetailEmployeeId(''); setSalaryDetail(null); } }}>
+        <section className="max-h-[90vh] w-full max-w-3xl overflow-y-auto rounded-xl border border-border bg-card shadow-2xl">
+          <header className="flex items-center justify-between border-b border-border px-6 py-4"><div><p className="text-xs text-muted-foreground">Payroll / Employee Salary</p><h2 id="salary-detail-title" className="mt-1 text-xl font-semibold">Employee Salary Details</h2></div><button type="button" aria-label="Close salary details" onClick={() => { setSalaryDetailEmployeeId(''); setSalaryDetail(null); }} className="rounded-md border border-border px-3 py-1">Close</button></header>
+          {salaryDetailLoading ? <p className="p-6 text-sm text-muted-foreground">Loading salary details</p> : salaryDetail ? (() => { const employee = employees.find((item) => item.id === salaryDetailEmployeeId); const assignment = salaryDetail.assignments[0]; return <div className="space-y-5 p-6">
+            <div className="flex items-center gap-4">{employee?.user.avatarUrl ? <PrivateImage src={resolveAvatarUrl(employee.user.avatarUrl) ?? ''} alt="" className="h-14 w-14 rounded-full object-cover"/> : <div className="grid h-14 w-14 place-items-center rounded-full bg-primary/10 font-semibold text-primary">{employee?.user.firstName?.[0]}{employee?.user.lastName?.[0]}</div>}<div><h3 className="text-lg font-semibold">{employee?.user.firstName} {employee?.user.lastName}</h3><p className="text-sm text-muted-foreground">{employee?.employeeId} - {employee?.designation?.name ?? '?'} - {employee?.department?.name ?? '?'}</p><p className="text-xs text-muted-foreground">Joined {employee?.hireDate ? formatPayrollDate(employee.hireDate) : '?'}</p></div></div>
+            {assignment ? <><div className="rounded-lg border border-border p-4"><div className="flex justify-between"><div><h3 className="font-semibold">{assignment.salaryStructure.name}</h3><p className="text-sm text-muted-foreground">Effective {formatPayrollDate(assignment.effectiveFrom)}</p></div><span className="text-sm font-semibold">{formatCurrency(assignment.salaryStructure.monthlyBaseSalary, assignment.salaryStructure.currency)} / month</span></div><div className="mt-4 divide-y divide-border border-t border-border">{assignment.salaryStructure.components?.map((component, index) => <div key={`${component.salaryComponent.code}-${index}`} className="flex justify-between py-3 text-sm"><span>{component.salaryComponent.name} <span className="text-xs text-muted-foreground">({component.salaryComponent.type.toLowerCase()})</span></span><span>{formatCurrency(component.amount, assignment.salaryStructure.currency)}</span></div>)}</div></div>
+              <div><h3 className="font-semibold">Salary history</h3>{salaryDetail.latestFinalizedPayroll ? <p className="mt-2 rounded-lg bg-muted/40 p-3 text-sm">Latest finalized net pay: {formatCurrency(salaryDetail.latestFinalizedPayroll.netPay, salaryDetail.latestFinalizedPayroll.currency)}</p> : <p className="mt-2 text-sm text-muted-foreground">No finalized payroll history is available.</p>}</div>
+              {permissions.includes('payroll.manage.salary') && <div className="flex justify-end"><button type="button" onClick={() => { setAssignmentEmployeeId(salaryDetailEmployeeId); setSalaryDetailEmployeeId(''); setSalaryDetail(null); setSalaryModalOpen(true); }} className="rounded-md bg-primary px-4 py-2 text-sm font-semibold text-primary-foreground">Change salary structure</button></div>}</> : <p className="rounded-lg bg-muted/40 p-4 text-sm text-muted-foreground">No salary structure is assigned to this employee.</p>}
+          </div>; })() : <p className="p-6 text-sm text-muted-foreground">Salary details unavailable.</p>}
+        </section>
+      </div>}
+      {previewRecord && <div role="dialog" aria-modal="true" aria-labelledby="payslip-title" className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-black/60 p-3 print:static print:block print:bg-white print:p-0"><section className="my-auto max-h-[95vh] w-full max-w-5xl overflow-y-auto rounded-xl bg-white text-slate-900 shadow-2xl print:max-h-none print:max-w-none print:overflow-visible print:rounded-none print:shadow-none"><div className="flex justify-end gap-2 border-b border-slate-200 p-3 print:hidden"><button type="button" onClick={() => void downloadPayslip(previewRecord.id).catch((reason) => setError(reason instanceof Error ? reason.message : 'Payslip download failed.'))} className="rounded-md bg-primary px-4 py-2 text-sm font-semibold text-primary-foreground">Download PDF</button><button type="button" onClick={() => window.print()} className="rounded-md border border-slate-300 px-4 py-2 text-sm">Print Payslip</button><button type="button" onClick={() => setPreviewRecord(null)} className="rounded-md border border-slate-300 px-4 py-2 text-sm">Close</button></div><div className="p-7 sm:p-10"><header className="flex items-start justify-between border-b border-slate-200 pb-5"><div className="flex items-center gap-3">{organizationProfile.companyLogoRef && <PrivateImage src="/settings/organization/logo" alt="Company logo" className="h-12 w-12 object-contain"/>}<div><h2 id="payslip-title" className="text-2xl font-bold">{organizationProfile.companyName ?? 'Organization'}</h2><p className="mt-1 whitespace-pre-line text-sm text-slate-500">{organizationProfile.companyAddress ?? ''}</p><p className="text-sm text-slate-500">{organizationProfile.companyEmail ?? ''} {organizationProfile.companyPhone ?? ''}</p></div></div><div className="text-right text-sm"><p className="font-semibold">Payslip #{previewRecord.id.slice(-8).toUpperCase()}</p><p>{new Intl.DateTimeFormat(undefined, { month: 'long', year: 'numeric', timeZone: 'UTC' }).format(new Date(previewRecord.payrollPeriod.startDate))}</p><p className="mt-1 text-xs text-slate-500">{previewRecord.payrollPeriod.status} - {formatPayrollDate(previewRecord.payrollPeriod.startDate)} to {formatPayrollDate(previewRecord.payrollPeriod.endDate)}</p></div></header>
+          {(() => { const employee = employees.find((item) => item.id === previewRecord.employeeProfile?.id); const earnings = previewRecord.calculationDetails?.components?.filter((item) => item.type === 'EARNING') ?? []; const deductions = previewRecord.calculationDetails?.components?.filter((item) => item.type === 'DEDUCTION') ?? []; return <><div className="grid gap-6 border-b border-slate-200 py-6 sm:grid-cols-2"><div><p className="text-xs font-semibold uppercase tracking-wider text-slate-500">From</p><p className="mt-2 font-semibold">{organizationProfile.companyName ?? 'Organization'}</p><p className="whitespace-pre-line text-sm text-slate-500">{organizationProfile.companyAddress ?? ''}</p><p className="text-sm text-slate-500">{organizationProfile.companyEmail ?? ''}</p><p className="text-sm text-slate-500">{organizationProfile.companyPhone ?? ''}</p></div><div><p className="text-xs font-semibold uppercase tracking-wider text-slate-500">To</p><p className="mt-2 font-semibold">{previewRecord.employeeProfile?.user.firstName} {previewRecord.employeeProfile?.user.lastName}</p><p className="text-sm text-slate-500">{employee?.designation?.name ?? 'Employee'} - {previewRecord.employeeProfile?.employeeId}</p><p className="text-sm text-slate-500">{employee?.user.email ?? previewRecord.employeeProfile?.user.email ?? ''}</p><p className="text-sm text-slate-500">{employee?.user.phone ?? ''}</p></div></div><h3 className="py-5 text-center text-lg font-semibold">Payslip for the selected payroll period</h3><div className="grid gap-5 md:grid-cols-2"><div className="overflow-hidden rounded-lg border border-slate-200"><h4 className="bg-slate-50 px-4 py-3 font-semibold">Earnings</h4>{earnings.map((item, index) => <div key={`${item.code}-${index}`} className="flex justify-between border-t border-slate-200 px-4 py-3 text-sm"><span>{item.code}</span><span>{formatCurrency(item.amount, previewRecord.currency)}</span></div>)}<div className="flex justify-between border-t border-slate-200 px-4 py-3 font-semibold"><span>Total Earnings</span><span>{formatCurrency(previewRecord.grossEarnings, previewRecord.currency)}</span></div></div><div className="overflow-hidden rounded-lg border border-slate-200"><h4 className="bg-slate-50 px-4 py-3 font-semibold">Deductions</h4>{deductions.map((item, index) => <div key={`${item.code}-${index}`} className="flex justify-between border-t border-slate-200 px-4 py-3 text-sm"><span>{item.code}</span><span>{formatCurrency(item.amount, previewRecord.currency)}</span></div>)}<div className="flex justify-between border-t border-slate-200 px-4 py-3 font-semibold"><span>Total Deductions</span><span>{formatCurrency(previewRecord.totalDeductions, previewRecord.currency)}</span></div></div></div><div className="mt-6 flex flex-wrap justify-between gap-3 rounded-lg bg-slate-50 p-4"><span>Total earnings: <strong>{formatCurrency(previewRecord.grossEarnings, previewRecord.currency)}</strong></span><span>Total deductions: <strong>{formatCurrency(previewRecord.totalDeductions, previewRecord.currency)}</strong></span><span>Net payable: <strong>{formatCurrency(previewRecord.netPay, previewRecord.currency)}</strong></span></div></>; })()}</div></section></div>}
     </main>
   );
 }

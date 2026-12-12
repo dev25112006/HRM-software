@@ -4,6 +4,7 @@ import {
   IsOptional,
   IsString,
 } from 'class-validator';
+import { IsIn } from 'class-validator';
 
 export class PersonalSettingsDto {
   @IsOptional()
@@ -31,11 +32,7 @@ export class PersonalSettingsDto {
   @IsOptional()
   @IsString()
   @MaxLength(20)
+  @IsIn(['en', 'hi'])
   locale?: string;
 
-  @IsOptional()
-  @IsString()
-  @MaxLength(500)
-  @Matches(/^$|^https?:\/\//i, { message: 'profilePhoto must be an HTTP or HTTPS URL' })
-  profilePhoto?: string;
 }

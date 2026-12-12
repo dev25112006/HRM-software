@@ -5,6 +5,7 @@
   "scripts": {
     "build": "node scripts/prisma.cjs generate-if-needed && nest build",
     "dev": "node scripts/dev-watch.cjs",
+    "test:watch-lock": "node --test --test-isolation=none scripts/watch-lock.test.cjs scripts/prisma-generation-lock.test.cjs scripts/prisma-generation-retry.test.cjs",
     "start": "node dist/main",
     "start:prod": "node dist/main",
     "lint": "eslint \"src/**/*.ts\" --cache --cache-location .cache/eslint/api",
@@ -20,6 +21,9 @@
     "prisma:studio": "node scripts/prisma.cjs studio",
     "demo:seed": "ts-node src/dev/seed-demo-accounts.ts",
     "demo:seed:subscriptions": "ts-node src/dev/seed-subscription-demos.ts",
+    "demo:seed:enterprise-api": "ts-node src/dev/seed-subscription-demos.ts --api-enterprise",
+    "demo:start:accounts-api": "ts-node src/dev/start-demo-accounts-api.ts",
+    "demo:start:subscriptions-api": "ts-node src/dev/start-enterprise-demo-2-api.ts",
     "demo:seed:enterprise-2": "ts-node src/dev/seed-subscription-demos.ts --enterprise-demo-2",
     "demo:bootstrap:enterprise-2-admin": "ts-node src/dev/bootstrap-enterprise-demo-super-admin.ts",
     "demo:verify:enterprise-2": "ts-node src/dev/verify-enterprise-demo-2.ts",
@@ -31,6 +35,8 @@
     "staging:provision-demos": "ts-node src/staging/provision-demo-organizations.ts"
   },
   "dependencies": {
+    "@aws-sdk/client-s3": "^3.1186.0",
+    "@aws-sdk/s3-request-presigner": "^3.1186.0",
     "@nestjs/common": "^11.0.0",
     "@nestjs/config": "^4.0.0",
     "@nestjs/core": "^11.0.0",
@@ -42,6 +48,7 @@
     "class-validator": "^0.14.1",
     "compression": "^1.8.2",
     "dotenv": "^16.4.5",
+    "nodemailer": "^10.6.6",
     "reflect-metadata": "^0.2.2",
     "rxjs": "^7.8.1",
     "socket.io": "^4",
@@ -58,6 +65,7 @@
     "@types/express": "^5.0.0",
     "@types/jest": "^29.5.14",
     "@types/node": "^22.0.0",
+    "@types/nodemailer": "^8.0.2",
     "@types/supertest": "^6.0.2",
     "@typescript-eslint/eslint-plugin": "^8.0.0",
     "@typescript-eslint/parser": "^8.0.0",

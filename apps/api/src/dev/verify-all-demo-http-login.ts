@@ -83,13 +83,25 @@ async function main() {
       requireCondition(Array.isArray(login.permissions) && login.permissions.length > 0, `Permissions are missing for ${account.email}.`);
       requireCondition(login.permissions.every((permission) => !permission.startsWith('platform.')), `Tenant account ${account.email} received platform permissions.`);
       if (account.role === 'employee') {
-        const allowed = ['employees.view', 'attendance.view', 'attendance.checkin', 'attendance.checkout', 'leave.view', 'leave.request', 'documents.self', 'training.self', 'helpdesk.self', 'assets.self', 'ai.chat'];
+        const allowed = ['employees.view', 'attendance.view', 'attendance.checkin', 'attendance.checkout', 'leave.view', 'leave.request', 'documents.self', 'training.self', 'helpdesk.self', 'assets.self', 'lifecycle.self', 'engagement.view', 'ai.chat'];
         requireCondition(login.permissions.length === allowed.length && login.permissions.every((permission) => allowed.includes(permission)), `Employee permission scope differs from the self-service allowlist for ${account.email}.`);
       }
       const cookies = response.headers.getSetCookie().map((cookie) => cookie.split(';', 1)[0] ?? '');
       const accessCookie = cookies.some((cookie) => cookie.startsWith('access_token='));
       const refreshCookie = cookies.some((cookie) => cookie.startsWith('refresh_token='));
       requireCondition(accessCookie && refreshCookie, `Authentication cookies were not issued for ${account.email}.`);
+      const accessTokenCookie = [...cookies].reverse().find((cookie) => cookie.startsWith('access_token=') && cookie.length > 'access_token='.length);
+      const accessToken = accessTokenCookie?.slice('access_token='.length);
+      requireCondition(accessToken, `An access token was not issued for ${account.email}.`);
+      const engagementResponse = await fetch(`${api}/engagement?limit=100`, {
+        headers: { origin: 'http://localhost:3000', authorization: `Bearer ${decodeURIComponent(accessToken)}`, 'user-agent': userAgent },
+      });
+      const enterpriseOrganization = account.organization.slug !== 'people-pilot-professional-demo';
+      requireCondition(engagementResponse.status === (enterpriseOrganization ? 200 : 403), `Engagement entitlement returned HTTP ${engagementResponse.status} for ${account.organization.slug}/${account.role}.`);
+      if (enterpriseOrganization) {
+        const feed = await engagementResponse.json() as { data?: unknown; birthdays?: unknown; meta?: { page?: number; pageSize?: number; total?: number; totalPages?: number } };
+        requireCondition(Array.isArray(feed.data) && Array.isArray(feed.birthdays) && feed.meta?.page === 1 && feed.meta.pageSize === 100 && Number.isInteger(feed.meta.total) && Number.isInteger(feed.meta.totalPages), `Engagement feed response shape or pagination is invalid for ${account.email}.`);
+      }
 
       await clearLoopbackLoginLockout();
       const invalid = await fetch(`${api}/auth/login`, {

@@ -1,4 +1,4 @@
-﻿import { Injectable, NotFoundException, BadRequestException, ForbiddenException } from '@nestjs/common';
+import { Injectable, NotFoundException, BadRequestException, ForbiddenException, ConflictException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { JwtPayload } from '../auth/crypto';
 import { CheckInDto } from './dto/check-in.dto';
@@ -8,10 +8,15 @@ import { QueryAttendanceDto } from './dto/query-attendance.dto';
 import { CreateShiftDto } from './dto/create-shift.dto';
 import { UpdateShiftDto } from './dto/update-shift.dto';
 import { AssignShiftDto } from './dto/assign-shift.dto';
+import { AdminAttendanceRosterDto, BulkAdminAttendanceDto } from './dto/admin-attendance.dto';
 import { AttendanceStatus, AttendanceSource, Prisma } from '@prisma/client';
 import { AttendanceEvidenceStorage } from './attendance-evidence.storage';
 import { UploadedFile } from '../common/uploaded-file';
 import { NotificationsService } from '../notifications/notifications.service';
+
+// Browser geolocation accuracy is an estimated radius in meters. Keep this
+// configurable per organization, with the product default formerly set to 200m.
+const DEFAULT_MAX_GPS_ACCURACY_METERS = 200;
 
 @Injectable()
 export class AttendanceService {
@@ -20,6 +25,162 @@ export class AttendanceService {
   private getOrgId(user: JwtPayload): string {
     if (!user.orgId) throw new ForbiddenException('No organization context');
     return user.orgId;
+  }
+
+  private async getAttendancePolicy(organizationId: string) {
+    const organization = await this.prisma.organization.findUnique({ where: { id: organizationId }, select: { settings: true } });
+    const settings = organization?.settings && typeof organization.settings === 'object' && !Array.isArray(organization.settings)
+      ? organization.settings as Record<string, unknown> : {};
+    const policy = settings.attendancePolicy && typeof settings.attendancePolicy === 'object' && !Array.isArray(settings.attendancePolicy)
+      ? settings.attendancePolicy as Record<string, unknown> : {};
+    const configuredAccuracy = policy.maxGpsAccuracyMeters;
+    return {
+      maxGpsAccuracyMeters: typeof configuredAccuracy === 'number' && Number.isInteger(configuredAccuracy) && configuredAccuracy >= 1 && configuredAccuracy <= 10000
+        ? configuredAccuracy : DEFAULT_MAX_GPS_ACCURACY_METERS,
+      lateMarkAfterMinutes: typeof policy.lateMarkAfterMinutes === 'number' ? policy.lateMarkAfterMinutes : 0,
+      halfDayAfterLateMinutes: typeof policy.halfDayAfterLateMinutes === 'number' ? policy.halfDayAfterLateMinutes : null,
+      fullDayWorkMinutes: typeof policy.fullDayWorkMinutes === 'number' ? policy.fullDayWorkMinutes : null,
+      permittedShortBreaks: typeof policy.permittedShortBreaks === 'number' && policy.permittedShortBreaks > 0 ? policy.permittedShortBreaks : 2,
+      maxShortBreakMinutes: typeof policy.maxShortBreakMinutes === 'number' && policy.maxShortBreakMinutes > 0 ? policy.maxShortBreakMinutes : 15,
+      totalShortBreakMinutes: typeof policy.totalShortBreakMinutes === 'number' && policy.totalShortBreakMinutes > 0 ? policy.totalShortBreakMinutes : 30,
+      lunchStartTime: typeof policy.lunchStartTime === 'string' ? policy.lunchStartTime : null,
+      lunchEndTime: typeof policy.lunchEndTime === 'string' ? policy.lunchEndTime : null,
+      lunchDurationMinutes: typeof policy.lunchDurationMinutes === 'number' ? policy.lunchDurationMinutes : 0,
+      lunchFlexible: policy.lunchFlexible === true,
+      officialStartTime: typeof policy.officialStartTime === 'string' ? policy.officialStartTime : null,
+      gracePeriodMinutes: typeof policy.gracePeriodMinutes === 'number' ? policy.gracePeriodMinutes : null,
+    };
+  }
+
+  async myStatus(user: JwtPayload) {
+    const { orgId, employee } = await this.resolveEmployee(user);
+    const timeZone = this.employeeTimeZone(employee);
+    const now = new Date();
+    const date = this.toDateOnly(now, timeZone);
+    let [record, shift, policy] = await Promise.all([
+      this.prisma.attendanceRecord.findUnique({ where: { organizationId_employeeProfileId_date: { organizationId: orgId, employeeProfileId: employee.id, date: new Date(`${date}T00:00:00Z`) } }, include: { breaks: { orderBy: { startedAt: 'asc' } }, shift: true } }),
+      this.activeShift(orgId, employee.id, date),
+      this.getAttendancePolicy(orgId),
+    ]);
+    if (!record) {
+      record = await this.prisma.attendanceRecord.findFirst({
+        where: { organizationId: orgId, employeeProfileId: employee.id, checkInAt: { not: null }, checkOutAt: null, shift: { is: { crossesMidnight: true } } },
+        include: { breaks: { orderBy: { startedAt: 'asc' } }, shift: true },
+        orderBy: { date: 'desc' },
+      });
+    }
+    if (record?.breaks) {
+      const active = record.breaks.find((item) => !item.endedAt);
+      if (active) {
+        const completedBeforeActive = record.breaks.filter((item) => item.endedAt && item.startedAt < active.startedAt)
+          .reduce((sum, item) => sum + (item.endedAt!.getTime() - item.startedAt.getTime()) / 60_000, 0);
+        const allowedMinutes = Math.min(policy.maxShortBreakMinutes, Math.max(0, policy.totalShortBreakMinutes - completedBeforeActive));
+        if (allowedMinutes > 0 && now.getTime() >= active.startedAt.getTime() + allowedMinutes * 60_000) {
+          const endedAt = new Date(active.startedAt.getTime() + allowedMinutes * 60_000);
+          const endedCount = await this.prisma.$transaction(async (tx) => {
+            const ended = await tx.attendanceBreak.updateMany({
+              where: { id: active.id, organizationId: orgId, endedAt: null },
+              data: { endedAt, durationMinutes: allowedMinutes },
+            });
+            if (ended.count === 1) await tx.auditLog.create({
+              data: { organizationId: orgId, userId: user.sub, action: 'attendance.break.end', entityType: 'AttendanceBreak', entityId: active.id, oldValues: { startedAt: active.startedAt.toISOString() }, newValues: { endedAt: endedAt.toISOString(), durationMinutes: allowedMinutes, automatic: true } },
+            });
+            return ended.count;
+          });
+          if (endedCount === 1) {
+            active.endedAt = endedAt;
+            active.durationMinutes = allowedMinutes;
+          } else {
+            record = await this.prisma.attendanceRecord.findUnique({
+              where: { organizationId_employeeProfileId_date: { organizationId: orgId, employeeProfileId: employee.id, date: record.date } },
+              include: { breaks: { orderBy: { startedAt: 'asc' } }, shift: true },
+            });
+          }
+        }
+      }
+    }
+    shift = record?.shift ?? shift;
+    const activeBreak = record?.breaks.find((item) => !item.endedAt) ?? null;
+    const completedBreakMinutes = record?.breaks.filter((item) => item.endedAt).reduce((sum, item) => sum + (item.durationMinutes ?? Math.ceil((item.endedAt!.getTime() - item.startedAt.getTime()) / 60000)), 0) ?? 0;
+    const availableBreakMinutes = Math.max(0, policy.totalShortBreakMinutes - completedBreakMinutes);
+    const currentBreakAllowance = Math.min(policy.maxShortBreakMinutes, availableBreakMinutes);
+    let status = 'NOT_PUNCHED_IN';
+    if (activeBreak) status = 'ON_BREAK';
+    else if (record?.checkOutAt) status = 'PUNCHED_OUT';
+    else if (record?.checkInAt) status = record.status === AttendanceStatus.LATE || (record.status === AttendanceStatus.HALF_DAY && record.lateMinutes > 0) ? 'YOU_ARE_LATE' : 'ON_DUTY';
+    const elapsedBreakSeconds = activeBreak ? Math.max(0, Math.floor((now.getTime() - activeBreak.startedAt.getTime()) / 1000)) : 0;
+    const nextBreakMinutes = Math.min(policy.maxShortBreakMinutes, availableBreakMinutes);
+    const elapsedSeconds = record?.checkInAt ? Math.max(0, Math.floor(((record.checkOutAt ?? now).getTime() - record.checkInAt.getTime()) / 1000)) : 0;
+    const completedBreakSeconds = record?.breaks.reduce((sum, item) => sum + (item.endedAt
+      ? (item.endedAt.getTime() - item.startedAt.getTime()) / 1000
+      : (now.getTime() - item.startedAt.getTime()) / 1000), 0) ?? 0;
+    const productiveSeconds = Math.max(0, Math.floor(elapsedSeconds - completedBreakSeconds));
+    return {
+      date, status, record, shift, calculatedAt: now.toISOString(), elapsedSeconds, productiveSeconds,
+      breakPolicy: { permittedShortBreaks: policy.permittedShortBreaks, maxShortBreakMinutes: policy.maxShortBreakMinutes, totalShortBreakMinutes: policy.totalShortBreakMinutes, remainingTodayMinutes: availableBreakMinutes },
+      lunch: { startTime: policy.lunchStartTime, endTime: policy.lunchEndTime, durationMinutes: policy.lunchDurationMinutes, flexible: policy.lunchFlexible },
+      activeBreak: activeBreak ? {
+        id: activeBreak.id,
+        startedAt: activeBreak.startedAt,
+        elapsedSeconds: elapsedBreakSeconds,
+        elapsedMinutes: Math.floor(elapsedBreakSeconds / 60),
+        remainingSeconds: Math.max(0, currentBreakAllowance * 60 - elapsedBreakSeconds),
+        remainingMinutes: Math.max(0, currentBreakAllowance - Math.floor(elapsedBreakSeconds / 60)),
+        allowedMinutes: currentBreakAllowance,
+        exceeded: elapsedBreakSeconds > currentBreakAllowance * 60,
+      } : null,
+      nextBreakMinutes,
+      completedBreaks: record?.breaks.filter((item) => item.endedAt).length ?? 0,
+    };
+  }
+
+  async startBreak(user: JwtPayload) {
+    const { orgId, employee } = await this.resolveEmployee(user);
+    const date = this.toDateOnly(new Date(), this.employeeTimeZone(employee));
+    const policy = await this.getAttendancePolicy(orgId);
+    let record = await this.prisma.attendanceRecord.findUnique({ where: { organizationId_employeeProfileId_date: { organizationId: orgId, employeeProfileId: employee.id, date: new Date(`${date}T00:00:00Z`) } }, include: { breaks: true } });
+    if (!record) record = await this.prisma.attendanceRecord.findFirst({
+      where: { organizationId: orgId, employeeProfileId: employee.id, checkInAt: { not: null }, checkOutAt: null, shift: { is: { crossesMidnight: true } } },
+      include: { breaks: true },
+      orderBy: { date: 'desc' },
+    });
+    if (!record?.checkInAt || record.checkOutAt) throw new BadRequestException('Punch in before starting a break.');
+    if (record.breaks.some((item) => !item.endedAt)) throw new BadRequestException('A break is already in progress.');
+    if (record.breaks.length >= policy.permittedShortBreaks) throw new BadRequestException('Your permitted number of short breaks has been used.');
+    const actualTotal = record.breaks.reduce((sum, item) => sum + (item.durationMinutes ?? (item.endedAt ? Math.ceil((item.endedAt.getTime() - item.startedAt.getTime()) / 60000) : 0)), 0);
+    if (actualTotal >= policy.totalShortBreakMinutes) throw new BadRequestException('Your permitted total short-break duration has been used.');
+    try { return await this.prisma.$transaction(async (tx) => {
+      const started = await tx.attendanceBreak.create({ data: { organizationId: orgId, attendanceRecordId: record.id, employeeProfileId: employee.id } });
+      await tx.auditLog.create({ data: { organizationId: orgId, userId: user.sub, action: 'attendance.break.start', entityType: 'AttendanceBreak', entityId: started.id, newValues: { attendanceRecordId: record.id } } });
+      return { ...started, allowedMinutes: Math.min(policy.maxShortBreakMinutes, policy.totalShortBreakMinutes - actualTotal) };
+    }); } catch (error) {
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') throw new ConflictException('A break is already in progress.');
+      throw error;
+    }
+  }
+
+  async resumeWork(user: JwtPayload) {
+    const { orgId, employee } = await this.resolveEmployee(user);
+    const active = await this.prisma.attendanceBreak.findFirst({ where: { organizationId: orgId, employeeProfileId: employee.id, endedAt: null }, orderBy: { startedAt: 'desc' } });
+    if (!active) throw new BadRequestException('There is no active break to end.');
+    const policy = await this.getAttendancePolicy(orgId);
+    const record = await this.prisma.attendanceRecord.findFirst({
+      where: { id: active.attendanceRecordId, organizationId: orgId },
+      include: { breaks: true },
+    });
+    const completedBeforeActive = record?.breaks.filter((item) => item.endedAt && item.startedAt < active.startedAt)
+      .reduce((sum, item) => sum + (item.endedAt!.getTime() - item.startedAt.getTime()) / 60_000, 0) ?? 0;
+    const allowedMinutes = Math.min(policy.maxShortBreakMinutes, Math.max(0, policy.totalShortBreakMinutes - completedBeforeActive));
+    const now = new Date();
+    const deadline = new Date(active.startedAt.getTime() + allowedMinutes * 60_000);
+    const endedAt = allowedMinutes > 0 && now >= deadline ? deadline : now;
+    const durationMinutes = Math.max(0, Math.ceil((endedAt.getTime() - active.startedAt.getTime()) / 60000));
+    return this.prisma.$transaction(async (tx) => {
+      const result = await tx.attendanceBreak.updateMany({ where: { id: active.id, organizationId: orgId, endedAt: null }, data: { endedAt, durationMinutes } });
+      if (result.count !== 1) throw new BadRequestException('The break has already been ended.');
+      await tx.auditLog.create({ data: { organizationId: orgId, userId: user.sub, action: 'attendance.break.end', entityType: 'AttendanceBreak', entityId: active.id, oldValues: { startedAt: active.startedAt.toISOString() }, newValues: { endedAt: endedAt.toISOString(), durationMinutes } } });
+      return { id: active.id, startedAt: active.startedAt, endedAt, durationMinutes, exceeded: durationMinutes > policy.maxShortBreakMinutes };
+    });
   }
 
   async requirements(user: JwtPayload) {
@@ -32,10 +193,16 @@ export class AttendanceService {
     const attendanceLocationRequired = typeof snapshot.attendanceLocationRequired === 'boolean'
       ? snapshot.attendanceLocationRequired
       : subscription.plan.key === 'enterprise';
-    return { requireImage: true, requireLocation: attendanceLocationRequired, planKey: subscription.plan.key };
+    const attendancePolicy = await this.getAttendancePolicy(orgId);
+    return {
+      requireImage: true,
+      requireLocation: attendanceLocationRequired,
+      planKey: subscription.plan.key,
+      maxGpsAccuracyMeters: attendancePolicy.maxGpsAccuracyMeters,
+    };
   }
 
-  private validateEvidence(dto: CheckInDto | CheckOutDto, image: UploadedFile | undefined, requireLocation: boolean) {
+  private validateEvidence(dto: CheckInDto | CheckOutDto, image: UploadedFile | undefined, requireLocation: boolean, maxGpsAccuracyMeters: number) {
     if (!image) throw new BadRequestException('Attendance photo is required. Allow camera access and capture a photo before submitting.');
     const values = [dto.latitude, dto.longitude, dto.accuracy];
     const provided = values.some((value) => value !== undefined) || dto.locationCapturedAt !== undefined;
@@ -46,8 +213,10 @@ export class AttendanceService {
       throw new BadRequestException('Location evidence must include valid coordinates, accuracy, and capture time.');
     if (dto.latitude !== undefined && (!Number.isFinite(dto.latitude) || dto.latitude < -90 || dto.latitude > 90) ||
         dto.longitude !== undefined && (!Number.isFinite(dto.longitude) || dto.longitude < -180 || dto.longitude > 180) ||
-        dto.accuracy !== undefined && (!Number.isFinite(dto.accuracy) || dto.accuracy < 0 || dto.accuracy > 100000))
-      throw new BadRequestException('Location coordinates are invalid. Capture your location again.');
+        dto.accuracy !== undefined && (!Number.isFinite(dto.accuracy) || dto.accuracy < 0))
+      throw new BadRequestException('Attendance location could not be verified. Check device location permissions and try again.');
+    if (requireLocation && dto.accuracy !== undefined && dto.accuracy > maxGpsAccuracyMeters)
+      throw new BadRequestException(`Location accuracy (${dto.accuracy} m) exceeds your organization's ${maxGpsAccuracyMeters} m attendance limit. Please try again in an area with a better GPS signal.`);
     const locationAt = dto.locationCapturedAt ? new Date(dto.locationCapturedAt) : undefined;
     if (locationAt && (!Number.isFinite(locationAt.getTime()) || Math.abs(Date.now() - locationAt.getTime()) > 5 * 60 * 1000))
       throw new BadRequestException('Location capture must be current; please capture again.');
@@ -94,18 +263,29 @@ export class AttendanceService {
   }
 
   private async activeShift(orgId: string, employeeId: string, date: string): Promise<{ id: string; startTime: string; endTime: string; crossesMidnight: boolean; gracePeriodMinutes: number } | null> {
-    const assignment = await this.prisma.employeeShiftAssignment.findFirst({
-      where: {
-        organizationId: orgId,
-        employeeProfileId: employeeId,
-        effectiveFrom: { lte: new Date(`${date}T00:00:00Z`) },
-        OR: [{ effectiveTo: null }, { effectiveTo: { gte: new Date(`${date}T00:00:00Z`) } }],
-      },
+    const employee = await this.prisma.employeeProfile.findFirst({
+      where: { id: employeeId, organizationId: orgId, deletedAt: null },
+      select: { departmentId: true },
+    });
+    const effectiveDate = new Date(`${date}T00:00:00Z`);
+    const assignmentCriteria: Prisma.EmployeeShiftAssignmentWhereInput = {
+      organizationId: orgId,
+      effectiveFrom: { lte: effectiveDate },
+      OR: [{ effectiveTo: null }, { effectiveTo: { gte: effectiveDate } }],
+    };
+    const employeeAssignment = await this.prisma.employeeShiftAssignment.findFirst({
+      where: { ...assignmentCriteria, employeeProfileId: employeeId, departmentId: null },
       include: { shift: true },
       orderBy: { effectiveFrom: 'desc' },
     });
-    if (!assignment?.shift?.isActive) return null;
-    return assignment.shift;
+    if (employeeAssignment?.shift?.isActive) return employeeAssignment.shift;
+    if (!employee?.departmentId) return null;
+    const departmentAssignment = await this.prisma.employeeShiftAssignment.findFirst({
+      where: { ...assignmentCriteria, departmentId: employee.departmentId, employeeProfileId: null },
+      include: { shift: true },
+      orderBy: { effectiveFrom: 'desc' },
+    });
+    return departmentAssignment?.shift?.isActive ? departmentAssignment.shift : null;
   }
 
   private calculateLateMinutes(checkInAt: Date, shift: { startTime: string; gracePeriodMinutes: number } | null, timeZone: string, date: string): number {
@@ -116,23 +296,160 @@ export class AttendanceService {
     const diff = checkInAt.getTime() - allowed.getTime();
     return diff > 0 ? Math.round(diff / 60000) : 0;
   }
+
+  private async organizationTimeZone(organizationId: string): Promise<string> {
+    const organization = await this.prisma.organization.findUnique({ where: { id: organizationId }, select: { settings: true } });
+    const settings = organization?.settings && typeof organization.settings === 'object' && !Array.isArray(organization.settings)
+      ? organization.settings as Record<string, unknown> : {};
+    const candidate = typeof settings.timezone === 'string' ? settings.timezone : 'UTC';
+    try { new Intl.DateTimeFormat('en-US', { timeZone: candidate }); return candidate; } catch { return 'UTC'; }
+  }
+
+  async adminRoster(user: JwtPayload, query: AdminAttendanceRosterDto) {
+    const organizationId = this.getOrgId(user);
+    const timeZone = await this.organizationTimeZone(organizationId);
+    if (query.date) {
+      const parsedDate = new Date(`${query.date}T00:00:00.000Z`);
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(query.date) || Number.isNaN(parsedDate.getTime()) || parsedDate.toISOString().slice(0, 10) !== query.date) throw new BadRequestException('Attendance date must be a valid YYYY-MM-DD calendar date');
+    }
+    const organizationDate = this.toDateOnly(new Date(), timeZone);
+    const date = query.date ?? organizationDate;
+    const page = query.page ?? 1;
+    const pageSize = Math.min(query.pageSize ?? 100, 100);
+    const search = query.search?.trim();
+    const where: Prisma.EmployeeProfileWhereInput = {
+      organizationId, deletedAt: null, employmentStatus: 'ACTIVE',
+      ...(query.departmentId ? { departmentId: query.departmentId } : {}),
+      ...(search ? { OR: [
+        { employeeId: { contains: search, mode: 'insensitive' } },
+        { user: { firstName: { contains: search, mode: 'insensitive' } } },
+        { user: { lastName: { contains: search, mode: 'insensitive' } } },
+        { user: { email: { contains: search, mode: 'insensitive' } } },
+      ] } : {}),
+    };
+    const [employees, total] = await Promise.all([
+      this.prisma.employeeProfile.findMany({ where, orderBy: [{ user: { firstName: 'asc' } }, { employeeId: 'asc' }], skip: (page - 1) * pageSize, take: pageSize, select: { id: true, employeeId: true, departmentId: true, user: { select: { firstName: true, lastName: true, email: true } }, department: { select: { id: true, name: true } } } }),
+      this.prisma.employeeProfile.count({ where }),
+    ]);
+    const records = employees.length ? await this.prisma.attendanceRecord.findMany({ where: { organizationId, employeeProfileId: { in: employees.map((employee) => employee.id) }, OR: [
+      { date: new Date(`${date}T00:00:00.000Z`) },
+      ...(date === organizationDate ? [{ checkInAt: { not: null }, checkOutAt: null } as Prisma.AttendanceRecordWhereInput] : []),
+    ] }, orderBy: { date: 'desc' } }) : [];
+    return { date, organizationDate, timeZone, data: employees.map((employee) => ({ ...employee, attendance: records.find((record) => record.employeeProfileId === employee.id && record.date.toISOString().slice(0, 10) === date)
+      ?? (date === organizationDate ? records.find((record) => record.employeeProfileId === employee.id && record.checkInAt && !record.checkOutAt) : undefined)
+      ?? null })), page, pageSize, total, totalPages: Math.ceil(total / pageSize) };
+  }
+
+  async adminPunch(user: JwtPayload, employeeId: string, action: 'PUNCH_IN' | 'PUNCH_OUT') {
+    const organizationId = this.getOrgId(user);
+    const employee = await this.prisma.employeeProfile.findFirst({
+      where: { id: employeeId, organizationId, deletedAt: null, employmentStatus: 'ACTIVE' },
+      include: { user: { select: { id: true, timeZone: true, firstName: true, lastName: true } }, department: { select: { id: true, name: true } } },
+    });
+    if (!employee) throw new NotFoundException('Active employee not found in this organization');
+    const timeZone = await this.organizationTimeZone(organizationId);
+    const date = this.toDateOnly(new Date(), timeZone);
+    const now = new Date();
+    const policy = await this.getAttendancePolicy(organizationId);
+
+    if (action === 'PUNCH_IN') {
+      const existing = await this.prisma.attendanceRecord.findUnique({ where: { organizationId_employeeProfileId_date: { organizationId, employeeProfileId: employee.id, date: new Date(`${date}T00:00:00.000Z`) } } });
+      if (existing) throw new ConflictException('Attendance already exists for this employee today.');
+      const openRecord = await this.prisma.attendanceRecord.findFirst({ where: { organizationId, employeeProfileId: employee.id, checkInAt: { not: null }, checkOutAt: null }, select: { id: true } });
+      if (openRecord) throw new ConflictException('Employee already has an open attendance punch.');
+      const shift = await this.activeShift(organizationId, employee.id, date);
+      const effectiveShift = shift ? { ...shift, startTime: policy.officialStartTime ?? shift.startTime, gracePeriodMinutes: policy.gracePeriodMinutes ?? shift.gracePeriodMinutes } : null;
+      const lateMinutes = this.calculateLateMinutes(now, effectiveShift, timeZone, date);
+      const status = policy.halfDayAfterLateMinutes !== null && lateMinutes >= policy.halfDayAfterLateMinutes
+        ? AttendanceStatus.HALF_DAY : lateMinutes > policy.lateMarkAfterMinutes ? AttendanceStatus.LATE : AttendanceStatus.PRESENT;
+      try {
+        return await this.prisma.$transaction(async (tx) => {
+          const record = await tx.attendanceRecord.create({ data: { organizationId, employeeProfileId: employee.id, shiftId: shift?.id, date: new Date(`${date}T00:00:00.000Z`), checkInAt: now, source: AttendanceSource.MANUAL, status, lateMinutes }, include: { employeeProfile: { include: { user: { select: { firstName: true, lastName: true, email: true } }, department: { select: { id: true, name: true } } } }, shift: true } });
+          await tx.auditLog.create({ data: { organizationId, userId: user.sub, action: 'attendance.admin.punch_in', entityType: 'AttendanceRecord', entityId: record.id, newValues: { employeeProfileId: employee.id, employeeId: employee.employeeId, actedBy: user.sub, action, timestamp: now.toISOString(), date, source: 'MANUAL' } } });
+          return record;
+        }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+      } catch (error) {
+        if (error instanceof Prisma.PrismaClientKnownRequestError && (error.code === 'P2002' || error.code === 'P2034')) throw new ConflictException('Attendance was recorded concurrently. Refresh the employee status.');
+        throw error;
+      }
+    }
+
+    const openRecord = await this.prisma.attendanceRecord.findFirst({ where: { organizationId, employeeProfileId: employee.id, checkInAt: { not: null }, checkOutAt: null }, orderBy: { date: 'desc' } });
+    if (!openRecord?.checkInAt) throw new BadRequestException('Punch in is required before punch out.');
+    const checkInAt = openRecord.checkInAt;
+    if (now <= checkInAt) throw new BadRequestException('Punch out must be after punch in.');
+    if (await this.prisma.attendanceBreak.findFirst({ where: { organizationId, attendanceRecordId: openRecord.id, endedAt: null }, select: { id: true } })) throw new BadRequestException('Employee has an active break; resume work before punching out.');
+    const shift = openRecord.shiftId
+      ? await this.prisma.shift.findFirst({ where: { id: openRecord.shiftId, organizationId } })
+      : await this.activeShift(organizationId, employee.id, openRecord.date.toISOString().slice(0, 10));
+    const breaks = await this.prisma.attendanceBreak.findMany({ where: { organizationId, attendanceRecordId: openRecord.id, endedAt: { not: null } }, select: { startedAt: true, endedAt: true, durationMinutes: true } });
+    const breakMinutes = breaks.reduce((sum, item) => sum + (item.endedAt ? (item.endedAt.getTime() - item.startedAt.getTime()) / 60000 : item.durationMinutes ?? 0), 0);
+    const actualWorkMinutes = Math.max(0, Math.floor((now.getTime() - checkInAt.getTime()) / 60000 - breakMinutes));
+    let status = openRecord.status;
+    if (policy.fullDayWorkMinutes !== null && actualWorkMinutes < policy.fullDayWorkMinutes) status = AttendanceStatus.HALF_DAY;
+    if (shift) {
+      const recordDate = openRecord.date.toISOString().slice(0, 10);
+      const shiftEnd = this.zonedWallToUtc(recordDate, shift.endTime, timeZone);
+      const expectedEnd = shift.crossesMidnight && now < shiftEnd ? new Date(shiftEnd.getTime() + 86400000) : shiftEnd;
+      if (now < expectedEnd && status !== AttendanceStatus.LATE) status = AttendanceStatus.EARLY_LEAVE;
+    }
+    const updated = await this.prisma.$transaction(async (tx) => {
+      const changed = await tx.attendanceRecord.updateMany({ where: { id: openRecord.id, organizationId, checkOutAt: null }, data: { checkOutAt: now, actualWorkMinutes, status } });
+      if (changed.count !== 1) throw new ConflictException('Attendance was updated concurrently. Refresh the employee status.');
+      const record = await tx.attendanceRecord.findFirst({ where: { id: openRecord.id, organizationId }, include: { employeeProfile: { include: { user: { select: { firstName: true, lastName: true, email: true } }, department: { select: { id: true, name: true } } } }, shift: true } });
+      if (!record) throw new NotFoundException('Attendance record not found');
+      await tx.auditLog.create({ data: { organizationId, userId: user.sub, action: 'attendance.admin.punch_out', entityType: 'AttendanceRecord', entityId: record.id, oldValues: { checkInAt: checkInAt.toISOString() }, newValues: { employeeProfileId: employee.id, employeeId: employee.employeeId, actedBy: user.sub, action, timestamp: now.toISOString(), checkOutAt: now.toISOString(), actualWorkMinutes, status } } });
+      return record;
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+    return updated;
+  }
+
+  async bulkAdminPunch(user: JwtPayload, dto: BulkAdminAttendanceDto, action: 'PUNCH_IN' | 'PUNCH_OUT') {
+    const organizationId = this.getOrgId(user);
+    const employeeIds = [...new Set(dto.employeeIds)];
+    const allowed = await this.prisma.employeeProfile.findMany({ where: { organizationId, id: { in: employeeIds }, deletedAt: null, employmentStatus: 'ACTIVE', ...(dto.departmentId ? { departmentId: dto.departmentId } : {}) }, select: { id: true, employeeId: true } });
+    const allowedIds = new Set(allowed.map((employee) => employee.id));
+    const results: Array<{ employeeId: string; id?: string; status: 'UPDATED' | 'SKIPPED' | 'FAILED'; reason?: string }> = [];
+    for (const employeeId of employeeIds) {
+      if (!allowedIds.has(employeeId)) { results.push({ employeeId, status: 'FAILED', reason: 'Employee is not active in the selected organization and department.' }); continue; }
+      try {
+        const record = await this.adminPunch(user, employeeId, action);
+        results.push({ employeeId, id: record.id, status: 'UPDATED' });
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : 'Attendance update failed.';
+        const skipped = error instanceof ConflictException || reason.includes('Punch in is required') || reason.includes('active break');
+        results.push({ employeeId, status: skipped ? 'SKIPPED' : 'FAILED', reason });
+      }
+    }
+    return { action, departmentId: dto.departmentId ?? null, selected: employeeIds.length, updated: results.filter((item) => item.status === 'UPDATED').length, skipped: results.filter((item) => item.status === 'SKIPPED').length, failed: results.filter((item) => item.status === 'FAILED').length, results };
+  }
+
   async checkIn(user: JwtPayload, dto: CheckInDto, image?: UploadedFile, device?: string) {
     const { orgId, employee } = await this.resolveEmployee(user, dto.employeeId, 'attendance.manage');
     const policy = await this.requirements(user);
-    this.validateEvidence(dto, image, policy.requireLocation);
+    const policyValues = await this.getAttendancePolicy(orgId);
+    this.validateEvidence(dto, image, policy.requireLocation, policy.maxGpsAccuracyMeters);
     const timeZone = this.employeeTimeZone(employee);
     const date = dto.date || this.toDateOnly(new Date(), timeZone);
     const existing = await this.prisma.attendanceRecord.findUnique({
       where: { organizationId_employeeProfileId_date: { organizationId: orgId, employeeProfileId: employee.id, date: new Date(`${date}T00:00:00Z`) } },
     });
     if (existing) throw new BadRequestException('Attendance already recorded for this date');
+    const openRecord = await this.prisma.attendanceRecord.findFirst({
+      where: { organizationId: orgId, employeeProfileId: employee.id, checkInAt: { not: null }, checkOutAt: null },
+      select: { id: true },
+    });
+    if (openRecord) throw new BadRequestException('You already have an open attendance record. Punch out before starting another workday.');
 
     const shift = await this.activeShift(orgId, employee.id, date);
     const checkInAt = new Date();
-    const lateMinutes = this.calculateLateMinutes(checkInAt, shift, timeZone, date);
-    const status = lateMinutes > 0 ? AttendanceStatus.LATE : AttendanceStatus.PRESENT;
+    const effectiveShift = shift ? { ...shift, startTime: policyValues.officialStartTime ?? shift.startTime, gracePeriodMinutes: policyValues.gracePeriodMinutes ?? shift.gracePeriodMinutes } : null;
+    const lateMinutes = this.calculateLateMinutes(checkInAt, effectiveShift, timeZone, date);
+    const status = policyValues.halfDayAfterLateMinutes !== null && lateMinutes >= policyValues.halfDayAfterLateMinutes
+      ? AttendanceStatus.HALF_DAY
+      : lateMinutes > policyValues.lateMarkAfterMinutes ? AttendanceStatus.LATE : AttendanceStatus.PRESENT;
 
-    const imageRef = image ? await this.evidence.save(image) : undefined;
+    const imageRef = image ? await this.evidence.save(image, orgId, employee.id) : undefined;
     try {
     const created = await this.prisma.$transaction(async (tx) => {
     const createdRecord = await tx.attendanceRecord.create({
@@ -161,17 +478,24 @@ export class AttendanceService {
     return createdRecord;
     });
     if (status === AttendanceStatus.LATE) {
+      try {
       const recipients = await this.prisma.organizationMembership.findMany({ where: { organizationId: orgId, userId: { not: employee.userId }, isActive: true, accountAccessStatus: 'ACTIVE', role: { OR: [{ key: 'org_admin' }, { key: 'hr_manager', permissions: { some: { permission: { key: 'attendance.view' } } } }] } }, select: { userId: true } });
       await this.notifications.createForRecipients(recipients.map(({ userId }) => ({ organizationId: orgId, recipientUserId: userId, eventKey: `attendance:${created.id}:late`, eventType: 'ATTENDANCE_LATE', title: 'Late attendance alert', message: 'An employee checked in after their scheduled grace period.', relatedEntityType: 'AttendanceRecord', relatedEntityId: created.id })));
+      } catch { /* The record is committed; notification delivery must not undo a punch. */ }
     }
     return created;
-    } catch (error) { if (imageRef) await this.evidence.remove(imageRef); throw error; }
+    } catch (error) {
+      if (imageRef) await this.evidence.remove(imageRef);
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') throw new ConflictException('Attendance already recorded for this date');
+      throw error;
+    }
   }
 
   async checkOut(user: JwtPayload, dto: CheckOutDto, image?: UploadedFile, device?: string) {
     const { orgId, employee } = await this.resolveEmployee(user, dto.employeeId, 'attendance.manage');
     const policy = await this.requirements(user);
-    this.validateEvidence(dto, image, policy.requireLocation);
+    const policyValues = await this.getAttendancePolicy(orgId);
+    this.validateEvidence(dto, image, policy.requireLocation, policy.maxGpsAccuracyMeters);
     const openRecord = await this.prisma.attendanceRecord.findFirst({
       where: { organizationId: orgId, employeeProfileId: employee.id, checkOutAt: null },
       orderBy: { date: 'desc' },
@@ -180,6 +504,7 @@ export class AttendanceService {
 
     const checkOutAt = new Date();
     if (checkOutAt <= openRecord.checkInAt) throw new BadRequestException('Check-out must be after check-in');
+    if (await this.prisma.attendanceBreak.findFirst({ where: { organizationId: orgId, attendanceRecordId: openRecord.id, endedAt: null }, select: { id: true } })) throw new BadRequestException('Resume work before punching out.');
 
     const timeZone = this.employeeTimeZone(employee);
     const shift = openRecord.shiftId
@@ -187,6 +512,17 @@ export class AttendanceService {
       : await this.activeShift(orgId, employee.id, openRecord.date.toISOString().slice(0, 10));
 
     let status = openRecord.status;
+    const completedBreaks = await this.prisma.attendanceBreak.findMany({
+      where: { organizationId: orgId, attendanceRecordId: openRecord.id, endedAt: { not: null } },
+      select: { startedAt: true, endedAt: true, durationMinutes: true },
+    });
+    const deductedBreakSeconds = completedBreaks.reduce((sum, item) => sum + (item.endedAt
+      ? (item.endedAt.getTime() - item.startedAt.getTime()) / 1000
+      : (item.durationMinutes ?? 0) * 60), 0);
+    const actualWorkMinutes = Math.max(0, Math.floor(
+      (checkOutAt.getTime() - openRecord.checkInAt.getTime()) / 60000 - deductedBreakSeconds / 60,
+    ));
+    if (policyValues.fullDayWorkMinutes !== null && actualWorkMinutes < policyValues.fullDayWorkMinutes) status = AttendanceStatus.HALF_DAY;
     if (shift && openRecord.checkInAt) {
       const date = openRecord.date.toISOString().slice(0, 10);
       const shiftEnd = this.zonedWallToUtc(date, shift.endTime, timeZone);
@@ -194,13 +530,13 @@ export class AttendanceService {
       if (checkOutAt < actualEnd && status !== AttendanceStatus.LATE) status = AttendanceStatus.EARLY_LEAVE;
     }
 
-    const imageRef = image ? await this.evidence.save(image) : undefined;
+    const imageRef = image ? await this.evidence.save(image, orgId, employee.id) : undefined;
     try {
     const updated = await this.prisma.$transaction(async (tx) => {
     const updatedRecord = await tx.attendanceRecord.update({
       // Optimistic state guard prevents two simultaneous requests from closing the same punch.
       where: { id: openRecord.id, checkOutAt: null },
-      data: { checkOutAt, status, notes: dto.notes ?? openRecord.notes, checkOutImageRef: imageRef, checkOutLatitude: policy.requireLocation ? dto.latitude : undefined, checkOutLongitude: policy.requireLocation ? dto.longitude : undefined, checkOutAccuracy: policy.requireLocation ? dto.accuracy : undefined, checkOutDevice: device?.slice(0, 500) },
+      data: { checkOutAt, actualWorkMinutes, status, notes: dto.notes ?? openRecord.notes, checkOutImageRef: imageRef, checkOutLatitude: policy.requireLocation ? dto.latitude : undefined, checkOutLongitude: policy.requireLocation ? dto.longitude : undefined, checkOutAccuracy: policy.requireLocation ? dto.accuracy : undefined, checkOutDevice: device?.slice(0, 500) },
       include: {
         employeeProfile: { include: { user: { select: { firstName: true, lastName: true, email: true } } } },
         shift: { select: { id: true, name: true, startTime: true, endTime: true } },
@@ -307,7 +643,6 @@ export class AttendanceService {
     const checkInAt = dto.checkInAt ? new Date(dto.checkInAt) : existing.checkInAt;
     const checkOutAt = dto.checkOutAt ? new Date(dto.checkOutAt) : existing.checkOutAt;
     if (checkInAt && checkOutAt && checkOutAt <= checkInAt) throw new BadRequestException('Check-out must be after check-in');
-
     let lateMinutes = existing.lateMinutes;
     if (dto.checkInAt && existing.shiftId) {
       const employee = existing.employeeProfile;
@@ -401,6 +736,45 @@ export class AttendanceService {
     return { data: items, meta: { page, pageSize, total, totalPages: Math.max(1, Math.ceil(total / pageSize)) } };
   }
 
+  async myHistory(user: JwtPayload, query: QueryAttendanceDto) {
+    const { orgId, employee } = await this.resolveEmployee(user);
+    const page = query.page ?? 1;
+    const pageSize = query.pageSize ?? 20;
+    const where: Prisma.AttendanceRecordWhereInput = { organizationId: orgId, employeeProfileId: employee.id };
+    if (query.status) where.status = query.status;
+    if (query.dateFrom || query.dateTo) {
+      where.date = {};
+      if (query.dateFrom) where.date.gte = new Date(`${query.dateFrom}T00:00:00Z`);
+      if (query.dateTo) where.date.lte = new Date(`${query.dateTo}T00:00:00Z`);
+    }
+
+    const [items, total] = await this.prisma.$transaction([
+      this.prisma.attendanceRecord.findMany({
+        where,
+        skip: (page - 1) * pageSize,
+        take: pageSize,
+        orderBy: { date: 'desc' },
+        select: {
+          id: true,
+          date: true,
+          status: true,
+          checkInAt: true,
+          checkOutAt: true,
+          lateMinutes: true,
+          actualWorkMinutes: true,
+          shift: { select: { name: true, startTime: true, endTime: true } },
+          breaks: {
+            orderBy: { startedAt: 'asc' },
+            select: { id: true, startedAt: true, endedAt: true, durationMinutes: true },
+          },
+        },
+      }),
+      this.prisma.attendanceRecord.count({ where }),
+    ]);
+
+    return { data: items, meta: { page, pageSize, total, totalPages: Math.max(1, Math.ceil(total / pageSize)) } };
+  }
+
   async listShifts(user: JwtPayload) {
     const orgId = this.getOrgId(user);
     return this.prisma.shift.findMany({ where: { organizationId: orgId }, orderBy: { name: 'asc' } });
@@ -420,10 +794,96 @@ export class AttendanceService {
 
   async assignShift(user: JwtPayload, dto: AssignShiftDto) {
     const orgId = this.getOrgId(user);
-    const employee = await this.prisma.employeeProfile.findFirst({ where: { id: dto.employeeId, organizationId: orgId, deletedAt: null } });
-    if (!employee) throw new NotFoundException('Employee not found');
-    const shift = await this.prisma.shift.findFirst({ where: { id: dto.shiftId, organizationId: orgId } });
-    if (!shift) throw new NotFoundException('Shift not found');
-    return this.prisma.employeeShiftAssignment.create({ data: { organizationId: orgId, employeeProfileId: dto.employeeId, shiftId: dto.shiftId, effectiveFrom: new Date(`${dto.effectiveFrom}T00:00:00Z`), effectiveTo: dto.effectiveTo ? new Date(`${dto.effectiveTo}T00:00:00Z`) : null } });
+    if (Boolean(dto.employeeId) === Boolean(dto.departmentId)) {
+      throw new BadRequestException('Assign a shift to exactly one employee or department');
+    }
+    const targetWhere = dto.employeeId
+      ? { employeeProfileId: dto.employeeId, departmentId: null }
+      : { departmentId: dto.departmentId, employeeProfileId: null };
+    const effectiveFrom = new Date(`${this.toDateOnly(new Date(dto.effectiveFrom), 'UTC')}T00:00:00.000Z`);
+    const requestedEffectiveTo = dto.effectiveTo
+      ? new Date(`${this.toDateOnly(new Date(dto.effectiveTo), 'UTC')}T00:00:00.000Z`)
+      : null;
+    if (Number.isNaN(effectiveFrom.getTime()) || (requestedEffectiveTo && Number.isNaN(requestedEffectiveTo.getTime()))) {
+      throw new BadRequestException('Shift assignment dates are invalid');
+    }
+    if (requestedEffectiveTo && requestedEffectiveTo < effectiveFrom) {
+      throw new BadRequestException('Shift assignment end date must be on or after its start date');
+    }
+
+    return this.prisma.$transaction(async (tx) => {
+      if (dto.employeeId) {
+        const employee = await tx.employeeProfile.findFirst({
+          where: { id: dto.employeeId, organizationId: orgId, deletedAt: null },
+          select: { id: true },
+        });
+        if (!employee) throw new NotFoundException('Employee not found');
+      } else {
+        const department = await tx.department.findFirst({
+          where: { id: dto.departmentId, organizationId: orgId, deletedAt: null },
+          select: { id: true },
+        });
+        if (!department) throw new NotFoundException('Department not found');
+      }
+      const shift = await tx.shift.findFirst({ where: { id: dto.shiftId, organizationId: orgId } });
+      if (!shift) throw new NotFoundException('Shift not found');
+
+      const sameDayAssignment = await tx.employeeShiftAssignment.findFirst({
+        where: { organizationId: orgId, ...targetWhere, effectiveFrom },
+        select: { id: true },
+      });
+      const futureAssignment = await tx.employeeShiftAssignment.findFirst({
+        where: { organizationId: orgId, ...targetWhere, effectiveFrom: { gt: effectiveFrom } },
+        orderBy: { effectiveFrom: 'asc' },
+        select: { effectiveFrom: true },
+      });
+      if (futureAssignment && requestedEffectiveTo && requestedEffectiveTo >= futureAssignment.effectiveFrom) {
+        throw new ConflictException('The shift assignment overlaps a later scheduled shift');
+      }
+
+      let effectiveTo = requestedEffectiveTo;
+      if (futureAssignment && !effectiveTo) {
+        effectiveTo = new Date(futureAssignment.effectiveFrom);
+        effectiveTo.setUTCDate(effectiveTo.getUTCDate() - 1);
+        if (effectiveTo < effectiveFrom) {
+          throw new ConflictException('A later shift is already scheduled for this employee');
+        }
+      }
+
+      const previousDay = new Date(effectiveFrom);
+      previousDay.setUTCDate(previousDay.getUTCDate() - 1);
+      await tx.employeeShiftAssignment.updateMany({
+        where: {
+          organizationId: orgId,
+          ...targetWhere,
+          effectiveFrom: { lt: effectiveFrom },
+          OR: [{ effectiveTo: null }, { effectiveTo: { gte: effectiveFrom } }],
+        },
+        data: { effectiveTo: previousDay },
+      });
+
+      const data = {
+        shiftId: dto.shiftId,
+        effectiveTo,
+      };
+      return sameDayAssignment
+        ? tx.employeeShiftAssignment.update({ where: { id: sameDayAssignment.id }, data })
+        : tx.employeeShiftAssignment.create({
+          data: {
+            organizationId: orgId,
+            ...targetWhere,
+            effectiveFrom,
+            ...data,
+          },
+        });
+    });
+  }
+
+  async listShiftAssignments(user: JwtPayload) {
+    const organizationId = this.getOrgId(user);
+    return this.prisma.employeeShiftAssignment.findMany({
+      where: { organizationId }, orderBy: [{ effectiveFrom: 'desc' }],
+      include: { shift: { select: { id: true, name: true, startTime: true, endTime: true, isActive: true } }, employeeProfile: { select: { id: true, employeeId: true, user: { select: { firstName: true, lastName: true } } } }, department: { select: { id: true, name: true } } },
+    });
   }
 }

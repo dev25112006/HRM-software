@@ -4,12 +4,13 @@ import { useEffect, useState } from 'react';
 import { useRouter, usePathname } from 'next/navigation';
 import Link from 'next/link';
 import {
-  BarChart, Building2, ChevronLeft, ChevronRight, CreditCard, FileText,
+  BarChart, Building2, ChevronLeft, ChevronRight, CreditCard, FileText, Search,
   LayoutDashboard, Mail, Package, Settings, ShieldCheck, ShoppingCart, Users, UserPlus,
 } from 'lucide-react';
 import { fetchMe, logout as apiLogout } from '@/lib/auth';
 import * as P from '@/lib/platform';
 import { BrandLogo } from '@/components/branding/BrandLogo';
+import { GlobalSearch } from '@/components/layout/GlobalSearch';
 
 const navItems = [
   { href: '/platform', label: 'Dashboard', Icon: LayoutDashboard },
@@ -40,6 +41,15 @@ export default function PlatformLayout({ children }: { children: React.ReactNode
   const [mobileOpen, setMobileOpen] = useState(false);
   const [collapsed, setCollapsed] = useState(false);
   const [sidebarPreferenceLoaded, setSidebarPreferenceLoaded] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
+
+  useEffect(() => {
+    const openSearch = (event: KeyboardEvent) => {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') { event.preventDefault(); setSearchOpen(true); }
+    };
+    window.addEventListener('keydown', openSearch);
+    return () => window.removeEventListener('keydown', openSearch);
+  }, []);
 
   useEffect(() => {
     try { setCollapsed(window.localStorage.getItem('myr-platform-sidebar-collapsed') === 'true'); }
@@ -157,9 +167,12 @@ export default function PlatformLayout({ children }: { children: React.ReactNode
                   <h1 className="text-lg font-semibold text-foreground">{activeLabel}</h1>
                 </div>
               </div>
-              <div className="text-right">
+              <div className="flex items-center gap-3">
+                <button type="button" onClick={() => setSearchOpen(true)} aria-label="Search organizations" className="inline-flex items-center gap-2 rounded-lg border border-border px-3 py-2 text-sm text-muted-foreground hover:bg-muted"><Search className="h-4 w-4" /><span className="hidden sm:inline">Search</span><kbd className="hidden rounded border border-border px-1 text-[10px] sm:inline">Ctrl K</kbd></button>
+                <div className="text-right">
                 <p className="text-sm font-medium text-foreground">{user?.firstName} {user?.lastName}</p>
                 <p className="text-xs text-muted-foreground">Super Admin</p>
+                </div>
               </div>
             </div>
           </header>
@@ -168,6 +181,7 @@ export default function PlatformLayout({ children }: { children: React.ReactNode
           </main>
         </div>
       </div>
+      <GlobalSearch open={searchOpen} onClose={() => setSearchOpen(false)} platform />
     </div>
   );
 }

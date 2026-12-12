@@ -36,7 +36,9 @@ export class CheckInDto {
   @IsOptional() @Type(() => Number) @IsNumber() @Min(-180) @Max(180)
   longitude?: number;
 
-  @IsOptional() @Type(() => Number) @IsNumber() @Min(0) @Max(100000)
+  // Browser GeolocationCoordinates.accuracy is a radius in meters and can
+  // legitimately exceed 100m. Company policy may apply a configured limit.
+  @IsOptional() @Type(() => Number) @IsNumber() @Min(0)
   accuracy?: number;
 
   @IsOptional() @IsDateString()

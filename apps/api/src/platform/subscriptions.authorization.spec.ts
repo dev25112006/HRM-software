@@ -7,11 +7,11 @@ import { ForbiddenException } from '@nestjs/common';
 import { SubscriptionsController } from './subscriptions.controller';
 
 describe('SubscriptionsController authorization policy', () => {
-  it.each(['checkout', 'scheduleDowngrade', 'cancelDowngrade'] as const)(
-    '%s is restricted to organization admins with billing permission',
+  it.each(['checkout', 'addOnUsersCheckout', 'scheduleDowngrade', 'cancelDowngrade'] as const)(
+    '%s is restricted to tenant billing roles with billing permission',
     (method) => {
       const handler = SubscriptionsController.prototype[method];
-      expect(Reflect.getMetadata(ROLES_KEY, handler)).toEqual(['org_admin']);
+      expect(Reflect.getMetadata(ROLES_KEY, handler)).toEqual(['org_admin', 'hr_manager']);
       expect(Reflect.getMetadata(PERMISSIONS_KEY, handler)).toEqual(['subscriptions.billing.manage']);
     },
   );
@@ -25,11 +25,11 @@ describe('SubscriptionsController authorization policy', () => {
     },
   );
 
-  it('allows an organization admin with trusted billing permission to schedule changes', () => {
+  it.each(['org_admin', 'hr_manager'])('%s can use billing routes with trusted billing permission', (role) => {
     const handler = SubscriptionsController.prototype.scheduleDowngrade;
     const reflector = { getAllAndOverride: jest.fn().mockReturnValue(['subscriptions.billing.manage']) };
     const guard = new PermissionsGuard(reflector as never);
-    const context = { getHandler: () => handler, getClass: () => SubscriptionsController, switchToHttp: () => ({ getRequest: () => ({ user: { role: 'org_admin', permissions: ['subscriptions.billing.manage'] } }) }) } as never;
+    const context = { getHandler: () => handler, getClass: () => SubscriptionsController, switchToHttp: () => ({ getRequest: () => ({ user: { role, permissions: ['subscriptions.billing.manage'] } }) }) } as never;
     expect(guard.canActivate(context)).toBe(true);
   });
 
@@ -58,5 +58,20 @@ describe('SubscriptionsController authorization policy', () => {
     );
     expect(subscriptions.scheduleDowngrade).toHaveBeenCalledWith('org-a', 'admin-a', 'professional');
     expect(subscriptions.scheduleDowngrade).not.toHaveBeenCalledWith('org-b', expect.anything(), expect.anything());
+  });
+
+  it('creates an add-on checkout for the authenticated organization and requested quantity', async () => {
+    const commerce = { createAdditionalUserCheckoutSession: jest.fn().mockResolvedValue({ paymentSession: {} }) };
+    const controller = new SubscriptionsController({} as never, commerce as never);
+    await controller.addOnUsersCheckout(
+      { user: { sub: 'hr-admin', orgId: 'org-a' } } as never,
+      'request-key-123',
+      { quantity: 3 },
+    );
+    expect(commerce.createAdditionalUserCheckoutSession).toHaveBeenCalledWith(
+      { sub: 'hr-admin', orgId: 'org-a' },
+      3,
+      'request-key-123',
+    );
   });
 });

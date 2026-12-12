@@ -1,20 +1,56 @@
 'use client';
 
 import { useEffect, useMemo, useState } from 'react';
+import Link from 'next/link';
+import {
+  Briefcase,
+  Calendar,
+  ClipboardCheck,
+  Filter,
+  Download,
+  UserCheck,
+  UserPlus,
+  Users,
+  Umbrella,
+} from 'lucide-react';
 import { apiFetch } from '@/lib/http';
 import type { AuthUser } from '@/lib/auth';
+import { PrivateImage } from '@/components/PrivateImage';
+import { resolveAvatarUrl } from '@/lib/http';
 
 type Point = { label: string; value: number };
-type Workforce = { total: number; active: number; inactive: number; joiners: number; recentJoiners: Array<{ employeeId: string; hireDate: string; user: { firstName: string; lastName: string }; department: { name: string } | null; designation: { name: string } | null }>; byDepartment: Array<{ departmentId: string | null; name: string; count: number }>; byEmploymentType: Array<{ type: string; count: number }>; joinersByMonth: Array<{ month: string; count: number }> };
-type Attendance = { totalRecords: number; present: number; absent: number; late: number; attendancePercent: number; history: Array<{ date: string; status: string; checkInAt: string | null; checkOutAt: string | null; employeeProfile: { employeeId: string; user: { firstName: string; lastName: string } } }>; byDepartment: Array<{ department: string; count: number }>; trend: Array<{ date: string; count: number }> };
-type Leave = { total: number; byStatus: Array<{ status: string; count: number }>; byType: Array<{ type: string; count: number }>; recentApplications: Array<{ status: string; startDate: string; endDate: string; daysRequested: number; createdAt: string; leaveType: { name: string }; employeeProfile: { employeeId: string; user: { firstName: string; lastName: string } } }> };
+type Workforce = { total: number; active: number; inactive: number; joiners: number; recentJoiners: Array<{ employeeId: string; hireDate: string; user: { id: string; firstName: string; lastName: string; avatarUrl: string | null }; department: { name: string } | null; designation: { name: string } | null }>; byStatus: Array<{ status: string; count: number }>; byDepartment: Array<{ departmentId: string | null; name: string; count: number }>; byEmploymentType: Array<{ type: string; count: number }>; joinersByMonth: Array<{ month: string; count: number }> };
+type Attendance = { totalRecords: number; present: number; absent: number; late: number; attendancePercent: number; byStatus: Array<{ status: string; count: number }>; history: Array<{ date: string; status: string; checkInAt: string | null; checkOutAt: string | null; employeeProfile: { employeeId: string; designation: { name: string } | null; user: { id: string; firstName: string; lastName: string; avatarUrl: string | null } } }>; byDepartment: Array<{ department: string; count: number }>; trend: Array<{ date: string; count: number }> };
+type Leave = { total: number; onLeaveToday?: number; byStatus: Array<{ status: string; count: number }>; byType: Array<{ type: string; count: number }>; recentApplications: Array<{ status: string; startDate: string; endDate: string; daysRequested: number; createdAt: string; leaveType: { name: string }; employeeProfile: { employeeId: string; user: { firstName: string; lastName: string } } }> };
 type AttendanceSummary = { date: string; totalEmployees: number; present: number; late: number; absent: number; onLeave: number; halfDay: number; earlyLeave: number; notCheckedIn: number };
-type Recruitment = { openJobs: number; applicants: number; interviews: number };
+type Recruitment = { openJobs: number; openPositions?: number; applicants: number; interviews: number };
+type Application = { id: string; stage: string; appliedAt: string; candidate: { firstName: string; lastName: string; experienceYears: number | null }; jobOpening: { title: string } };
+type DirectoryEmployee = { employeeId: string; hireDate: string; user: { id: string; firstName: string; lastName: string; avatarUrl: string | null }; department: { name: string } | null; designation: { name: string } | null };
+type Birthday = { id: string; employeeName: string; department: string; date: string; daysUntil: number };
+type Notification = { id: string; title: string; message: string; eventType: string; createdAt: string; readAt: string | null };
+type ShiftAssignment = { id: string; effectiveFrom: string; effectiveTo: string | null; shift: { name: string; startTime: string; endTime: string }; employeeProfile: { employeeId: string; user: { firstName: string; lastName: string } }; department: { name: string } | null };
 type Documents = { completion: { pending: number; missing: number; rejected: number } };
 type Payroll = { totals: { processedRecords: number }; byStatus: Array<{ status: string; count: number }> };
 type LoadState<T> = { value: T | null; error: string; loading: boolean };
 
-const palette = ['var(--primary)', 'var(--success)', 'var(--warning)', 'var(--danger)', 'var(--muted-foreground)', 'var(--accent)'];
+const employmentStatusColors: Record<string, string> = {
+  ACTIVE: 'var(--success)',
+  PROBATION: 'var(--info)',
+  LEAVE_WITHOUT_PAY: 'var(--warning)',
+  NOTICE_PERIOD: 'var(--accent)',
+  TERMINATED: 'var(--danger)',
+  RESIGNED: 'var(--danger)',
+  RETIRED: 'var(--muted-foreground)',
+  INACTIVE: 'var(--muted-foreground)',
+};
+const attendanceStatusColors: Record<string, string> = {
+  PRESENT: 'var(--success)',
+  LATE: 'var(--warning)',
+  ABSENT: 'var(--danger)',
+  ON_LEAVE: 'var(--info)',
+  HALF_DAY: 'var(--accent)',
+  EARLY_LEAVE: 'var(--muted-foreground)',
+};
 
 async function fetchReport<T>(path: string, query: string): Promise<T> {
   const response = await apiFetch(`${path}?${query}`);
@@ -23,29 +59,67 @@ async function fetchReport<T>(path: string, query: string): Promise<T> {
   return body as T;
 }
 
-function Card({ title, subtitle, children }: { title: string; subtitle: string; children: React.ReactNode }) {
-  return <article className="min-w-0 rounded-xl border border-border bg-card p-5 shadow-sm"><h2 className="font-semibold">{title}</h2><p className="mt-1 text-xs text-muted-foreground">{subtitle}</p><div className="mt-5">{children}</div></article>;
+function Card({ title, subtitle, action, children, className = '' }: { title: string; subtitle?: string; action?: React.ReactNode; children: React.ReactNode; className?: string }) {
+  return <article className={`min-w-0 overflow-hidden rounded-md border border-border bg-card shadow-[0_1px_2px_rgba(15,23,42,.12)] ${className}`}><div className="flex min-h-14 items-center justify-between gap-3 border-b border-border px-5 py-3"><div><h2 className="text-sm font-semibold">{title}</h2>{subtitle && <p className="mt-1 text-xs text-muted-foreground">{subtitle}</p>}</div>{action}</div><div className="p-5">{children}</div></article>;
 }
+
+function ReferenceEmpty({ children }: { children: React.ReactNode }) { return <div className="flex min-h-36 items-center justify-center rounded-md border border-dashed border-border bg-muted/20 px-5 py-6 text-center text-sm text-muted-foreground">{children}</div>; }
 
 function EmptyChart({ text }: { text: string }) { return <div className="flex h-48 items-center justify-center rounded-lg border border-dashed border-border px-4 text-center text-sm text-muted-foreground">{text}</div>; }
 
-function PieChart({ points }: { points: Point[] }) {
-  const positive = points.filter((point) => point.value > 0);
-  const data = positive.length > 8 ? [...positive.slice(0, 7), { label: 'Other', value: positive.slice(7).reduce((sum, item) => sum + item.value, 0) }] : positive;
-  const total = data.reduce((sum, point) => sum + point.value, 0);
-  if (!total) return <EmptyChart text="No records in this period." />;
-  let acc = 0;
-  const stops = data.map((point, index) => {
-    const start = (acc / total) * 100; acc += point.value;
-    return `${palette[index % palette.length]} ${start}% ${(acc / total) * 100}%`;
-  }).join(', ');
-  return <div className="flex min-h-48 flex-wrap items-center justify-center gap-6"><div role="img" aria-label={`Distribution pie chart; ${data.map((p) => `${p.label} ${p.value}`).join(', ')}`} className="h-40 w-40 shrink-0 rounded-full" style={{ background: `conic-gradient(${stops})` }}><div className="m-10 flex h-20 w-20 items-center justify-center rounded-full bg-card text-center text-xs text-muted-foreground">{total}<br />total</div></div><ul className="space-y-2 text-sm">{data.slice(0, 7).map((point, index) => <li key={point.label} className="flex items-center gap-2"><span className="h-2.5 w-2.5 rounded-sm" style={{ backgroundColor: palette[index % palette.length] }} />{point.label}<span className="ml-2 font-semibold">{point.value}</span></li>)}</ul></div>;
+function DepartmentBars({ points }: { points: Point[] }) {
+  const data = points.slice(0, 7);
+  const max = Math.max(1, ...data.map((point) => point.value));
+  if (!data.some((point) => point.value > 0)) return <EmptyChart text="No department employee records are available." />;
+  return <div className="space-y-2.5">{data.map((point) => <div key={point.label} className="grid grid-cols-[5rem_minmax(0,1fr)_2rem] items-center gap-2 text-[11px]"><span className="truncate text-right" title={point.label}>{point.label}</span><div className="relative h-7 border-b border-dashed border-border"><div className="absolute inset-y-1 left-0 rounded-full bg-primary" style={{ width: `${point.value / max * 100}%` }} /></div><span className="text-right tabular-nums text-muted-foreground">{point.value}</span></div>)}</div>;
 }
 
-function BarChart({ points }: { points: Point[] }) {
-  const data = points.slice(0, 8); const max = Math.max(1, ...data.map((p) => p.value));
-  if (!data.some((p) => p.value > 0)) return <EmptyChart text="No records in this period." />;
-  return <div className="space-y-3">{data.map((point) => <div key={point.label} className="grid grid-cols-[minmax(75px,1fr)_3fr_2rem] items-center gap-3 text-xs"><span className="truncate" title={point.label}>{point.label}</span><div className="h-3 overflow-hidden rounded-full bg-muted"><div className="h-full rounded-full bg-primary" style={{ width: `${(point.value / max) * 100}%` }} /></div><span className="text-right font-semibold tabular-nums">{point.value}</span></div>)}</div>;
+function StatusDonut({ points, colors }: { points: Point[]; colors: Record<string, string> }) {
+  const data = points.filter((point) => point.value > 0);
+  const total = data.reduce((sum, point) => sum + point.value, 0);
+  if (!total) return <EmptyChart text="No records in this period." />;
+  let offset = 0;
+  const stops = data.map((point) => {
+    const color = colors[point.label] ?? 'var(--muted-foreground)';
+    const start = offset / total * 100;
+    offset += point.value;
+    return `${color} ${start}% ${offset / total * 100}%`;
+  }).join(', ');
+  return (
+    <div className="flex min-h-48 flex-wrap items-center justify-center gap-6">
+      <div role="img" aria-label={`Status distribution: ${data.map((point) => `${point.label.replaceAll('_', ' ')} ${point.value}`).join(', ')}`} className="grid h-40 w-40 shrink-0 place-items-center rounded-full" style={{ background: `conic-gradient(${stops})` }}>
+        <div className="grid h-24 w-24 place-items-center rounded-full bg-card text-center"><span><strong className="block text-2xl tabular-nums">{total}</strong><small className="text-muted-foreground">total</small></span></div>
+      </div>
+      <ul className="space-y-2 text-sm">{data.map((point) => <li key={point.label} className="flex items-center gap-2"><span className="h-2.5 w-2.5 rounded-sm" style={{ backgroundColor: colors[point.label] ?? 'var(--muted-foreground)' }} />{point.label.replaceAll('_', ' ').toLowerCase()}<strong className="ml-2 tabular-nums">{point.value}</strong></li>)}</ul>
+    </div>
+  );
+}
+
+function EmployeeStatus({ workforce }: { workforce: Workforce }) {
+  const rows = workforce.byStatus.filter((item) => item.count > 0);
+  const total = rows.reduce((sum, item) => sum + item.count, 0);
+  if (!total) return <EmptyChart text="No employee status records are available." />;
+  return (
+    <div>
+      <div role="img" aria-label={`Employee status distribution across ${total} employees`} className="flex h-4 overflow-hidden rounded-full bg-muted">
+        {rows.map((item) => <span key={item.status} title={`${item.status.replaceAll('_', ' ')}: ${item.count}`} style={{ width: `${item.count / total * 100}%`, backgroundColor: employmentStatusColors[item.status] ?? 'var(--muted-foreground)' }} />)}
+      </div>
+      <ul className="mt-4 grid gap-2 sm:grid-cols-2">
+        {rows.map((item) => <li key={item.status} className="flex items-center justify-between gap-3 rounded-lg border border-border px-3 py-2 text-sm">
+          <span className="flex min-w-0 items-center gap-2"><span className="h-2.5 w-2.5 shrink-0 rounded-full" style={{ backgroundColor: employmentStatusColors[item.status] ?? 'var(--muted-foreground)' }} /><span className="truncate capitalize">{item.status.replaceAll('_', ' ').toLowerCase()}</span></span>
+          <span className="shrink-0 text-right"><strong className="tabular-nums">{item.count}</strong><small className="ml-2 text-muted-foreground">{Math.round(item.count / total * 100)}%</small></span>
+        </li>)}
+      </ul>
+    </div>
+  );
+}
+
+function Avatar({ user, name }: { user: { id: string; avatarUrl: string | null }; name: string }) {
+  const source = resolveAvatarUrl(user.avatarUrl, user.id);
+  return <span className="relative grid h-10 w-10 shrink-0 place-items-center overflow-hidden rounded-full bg-primary/10 text-xs font-semibold text-primary">
+    {name.split(/\s+/).map((part) => part[0]).join('').slice(0, 2).toUpperCase()}
+    {source && <PrivateImage src={source} alt="" className="absolute inset-0 h-full w-full object-cover" />}
+  </span>;
 }
 
 function TrendChart({ points, area = false }: { points: Point[]; area?: boolean }) {
@@ -58,15 +132,6 @@ function TrendChart({ points, area = false }: { points: Point[]; area?: boolean 
   return <div><svg role="img" aria-label={`${area ? 'Area' : 'Line'} chart: ${data.map((p) => `${p.label} ${p.value}`).join(', ')}`} viewBox={`0 0 ${width} ${height}`} className="h-44 w-full overflow-visible"><line x1={pad} y1={height - pad} x2={width - pad} y2={height - pad} stroke="currentColor" opacity=".18" />{area && <polygon points={fill} fill="var(--primary)" opacity=".14" />}<polyline points={line} fill="none" stroke="var(--primary)" strokeWidth="2.5" strokeLinejoin="round" strokeLinecap="round" />{coords.map(([x, y], index) => <circle key={`${x}-${index}`} cx={x} cy={y} r="3.5" fill="var(--primary)"><title>{`${data[index]?.label}: ${data[index]?.value}`}</title></circle>)}</svg><div className="flex justify-between gap-2 text-[10px] text-muted-foreground"><span>{data[0]?.label}</span><span>{data[Math.floor(data.length / 2)]?.label}</span><span>{data[data.length - 1]?.label}</span></div></div>;
 }
 
-function monthlyPoints(from: string, to: string, values: Array<{ month: string; count: number }>): Point[] {
-  const start = new Date(`${from}T00:00:00Z`); const end = new Date(`${to}T00:00:00Z`);
-  const counts = new Map(values.map((item) => [item.month, item.count])); const points: Point[] = [];
-  for (const cursor = new Date(Date.UTC(start.getUTCFullYear(), start.getUTCMonth(), 1)); cursor <= end; cursor.setUTCMonth(cursor.getUTCMonth() + 1)) {
-    const key = cursor.toISOString().slice(0, 7); points.push({ label: key, value: counts.get(key) ?? 0 });
-  }
-  return points;
-}
-
 function useWidget<T>(path: string, query: string, enabled = true) {
   const [state, setState] = useState<LoadState<T>>({ value: null, error: '', loading: enabled });
   useEffect(() => { let active = true; if (!enabled) { setState({ value: null, error: '', loading: false }); return () => { active = false; }; } setState((old) => ({ ...old, loading: true, error: '' })); void fetchReport<T>(path, query).then((value) => { if (active) setState({ value, error: '', loading: false }); }).catch((cause) => { if (active) setState({ value: null, error: cause instanceof Error ? cause.message : 'Unable to load report', loading: false }); }); return () => { active = false; }; }, [path, query, enabled]);
@@ -75,71 +140,133 @@ function useWidget<T>(path: string, query: string, enabled = true) {
 
 function WidgetContent<T>({ state, children }: { state: LoadState<T>; children: (value: T) => React.ReactNode }) {
   if (state.loading) return <div aria-busy="true" className="h-48 animate-pulse rounded-lg bg-muted" />;
-  if (state.error) return <div role="alert" className="flex h-48 items-center justify-center rounded-lg border border-border bg-muted/50 p-4 text-center text-sm text-foreground">Unable to load this report: {state.error}</div>;
+  if (state.error) return <div role="alert" className="flex min-h-48 flex-col items-center justify-center gap-3 rounded-lg border border-border bg-muted/50 p-4 text-center text-sm text-muted-foreground"><span>This report could not be loaded. Your other dashboard sections are still available.</span><button type="button" onClick={() => window.location.reload()} className="rounded-md border border-border bg-card px-3 py-1.5 text-xs font-medium text-foreground hover:bg-muted">Retry dashboard data</button></div>;
   return state.value ? <>{children(state.value)}</> : <EmptyChart text="No data available." />;
+}
+
+function PendingLeaveList({ applications }: { applications: Leave['recentApplications'] }) {
+  const pending = applications.filter((item) => item.status === 'PENDING');
+  if (!pending.length) return <EmptyChart text="No pending leave requests in this period." />;
+  return (
+    <ul className="divide-y divide-border">
+      {pending.slice(0, 5).map((item, index) => (
+        <li key={`${item.employeeProfile.employeeId}-${item.createdAt}-${index}`} className="flex items-center justify-between gap-3 py-3 text-sm">
+          <div className="min-w-0">
+            <p className="truncate font-medium">{item.employeeProfile.user.firstName} {item.employeeProfile.user.lastName} · {item.leaveType.name}</p>
+            <p className="text-xs text-muted-foreground">{new Date(item.startDate).toLocaleDateString()} – {new Date(item.endDate).toLocaleDateString()} · {item.daysRequested} days</p>
+          </div>
+          <span className="shrink-0 rounded-full bg-warning/10 px-2.5 py-1 text-xs font-medium text-warning">Pending</span>
+        </li>
+      ))}
+    </ul>
+  );
 }
 
 export function DashboardAnalytics({ user }: { user: AuthUser | null }) {
   const isAdmin = user?.role === 'org_admin';
   const can = (permission: string) => isAdmin || Boolean(user?.permissions.includes(permission));
-  const hasPlanModule = (module: string) => user?.planModules == null || user.planModules.includes(module);
+  const hasPlanModule = (module: string) => user?.planModules == null || user.planModules.includes(module) || (module === 'employee-engagement' && user.planModules.includes('engagement'));
   const now = new Date();
-  const [period, setPeriod] = useState('quarter');
-  const initialStart = new Date(Date.UTC(now.getUTCFullYear(), Math.floor(now.getUTCMonth() / 3) * 3, 1));
+  const [period, setPeriod] = useState('month');
+  const initialStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
   const [from, setFrom] = useState(initialStart.toISOString().slice(0, 10)); const [to, setTo] = useState(now.toISOString().slice(0, 10));
   const [departmentId, setDepartmentId] = useState('');
   const [employmentType, setEmploymentType] = useState('');
   const [attendanceStatus, setAttendanceStatus] = useState('');
+  const [filtersOpen, setFiltersOpen] = useState(false);
+  const [calendarOpen, setCalendarOpen] = useState(false);
   const query = useMemo(() => new URLSearchParams({ from, to, ...(departmentId ? { departmentId } : {}) }).toString(), [from, to, departmentId]);
   const workforceQuery = useMemo(() => new URLSearchParams({ from, to, ...(departmentId ? { departmentId } : {}), ...(employmentType ? { employmentType } : {}) }).toString(), [from, to, departmentId, employmentType]);
   const attendanceQuery = useMemo(() => new URLSearchParams({ from, to, ...(departmentId ? { departmentId } : {}), ...(attendanceStatus ? { status: attendanceStatus } : {}) }).toString(), [from, to, departmentId, attendanceStatus]);
-  const workforce = useWidget<Workforce>('/reports/workforce', workforceQuery, can('employees.view'));
-  const departmentList = useWidget<Array<{ id: string; name: string }>>('/employees/departments', '', can('employees.view'));
-  const attendance = useWidget<Attendance>('/reports/attendance', attendanceQuery, can('attendance.view'));
-  const leave = useWidget<Leave>('/reports/leave', query, can('leave.view'));
-  const recruitment = useWidget<Recruitment>('/reports/recruitment', query, can('recruitment.view.dashboard'));
+  const workforce = useWidget<Workforce>('/reports/workforce', workforceQuery, can('employees.view') && hasPlanModule('employees'));
+  const departmentList = useWidget<Array<{ id: string; name: string }>>('/employees/departments', '', can('employees.view') && hasPlanModule('employees'));
+  const attendance = useWidget<Attendance>('/reports/attendance', attendanceQuery, can('attendance.view') && hasPlanModule('attendance'));
+  const leave = useWidget<Leave>('/reports/leave', query, can('leave.view') && hasPlanModule('leave'));
+  const recruitment = useWidget<Recruitment>('/reports/recruitment', query, can('recruitment.view.dashboard') && hasPlanModule('recruitment'));
+  const applications = useWidget<Application[]>('/recruitment/applications', '', can('recruitment.view.applications') && hasPlanModule('recruitment'));
+  const directory = useWidget<{ data: DirectoryEmployee[] }>('/employees?page=1&pageSize=5', '', can('employees.view') && hasPlanModule('employees'));
+  const birthdays = useWidget<Birthday[]>('/engagement/birthdays', `month=${now.getMonth() + 1}`, can('engagement.view') && hasPlanModule('employee-engagement'));
+  const notifications = useWidget<Notification[]>('/notifications', '');
+  const shiftAssignments = useWidget<ShiftAssignment[]>('/attendance/shift-assignments', '', can('attendance.view') && hasPlanModule('attendance'));
   const documents = useWidget<Documents>('/reports/documents', query, can('documents.view') && hasPlanModule('documents'));
-  const payroll = useWidget<Payroll>('/reports/payroll', query, can('payroll.view'));
-  const todayAttendance = useWidget<AttendanceSummary>('/attendance/summary', '', can('attendance.view'));
-  const pendingLeave = leave.value?.byStatus.find((item) => item.status === 'PENDING')?.count;
+  const payroll = useWidget<Payroll>('/reports/payroll', query, can('payroll.view') && hasPlanModule('payroll'));
+  const todayAttendance = useWidget<AttendanceSummary>('/attendance/summary', '', can('attendance.view') && hasPlanModule('attendance'));
   const pendingDocs = documents.value?.completion.pending;
   const summary = todayAttendance.value;
-  const rateDenominator = summary?.totalEmployees ?? 0;
-  const attendanceRate = summary && rateDenominator > 0
-    ? Math.round(((summary.present + summary.late + summary.halfDay + summary.earlyLeave) / rateDenominator) * 100)
-    : undefined;
-  const payrollStatus = payroll.value?.byStatus.map((item) => `${item.status.toLowerCase()}: ${item.count}`).join(' / ');
-  const kpis: Array<{ label: string; value: number | string | undefined; detail: string; state: LoadState<unknown> }> = [
-    ...(can('employees.view') ? [{ label: 'Total employees', value: workforce.value?.total, detail: 'Current organization headcount', state: workforce }] : []),
-    ...(can('employees.view') ? [{ label: 'Active employees', value: workforce.value?.active, detail: 'Employment status active', state: workforce }] : []),
-    ...(can('attendance.view') ? [
-      { label: 'Present today', value: summary ? summary.present + summary.late : undefined, detail: `${summary?.late ?? 0} late arrivals`, state: todayAttendance },
-      { label: 'Absent today', value: summary?.absent, detail: "From today's attendance summary", state: todayAttendance },
-      { label: 'On leave today', value: summary?.onLeave, detail: 'Recorded on-leave attendance', state: todayAttendance },
-      { label: 'Attendance rate', value: attendanceRate === undefined ? undefined : `${attendanceRate}%`, detail: 'Present, late, half day, and early leave', state: todayAttendance },
-    ] : []),
-    ...(can('leave.view') ? [{ label: 'Pending approvals', value: pendingLeave, detail: 'Leave requests awaiting review', state: leave }] : []),
-    ...(can('documents.view') && hasPlanModule('documents') ? [{ label: 'Documents pending', value: pendingDocs, detail: `${documents.value?.completion.missing ?? 0} missing`, state: documents }] : []),
-    ...(can('recruitment.view.dashboard') ? [{ label: 'Open positions', value: recruitment.value?.openJobs, detail: `${recruitment.value?.applicants ?? 0} applicants`, state: recruitment }] : []),
-    ...(can('payroll.view') ? [{ label: 'Payroll records', value: payroll.value?.totals.processedRecords, detail: payrollStatus || 'Processed records in range', state: payroll }] : []),
+  const [exporting, setExporting] = useState(false);
+  const [exportError, setExportError] = useState('');
+  const hasEmployees = can('employees.view') && hasPlanModule('employees');
+  const hasAttendance = can('attendance.view') && hasPlanModule('attendance');
+  const hasRecruitment = can('recruitment.view.dashboard') && hasPlanModule('recruitment');
+  const referenceKpis = [
+    { label: 'Attendance Overview', value: summary ? `${summary.present + summary.late}/${summary.totalEmployees}` : undefined, note: summary ? `${summary.late} late today` : 'Today’s attendance summary', icon: Calendar, color: '#F96324', href: '/attendance', state: todayAttendance },
+    { label: 'Total Employees', value: workforce.value?.total, note: 'Employees in this organization', icon: Users, color: '#0B5265', href: '/employees', state: workforce },
+    { label: 'Total No of Clients', value: undefined, note: 'Client records are not configured', icon: Users, color: '#2684FF', href: '', state: { value: null, error: '', loading: false } as LoadState<unknown> },
+    { label: 'Documents Pending', value: documents.value ? documents.value.completion.pending + documents.value.completion.missing + documents.value.completion.rejected : undefined, note: 'Missing, awaiting review, or resubmission required', icon: ClipboardCheck, color: '#F5368B', href: '/documents', state: documents },
+    { label: 'Open Positions', value: recruitment.value?.openPositions, note: 'Active vacancies in this organization', icon: Briefcase, color: '#B841C7', href: '/recruitment/jobs', state: recruitment },
+    { label: 'On Leave Today', value: leave.value?.onLeaveToday, note: 'Approved leave covering today', icon: Umbrella, color: '#E90012', href: '/leave', state: leave },
+    { label: 'Job Applicants', value: recruitment.value?.applicants, note: hasRecruitment ? `${recruitment.value?.openJobs ?? 0} open positions` : 'Recruitment is not available', icon: UserPlus, color: '#00C95A', href: '/recruitment', state: recruitment },
+    { label: 'New Hire', value: workforce.value?.joiners, note: `Hired ${from} – ${to}`, icon: UserCheck, color: '#202529', href: '/employees', state: workforce },
   ];
-  return <section className="space-y-5">
-    <div className="flex flex-wrap items-end gap-3 rounded-xl border border-border bg-card p-4"><label><span className="block text-xs font-medium text-muted-foreground">Period</span><select value={period} onChange={(event) => { const value = event.target.value; setPeriod(value); const date = new Date(); let dateFrom: Date; if (value === 'month') dateFrom = new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), 1)); else if (value === 'quarter') dateFrom = new Date(Date.UTC(date.getUTCFullYear(), Math.floor(date.getUTCMonth() / 3) * 3, 1)); else if (value === 'year') dateFrom = new Date(Date.UTC(date.getUTCFullYear(), 0, 1)); else { dateFrom = new Date(date); dateFrom.setDate(dateFrom.getDate() - 30); } setFrom(dateFrom.toISOString().slice(0, 10)); setTo(date.toISOString().slice(0, 10)); }} className="mt-1 rounded-md border border-border bg-background px-2 py-2 text-sm"><option value="month">This month</option><option value="quarter">This quarter</option><option value="year">This year</option><option value="30days">Last 30 days</option><option value="custom">Custom range</option></select></label><div><label className="block text-xs font-medium text-muted-foreground" htmlFor="analytics-from">From</label><input id="analytics-from" type="date" value={from} max={to} onChange={(event) => { setPeriod('custom'); setFrom(event.target.value); }} className="mt-1 rounded-md border border-border bg-background px-2 py-1.5 text-sm" /></div><div><label className="block text-xs font-medium text-muted-foreground" htmlFor="analytics-to">To</label><input id="analytics-to" type="date" value={to} min={from} max={now.toISOString().slice(0, 10)} onChange={(event) => { setPeriod('custom'); setTo(event.target.value); }} className="mt-1 rounded-md border border-border bg-background px-2 py-2 text-sm" /></div><label className="min-w-48"><span className="block text-xs font-medium text-muted-foreground">Department</span><select value={departmentId} onChange={(event) => setDepartmentId(event.target.value)} className="mt-1 w-full rounded-md border border-border bg-background px-2 py-2 text-sm"><option value="">All departments</option>{(departmentList.value ?? []).map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label><label><span className="block text-xs font-medium text-muted-foreground">Employment category</span><select value={employmentType} onChange={(event) => setEmploymentType(event.target.value)} className="mt-1 rounded-md border border-border bg-background px-2 py-2 text-sm"><option value="">All categories</option><option value="FULL_TIME">Full time</option><option value="PART_TIME">Part time</option><option value="CONTRACT">Contract</option><option value="INTERN">Intern</option><option value="SEASONAL">Seasonal</option></select></label><label><span className="block text-xs font-medium text-muted-foreground">Attendance status</span><select value={attendanceStatus} onChange={(event) => setAttendanceStatus(event.target.value)} className="mt-1 rounded-md border border-border bg-background px-2 py-2 text-sm"><option value="">All statuses</option><option value="PRESENT">Present</option><option value="LATE">Late</option><option value="ABSENT">Absent</option><option value="ON_LEAVE">On leave</option><option value="HALF_DAY">Half day</option><option value="EARLY_LEAVE">Early leave</option></select></label><button type="button" onClick={() => { setPeriod('quarter'); setFrom(initialStart.toISOString().slice(0, 10)); setTo(now.toISOString().slice(0, 10)); setDepartmentId(''); setEmploymentType(''); setAttendanceStatus(''); }} className="rounded-md border border-border px-3 py-2 text-sm hover:bg-muted">Reset</button></div>
-    <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">{kpis.map(({ label, value, detail, state }) => <article key={label} className="min-h-32 rounded-xl border border-border bg-card p-4 shadow-sm"><div className="flex items-start justify-between gap-3"><div><p className="text-sm font-medium text-muted-foreground">{label}</p><p className="mt-2 text-3xl font-semibold tracking-tight tabular-nums">{state.loading ? <span aria-label="Loading" className="inline-block h-8 w-16 animate-pulse rounded bg-muted" /> : state.error ? <span className="text-sm font-medium text-muted-foreground">Unavailable</span> : value ?? 'No data'}</p></div><span className="grid h-9 w-9 place-items-center rounded-lg bg-muted text-sm font-semibold text-muted-foreground" aria-hidden="true">{label.slice(0, 1)}</span></div><p className="mt-3 text-xs text-muted-foreground">{state.error ? `Could not load: ${state.error}` : detail}</p></article>)}</div>
-    <div className="grid gap-4 xl:grid-cols-2">
-      {can('employees.view') && <Card title="Employees by department" subtitle="Distribution of employee profiles"><WidgetContent state={workforce}>{(data) => <PieChart points={data.byDepartment.map((item) => ({ label: item.name, value: item.count }))} />}</WidgetContent></Card>}
-      {can('employees.view') && <Card title="Employment types" subtitle="Employee profile distribution"><WidgetContent state={workforce}>{(data) => <PieChart points={data.byEmploymentType.map((item) => ({ label: item.type.replaceAll('_', ' '), value: item.count }))} />}</WidgetContent></Card>}
-      {can('employees.view') && <Card title="Department headcount" subtitle="Current employees by department"><WidgetContent state={workforce}>{(data) => <BarChart points={data.byDepartment.map((item) => ({ label: item.name, value: item.count }))} />}</WidgetContent></Card>}
-      {can('employees.view') && <Card title="Employee growth" subtitle="Monthly hires in the selected period"><WidgetContent state={workforce}>{(data) => <TrendChart points={monthlyPoints(from, to, data.joinersByMonth)} />}</WidgetContent></Card>}
-      {can('attendance.view') && <Card title="Attendance trend" subtitle="Daily attendance records in selected period"><WidgetContent state={attendance}>{(data) => <TrendChart area points={data.trend.map((item) => ({ label: item.date, value: item.count }))} />}</WidgetContent></Card>}
-      {can('leave.view') && <Card title="Leave requests by type" subtitle="Requests in the selected period"><WidgetContent state={leave}>{(data) => <PieChart points={data.byType.map((item) => ({ label: item.type, value: item.count }))} />}</WidgetContent></Card>}
+  const downloadReport = async () => {
+    setExporting(true);
+    setExportError('');
+    try {
+      const params = new URLSearchParams({ section: 'overview', format: 'csv', from, to });
+      if (departmentId) params.set('departmentId', departmentId);
+      const response = await apiFetch(`/reports/export?${params}`);
+      if (!response.ok) {
+        const body = await response.json().catch(() => ({}));
+        throw new Error(typeof body.message === 'string' ? body.message : `Export failed (${response.status})`);
+      }
+      const url = URL.createObjectURL(await response.blob());
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = 'organization-dashboard.csv';
+      anchor.click();
+      URL.revokeObjectURL(url);
+    } catch (cause) {
+      setExportError(cause instanceof Error ? cause.message : 'Dashboard export failed.');
+    } finally {
+      setExporting(false);
+    }
+  };
+  const welcomeActions = [
+    ...(can('attendance.manage') && hasPlanModule('attendance') ? [{ label: 'Add Schedule', href: '/attendance/shifts', icon: Calendar }] : []),
+    ...(can('leave.approve') && hasPlanModule('leave') ? [{ label: 'Review Requests', href: '/leave/approvals', icon: ClipboardCheck }] : []),
+  ];
+  const directoryEmployees = directory.value?.data ?? [];
+  const recentNotifications = notifications.value?.slice(0, 6) ?? [];
+  const visibleApplications = applications.value?.slice(0, 4) ?? [];
+  const activeShifts = (shiftAssignments.value ?? []).filter((item) => !item.effectiveTo).slice(0, 4);
+  const monthLabel = new Intl.DateTimeFormat(undefined, { month: 'short', year: 'numeric' }).format(new Date(`${from}T00:00:00`));
+  return <section className="space-y-5 text-[13px]">
+    <div className="flex flex-wrap items-end justify-between gap-3"><div><h1 className="text-2xl font-semibold tracking-tight">{user?.role === 'hr_manager' ? 'HR Dashboard' : 'Admin Dashboard'}</h1></div><div className="flex flex-wrap items-center gap-2">{can('reports.view') && <button type="button" onClick={() => void downloadReport()} disabled={exporting} className="inline-flex h-10 items-center gap-2 rounded-md border border-border bg-card px-3 font-medium hover:bg-muted disabled:opacity-60"><Download className="h-4 w-4" aria-hidden="true" />{exporting ? 'Exporting…' : 'Export'}</button>}<div className="relative"><button type="button" aria-label="Choose dashboard month" aria-expanded={calendarOpen} onClick={() => setCalendarOpen((open) => !open)} className="inline-flex h-10 items-center gap-2 rounded-md border border-border bg-card px-3 hover:bg-muted"><Calendar className="h-4 w-4"/><span>{monthLabel}</span></button>{calendarOpen && <div className="absolute right-0 z-20 mt-2 rounded-md border border-border bg-card p-3 shadow-lg"><label className="grid gap-1 text-xs text-muted-foreground">Month and year<input aria-label="Dashboard month and year" type="month" value={from.slice(0, 7)} onChange={(event) => { const selected = event.target.value; if (!selected) return; const parts = selected.split('-').map(Number); const year = parts[0] ?? new Date().getFullYear(); const month = parts[1] ?? new Date().getMonth() + 1; const lastDay = new Date(year, month, 0).getDate(); const end = new Date(); const isCurrent = year === end.getFullYear() && month === end.getMonth() + 1; setPeriod('custom'); setFrom(`${selected}-01`); setTo(`${selected}-${String(isCurrent ? end.getDate() : lastDay).padStart(2, '0')}`); }} className="h-9 rounded-md border border-border bg-background px-2 text-sm text-foreground"/></label></div>}</div><select aria-label="Dashboard period" value={period} onChange={(event) => { const value = event.target.value; setPeriod(value); const date = new Date(); let dateFrom: Date; if (value === 'month') dateFrom = new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), 1)); else if (value === 'quarter') dateFrom = new Date(Date.UTC(date.getUTCFullYear(), Math.floor(date.getUTCMonth() / 3) * 3, 1)); else if (value === 'year') dateFrom = new Date(Date.UTC(date.getUTCFullYear(), 0, 1)); else { dateFrom = new Date(date); dateFrom.setDate(dateFrom.getDate() - 30); } setFrom(dateFrom.toISOString().slice(0, 10)); setTo(date.toISOString().slice(0, 10)); }} className="h-10 rounded-md bg-primary px-3 font-semibold text-primary-foreground"><option value="month">Month</option><option value="quarter">Quarter</option><option value="year">Year</option><option value="30days">Last 30 days</option><option value="custom">Custom range</option></select><button type="button" aria-expanded={filtersOpen} onClick={() => setFiltersOpen((open) => !open)} className="inline-flex h-10 items-center gap-2 rounded-md border border-border bg-card px-3 font-medium hover:bg-muted"><Filter className="h-4 w-4"/>Filters</button></div>{exportError && <p role="alert" className="basis-full text-sm text-danger">{exportError}</p>}</div>
+
+    <header className="flex flex-col gap-4 rounded-md border border-border bg-card p-4 shadow-[0_1px_2px_rgba(15,23,42,.12)] sm:flex-row sm:items-center sm:justify-between sm:px-5"><div className="flex min-w-0 items-center gap-3">{user && <Avatar user={{ id: user.id, avatarUrl: user.avatarUrl ?? null }} name={`${user.firstName} ${user.lastName}`} />}<div className="min-w-0"><h2 className="truncate text-lg font-semibold">Welcome Back, {user?.firstName ?? 'there'}</h2></div></div><div className="flex flex-wrap gap-2">{welcomeActions.map(({ label, href, icon: Icon }) => <Link key={href} href={href} className={`inline-flex h-10 items-center gap-2 rounded-md px-4 font-medium ${label === 'Review Requests' ? 'bg-primary text-primary-foreground' : 'border border-border bg-card hover:bg-muted'}`}><Icon className="h-4 w-4"/>{label}</Link>)}</div></header>
+
+    {filtersOpen && <div className="flex flex-wrap items-end gap-3 rounded-md border border-border bg-card p-3"><label><span className="sr-only">From</span><input aria-label="Start date" type="date" value={from} max={to} onChange={(event) => { setPeriod('custom'); setFrom(event.target.value); }} className="h-9 rounded-md border border-border bg-background px-2 text-xs"/></label><label><span className="sr-only">To</span><input aria-label="End date" type="date" value={to} min={from} max={now.toISOString().slice(0, 10)} onChange={(event) => { setPeriod('custom'); setTo(event.target.value); }} className="h-9 rounded-md border border-border bg-background px-2 text-xs"/></label>{hasEmployees && <label><span className="sr-only">Department filter</span><select aria-label="Department" value={departmentId} onChange={(event) => setDepartmentId(event.target.value)} className="h-9 rounded-md border border-border bg-background px-2 text-xs"><option value="">All Departments</option>{(departmentList.value ?? []).map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label>}{hasEmployees && <label><span className="sr-only">Employment category</span><select aria-label="Employment category" value={employmentType} onChange={(event) => setEmploymentType(event.target.value)} className="h-9 rounded-md border border-border bg-background px-2 text-xs"><option value="">All employment types</option><option value="FULL_TIME">Full time</option><option value="PART_TIME">Part time</option><option value="CONTRACT">Contract</option><option value="INTERN">Intern</option><option value="SEASONAL">Seasonal</option></select></label>}{hasAttendance && <label><span className="sr-only">Attendance status</span><select aria-label="Attendance status" value={attendanceStatus} onChange={(event) => setAttendanceStatus(event.target.value)} className="h-9 rounded-md border border-border bg-background px-2 text-xs"><option value="">All statuses</option>{['PRESENT','LATE','ABSENT','ON_LEAVE','HALF_DAY','EARLY_LEAVE'].map((status) => <option key={status} value={status}>{status.replaceAll('_',' ')}</option>)}</select></label>}<button type="button" onClick={() => { setPeriod('month'); const date = new Date(); const monthStart = new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), 1)); setFrom(monthStart.toISOString().slice(0, 10)); setTo(date.toISOString().slice(0, 10)); setDepartmentId(''); setEmploymentType(''); setAttendanceStatus(''); }} className="h-9 rounded-md border border-border px-3 text-xs hover:bg-muted">Reset</button></div>}
+
+    <div className="grid gap-4 xl:grid-cols-12"><div className="grid gap-3 sm:grid-cols-2 xl:col-span-8 xl:grid-cols-4">{referenceKpis.map(({ label, value, note, icon: Icon, color, href, state }) => { const content = <><span className="grid h-10 w-10 place-items-center rounded-full text-white" style={{backgroundColor:color}}><Icon className="h-4 w-4" aria-hidden="true"/></span><p className="mt-2 truncate text-xs text-muted-foreground">{label}</p><p className="mt-1 text-xl font-semibold tabular-nums">{state.loading ? <span aria-label="Loading" className="inline-block h-6 w-16 animate-pulse rounded bg-muted"/> : state.error ? <span className="text-sm text-muted-foreground">Unavailable</span> : value ?? <span className="text-sm font-medium text-muted-foreground">Unavailable</span>}</p><p className="mt-3 text-xs text-muted-foreground">{state.error ? 'Data could not be loaded' : note}</p></>; return href ? <Link key={label} href={href} className="min-h-40 rounded-md border border-border bg-card p-4 shadow-[0_1px_2px_rgba(15,23,42,.12)] transition-shadow hover:shadow-md">{content}</Link> : <article key={label} className="min-h-40 rounded-md border border-border bg-card p-4 shadow-[0_1px_2px_rgba(15,23,42,.12)]">{content}</article>; })}</div><Card title="Employees By Department" action={<span className="rounded-md border border-border px-2.5 py-1.5 text-xs">This Week</span>} className="xl:col-span-4">{hasEmployees ? <WidgetContent state={workforce}>{(data) => <><DepartmentBars points={data.byDepartment.map((item) => ({ label: item.name, value: item.count }))}/><p className="mt-4 text-xs text-muted-foreground">{data.total} employees across {data.byDepartment.length} departments</p></>}</WidgetContent> : <ReferenceEmpty>Employee reporting is not available for this role.</ReferenceEmpty>}</Card></div>
+
+    <div className="grid gap-4 xl:grid-cols-3">
+      {hasEmployees ? <Card title="Employee Status" action={<span className="rounded-md border border-border px-2.5 py-1.5 text-xs">This Week</span>}><WidgetContent state={workforce}>{(data) => <EmployeeStatus workforce={data}/>}</WidgetContent></Card> : <Card title="Employee Status"><ReferenceEmpty>Employee reporting is not available.</ReferenceEmpty></Card>}
+      {hasAttendance ? <Card title="Attendance Overview" action={<span className="rounded-md border border-border px-2.5 py-1.5 text-xs">Today</span>}><WidgetContent state={attendance}>{(data) => <StatusDonut points={data.byStatus.map((item) => ({label:item.status,value:item.count}))} colors={attendanceStatusColors}/>}</WidgetContent></Card> : <Card title="Attendance Overview"><ReferenceEmpty>Attendance reporting is not available.</ReferenceEmpty></Card>}
+      <Card title="Clock-In/Out" action={hasAttendance ? <Link href="/attendance" className="text-xs text-primary">View Attendance</Link> : undefined}>
+        {hasAttendance ? <WidgetContent state={attendance}>{(data) => data.history.length ? <ul className="divide-y divide-border">{data.history.slice(0,4).map((row,index) => { const name=`${row.employeeProfile.user.firstName} ${row.employeeProfile.user.lastName}`; return <li key={`${row.date}-${index}`} className="flex items-center gap-3 py-3"><Avatar user={row.employeeProfile.user} name={name}/><div className="min-w-0 flex-1"><p className="truncate font-medium">{name}</p><p className="truncate text-xs text-muted-foreground">{row.employeeProfile.designation?.name ?? row.employeeProfile.employeeId}</p></div><span className="rounded bg-success px-2 py-1 text-[10px] font-bold text-white">{row.checkInAt ? new Date(row.checkInAt).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'}) : row.status.replaceAll('_',' ')}</span></li>; })}</ul> : <ReferenceEmpty>No clock-in records for this period.</ReferenceEmpty>}</WidgetContent> : <ReferenceEmpty>Attendance records are not available.</ReferenceEmpty>}
+      </Card>
     </div>
-    <div className="grid gap-4 xl:grid-cols-2">
-      {can('employees.view') && <Card title="Recent employee activity" subtitle="New joiners recorded in the selected range"><WidgetContent state={workforce}>{(data) => data.recentJoiners.length ? <ul className="divide-y divide-border">{data.recentJoiners.map((employee) => <li key={employee.employeeId} className="flex items-center justify-between gap-3 py-3 text-sm"><div><p className="font-medium">{employee.user.firstName} {employee.user.lastName} <span className="text-xs text-muted-foreground">{employee.employeeId}</span></p><p className="text-xs text-muted-foreground">{employee.designation?.name ?? 'Role unassigned'} · {employee.department?.name ?? 'Unassigned'}</p></div><time className="shrink-0 text-xs text-muted-foreground">{new Date(employee.hireDate).toLocaleDateString()}</time></li>)}</ul> : <EmptyChart text="No employee joiners were recorded in this date range." />}</WidgetContent></Card>}
-      {can('attendance.view') && <Card title="Recent attendance activity" subtitle="Organization records within the selected filters"><WidgetContent state={attendance}>{(data) => data.history.length ? <ul className="divide-y divide-border">{data.history.slice(0, 6).map((row, index) => <li key={`${row.employeeProfile.employeeId}-${row.date}-${index}`} className="flex items-center justify-between gap-3 py-3 text-sm"><div><p className="font-medium">{row.employeeProfile.user.firstName} {row.employeeProfile.user.lastName} <span className="text-xs text-muted-foreground">{row.employeeProfile.employeeId}</span></p><p className="text-xs text-muted-foreground">{row.status.replaceAll('_', ' ')}{row.checkInAt ? ` · in ${new Date(row.checkInAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}` : ''}{row.checkOutAt ? ` · out ${new Date(row.checkOutAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}` : ''}</p></div><time className="shrink-0 text-xs text-muted-foreground">{new Date(row.date).toLocaleDateString()}</time></li>)}</ul> : <EmptyChart text="No attendance activity was recorded in this date range." />}</WidgetContent></Card>}
-      {can('leave.view') && <Card title="Recent leave requests" subtitle="Actual requests and approval status"><WidgetContent state={leave}>{(data) => data.recentApplications.length ? <ul className="divide-y divide-border">{data.recentApplications.map((item, index) => <li key={`${item.employeeProfile.employeeId}-${item.createdAt}-${index}`} className="flex items-center justify-between gap-3 py-3 text-sm"><div><p className="font-medium">{item.employeeProfile.user.firstName} {item.employeeProfile.user.lastName} · {item.leaveType.name}</p><p className="text-xs text-muted-foreground">{new Date(item.startDate).toLocaleDateString()} – {new Date(item.endDate).toLocaleDateString()} · {item.daysRequested} days</p></div><span className="rounded-full bg-muted px-2.5 py-1 text-xs">{item.status.toLowerCase()}</span></li>)}</ul> : <EmptyChart text="No leave requests were recorded in this date range." />}</WidgetContent></Card>}
-      <Card title="Upcoming information" subtitle="Calendar and shift data availability"><div className="space-y-3 text-sm"><p className="rounded-lg border border-dashed border-border p-3 text-muted-foreground">Holiday calendar is unavailable: this project has no organization holiday records.</p><p className="rounded-lg border border-dashed border-border p-3 text-muted-foreground">Dated shift roster is unavailable: the current shift model stores recurring assignments without a dated schedule.</p><p className="rounded-lg border border-dashed border-border p-3 text-muted-foreground">HR announcements are unavailable: no announcement feed is configured.</p></div></Card>
-    </div>
-    <p className="text-xs text-muted-foreground">Metrics use organization-scoped report endpoints. Salary amounts are not shown on this overview.</p>
+
+    <div className="grid gap-4 xl:grid-cols-4"><Card title="Top Performer" className="xl:col-span-1"><ReferenceEmpty>Performance ratings are not configured.</ReferenceEmpty></Card><Card title="Jobs Applicants" action={hasRecruitment ? <Link href="/recruitment" className="text-xs text-primary">View All</Link> : undefined} className="xl:col-span-1">{hasRecruitment && recruitment.value?.applicants ? <><p className="text-3xl font-semibold">{recruitment.value.applicants}</p><p className="mt-1 text-xs text-muted-foreground">Applications in the selected period</p>{applications.error ? <p role="status" className="mt-3 text-xs text-muted-foreground">Applicant names require recruitment.view.applications.</p> : applications.loading ? <div className="mt-3 h-16 animate-pulse rounded bg-muted"/> : visibleApplications.length ? <ul className="mt-3 divide-y divide-border">{visibleApplications.map((item)=><li key={item.id} className="py-2"><p className="font-medium">{item.candidate.firstName} {item.candidate.lastName}</p><p className="text-xs text-muted-foreground">{item.jobOpening.title} <span aria-hidden="true">·</span> {item.stage.toLowerCase()}</p></li>)}</ul> : <ReferenceEmpty>No applications are available.</ReferenceEmpty>}</> : <ReferenceEmpty>No applicant metrics are available.</ReferenceEmpty>}</Card><Card title="Employees" action={hasEmployees ? <Link href="/employees" className="text-xs text-primary">View All</Link> : undefined} className="xl:col-span-1">{!hasEmployees ? <ReferenceEmpty>Employee directory is not available.</ReferenceEmpty> : directory.loading ? <div aria-busy="true" className="h-40 animate-pulse rounded bg-muted"/> : directory.error ? <ReferenceEmpty>Employee records could not be loaded.</ReferenceEmpty> : directoryEmployees.length ? <ul className="divide-y divide-border">{directoryEmployees.map((employee)=><li key={employee.employeeId} className="flex items-center gap-3 py-2.5"><Avatar user={employee.user} name={`${employee.user.firstName} ${employee.user.lastName}`}/><div className="min-w-0"><p className="truncate font-medium">{employee.user.firstName} {employee.user.lastName}</p><p className="truncate text-xs text-muted-foreground">{employee.designation?.name ?? employee.department?.name ?? 'Employee'}</p></div><span className="ml-auto rounded bg-muted px-2 py-1 text-[10px]">{employee.department?.name ?? 'Unassigned'}</span></li>)}</ul> : <ReferenceEmpty>No employee records are available.</ReferenceEmpty>}</Card><Card title="Todo" action={<span className="rounded-md border border-border px-2 py-1 text-xs">Today</span>} className="xl:col-span-1"><ReferenceEmpty>There are no task records configured for this organization.</ReferenceEmpty></Card></div>
+
+    <div className="grid gap-4 xl:grid-cols-12"><Card title="Sales Overview" subtitle="Income and expenses" className="xl:col-span-7"><ReferenceEmpty>Sales and expense reporting is not connected.</ReferenceEmpty></Card><Card title="Invoices" action={<span className="rounded-md border border-border px-2 py-1 text-xs">This Week</span>} className="xl:col-span-5"><ReferenceEmpty>Invoice tracking is not configured.</ReferenceEmpty></Card></div>
+
+    <div className="grid gap-4 xl:grid-cols-12"><Card title="Projects" action={<span className="rounded-md border border-border px-2 py-1 text-xs">Current</span>} className="xl:col-span-8"><div className="overflow-x-auto"><table className="w-full min-w-[580px] text-left text-xs"><thead className="bg-muted/60"><tr>{['ID','Name','Team','Hours','Priority'].map((title)=><th key={title} className="px-3 py-3">{title}</th>)}</tr></thead><tbody><tr><td colSpan={5} className="p-5"><ReferenceEmpty>Project records are not configured for this organization.</ReferenceEmpty></td></tr></tbody></table></div></Card><Card title="Tasks Statistics" action={<span className="rounded-md border border-border px-2 py-1 text-xs">This Week</span>} className="xl:col-span-4"><div className="flex min-h-56 flex-col items-center justify-center"><div className="grid h-36 w-36 place-items-center rounded-full border-[18px] border-muted text-center text-xs text-muted-foreground">No task data</div><p className="mt-4 text-sm text-muted-foreground">Task records are not configured.</p></div></Card></div>
+
+    <div className="grid gap-4 xl:grid-cols-3"><Card title="Schedules" action={can('attendance.view') && hasPlanModule('attendance') ? <Link href="/attendance/shifts" className="text-xs text-primary">View All</Link> : undefined}>{shiftAssignments.error ? <ReferenceEmpty>Shift schedule data is unavailable.</ReferenceEmpty> : shiftAssignments.loading ? <div className="h-40 animate-pulse rounded bg-muted"/> : activeShifts.length ? <ul className="divide-y divide-border">{activeShifts.map((item)=><li key={item.id} className="py-3"><p className="font-semibold">{item.shift.name}</p><p className="text-xs text-muted-foreground">{item.employeeProfile.user.firstName} {item.employeeProfile.user.lastName} <span aria-hidden="true">·</span> {item.department?.name ?? 'Unassigned'}</p><p className="mt-1 text-xs">{item.shift.startTime} – {item.shift.endTime}</p></li>)}</ul> : <ReferenceEmpty>No active shift assignments.</ReferenceEmpty>}</Card><Card title="Recent Activities" subtitle="Notifications for your account">{notifications.error ? <ReferenceEmpty>Notifications are unavailable.</ReferenceEmpty> : notifications.loading ? <div className="h-40 animate-pulse rounded bg-muted"/> : recentNotifications.length ? <ul className="divide-y divide-border">{recentNotifications.map((item)=><li key={item.id} className="py-3"><p className="font-medium">{item.title}</p><p className="mt-1 line-clamp-2 text-xs text-muted-foreground">{item.message}</p><time className="mt-1 block text-[10px] text-muted-foreground">{new Date(item.createdAt).toLocaleString()}</time></li>)}</ul> : <ReferenceEmpty>No recent notifications.</ReferenceEmpty>}</Card><Card title="Birthdays" subtitle="Upcoming this month" action={can('engagement.view') && hasPlanModule('employee-engagement') ? <Link href="/engagement" className="text-xs text-primary">View All</Link> : undefined}>{birthdays.error ? <ReferenceEmpty>Birthday data is unavailable.</ReferenceEmpty> : birthdays.loading ? <div className="h-40 animate-pulse rounded bg-muted"/> : birthdays.value?.length ? <ul className="divide-y divide-border">{birthdays.value.slice(0,5).map((item)=><li key={item.id} className="flex justify-between gap-3 py-3"><div><p className="font-medium">{item.employeeName}</p><p className="text-xs text-muted-foreground">{item.department}</p></div><span className="rounded bg-primary/10 px-2 py-1 text-xs text-primary">{item.daysUntil===0?'Today':item.daysUntil===1?'Tomorrow':new Date(item.date).toLocaleDateString(undefined,{month:'short',day:'numeric'})}</span></li>)}</ul> : <ReferenceEmpty>{hasPlanModule('employee-engagement') ? 'No upcoming birthdays are available.' : 'Employee engagement is not in this plan.'}</ReferenceEmpty>}</Card></div>
+
+    <div className="grid gap-4 xl:grid-cols-2"><Card title="Attendance Trend" subtitle="Daily attendance records in the selected period">{hasAttendance ? <WidgetContent state={attendance}>{(data)=><TrendChart area points={data.trend.map((item)=>({label:item.date,value:item.count}))}/>}</WidgetContent> : <ReferenceEmpty>Attendance reporting is not available.</ReferenceEmpty>}</Card><Card title="Leave Requests" subtitle="Recent requests awaiting a decision" action={can('leave.approve') ? <Link className="text-sm font-semibold text-primary hover:underline" href="/leave/approvals">View requests</Link> : undefined}>{can('leave.view') ? <WidgetContent state={leave}>{(data)=><PendingLeaveList applications={data.recentApplications}/>}</WidgetContent> : <ReferenceEmpty>Leave reporting is not available.</ReferenceEmpty>}</Card></div>
+    <div className="grid gap-4 xl:grid-cols-2"><Card title="Documents" subtitle="Required employee document follow-up" action={can('documents.view') ? <Link href="/documents" className="text-xs text-primary">View documents</Link> : undefined}>{can('documents.view') && hasPlanModule('documents') ? <WidgetContent state={documents}>{(data)=><div><p className="text-3xl font-semibold tabular-nums">{pendingDocs ?? 0}</p><p className="mt-1 text-xs text-muted-foreground">Documents pending review</p><ul className="mt-4 space-y-2 text-sm">{[['Missing',data.completion.missing],['Rejected',data.completion.rejected]].map(([label,count])=><li key={label} className="flex justify-between border-t border-border pt-2"><span>{label}</span><strong>{count}</strong></li>)}</ul></div>}</WidgetContent> : <ReferenceEmpty>Document reporting is not available.</ReferenceEmpty>}</Card><Card title="Payroll processing" subtitle="Payroll records in the selected period" action={can('payroll.view') ? <Link href="/payroll" className="text-xs text-primary">Open payroll</Link> : undefined}>{can('payroll.view') && hasPlanModule('payroll') ? <WidgetContent state={payroll}>{(data)=><div><p className="text-3xl font-semibold tabular-nums">{data.totals.processedRecords}</p><p className="mt-1 text-xs text-muted-foreground">Processed employee records</p><ul className="mt-4 space-y-2 text-sm">{data.byStatus.map((item)=><li key={item.status} className="flex justify-between border-t border-border pt-2"><span className="capitalize">{item.status.replaceAll('_',' ').toLowerCase()}</span><strong>{item.count}</strong></li>)}</ul></div>}</WidgetContent> : <ReferenceEmpty>Payroll reporting is not available.</ReferenceEmpty>}</Card></div>
+    {can('payroll.view') && hasPlanModule('payroll') && payroll.value && <p className="text-xs text-muted-foreground">Payroll reports remain available from Payroll; dashboard reporting omits salary amounts.</p>}
   </section>;
 }

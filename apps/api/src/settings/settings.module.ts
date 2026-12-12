@@ -5,8 +5,9 @@ import { OrganizationIdGuard } from '../auth/org-id.guard';
 import { RolesGuard } from '../auth/roles.guard';
 import { PermissionsGuard } from '../auth/permissions.guard';
 import { SelfOnlyGuard } from '../auth/self-only.guard';
+import { DocumentsModule } from '../documents/documents.module';
 
-@Module({
+@Module({ imports: [DocumentsModule],
   controllers: [SettingsController],
   providers: [
     SettingsService,

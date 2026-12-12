@@ -3,7 +3,6 @@ import { ValidationPipe } from '@nestjs/common';
 import { config as loadEnv } from 'dotenv';
 import compression from 'compression';
 import { resolve } from 'node:path';
-import { AppModule } from './app.module';
 import { validateEnv } from './config/env.validation';
 
 loadEnv({ path: resolve(process.cwd(), '..', '..', '.env') });
@@ -11,6 +10,10 @@ loadEnv({ path: resolve(process.cwd(), '..', '..', '.env') });
 async function bootstrap() {
   validateEnv(process.env);
 
+  // Load the module graph only after dotenv has populated process.env. Upload
+  // interceptor limits and other module-level options read environment values
+  // while their decorators are evaluated.
+  const { AppModule } = await import('./app.module');
   const app = await NestFactory.create(AppModule, { cors: false, rawBody: true, bodyParser: false });
   app.enableShutdownHooks();
 
@@ -60,6 +63,7 @@ async function bootstrap() {
       }
     },
     credentials: true,
+    exposedHeaders: ['X-Payslip-Success', 'X-Payslip-Failed'],
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
     allowedHeaders: ['Content-Type', 'Authorization', 'Idempotency-Key', 'X-Payment-Timestamp', 'X-Payment-Signature'],
   });

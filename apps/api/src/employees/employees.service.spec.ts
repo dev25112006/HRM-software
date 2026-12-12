@@ -3,10 +3,14 @@ import { BadRequestException, ConflictException } from '@nestjs/common';
 import { EmployeesService } from './employees.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { PlanEntitlementService } from '../services/plan-entitlement.service';
+import { CommerceService } from '../commerce/commerce.service';
+import { EmailService } from '../email/email.service';
 
 describe('EmployeesService', () => {
   let service: EmployeesService;
   let prisma: any;
+  let commerce: { sendEmployeeWelcomeInvitation: jest.Mock };
+  let email: { enqueue: jest.Mock };
 
   const user: any = {
     sub: 'user-1',
@@ -46,6 +50,8 @@ describe('EmployeesService', () => {
   };
 
   beforeEach(async () => {
+    commerce = { sendEmployeeWelcomeInvitation: jest.fn().mockResolvedValue({ status: 'SENT', sent: true }) };
+    email = { enqueue: jest.fn().mockResolvedValue({ id: 'email-1', status: 'PENDING' }) };
     prisma = {
       $transaction: jest.fn(async (cb: any) => cb(prisma)),
       $queryRaw: jest.fn((query: TemplateStringsArray, employeeId?: string) => {
@@ -66,13 +72,21 @@ describe('EmployeesService', () => {
       },
       employeeProfile: {
         findFirst: jest.fn(),
+        findMany: jest.fn().mockResolvedValue([]),
         create: jest.fn(),
         update: jest.fn(),
         count: jest.fn(),
       },
+      employeeProfileDetails: {
+        create: jest.fn().mockImplementation(({ data }: any) => Promise.resolve({ id: 'details-1', ...data })),
+        findUnique: jest.fn().mockResolvedValue(null),
+        upsert: jest.fn().mockImplementation(({ create }: any) => Promise.resolve({ id: 'details-1', ...create })),
+      },
+      employeeProfileOption: { create: jest.fn(), findMany: jest.fn() },
       role: { findFirst: jest.fn().mockResolvedValue({ id: 'role-employee' }) },
       organizationInvitation: { create: jest.fn().mockResolvedValue({ id: 'invite-1', expiresAt: new Date('2024-02-01T00:00:00Z') }) },
-      organizationMembership: { count: jest.fn().mockResolvedValue(1), create: jest.fn().mockResolvedValue({}) },
+      organizationMembership: { count: jest.fn().mockResolvedValue(1), create: jest.fn().mockResolvedValue({}), findUnique: jest.fn().mockResolvedValue(null) },
+      organization: { findUnique: jest.fn().mockResolvedValue({ name: 'Acme Workspace' }) },
       employmentRecord: { create: jest.fn(), findFirst: jest.fn(), update: jest.fn() },
       branch: { findFirst: jest.fn() },
       department: { findFirst: jest.fn() },
@@ -102,6 +116,8 @@ describe('EmployeesService', () => {
         EmployeesService,
         { provide: PrismaService, useValue: prisma },
         { provide: PlanEntitlementService, useValue: { countBillableUsers: jest.fn().mockResolvedValue(0), enforceRegisteredUserLimit: jest.fn().mockResolvedValue(undefined), countBillableEmployees: jest.fn().mockResolvedValue(0), enforceEmployeeLimit: jest.fn().mockResolvedValue(undefined) } },
+        { provide: CommerceService, useValue: commerce },
+        { provide: EmailService, useValue: email },
       ],
     }).compile();
 
@@ -122,7 +138,44 @@ describe('EmployeesService', () => {
       }),
     );
     expect(result.id).toBe('emp-profile-1');
-    expect(result.invitation.delivery).toBe('MANUAL_LINK');
+    expect(result.invitation.delivery).toBe('QUEUED');
+    expect(result).not.toHaveProperty('invitation.activationPath');
+    expect(email.enqueue).toHaveBeenCalledWith(prisma, expect.objectContaining({ organizationId: 'org-1', recipient: 'john@example.com', templateKey: 'employee_welcome', data: expect.objectContaining({ companyName: 'Acme Workspace', employeeName: 'John Doe', activationUrl: expect.stringContaining('#token=') }) }));
+  });
+
+  it('persists personal contact and emergency details with the employee record', async () => {
+    await service.create(user, {
+      ...createDto,
+      personalEmail: ' Personal@Example.com ',
+      profileDetails: {
+        emergencyContactName: 'Alex Doe',
+        emergencyContactPhone: '+1 555 555 1212',
+        currentAddress: '12 Main Street',
+      },
+    });
+
+    expect(prisma.employeeProfileDetails.create).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({
+        organizationId: 'org-1',
+        personalEmail: 'personal@example.com',
+        emergencyContactName: 'Alex Doe',
+        currentAddress: '12 Main Street',
+      }),
+    }));
+  });
+
+  it('normalizes and stores organization-scoped profile options', async () => {
+    prisma.employeeProfileOption.create.mockResolvedValue({ id: 'option-1', category: 'TEAM', value: 'North Region' });
+    await service.createProfileOption(user, { category: 'TEAM', value: '  North   Region  ' });
+
+    expect(prisma.employeeProfileOption.create).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({
+        organizationId: 'org-1',
+        category: 'TEAM',
+        value: 'North Region',
+        normalizedValue: 'north region',
+      }),
+    }));
   });
 
   it('maps a concurrent email uniqueness violation to a useful conflict', async () => {
@@ -135,7 +188,7 @@ describe('EmployeesService', () => {
   it('imports valid employee rows while reporting invalid rows independently', async () => {
     const csv = 'firstName,lastName,workEmail,hireDate,employmentType\nAsha,Shah,asha@example.com,2026-01-01,FULL_TIME\nNoah,Lee,not-an-email,2026-01-02,FULL_TIME\n';
     const result = await service.importCsv(user, { buffer: Buffer.from(csv), size: Buffer.byteLength(csv), mimetype: 'text/csv', originalname: 'staff.csv' });
-    expect(result).toMatchObject({ total: 2, created: 1, duplicate: 0, failed: 1, invitations: 'manual_links_included' });
+    expect(result).toMatchObject({ total: 2, created: 1, duplicate: 0, failed: 1, accountsCreated: 1, invitationsSent: 0, invitationsQueued: 1, invitationsFailed: 0, invitations: 'queued_for_delivery' });
     expect(prisma.employeeProfile.create).toHaveBeenCalledTimes(1);
     expect(prisma.auditLog.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ action: 'employee.csv_import', organizationId: 'org-1' }) }));
   });
@@ -149,8 +202,13 @@ describe('EmployeesService', () => {
     expect(prisma.auditLog.create).not.toHaveBeenCalled();
   });
 
-  it('classifies existing work email as a duplicate for safe retry', async () => {
+  it('classifies an already linked work email as a duplicate for safe retry', async () => {
     prisma.user.findFirst.mockResolvedValueOnce({ id: 'existing-user' });
+    prisma.employeeProfile.findFirst.mockImplementation(async ({ where }: any) => {
+      if (where?.id === 'mgr-1') return { id: 'mgr-1' };
+      if (where?.userId === 'existing-user') return { id: 'existing-profile' };
+      return null;
+    });
     const csv = 'firstName,lastName,workEmail,hireDate,employmentType\nAsha,Shah,asha@example.com,2026-01-01,FULL_TIME\n';
     const result = await service.importCsv(user, { buffer: Buffer.from(csv), size: Buffer.byteLength(csv), mimetype: 'text/csv', originalname: 'staff.csv' });
     expect(result).toMatchObject({ created: 0, duplicate: 1, failed: 0 });
@@ -179,11 +237,41 @@ describe('EmployeesService', () => {
     expect(prisma.employmentRecord.create).not.toHaveBeenCalled();
   });
 
-  it('rejects duplicate work email', async () => {
-    prisma.user.findFirst.mockResolvedValue({ id: 'existing-user' });
+  it('rejects a pending existing account rather than creating a duplicate login', async () => {
+    prisma.user.findFirst.mockResolvedValue({ id: 'existing-user', isActive: false, emailVerified: false, passwordHash: null });
 
-    await expect(service.create(user, createDto)).rejects.toThrow('Email already in use');
+    await expect(service.create(user, createDto)).rejects.toThrow('pending activation');
     expect(prisma.employeeProfile.create).not.toHaveBeenCalled();
+  });
+
+  it('links an existing active account without creating another user or activation invite', async () => {
+    prisma.user.findFirst.mockResolvedValue({ id: 'existing-user', isActive: true, emailVerified: true, passwordHash: 'secure-hash' });
+    prisma.organizationMembership.findUnique.mockResolvedValue(null);
+    const result = await service.create(user, createDto);
+    expect(result.accountProvisioning).toBe('LINKED_EXISTING');
+    expect(result.invitation.delivery).toBe('EXISTING_ACCOUNT_LINKED');
+    expect(prisma.user.create).not.toHaveBeenCalled();
+    expect(prisma.organizationMembership.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ userId: 'existing-user', organizationId: 'org-1', roleId: 'role-employee' }) }));
+    expect(prisma.organizationInvitation.create).not.toHaveBeenCalled();
+  });
+
+  it('does not attach an employee profile to an existing organization administrator account', async () => {
+    prisma.user.findFirst.mockResolvedValue({ id: 'existing-user', isActive: true, emailVerified: true, passwordHash: 'secure-hash' });
+    prisma.organizationMembership.findUnique.mockResolvedValue({ id: 'membership-1', role: { key: 'org_admin' } });
+
+    await expect(service.create(user, createDto)).rejects.toThrow('different organization role');
+    expect(prisma.employeeProfile.create).not.toHaveBeenCalled();
+    expect(prisma.organizationInvitation.create).not.toHaveBeenCalled();
+  });
+
+  it('queues the welcome email in the employee transaction with the activation token protected in the outbox', async () => {
+    const result = await service.create(user, createDto);
+    expect(result.id).toBe('emp-profile-1');
+    expect(result.invitation).toMatchObject({ status: 'PENDING', delivery: 'QUEUED' });
+    expect(prisma.user.create).toHaveBeenCalled();
+    expect(prisma.employeeProfile.create).toHaveBeenCalled();
+    expect(prisma.organizationInvitation.create).toHaveBeenCalled();
+    expect(email.enqueue).toHaveBeenCalled();
   });
 
   it('rejects self-manager during update', async () => {
@@ -507,5 +595,36 @@ describe('EmployeesService', () => {
     prisma.employeeProfile.findFirst.mockResolvedValue({ id: 'self-profile', employeeId: 'EMP-0007', user: { id: 'employee-user' } });
     await expect(service.findMe(employeeUser)).resolves.toMatchObject({ id: 'self-profile' });
     expect(prisma.employeeProfile.findFirst).toHaveBeenCalledWith(expect.objectContaining({ where: { userId: 'employee-user', organizationId: 'org-1', deletedAt: null } }));
+  });
+
+  it('limits manager profile reads to their reporting hierarchy', async () => {
+    const managerUser = { ...user, sub: 'manager-user', role: 'manager' };
+    prisma.employeeProfile.findFirst
+      .mockResolvedValueOnce({ id: 'manager-profile' })
+      .mockResolvedValueOnce({
+        id: 'report-profile',
+        shiftAssignments: [],
+        user: { memberships: [] },
+      });
+    prisma.employeeProfile.findMany
+      .mockResolvedValueOnce([{ id: 'report-profile' }])
+      .mockResolvedValueOnce([]);
+
+    await expect(service.findProfile(managerUser, 'report-profile')).resolves.toMatchObject({
+      id: 'report-profile',
+      employeeRole: null,
+    });
+    expect(prisma.employeeProfile.findFirst).toHaveBeenLastCalledWith(expect.objectContaining({
+      where: expect.objectContaining({ id: 'report-profile', organizationId: 'org-1' }),
+    }));
+  });
+
+  it('does not allow managers to read employees outside their reporting hierarchy', async () => {
+    const managerUser = { ...user, sub: 'manager-user', role: 'manager' };
+    prisma.employeeProfile.findFirst.mockResolvedValueOnce({ id: 'manager-profile' });
+    prisma.employeeProfile.findMany.mockResolvedValue([]);
+
+    await expect(service.findProfile(managerUser, 'outside-profile')).rejects.toThrow('Employee not found');
+    expect(prisma.employeeProfile.findFirst).toHaveBeenCalledTimes(1);
   });
 });

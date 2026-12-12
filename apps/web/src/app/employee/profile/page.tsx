@@ -1,27 +1,87 @@
-'use client';
+﻿'use client';
 
-import { FormEvent, useEffect, useState } from 'react';
-import { apiFetch } from '@/lib/http';
+import { FormEvent, useCallback, useEffect, useState } from 'react';
+import Link from 'next/link';
+import { formatCurrency } from '@/lib/currency';
+import { apiFetch, resolveAvatarUrl } from '@/lib/http';
+import { ProfilePhotoUpload } from '@/components/ProfilePhotoUpload';
+import { fetchMe } from '@/lib/auth';
+import { fetchEmployeePayrollProfile, type EmployeePayrollProfile } from '@/lib/payroll';
 
 type Profile = {
-  employeeId: string; hireDate: string; employmentType: string; employmentStatus: string;
-  dateOfBirth: string | null; gender: string | null; nationality: string | null;
-  department: { name: string } | null; designation: { name: string } | null;
+  id: string;
+  organizationId: string;
+  employeeId: string;
+  hireDate: string;
+  employmentType: string;
+  employmentStatus: string;
+  dateOfBirth: string | null;
+  gender: string | null;
+  nationality: string | null;
+  department: { name: string } | null;
+  designation: { name: string } | null;
   branch: { name: string; city: string | null } | null;
   manager: { employeeId: string; user: { firstName: string; lastName: string } } | null;
-  user: { firstName: string; lastName: string; email: string; phone: string | null; avatarUrl: string | null };
+  organization: { id: string; name: string };
+  workShift: { id: string; name: string } | null;
+  profileDetails: {
+    personalEmail: string | null;
+    alternatePhone: string | null;
+    maritalStatus: string | null;
+    bloodGroup: string | null;
+    currentAddress: string | null;
+    permanentAddress: string | null;
+    city: string | null;
+    state: string | null;
+    country: string | null;
+    postalCode: string | null;
+    emergencyContactName: string | null;
+    emergencyContactRelationship: string | null;
+    emergencyContactPhone: string | null;
+    emergencyContactEmail: string | null;
+    probationEndDate: string | null;
+    confirmationDate: string | null;
+    workLocation: string | null;
+    businessUnit: string | null;
+    team: string | null;
+    costCenter: string | null;
+    employeeCategory: string | null;
+    noticePeriodDays: number | null;
+    contractStartDate: string | null;
+    contractEndDate: string | null;
+    exitDate: string | null;
+    exitReason: string | null;
+  } | null;
+  user: { id: string; firstName: string; lastName: string; email: string; phone: string | null; avatarUrl: string | null };
 };
-type Draft = { firstName: string; lastName: string; phone: string; dateOfBirth: string; gender: string; nationality: string; profilePhoto: string };
-const emptyDraft: Draft = { firstName: '', lastName: '', phone: '', dateOfBirth: '', gender: '', nationality: '', profilePhoto: '' };
+type Draft = { firstName: string; lastName: string; phone: string; dateOfBirth: string; gender: string; nationality: string };
+const emptyDraft: Draft = { firstName: '', lastName: '', phone: '', dateOfBirth: '', gender: '', nationality: '' };
+const inputClass = 'h-10 w-full rounded-lg border border-border bg-background px-3 text-sm outline-none focus:ring-2 focus:ring-amber-500 disabled:opacity-60';
 
 async function readProfile(response: Response): Promise<Profile> {
   const body = await response.json().catch(() => ({}));
   if (!response.ok) throw new Error(typeof body.message === 'string' ? body.message : `Request failed (${response.status})`);
   return body as Profile;
 }
-function toDraft(profile: Profile): Draft { return { firstName: profile.user.firstName, lastName: profile.user.lastName, phone: profile.user.phone ?? '', dateOfBirth: profile.dateOfBirth?.slice(0, 10) ?? '', gender: profile.gender ?? '', nationality: profile.nationality ?? '', profilePhoto: profile.user.avatarUrl ?? '' }; }
-function Field({ label, children }: { label: string; children: React.ReactNode }) { return <label className="block text-sm font-medium">{label}<div className="mt-1.5">{children}</div></label>; }
-const inputClass = 'h-10 w-full rounded-lg border border-border bg-background px-3 text-sm outline-none focus:ring-2 focus:ring-amber-500 disabled:opacity-60';
+
+function toDraft(profile: Profile): Draft {
+  return {
+    firstName: profile.user.firstName,
+    lastName: profile.user.lastName,
+    phone: profile.user.phone ?? '',
+    dateOfBirth: profile.dateOfBirth?.slice(0, 10) ?? '',
+    gender: profile.gender ?? '',
+    nationality: profile.nationality ?? '',
+  };
+}
+
+function Detail({ label, value }: { label: string; value: string }) {
+  return <div className="min-w-0"><dt className="text-xs font-medium uppercase text-muted-foreground">{label}</dt><dd className="mt-1 break-words text-sm font-medium">{value || 'â€”'}</dd></div>;
+}
+
+function dateLabel(value?: string | null) {
+  return value ? new Date(value).toLocaleDateString() : 'â€”';
+}
 
 export default function EmployeeProfilePage() {
   const [profile, setProfile] = useState<Profile | null>(null);
@@ -31,37 +91,184 @@ export default function EmployeeProfilePage() {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
-  const load = async () => { setLoading(true); setError(''); try { const result = await readProfile(await apiFetch('/employees/me')); setProfile(result); setDraft(toDraft(result)); } catch (cause) { setError(cause instanceof Error ? cause.message : 'Unable to load your profile.'); } finally { setLoading(false); } };
-  useEffect(() => { void load(); }, []);
-  const update = (key: keyof Draft, value: string) => setDraft((current) => ({ ...current, [key]: value }));
-  const cancel = () => { if (profile) setDraft(toDraft(profile)); setEditing(false); setError(''); };
-  const save = async (event: FormEvent) => {
-    event.preventDefault(); setSaving(true); setError(''); setNotice('');
+  const [permissions, setPermissions] = useState<string[]>([]);
+  const [employeeRole, setEmployeeRole] = useState('Employee');
+  const [payroll, setPayroll] = useState<EmployeePayrollProfile | null>(null);
+  const [payrollError, setPayrollError] = useState('');
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    setError('');
     try {
-      const payload = { firstName: draft.firstName.trim(), lastName: draft.lastName.trim(), phone: draft.phone.trim() || null, dateOfBirth: draft.dateOfBirth || null, gender: draft.gender || null, nationality: draft.nationality.trim() || null, profilePhoto: draft.profilePhoto.trim() || null };
-      const result = await readProfile(await apiFetch('/employees/me', { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) }));
-      setProfile(result); setDraft(toDraft(result)); setEditing(false); setNotice('Profile changes saved.');
-    } catch (cause) { setError(cause instanceof Error ? cause.message : 'Unable to save your profile.'); }
-    finally { setSaving(false); }
+      const [result, currentUser] = await Promise.all([
+        apiFetch('/employees/me').then(readProfile),
+        fetchMe(),
+      ]);
+      setProfile(result);
+      setDraft(toDraft(result));
+      setPermissions(currentUser.permissions);
+      setEmployeeRole(currentUser.role ?? 'Employee');
+      if (currentUser.permissions.includes('payroll.view')) {
+        try {
+          setPayroll(await fetchEmployeePayrollProfile(result.id));
+          setPayrollError('');
+        } catch (cause) {
+          setPayrollError(cause instanceof Error ? cause.message : 'Unable to load payroll details.');
+        }
+      } else {
+        setPayroll(null);
+      }
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'Unable to load your profile.');
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => { void load(); }, [load]);
+
+  const save = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!draft.firstName.trim() || !draft.lastName.trim()) {
+      setError('First name and last name are required.');
+      return;
+    }
+    setSaving(true);
+    setError('');
+    setNotice('');
+    try {
+      const payload = {
+        firstName: draft.firstName.trim(),
+        lastName: draft.lastName.trim(),
+        phone: draft.phone.trim() || null,
+        dateOfBirth: draft.dateOfBirth || null,
+        gender: draft.gender || null,
+        nationality: draft.nationality.trim() || null,
+      };
+      const result = await readProfile(await apiFetch('/employees/me', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      }));
+      setProfile(result);
+      setDraft(toDraft(result));
+      setEditing(false);
+      setNotice('Profile changes saved.');
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'Unable to save profile changes.');
+    } finally {
+      setSaving(false);
+    }
   };
 
   if (loading) return <div aria-busy="true" className="h-72 animate-pulse rounded-2xl bg-muted" />;
-  if (!profile) return <section className="rounded-xl border border-border bg-card p-6"><h1 className="text-2xl font-bold">My Profile</h1><p role="alert" className="mt-3 text-sm text-red-700">{error || 'Profile unavailable.'}</p><button onClick={() => void load()} className="mt-4 rounded-lg border px-3 py-2 text-sm">Try again</button></section>;
+  if (!profile) return <section className="rounded-xl border border-border bg-card p-6"><h1 className="text-2xl font-bold">My Profile</h1><p role="alert" className="mt-3 text-sm text-red-700">{error || 'Profile unavailable.'}</p><button type="button" onClick={() => void load()} className="mt-4 rounded-lg border px-3 py-2 text-sm">Try again</button></section>;
+
+  const details = profile.profileDetails;
   const managerName = profile.manager ? `${profile.manager.user.firstName} ${profile.manager.user.lastName}` : 'Not assigned';
-  const employment: Array<[string, string]> = [
-    ['Employee ID', profile.employeeId], ['Department', profile.department?.name ?? 'Not assigned'], ['Designation', profile.designation?.name ?? 'Not assigned'],
-    ['Reporting manager', managerName], ['Joining date', new Date(profile.hireDate).toLocaleDateString()], ['Employment type', profile.employmentType.replaceAll('_', ' ')], ['Employment status', profile.employmentStatus.replaceAll('_', ' ')],
-  ];
-  return <section className="w-full min-w-0 space-y-6">
-    <header className="flex flex-wrap items-end justify-between gap-3"><div><p className="text-sm text-amber-600">Employee ID {profile.employeeId}</p><h1 className="text-2xl font-bold">My Profile</h1><p className="mt-1 text-sm text-muted-foreground">Edit your personal details. Employment information is managed by HR.</p></div>{!editing && <button type="button" onClick={() => { setNotice(''); setError(''); setEditing(true); }} className="rounded-lg bg-amber-600 px-4 py-2.5 text-sm font-semibold text-white shadow-sm hover:bg-amber-700">Edit profile</button>}</header>
-    {notice && <p role="status" className="rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-sm text-emerald-800">{notice}</p>}{error && <p role="alert" className="rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-800">{error}</p>}
-    <form onSubmit={(event) => void save(event)} className="space-y-5">
-      <article className="rounded-2xl border border-border bg-card p-6 shadow-sm"><div className="flex flex-wrap items-center gap-4 border-b border-border pb-5">{profile.user.avatarUrl ? <img src={profile.user.avatarUrl} alt="Profile" className="h-16 w-16 rounded-full object-cover ring-2 ring-amber-100" /> : <div className="flex h-16 w-16 items-center justify-center rounded-full bg-gradient-to-br from-amber-500 to-amber-500 text-xl font-bold text-white">{profile.user.firstName[0]}{profile.user.lastName[0]}</div>}<div><h2 className="text-lg font-semibold">{profile.user.firstName} {profile.user.lastName}</h2><p className="text-sm text-muted-foreground">{profile.user.email}</p></div></div>
-        {editing ? <div className="grid gap-4 pt-5 sm:grid-cols-2"><Field label="First name"><input className={inputClass} maxLength={100} required value={draft.firstName} onChange={(e) => update('firstName', e.target.value)} /></Field><Field label="Last name"><input className={inputClass} maxLength={100} required value={draft.lastName} onChange={(e) => update('lastName', e.target.value)} /></Field><Field label="Phone"><input className={inputClass} type="tel" maxLength={40} value={draft.phone} onChange={(e) => update('phone', e.target.value)} /></Field><Field label="Date of birth"><input className={inputClass} type="date" max={new Date().toISOString().slice(0, 10)} value={draft.dateOfBirth} onChange={(e) => update('dateOfBirth', e.target.value)} /></Field><Field label="Gender"><select className={inputClass} value={draft.gender} onChange={(e) => update('gender', e.target.value)}><option value="">Not specified</option><option value="MALE">Male</option><option value="FEMALE">Female</option><option value="OTHER">Other</option><option value="PREFER_NOT_TO_SAY">Prefer not to say</option></select></Field><Field label="Nationality"><input className={inputClass} maxLength={80} value={draft.nationality} onChange={(e) => update('nationality', e.target.value)} /></Field><div className="sm:col-span-2"><Field label="Profile photo URL"><input className={inputClass} type="url" maxLength={500} placeholder="https://…" value={draft.profilePhoto} onChange={(e) => update('profilePhoto', e.target.value)} /></Field><p className="mt-1 text-xs text-muted-foreground">Use an HTTPS image URL. Upload storage is not configured.</p></div><div className="sm:col-span-2 text-xs text-muted-foreground">Email changes require a verification flow and are not editable here.</div></div> : <dl className="grid gap-4 pt-5 sm:grid-cols-2 lg:grid-cols-3">{[['Phone', profile.user.phone ?? 'Not provided'], ['Date of birth', profile.dateOfBirth ? new Date(profile.dateOfBirth).toLocaleDateString() : 'Not provided'], ['Gender', profile.gender?.replaceAll('_', ' ') ?? 'Not provided'], ['Nationality', profile.nationality ?? 'Not provided']].map(([label, value]) => <div key={label}><dt className="text-xs font-medium uppercase text-muted-foreground">{label}</dt><dd className="mt-1 text-sm font-medium">{value}</dd></div>)}</dl>}
-      </article>
-      <article className="rounded-2xl border border-border bg-card p-6 shadow-sm"><h2 className="font-semibold">Employment details <span className="ml-2 text-xs font-normal text-muted-foreground">Read only</span></h2><dl className="mt-4 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">{employment.map(([label, value]) => <div key={label}><dt className="text-xs font-medium uppercase text-muted-foreground">{label}</dt><dd className="mt-1 text-sm font-medium">{value}</dd></div>)}<div><dt className="text-xs font-medium uppercase text-muted-foreground">Location</dt><dd className="mt-1 text-sm font-medium">{[profile.branch?.name, profile.branch?.city].filter(Boolean).join(', ') || 'Not assigned'}</dd></div></dl></article>
-      {editing && <div className="flex justify-end gap-3"><button type="button" disabled={saving} onClick={cancel} className="rounded-lg border border-border px-4 py-2.5 text-sm">Cancel</button><button type="submit" disabled={saving} className="rounded-lg bg-amber-600 px-4 py-2.5 text-sm font-semibold text-white disabled:opacity-60">{saving ? 'Saving…' : 'Save changes'}</button></div>}
-    </form>
-    <p className="rounded-xl border border-border bg-muted/30 p-4 text-sm text-muted-foreground">Address and emergency contact fields are not stored by the current employee profile schema.</p>
-  </section>;
+  const latest = payroll?.latestFinalizedPayroll;
+
+  return (
+    <div className="w-full min-w-0 space-y-6">
+      <header className="flex flex-wrap items-end justify-between gap-3">
+        <div><p className="text-sm text-amber-600">Employee ID {profile.employeeId}</p><h1 className="text-2xl font-bold">My Profile</h1><p className="mt-1 text-sm text-muted-foreground">Personal information, employment, organization, and permitted payroll details.</p></div>
+        {!editing && <button type="button" onClick={() => { setNotice(''); setError(''); setEditing(true); }} className="rounded-lg bg-amber-600 px-4 py-2.5 text-sm font-semibold text-white shadow-sm hover:bg-amber-700">Edit profile</button>}
+      </header>
+      {notice && <p role="status" className="rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-sm text-emerald-800">{notice}</p>}
+      {error && <p role="alert" className="rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-800">{error}</p>}
+
+      <form onSubmit={(event) => void save(event)} className="space-y-6">
+        <section className="rounded-2xl border border-border bg-card p-6 shadow-sm">
+          <div className="flex flex-wrap items-center gap-4 border-b border-border pb-5">
+            {profile.user.avatarUrl
+              ? <img src={resolveAvatarUrl(profile.user.avatarUrl, profile.user.id) ?? undefined} alt="Profile" className="h-16 w-16 rounded-full object-cover ring-2 ring-amber-100" />
+              : <div className="flex h-16 w-16 items-center justify-center rounded-full bg-gradient-to-br from-amber-500 to-amber-500 text-xl font-bold text-white">{profile.user.firstName[0]}{profile.user.lastName[0]}</div>}
+            <div><h2 className="text-lg font-semibold">Personal Information</h2><p className="text-sm text-muted-foreground">{profile.user.firstName} {profile.user.lastName} Â· {profile.user.email}</p></div>
+          </div>
+          {editing ? (
+            <div className="grid gap-4 pt-5 sm:grid-cols-2">
+              <label className="text-sm font-medium">First name<input className={inputClass} maxLength={100} required value={draft.firstName} onChange={(event) => setDraft({ ...draft, firstName: event.target.value })} /></label>
+              <label className="text-sm font-medium">Last name<input className={inputClass} maxLength={100} required value={draft.lastName} onChange={(event) => setDraft({ ...draft, lastName: event.target.value })} /></label>
+              <label className="text-sm font-medium">Phone<input className={inputClass} type="tel" maxLength={40} value={draft.phone} onChange={(event) => setDraft({ ...draft, phone: event.target.value })} /></label>
+              <label className="text-sm font-medium">Date of birth<input className={inputClass} type="date" max={new Date().toISOString().slice(0, 10)} value={draft.dateOfBirth} onChange={(event) => setDraft({ ...draft, dateOfBirth: event.target.value })} /></label>
+              <label className="text-sm font-medium">Gender<select className={inputClass} value={draft.gender} onChange={(event) => setDraft({ ...draft, gender: event.target.value })}><option value="">Not specified</option><option value="MALE">Male</option><option value="FEMALE">Female</option><option value="OTHER">Other</option><option value="PREFER_NOT_TO_SAY">Prefer not to say</option></select></label>
+              <label className="text-sm font-medium">Nationality<input className={inputClass} maxLength={80} value={draft.nationality} onChange={(event) => setDraft({ ...draft, nationality: event.target.value })} /></label>
+              <div className="sm:col-span-2"><ProfilePhotoUpload userId={profile.user.id} value={profile.user.avatarUrl} uploadPath="/settings/personal/photo" removePath="/settings/personal/photo" onChange={(avatarUrl) => setProfile((previous) => previous ? { ...previous, user: { ...previous.user, avatarUrl } } : previous)} /></div>
+              <p className="sm:col-span-2 text-xs text-muted-foreground">Email, address, emergency contact, and employment fields are read-only in employee self-service.</p>
+            </div>
+          ) : (
+            <dl className="grid gap-4 pt-5 sm:grid-cols-2 lg:grid-cols-3">
+              <Detail label="Work email" value={profile.user.email} />
+              <Detail label="Personal email" value={details?.personalEmail ?? 'â€”'} />
+              <Detail label="Phone" value={profile.user.phone ?? 'â€”'} />
+              <Detail label="Alternate phone" value={details?.alternatePhone ?? 'â€”'} />
+              <Detail label="Date of birth" value={dateLabel(profile.dateOfBirth)} />
+              <Detail label="Gender" value={profile.gender?.replaceAll('_', ' ') ?? 'â€”'} />
+              <Detail label="Nationality" value={profile.nationality ?? 'â€”'} />
+              <Detail label="Marital status" value={details?.maritalStatus ?? 'â€”'} />
+              <Detail label="Blood group" value={details?.bloodGroup ?? 'â€”'} />
+              <Detail label="Current address" value={details?.currentAddress ?? 'â€”'} />
+              <Detail label="Permanent address" value={details?.permanentAddress ?? 'â€”'} />
+              <Detail label="City" value={details?.city ?? 'â€”'} />
+              <Detail label="State" value={details?.state ?? 'â€”'} />
+              <Detail label="Country" value={details?.country ?? 'â€”'} />
+              <Detail label="Postal code" value={details?.postalCode ?? 'â€”'} />
+              <div className="border-t border-border pt-4 sm:col-span-2 lg:col-span-3"><h3 className="mb-3 text-sm font-semibold">Emergency contact</h3><dl className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4"><Detail label="Name" value={details?.emergencyContactName ?? 'â€”'} /><Detail label="Relationship" value={details?.emergencyContactRelationship ?? 'â€”'} /><Detail label="Phone" value={details?.emergencyContactPhone ?? 'â€”'} /><Detail label="Email" value={details?.emergencyContactEmail ?? 'â€”'} /></dl></div>
+            </dl>
+          )}
+        </section>
+
+        {editing && <div className="flex justify-end gap-3"><button type="button" disabled={saving} onClick={() => { setDraft(toDraft(profile)); setEditing(false); setError(''); }} className="rounded-lg border border-border px-4 py-2.5 text-sm">Cancel</button><button type="submit" disabled={saving} className="rounded-lg bg-amber-600 px-4 py-2.5 text-sm font-semibold text-white disabled:opacity-60">{saving ? 'Savingâ€¦' : 'Save changes'}</button></div>}
+      </form>
+
+      <section className="rounded-2xl border border-border bg-card p-6 shadow-sm">
+        <h2 className="font-semibold">Employment Details <span className="ml-2 text-xs font-normal text-muted-foreground">Read only</span></h2>
+        <dl className="mt-4 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+          <Detail label="Employee ID" value={profile.employeeId} />
+          <Detail label="Employment type" value={profile.employmentType.replaceAll('_', ' ')} />
+          <Detail label="Employment status" value={profile.employmentStatus.replaceAll('_', ' ')} />
+          <Detail label="Joining date" value={dateLabel(profile.hireDate)} />
+          <Detail label="Probation end date" value={dateLabel(details?.probationEndDate)} />
+          <Detail label="Confirmation date" value={dateLabel(details?.confirmationDate)} />
+          <Detail label="Work shift" value={profile.workShift?.name ?? 'Not assigned'} />
+          <Detail label="Notice period" value={details?.noticePeriodDays == null ? 'â€”' : `${details.noticePeriodDays} days`} />
+          <Detail label="Contract start" value={dateLabel(details?.contractStartDate)} />
+          <Detail label="Contract end" value={dateLabel(details?.contractEndDate)} />
+          <Detail label="Exit date" value={dateLabel(details?.exitDate)} />
+          <Detail label="Exit reason" value={details?.exitReason ?? 'â€”'} />
+        </dl>
+      </section>
+
+      <section className="rounded-2xl border border-border bg-card p-6 shadow-sm">
+        <h2 className="font-semibold">Organization Details</h2>
+        <dl className="mt-4 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+          <Detail label="Organization" value={profile.organization.name} />
+          <Detail label="Organization ID" value={profile.organization.id} />
+          <Detail label="Branch" value={profile.branch?.name ?? 'â€”'} />
+          <Detail label="Business unit" value={details?.businessUnit ?? 'â€”'} />
+          <Detail label="Department" value={profile.department?.name ?? 'â€”'} />
+          <Detail label="Team" value={details?.team ?? 'â€”'} />
+          <Detail label="Designation" value={profile.designation?.name ?? 'â€”'} />
+          <Detail label="Reporting manager" value={managerName} />
+          <Detail label="Employee role" value={employeeRole.replaceAll('_', ' ')} />
+          <Detail label="Work email" value={profile.user.email} />
+          <Detail label="Work location" value={details?.workLocation ?? 'â€”'} />
+          <Detail label="Cost center" value={details?.costCenter ?? 'â€”'} />
+          <Detail label="Employee category" value={details?.employeeCategory ?? 'â€”'} />
+        </dl>
+      </section>
+
+      <section className="rounded-2xl border border-border bg-card p-6 shadow-sm">
+        <h2 className="font-semibold">Payroll</h2>
+        {!permissions.includes('payroll.view') ? <p className="mt-3 text-sm text-muted-foreground">Payroll information is restricted to users with payroll viewing permission.</p> : (
+          <>
+            {payrollError && <p role="alert" className="mt-3 text-sm text-danger">{payrollError}</p>}
+            {latest ? <dl className="mt-4 grid gap-4 sm:grid-cols-2 lg:grid-cols-4"><Detail label="Latest finalized period" value={`${dateLabel(latest.payrollPeriod.startDate)} â€“ ${dateLabel(latest.payrollPeriod.endDate)}`} /><Detail label="Gross salary" value={formatCurrency(latest.grossEarnings, latest.currency)} /><Detail label="Deductions" value={formatCurrency(latest.totalDeductions, latest.currency)} /><Detail label="Net salary" value={formatCurrency(latest.netPay, latest.currency)} /></dl> : <p className="mt-3 text-sm text-muted-foreground">No finalized payroll record is available.</p>}
+            {payroll?.assignments[0] && <dl className="mt-5 grid gap-4 border-t border-border pt-4 sm:grid-cols-2 lg:grid-cols-4"><Detail label="Salary structure" value={payroll.assignments[0].salaryStructure.name} /><Detail label="Salary type" value={payroll.assignments[0].salaryType} /><Detail label="Basic monthly amount" value={formatCurrency(payroll.assignments[0].monthlyBaseSalaryOverride ?? payroll.assignments[0].salaryStructure.monthlyBaseSalary, payroll.assignments[0].salaryStructure.currency)} /><Detail label="CTC (informational)" value={payroll.assignments[0].annualCtc ?? 'â€”'} /></dl>}
+            {permissions.includes('payroll.manage.salary') && <Link className="mt-5 inline-block text-sm font-semibold text-primary hover:underline" href="/payroll">Manage payroll</Link>}
+          </>
+        )}
+      </section>
+    </div>
+  );
 }

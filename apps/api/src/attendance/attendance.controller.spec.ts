@@ -7,6 +7,11 @@ describe('AttendanceController authorization', () => {
     checkOut: jest.fn(),
     findAll: jest.fn(),
     summary: jest.fn(),
+    myHistory: jest.fn(),
+    listShiftAssignments: jest.fn(),
+    adminRoster: jest.fn(),
+    adminPunch: jest.fn(),
+    bulkAdminPunch: jest.fn(),
   };
   const controller = new AttendanceController(service as any);
 
@@ -34,5 +39,40 @@ describe('AttendanceController authorization', () => {
     expect(() => controller.checkOut(req, {} as any)).toThrow(ForbiddenException);
     expect(() => controller.findAll({ user: { permissions: ['leave.approve'] } } as any, {} as any))
       .toThrow(ForbiddenException);
+  });
+
+  it('allows check-in-only employees to request their own attendance history', () => {
+    const req: any = { user: { sub: 'employee-1', permissions: ['attendance.checkin'] } };
+    const query: any = { page: 1, pageSize: 31 };
+    controller.myHistory(req, query);
+    expect(service.myHistory).toHaveBeenCalledWith(req.user, query);
+  });
+
+  it('allows attendance viewers to list shift assignments and rejects unrelated roles', () => {
+    const req: any = { user: { sub: 'manager-1', orgId: 'org-1', permissions: ['attendance.view'] } };
+
+    controller.listShiftAssignments(req);
+
+    expect(service.listShiftAssignments).toHaveBeenCalledWith(req.user);
+    expect(() => controller.listShiftAssignments({ user: { permissions: ['leave.approve'] } } as any))
+      .toThrow(ForbiddenException);
+  });
+
+  it('restricts administrative punch and bulk routes to attendance managers', () => {
+    const manager: any = { user: { sub: 'hr-1', orgId: 'org-1', permissions: ['attendance.manage'] } };
+    controller.adminPunchIn(manager, { employeeId: 'employee-1' } as any);
+    controller.adminPunchOut(manager, { employeeId: 'employee-1' } as any);
+    controller.bulkAdminPunchIn(manager, { employeeIds: ['employee-1'] } as any);
+    controller.bulkAdminPunchOut(manager, { employeeIds: ['employee-1'] } as any);
+    controller.adminRoster(manager, {} as any);
+    expect(service.adminPunch).toHaveBeenNthCalledWith(1, manager.user, 'employee-1', 'PUNCH_IN');
+    expect(service.adminPunch).toHaveBeenNthCalledWith(2, manager.user, 'employee-1', 'PUNCH_OUT');
+    expect(service.bulkAdminPunch).toHaveBeenNthCalledWith(1, manager.user, { employeeIds: ['employee-1'] }, 'PUNCH_IN');
+    expect(service.bulkAdminPunch).toHaveBeenNthCalledWith(2, manager.user, { employeeIds: ['employee-1'] }, 'PUNCH_OUT');
+    expect(service.adminRoster).toHaveBeenCalledWith(manager.user, {});
+
+    const employee: any = { user: { sub: 'employee-1', permissions: ['attendance.checkin'] } };
+    expect(() => controller.adminPunchIn(employee, { employeeId: 'employee-2' } as any)).toThrow(ForbiddenException);
+    expect(() => controller.bulkAdminPunchOut(employee, { employeeIds: ['employee-2'] } as any)).toThrow(ForbiddenException);
   });
 });

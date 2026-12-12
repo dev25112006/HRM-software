@@ -145,6 +145,33 @@ describe('AuthController (e2e)', () => {
     });
   });
 
+  describe('unauthenticated sensitive-operation rate limits', () => {
+    it('counts successful password-reset requests instead of only checking an empty counter', async () => {
+      const requestReset = jest.spyOn(app.get(AuthService), 'requestPasswordReset').mockResolvedValue({ accepted: true });
+      for (let attempt = 0; attempt < 10; attempt += 1) {
+        await request(app.getHttpServer()).post('/auth/password/forgot').send({ email: 'jane@example.com' }).expect(201);
+      }
+      await request(app.getHttpServer()).post('/auth/password/forgot').send({ email: 'jane@example.com' }).expect(429);
+      expect(requestReset).toHaveBeenCalledTimes(10);
+    });
+
+    it('counts password-reset completions and invite activations', async () => {
+      const auth = app.get(AuthService);
+      const resetPassword = jest.spyOn(auth, 'resetPassword').mockResolvedValue({ reset: true });
+      const activate = jest.spyOn(auth, 'activateOrganizationInvite').mockResolvedValue({ activated: true } as never);
+      for (let attempt = 0; attempt < 10; attempt += 1) {
+        await request(app.getHttpServer()).post('/auth/password/reset').send({ token: 'a'.repeat(64), password: 'a'.repeat(12), confirmPassword: 'a'.repeat(12) }).expect(201);
+      }
+      await request(app.getHttpServer()).post('/auth/password/reset').send({ token: 'a'.repeat(64), password: 'a'.repeat(12), confirmPassword: 'a'.repeat(12) }).expect(429);
+      for (let attempt = 0; attempt < 10; attempt += 1) {
+        await request(app.getHttpServer()).post('/auth/activate').send({ token: 'b'.repeat(32), password: 'b'.repeat(12) }).expect(201);
+      }
+      await request(app.getHttpServer()).post('/auth/activate').send({ token: 'b'.repeat(32), password: 'b'.repeat(12) }).expect(429);
+      expect(resetPassword).toHaveBeenCalledTimes(10);
+      expect(activate).toHaveBeenCalledTimes(10);
+    });
+  });
+
   it('does not allow customer self-registration', () => {
     return request(app.getHttpServer()).post('/auth/register').send({ email: 'owner@example.com' }).expect(410);
   });

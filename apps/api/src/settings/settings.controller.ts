@@ -9,19 +9,37 @@ import {
   Post,
   ParseUUIDPipe,
   Req,
+  StreamableFile,
+  UploadedFile,
+  UseInterceptors,
+  Header,
 } from '@nestjs/common';
+import { FileInterceptor } from '@nestjs/platform-express';
+import { UploadedFile as UploadedBinaryFile } from '../common/uploaded-file';
 import type { Request } from 'express';
 
-import { SettingsService } from './settings.service';
+import { PROFILE_PHOTO_MAX_BYTES, SettingsService } from './settings.service';
+import { fileUploadLimitBytes } from '../documents/file-upload-limits';
 import { PlatformSettingsDto } from './platform-settings.dto';
 import { OrganizationSettingsDto } from './organization-settings.dto';
 import { PersonalSettingsDto } from './personal-settings.dto';
 import { UpdateRolePermissionsDto } from './role-permissions.dto';
+import { CreateDepartmentDto, UpdateDepartmentDto } from './department.dto';
+import { Permissions } from '../auth/decorators/permissions.decorator';
+import { Public } from '../auth/decorators/public.decorator';
 import { IsString, Matches, MinLength } from 'class-validator';
 
 class ChangePasswordDto {
   @IsString() currentPassword!: string;
   @IsString() @MinLength(12) @Matches(/^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)(?=.*[^A-Za-z\d]).+$/, { message: 'New password must include lower-case, upper-case, number, and symbol characters' }) newPassword!: string;
+}
+
+function uploadLimitBytes(): number {
+  return fileUploadLimitBytes('company-branding');
+}
+
+function profilePhotoUploadLimitBytes(): number {
+  return Math.min(PROFILE_PHOTO_MAX_BYTES, fileUploadLimitBytes('profile-photos'));
 }
 
 interface AuthenticatedRequest extends Request {
@@ -32,6 +50,7 @@ interface AuthenticatedRequest extends Request {
     orgId?: string | null;
     role?: string | null;
     sid?: string;
+    permissions?: string[];
   };
 }
 
@@ -102,6 +121,76 @@ export class SettingsController {
     );
   }
 
+  @Post('organization/logo')
+  @UseInterceptors(FileInterceptor('file', { limits: { fileSize: uploadLimitBytes(), files: 1 } }))
+  uploadOrganizationLogo(@Req() req: AuthenticatedRequest, @UploadedFile() file?: UploadedBinaryFile) {
+    const organizationId = req.user?.orgId;
+    if (!organizationId) throw new ForbiddenException('Organization ID required');
+    return this.settingsService.uploadOrganizationLogo(organizationId, this.getUserId(req), file);
+  }
+
+  @Delete('organization/logo')
+  removeOrganizationLogo(@Req() req: AuthenticatedRequest) {
+    const organizationId = req.user?.orgId;
+    if (!organizationId) throw new ForbiddenException('Organization ID required');
+    return this.settingsService.removeOrganizationLogo(organizationId, this.getUserId(req));
+  }
+
+  @Get('organization/logo')
+  @Header('Cache-Control', 'private, no-store')
+  async getOrganizationLogo(@Req() req: AuthenticatedRequest) {
+    const organizationId = req.user?.orgId;
+    if (!organizationId) throw new ForbiddenException('Organization ID required');
+    const logo = await this.settingsService.readOrganizationLogo(organizationId, this.getUserId(req));
+    return new StreamableFile(logo.buffer, { type: logo.mimeType, disposition: 'inline' });
+  }
+
+  @Public()
+  @Get('public/branding/:slug/logo')
+  @Header('Cache-Control', 'public, max-age=300, stale-while-revalidate=600')
+  async getPublicOrganizationLogo(@Param('slug') slug: string) {
+    const logo = await this.settingsService.readPublicOrganizationLogo(slug);
+    return new StreamableFile(logo.buffer, { type: logo.mimeType, disposition: 'inline' });
+  }
+
+  @Public()
+  @Get('public/branding/:slug')
+  getPublicOrganizationBranding(@Param('slug') slug: string) {
+    return this.settingsService.readPublicOrganizationBranding(slug);
+  }
+
+  @Get('departments')
+  @Permissions('employees.view')
+  listDepartments(@Req() req: AuthenticatedRequest) {
+    const organizationId = req.user?.orgId;
+    if (!organizationId) throw new ForbiddenException('Organization ID required');
+    return this.settingsService.listDepartments(organizationId, this.getUserId(req));
+  }
+
+  @Post('departments')
+  @Permissions('employees.create')
+  createDepartment(@Req() req: AuthenticatedRequest, @Body() dto: CreateDepartmentDto) {
+    const organizationId = req.user?.orgId;
+    if (!organizationId) throw new ForbiddenException('Organization ID required');
+    return this.settingsService.createDepartment(organizationId, this.getUserId(req), dto);
+  }
+
+  @Patch('departments/:id')
+  @Permissions('employees.update')
+  updateDepartment(@Req() req: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string, @Body() dto: UpdateDepartmentDto) {
+    const organizationId = req.user?.orgId;
+    if (!organizationId) throw new ForbiddenException('Organization ID required');
+    return this.settingsService.updateDepartment(organizationId, this.getUserId(req), id, dto);
+  }
+
+  @Delete('departments/:id')
+  @Permissions('employees.delete')
+  deleteDepartment(@Req() req: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string) {
+    const organizationId = req.user?.orgId;
+    if (!organizationId) throw new ForbiddenException('Organization ID required');
+    return this.settingsService.deleteDepartment(organizationId, this.getUserId(req), id);
+  }
+
   @Get('organization/roles')
   async getOrganizationRoles(@Req() req: AuthenticatedRequest) {
     return this.settingsService.getOrganizationRoles(req.user?.orgId ?? null, this.getUserId(req));
@@ -130,6 +219,11 @@ export class SettingsController {
     );
   }
 
+  @Get('upload-limits')
+  getUploadLimits() {
+    return { imageMaxBytes: this.settingsService.getUploadLimitBytes(), profilePhotoMaxBytes: this.settingsService.getProfilePhotoLimitBytes() };
+  }
+
   @Patch('personal')
   async updatePersonalSettings(
     @Body() dto: PersonalSettingsDto,
@@ -140,6 +234,24 @@ export class SettingsController {
       dto,
       req.user?.orgId ?? null,
     );
+  }
+
+  @Post('personal/photo')
+  @UseInterceptors(FileInterceptor('file', { limits: { fileSize: profilePhotoUploadLimitBytes(), files: 1 } }))
+  uploadOwnProfilePhoto(@Req() req: AuthenticatedRequest, @UploadedFile() file?: UploadedBinaryFile) {
+    return this.settingsService.uploadOwnProfilePhoto(this.getUserId(req), req.user?.orgId ?? null, file);
+  }
+
+  @Delete('personal/photo')
+  removeOwnProfilePhoto(@Req() req: AuthenticatedRequest) {
+    return this.settingsService.removeOwnProfilePhoto(this.getUserId(req), req.user?.orgId ?? null);
+  }
+
+  @Get('profile-photos/:userId')
+  @Header('Cache-Control', 'private, no-store')
+  async getProfilePhoto(@Req() req: AuthenticatedRequest, @Param('userId', ParseUUIDPipe) userId: string) {
+    const photo = await this.settingsService.readProfilePhoto({ sub: this.getUserId(req), orgId: req.user?.orgId, role: req.user?.role, permissions: req.user?.permissions }, userId);
+    return new StreamableFile(photo.buffer, { type: photo.mimeType, disposition: 'inline' });
   }
 
   @Patch('personal/password')

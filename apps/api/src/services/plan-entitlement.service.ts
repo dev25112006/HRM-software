@@ -31,8 +31,9 @@ export class PlanEntitlementService {
 
   async countBillableEmployees(client: PrismaService | Prisma.TransactionClient, organizationId: string): Promise<number> {
     // Employee seats follow the employee organization role, not every account
-    // with tenant access. A soft-deleted EmployeeProfile releases the employee
-    // seat; inactive/deactivated memberships retain the existing seat behavior.
+    // with tenant access. Offboarded profiles remain stored for history but no
+    // longer consume an active employee seat. Memberships without a profile are
+    // pending employee invitations and still reserve one seat.
     return client.organizationMembership.count({
       where: {
         organizationId,
@@ -42,7 +43,7 @@ export class PlanEntitlementService {
           platformRoleId: null,
           OR: [
             { employeeProfiles: { none: { organizationId } } },
-            { employeeProfiles: { some: { organizationId, deletedAt: null } } },
+            { employeeProfiles: { some: { organizationId, deletedAt: null, employmentStatus: { notIn: ['TERMINATED', 'RESIGNED', 'RETIRED', 'INACTIVE'] } } } },
           ],
         },
       },

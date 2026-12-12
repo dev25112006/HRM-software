@@ -1,4 +1,4 @@
-import { Injectable, NotFoundException, BadRequestException, ForbiddenException, ConflictException, HttpException, HttpStatus } from '@nestjs/common';
+﻿import { Injectable, NotFoundException, BadRequestException, ForbiddenException, ConflictException, HttpException, HttpStatus } from '@nestjs/common';
 import { OrganizationStatus, Prisma, SubscriptionStatus, PublicDemoRequestStatus } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { JwtPayload, hashPassword, randomToken, sha256 } from '../auth/crypto';
@@ -6,7 +6,8 @@ import { PlanEntitlementService } from './plan-entitlement.service';
 import { assertSellablePlan, validatePlanEntitlements } from './plan-configuration';
 import { findLatestPlanChange, parseScheduledDowngrade } from './scheduled-plan-change';
 import { CommerceService } from '../commerce/commerce.service';
-import { CreateProvisionedAdminDto } from './dto/manual-provisioning.dto';
+import { CreateManualWorkspaceDto, CreateProvisionedAdminDto } from './dto/manual-provisioning.dto';
+import { ProvisioningService } from '../provisioning/provisioning.service';
 import { PlatformOrganizationsQueryDto } from './dto/platform-organizations-query.dto';
 import { PlatformSubscriptionsQueryDto } from './dto/platform-subscriptions-query.dto';
 import { calculateBillingTotalMinor, calculateMonthlyTotalMinor, getConfiguredEmployeeLimit, getConfiguredUserLimit, getPerUserMonthlyFeeMinor } from './subscription-billing';
@@ -17,6 +18,7 @@ export class PlatformService {
     private readonly prisma: PrismaService,
     private readonly planEntitlementService: PlanEntitlementService,
     private readonly commerce: CommerceService,
+    private readonly provisioning: ProvisioningService,
   ) {}
 
   async getDocumentPlatformOverview(user: JwtPayload) {
@@ -185,7 +187,7 @@ export class PlatformService {
       const data = await Promise.all(organizations.map(async ({ tenantSubscription, ...organization }) => {
         if (!tenantSubscription) return { organization, subscription: null };
         const registeredUsers = await tx.organizationMembership.count({ where: { organizationId: organization.id, user: { deletedAt: null, platformRoleId: null } } });
-        const employeeCount = await tx.organizationMembership.count({ where: { organizationId: organization.id, role: { key: 'employee' }, user: { deletedAt: null, platformRoleId: null, OR: [{ employeeProfiles: { none: { organizationId: organization.id } } }, { employeeProfiles: { some: { organizationId: organization.id, deletedAt: null } } }] } } });
+        const employeeCount = await tx.organizationMembership.count({ where: { organizationId: organization.id, role: { key: 'employee' }, user: { deletedAt: null, platformRoleId: null, OR: [{ employeeProfiles: { none: { organizationId: organization.id } } }, { employeeProfiles: { some: { organizationId: organization.id, deletedAt: null, employmentStatus: { notIn: ['TERMINATED', 'RESIGNED', 'RETIRED', 'INACTIVE'] } } } }] } } });
         const entitlements = tenantSubscription.entitlements && typeof tenantSubscription.entitlements === 'object' && !Array.isArray(tenantSubscription.entitlements)
           ? tenantSubscription.entitlements as Record<string, unknown>
           : tenantSubscription.plan.entitlements && typeof tenantSubscription.plan.entitlements === 'object' && !Array.isArray(tenantSubscription.plan.entitlements)
@@ -295,6 +297,20 @@ export class PlatformService {
         primaryAdmin: { select: { id: true, email: true, firstName: true, lastName: true } },
       },
     });
+  }
+
+  async createManualWorkspace(user: JwtPayload, dto: CreateManualWorkspaceDto) {
+    await this.assertAccess(user, 'platform.tenants.manage');
+    const result = await this.provisioning.createManualWorkspace(user.sub, dto);
+    const emailDelivery = await this.commerce.sendManualWorkspaceInvitation({ organizationName: result.organization.name, organizationId: result.organization.id, invitationId: result.invitation.id, recipient: result.invitation.email, token: result.invitationToken, actorId: user.sub });
+    return { organization: result.organization, subscription: result.subscription, invitation: result.invitation, emailDelivery };
+  }
+
+  async resendManualAdminInvitation(user: JwtPayload, organizationId: string) {
+    await this.assertAccess(user, 'platform.tenants.manage');
+    const invite = await this.provisioning.rotateManualAdminInvitation(user.sub, organizationId);
+    const emailDelivery = await this.commerce.sendManualWorkspaceInvitation({ organizationName: invite.organizationName, organizationId, invitationId: invite.invitationId, recipient: invite.email, token: invite.token, actorId: user.sub });
+    return { invitation: { email: invite.email, expiresAt: invite.expiresAt }, emailDelivery };
   }
 
   async createProvisionedAdmin(user: JwtPayload, orderId: string, dto: CreateProvisionedAdminDto) {

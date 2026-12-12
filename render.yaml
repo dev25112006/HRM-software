@@ -1,0 +1,68 @@
+databases:
+  - name: people-pilot-staging-db
+    databaseName: people_pilot_staging
+    user: people_pilot_staging
+    postgresMajorVersion: '16'
+    region: singapore
+    plan: 0.5c-1g
+
+services:
+  - type: web
+    name: people-pilot-hrm-staging
+    runtime: docker
+    region: singapore
+    plan: 1c-2g
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    autoDeployTrigger: off
+    preDeployCommand: node apps/deployment/predeploy-migrations.cjs
+    healthCheckPath: /api-backend/health/readiness
+    maxShutdownDelaySeconds: 120
+    numInstances: 1
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: DEPLOYMENT_ENV
+        value: staging
+      - key: PORT
+        value: '10000'
+      - key: API_PORT
+        value: '4000'
+      - key: API_HOST
+        value: 127.0.0.1
+      - key: API_INTERNAL_URL
+        value: http://127.0.0.1:4000
+      - key: SHUTDOWN_TIMEOUT_MS
+        value: '110000'
+      - key: DATABASE_URL
+        fromDatabase:
+          name: people-pilot-staging-db
+          property: connectionString
+      - key: NEXT_PUBLIC_URL
+        value: https://people-pilot-hrm-staging.onrender.com
+      - key: PUBLIC_APP_URL
+        value: https://people-pilot-hrm-staging.onrender.com
+      - key: APP_URL
+        value: https://people-pilot-hrm-staging.onrender.com
+      - key: CORS_ORIGIN
+        value: https://people-pilot-hrm-staging.onrender.com
+      - key: AUTH_COOKIE_SAME_SITE
+        value: lax
+      - key: PAYMENT_PROVIDER_MODE
+        value: disabled
+      - key: PAYU_ENV
+        value: test
+      - key: STORAGE_PROVIDER
+        value: postgres
+      - key: STORAGE_REGION
+        value: auto
+      - key: FILE_STORAGE_ENCRYPTION_KEY
+        sync: false
+      - key: JWT_SECRET
+        sync: false
+      - key: EMAIL_PROVIDER_URL
+        sync: false
+      - key: EMAIL_PROVIDER_API_KEY
+        sync: false
+      - key: RENDER_MIGRATION_REVIEWED_COMMIT
+        sync: false

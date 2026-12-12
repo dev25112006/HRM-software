@@ -9,8 +9,9 @@ import {
 } from '@prisma/client';
 import { hashPassword, verifyPassword } from '../auth/crypto';
 
-config({ path: resolve(__dirname, '..', '..', '.env.demo-accounts.local') });
-config({ path: resolve(__dirname, '..', '..', '..', '..', '.env') });
+const repoRoot = resolve(__dirname, '..', '..', '..', '..');
+config({ path: resolve(repoRoot, '.env'), override: true });
+config({ path: resolve(__dirname, '..', '..', '.env.demo-accounts.local'), override: true });
 
 const DEMO_ORGANIZATION = {
   name: 'HRM Demo Organization',
@@ -62,6 +63,16 @@ const TENANT_ROLE_PERMISSIONS = {
     'helpdesk.internal',
     'assets.self',
     'assets.manage',
+    'lifecycle.view',
+    'lifecycle.manage',
+    'lifecycle.tasks.manage',
+    'lifecycle.templates.manage',
+    'lifecycle.offboarding.initiate',
+    'lifecycle.approve.manager',
+    'lifecycle.approve.hr',
+    'lifecycle.self',
+    'engagement.view',
+    'engagement.manage',
     'ai.chat',
   ],
   employee: [
@@ -75,6 +86,8 @@ const TENANT_ROLE_PERMISSIONS = {
     'training.self',
     'helpdesk.self',
     'assets.self',
+    'lifecycle.self',
+    'engagement.view',
     'ai.chat',
   ],
 } as const;
@@ -305,8 +318,6 @@ async function ensureTenantAccount(
     if (
       !existing.isActive ||
       existing.deletedAt ||
-      !existing.passwordHash ||
-      !verifyPassword(input.password, existing.passwordHash) ||
       existing.platformRoleId ||
       existing.memberships.length !== 1 ||
       !membership?.isActive ||
@@ -316,6 +327,9 @@ async function ensureTenantAccount(
       throw new DemoSeedSafetyError(
         `Configured account ${input.email} already exists with different state; no changes made`,
       );
+    }
+    if (!existing.passwordHash || !verifyPassword(input.password, existing.passwordHash)) {
+      await tx.user.update({ where: { id: existing.id }, data: { passwordHash: hashPassword(input.password) } });
     }
     await ensureProfile(tx, {
       organizationId: input.organizationId,
@@ -368,14 +382,15 @@ async function ensurePlatformAccount(
     if (
       !existing.isActive ||
       existing.deletedAt ||
-      !existing.passwordHash ||
-      !verifyPassword(input.password, existing.passwordHash) ||
       existing.platformRoleId !== input.roleId ||
       existing.memberships.length !== 0
     ) {
       throw new DemoSeedSafetyError(
         `Configured account ${input.email} already exists with different state; no changes made`,
       );
+    }
+    if (!existing.passwordHash || !verifyPassword(input.password, existing.passwordHash)) {
+      await tx.user.update({ where: { id: existing.id }, data: { passwordHash: hashPassword(input.password) } });
     }
     return { user: existing, created: false };
   }

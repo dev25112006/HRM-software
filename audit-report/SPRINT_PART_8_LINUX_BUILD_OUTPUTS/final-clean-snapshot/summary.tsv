@@ -1,0 +1,12 @@
+node-version	0
+corepack-enable	0
+pnpm-prepare	0
+pnpm-version	0
+install-frozen	0
+shared-build	0
+shared-output-check	0
+prisma-generate	0
+api-build	0
+api-typecheck	0
+web-typecheck	0
+api-tests	0

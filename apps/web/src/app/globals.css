@@ -2,17 +2,35 @@
 @tailwind components;
 @tailwind utilities;
 
+/* Keep the authenticated shell and common utility-aligned controls readable in Arabic RTL mode. */
+[dir="rtl"] .ml-auto { margin-left: 0 !important; margin-inline-start: auto !important; }
+[dir="rtl"] .mr-auto { margin-right: 0 !important; margin-inline-end: auto !important; }
+[dir="rtl"] .text-left { text-align: start !important; }
+[dir="rtl"] .text-right { text-align: end !important; }
+[dir="rtl"] .left-0 { left: auto !important; inset-inline-start: 0 !important; }
+[dir="rtl"] .right-0 { right: auto !important; inset-inline-end: 0 !important; }
+[dir="rtl"] .fixed.bottom-4.right-4 { right: auto !important; inset-inline-start: 1rem !important; }
+[dir="rtl"] input, [dir="rtl"] textarea, [dir="rtl"] select { text-align: start; }
+[dir="rtl"] table { direction: rtl; }
+
 :root {
-  --background: #F7F8FA;
+  --background: #F4F7FB;
   --foreground: #172033;
   --card: #FFFFFF;
   --card-foreground: #172033;
-  --border: #E5E7EB;
-  --muted: #F1F5F9;
+  --border: #E2E8F0;
+  --muted: #EEF3F8;
   --muted-foreground: #64748B;
-  --primary: #B45309;
+  --primary: #F97316;
   --primary-foreground: #FFFFFF;
   --accent: #F5A623;
+  --info: #2563EB;
+  --chart-blue: #2563EB;
+  --chart-orange: #F97316;
+  --chart-green: #10B981;
+  --chart-yellow: #F59E0B;
+  --chart-purple: #8B5CF6;
+  --chart-red: #EF4444;
   --success: #10B981;
   --warning: #F59E0B;
   --danger: #EF4444;
@@ -33,6 +51,13 @@
   --primary: #FDBA42;
   --primary-foreground: #061D3B;
   --accent: #FDBA42;
+  --info: #60A5FA;
+  --chart-blue: #60A5FA;
+  --chart-orange: #FDBA42;
+  --chart-green: #34D399;
+  --chart-yellow: #FBBF24;
+  --chart-purple: #A78BFA;
+  --chart-red: #F87171;
   --success: #34D399;
   --warning: #FBBF24;
   --danger: #F87171;
@@ -51,6 +76,73 @@ body {
   font-family: var(--font-sans);
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
+}
+
+/* Shared neutral-surface compatibility: keep older page-level utilities aligned
+   with the centralized light/dark theme instead of rendering fixed light colors. */
+main .bg-white,
+[role="dialog"] .bg-white {
+  background-color: var(--card) !important;
+}
+
+main .text-slate-900,
+main .text-slate-800,
+main .text-slate-700,
+[role="dialog"] .text-slate-900,
+[role="dialog"] .text-slate-800,
+[role="dialog"] .text-slate-700 {
+  color: var(--foreground) !important;
+}
+
+main .text-slate-600,
+main .text-slate-500,
+main .text-slate-400,
+[role="dialog"] .text-slate-600,
+[role="dialog"] .text-slate-500,
+[role="dialog"] .text-slate-400 {
+  color: var(--muted-foreground) !important;
+}
+
+main .border-slate-100,
+main .border-slate-200,
+main .border-slate-300,
+main .divide-slate-100,
+main .divide-slate-200,
+[role="dialog"] .border-slate-100,
+[role="dialog"] .border-slate-200,
+[role="dialog"] .border-slate-300 {
+  border-color: var(--border) !important;
+}
+
+main .divide-slate-100,
+main .divide-slate-200,
+[role="dialog"] .divide-slate-100,
+[role="dialog"] .divide-slate-200 {
+  --tw-divide-opacity: 1;
+  border-color: var(--border) !important;
+}
+
+main .bg-slate-50,
+main .bg-slate-100,
+[role="dialog"] .bg-slate-50,
+[role="dialog"] .bg-slate-100 {
+  background-color: var(--muted) !important;
+}
+
+input, textarea, select {
+  border-color: var(--border);
+  background-color: var(--card);
+  color: var(--foreground);
+}
+
+input::placeholder,
+textarea::placeholder {
+  color: var(--muted-foreground);
+}
+
+table thead {
+  background-color: var(--muted);
+  color: var(--muted-foreground);
 }
 
 :focus-visible {

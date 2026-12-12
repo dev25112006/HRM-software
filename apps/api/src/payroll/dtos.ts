@@ -60,6 +60,25 @@ export class AssignSalaryStructureDto {
   @IsOptional()
   @IsDateString()
   effectiveTo?: string;
+
+  @IsOptional()
+  @IsIn(['MONTHLY', 'ANNUAL', 'HOURLY'])
+  salaryType?: 'MONTHLY' | 'ANNUAL' | 'HOURLY';
+
+  @IsOptional()
+  @IsString()
+  @Matches(BASE_AMOUNT)
+  salaryAmount?: string;
+
+  @IsOptional()
+  @IsString()
+  @Matches(BASE_AMOUNT)
+  monthlyEquivalent?: string;
+
+  @IsOptional()
+  @IsString()
+  @Matches(BASE_AMOUNT)
+  annualCtc?: string;
 }
 
 export class EndSalaryAssignmentDto {

@@ -1,9 +1,11 @@
 const path = require('node:path');
 const fs = require('node:fs');
-const { randomUUID, createHash } = require('node:crypto');
+const { createHash } = require('node:crypto');
 const { spawnSync } = require('node:child_process');
 const dotenv = require('dotenv');
 const { hasQueryEngine } = require('./prisma-platform.cjs');
+const { createPrismaGenerationLock } = require('./prisma-generation-lock.cjs');
+const { runWithWindowsEngineRetry } = require('./prisma-generation-retry.cjs');
 
 const apiRoot = path.resolve(__dirname, '..');
 const repoRoot = path.resolve(apiRoot, '..', '..');
@@ -16,7 +18,7 @@ const clientEntry = require.resolve('@prisma/client', { paths: [apiRoot] });
 const generatedClientDir = path.resolve(path.dirname(clientEntry), '..', '..', '.prisma', 'client');
 const sourceSchemaPath = path.join(apiRoot, 'prisma', 'schema.prisma');
 const lockPath = path.join(apiRoot, '.prisma-generate.lock');
-const lockToken = randomUUID();
+const WINDOWS_ENGINE_RENAME_RETRY_DELAYS_MS = [500, 1500];
 
 async function generatedClientIsCurrent() {
   try {
@@ -48,66 +50,84 @@ async function generatedClientIsCurrent() {
   }
 }
 
-function processIsAlive(pid) {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    if (error && error.code === 'ESRCH') return false;
-    return true;
-  }
+function windowsApiProcessDiagnostics() {
+  if (process.platform !== 'win32') return '';
+  const escapedEnginePath = path.join(generatedClientDir, 'query_engine-windows.dll.node').replace(/'/g, "''");
+  const script = [
+    "$ErrorActionPreference = 'Stop'",
+    `$engine = [IO.Path]::GetFullPath('${escapedEnginePath}')`,
+    "Get-Process -Name node -ErrorAction SilentlyContinue | ForEach-Object {",
+    '  $p = $_',
+    '  try {',
+    '    $loaded = $p.Modules | Where-Object { [IO.Path]::GetFullPath($_.FileName) -ieq $engine } | Select-Object -First 1',
+    '    if ($loaded) {',
+    "      $process = Get-CimInstance Win32_Process -Filter \"ProcessId = $($p.Id)\" -ErrorAction SilentlyContinue",
+    `      $kind = if ($process.CommandLine -match '(?i)start-enterprise-demo-2-api|dev-watch\\.cjs|dist(-dev)?[\\/]+main\\.js') { 'People Pilot development API or watcher' } else { 'Node process loading this workspace engine' }`,
+    '      "PID $($p.Id): $kind"',
+    '    }',
+    '  } catch { "PID $($p.Id): engine is loaded; command details could not be read" }',
+    '}',
+  ].join('\n');
+  const result = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
+    encoding: 'utf8',
+    timeout: 5_000,
+    windowsHide: true,
+  });
+  if (result.error || result.status !== 0) return 'Windows could not enumerate matching API processes automatically. Inspect Node command lines with Get-CimInstance Win32_Process before stopping any process.';
+  return result.stdout.trim() || 'No Node process matching this workspace API command was detected.';
 }
 
-function acquireGenerationLock() {
-  for (let attempt = 0; attempt < 3; attempt += 1) {
-    try {
-      const descriptor = fs.openSync(lockPath, 'wx');
-      fs.writeFileSync(descriptor, JSON.stringify({ pid: process.pid, token: lockToken }));
-      fs.closeSync(descriptor);
-      return;
-    } catch (error) {
-      if (!error || error.code !== 'EEXIST') throw error;
-    }
-
-    let existing;
-    try {
-      existing = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
-    } catch {
-      throw new Error(`A Prisma generation lock exists at ${lockPath} but cannot be validated; refusing to generate concurrently.`);
-    }
-    if (!Number.isSafeInteger(existing.pid) || existing.pid < 1 || typeof existing.token !== 'string') {
-      throw new Error(`An invalid Prisma generation lock exists at ${lockPath}; refusing to generate concurrently.`);
-    }
-    if (processIsAlive(existing.pid)) {
-      throw new Error(`Prisma Client generation is already running (PID ${existing.pid}); refusing to start a concurrent generator.`);
-    }
-
-    const staleLockPath = `${lockPath}.stale-${lockToken}`;
-    try {
-      fs.renameSync(lockPath, staleLockPath);
-    } catch (error) {
-      if (error && error.code === 'ENOENT') continue;
-      throw error;
-    }
-    try {
-      const stale = JSON.parse(fs.readFileSync(staleLockPath, 'utf8'));
-      if (stale.pid === existing.pid && stale.token === existing.token) fs.unlinkSync(staleLockPath);
-      else if (!fs.existsSync(lockPath)) fs.renameSync(staleLockPath, lockPath);
-    } catch (error) {
-      if (fs.existsSync(staleLockPath) && !fs.existsSync(lockPath)) fs.renameSync(staleLockPath, lockPath);
-      if (!error || error.code !== 'ENOENT') throw error;
-    }
-  }
-  throw new Error('Could not acquire the Prisma generation lock after retrying.');
+function windowsEngineProcessHolders() {
+  if (process.platform !== 'win32') return [];
+  const escapedEnginePath = path.join(generatedClientDir, 'query_engine-windows.dll.node').replace(/'/g, "''");
+  const script = [
+    "$ErrorActionPreference = 'Stop'",
+    `$engine = [IO.Path]::GetFullPath('${escapedEnginePath}')`,
+    "Get-Process -Name node -ErrorAction SilentlyContinue | ForEach-Object {",
+    '  $p = $_',
+    '  try {',
+    '    $loaded = $p.Modules | Where-Object { [IO.Path]::GetFullPath($_.FileName) -ieq $engine } | Select-Object -First 1',
+    '    if ($loaded) { "PID $($p.Id)" }',
+    '  } catch { }',
+    '}',
+  ].join('\n');
+  const result = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
+    encoding: 'utf8',
+    timeout: 5_000,
+    windowsHide: true,
+  });
+  if (result.error || result.status !== 0) return null;
+  return result.stdout.split(/\r?\n/).map((line) => line.trim()).filter((line) => /^PID \d+$/.test(line));
 }
 
-function releaseGenerationLock() {
-  try {
-    const existing = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
-    if (existing.pid === process.pid && existing.token === lockToken) fs.unlinkSync(lockPath);
-  } catch {
-    // The lock may already have been recovered after an abnormal shutdown.
-  }
+function runPrismaGenerate(cliPath, cliArgs) {
+  return spawnSync(process.execPath, [cliPath, ...cliArgs], {
+    cwd: apiRoot,
+    env: process.env,
+    encoding: 'utf8',
+    maxBuffer: 10 * 1024 * 1024,
+    windowsHide: true,
+  });
+}
+
+async function generateWithWindowsLockRetry(cliPath, cliArgs) {
+  return runWithWindowsEngineRetry({
+    isWindows: process.platform === 'win32',
+    delaysMs: WINDOWS_ENGINE_RENAME_RETRY_DELAYS_MS,
+    run: () => runPrismaGenerate(cliPath, cliArgs),
+    wait: (delay) => new Promise((resolve) => setTimeout(resolve, delay)),
+    onAttempt: (result) => {
+      if (result.stdout) process.stdout.write(result.stdout);
+      if (result.stderr) process.stderr.write(result.stderr);
+      if (result.error) process.stderr.write(`Could not start Prisma CLI: ${result.error.message}\n`);
+    },
+    onRetry: (attempt, maxAttempts, delay) => {
+      process.stderr.write(`Prisma could not replace the Windows query-engine DLL (attempt ${attempt}/${maxAttempts}); retrying after ${delay}ms.\n`);
+    },
+    onExhausted: (maxAttempts) => {
+      process.stderr.write(`Prisma could not replace query_engine-windows.dll.node after ${maxAttempts} attempts. Stop only a confirmed process using this workspace's engine, then rerun. No active engine was deleted.\n${windowsApiProcessDiagnostics()}\n`);
+    },
+  }).then((status) => status);
 }
 
 async function main() {
@@ -116,29 +136,41 @@ async function main() {
     return 0;
   }
 
-  if (isGenerateCommand) acquireGenerationLock();
-  const cliPath = require.resolve('prisma/build/index.js');
-  const cliArgs = command === 'generate-if-needed' ? ['generate'] : process.argv.slice(2);
-  const result = spawnSync(process.execPath, [cliPath, ...cliArgs], {
-    cwd: apiRoot,
-    env: process.env,
-    stdio: 'inherit',
-  });
-
-  if (isGenerateCommand) releaseGenerationLock();
-
-  if (result.error) {
-    process.stderr.write(`Could not start Prisma CLI: ${result.error.message}\n`);
-    return 1;
+  if (!isGenerateCommand) {
+    const cliPath = require.resolve('prisma/build/index.js');
+    const result = spawnSync(process.execPath, [cliPath, ...process.argv.slice(2)], {
+      cwd: apiRoot,
+      env: process.env,
+      stdio: 'inherit',
+    });
+    if (result.error) process.stderr.write(`Could not start Prisma CLI: ${result.error.message}\n`);
+    return result.status ?? 1;
   }
 
-  return result.status ?? 1;
+  const generationLock = createPrismaGenerationLock({ lockPath });
+  await generationLock.acquire();
+  try {
+    // Another process may have generated the client while this process waited.
+    if (command === 'generate-if-needed' && await generatedClientIsCurrent()) {
+      process.stdout.write('Prisma Client was generated by another process; skipping duplicate generation.\n');
+      return 0;
+    }
+    const engineHolders = windowsEngineProcessHolders();
+    if (engineHolders?.length) {
+      process.stderr.write(`Prisma Client needs regeneration, but an existing Node process has the current query-engine DLL loaded. It was left untouched. Stop only the confirmed People Pilot process, then rerun.\n${engineHolders.join('\n')}\n`);
+      return 1;
+    }
+    const cliPath = require.resolve('prisma/build/index.js');
+    const cliArgs = command === 'generate-if-needed' ? ['generate'] : process.argv.slice(2);
+    return await generateWithWindowsLockRetry(cliPath, cliArgs);
+  } finally {
+    generationLock.release();
+  }
 }
 
 main()
   .then((status) => { process.exitCode = status; })
   .catch((error) => {
-    if (isGenerateCommand) releaseGenerationLock();
     process.stderr.write(`Prisma CLI wrapper failed: ${error instanceof Error ? error.message : 'unknown error'}\n`);
     process.exitCode = 1;
   });

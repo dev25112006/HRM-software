@@ -19,6 +19,9 @@ const LABELS: Record<string, string> = {
 
 export function Breadcrumbs() {
   const pathname = usePathname() || '/';
+  if (pathname === '/employee/dashboard') {
+    return <nav aria-label="Breadcrumb" className="flex items-center gap-1.5 text-xs text-muted-foreground"><Link href="/employee/dashboard" className="transition-colors hover:text-foreground">Home</Link><span className="text-muted-foreground/60">/</span><span className="font-medium text-foreground">Dashboard</span></nav>;
+  }
   const segments = pathname.split('/').filter(Boolean);
 
   if (segments.length === 0) {

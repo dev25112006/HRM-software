@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
+import { LayoutGrid, List, Users, UserCheck, UserX, UserPlus, MoreVertical } from 'lucide-react';
 import {
   fetchDepartments,
   fetchEmployeeStats,
@@ -12,7 +13,7 @@ import {
   type EmployeeStats,
   type EmploymentStatus,
 } from '@/lib/employees';
-import { EMPLOYMENT_TYPES, EMPLOYMENT_STATUSES } from '@/lib/employeeMockData';
+import { EMPLOYMENT_STATUSES } from '@/lib/employeeMockData';
 import { PageHeader } from '@/components/ui/PageHeader';
 import { Card } from '@/components/ui/Card';
 import { Button } from '@/components/ui/Button';
@@ -20,6 +21,7 @@ import { Input } from '@/components/ui/Input';
 import { Select } from '@/components/ui/Select';
 import { Badge } from '@/components/ui/Badge';
 import { Avatar } from '@/components/ui/Avatar';
+import { resolveAvatarUrl } from '@/lib/http';
 import { ConfirmDialog } from '@/components/ui/Dialog';
 import { EmptyState } from '@/components/ui/EmptyState';
 import { ErrorState } from '@/components/ui/EmptyState';
@@ -65,7 +67,7 @@ function labelFor(options: { id: string; label: string }[], value: string): stri
   return options.find((o) => o.id === value)?.label || value;
 }
 
-type EmployeeSortKey = 'name' | 'email' | 'department' | 'designation' | 'hireDate' | 'employmentType';
+type EmployeeSortKey = 'name' | 'email' | 'designation' | 'hireDate';
 
 const PAGE_SIZE = 10;
 
@@ -80,6 +82,7 @@ export default function EmployeeDirectory() {
   const [referenceError, setReferenceError] = useState<string | null>(null);
   const [departments, setDepartments] = useState<{ id: string; name: string }[]>([]);
   const [statusActionError, setStatusActionError] = useState<string | null>(null);
+  const [viewMode, setViewMode] = useState<'list' | 'grid'>('list');
 
   const [search, setSearch] = useState('');
   const [department, setDepartment] = useState('');
@@ -148,14 +151,10 @@ export default function EmployeeDirectory() {
           return `${employee.user.firstName} ${employee.user.lastName}`;
         case 'email':
           return employee.user.email;
-        case 'department':
-          return employee.department?.name ?? '';
         case 'designation':
           return employee.designation?.name ?? '';
         case 'hireDate':
           return employee.hireDate;
-        case 'employmentType':
-          return employee.employmentType;
       }
     };
 
@@ -208,16 +207,17 @@ export default function EmployeeDirectory() {
   return (
     <div className="space-y-6">
       <PageHeader
-        title="Employee Directory"
-        description="Manage your team and employee information."
+        title="Employee"
+        description="Home  ›  Employee  ›  Employee List"
         actions={
           <div className="flex items-center gap-2">
+            <div className="inline-flex rounded-md border border-border bg-card p-1" aria-label="Employee view">
+              <button type="button" onClick={() => setViewMode('list')} aria-label="List view" aria-pressed={viewMode === 'list'} className={`grid h-8 w-8 place-items-center rounded ${viewMode === 'list' ? 'bg-[#fb6120] text-white' : 'text-muted-foreground hover:bg-muted'}`}><List className="h-4 w-4"/></button>
+              <button type="button" onClick={() => setViewMode('grid')} aria-label="Grid view" aria-pressed={viewMode === 'grid'} className={`grid h-8 w-8 place-items-center rounded ${viewMode === 'grid' ? 'bg-[#fb6120] text-white' : 'text-muted-foreground hover:bg-muted'}`}><LayoutGrid className="h-4 w-4"/></button>
+            </div>
             <EmployeeCsvImport onComplete={() => { void load(); }} />
-            <Button variant="outline" size="sm" onClick={resetFilters} disabled={loading}>
-              Reset filters
-            </Button>
             <Link href="/employees/new">
-              <Button size="sm">Add Employee</Button>
+              <Button size="sm" className="bg-[#fb6120] hover:bg-[#e95313]">Add Employee</Button>
             </Link>
           </div>
         }
@@ -251,39 +251,28 @@ export default function EmployeeDirectory() {
         </div>
       )}
 
-      {!loading && !error && data.length === 0 && (
-        <EmptyState
-          title="No employees found"
-          description="No employees match the current search and filters."
-          action={<Button onClick={resetFilters}>Reset filters</Button>}
-          className="max-w-md mx-auto"
-        />
-      )}
-
-      {!loading && !error && data.length > 0 && (
+      {!loading && !error && (
         <>
           <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
             {[
-              { label: 'Total Employees', value: stats?.total ?? 'Unavailable', accent: 'bg-brand-50 text-brand-600' },
-              { label: 'Active', value: stats?.active ?? 'Unavailable', accent: 'bg-emerald-50 text-emerald-600' },
-              { label: 'On Leave', value: stats?.onLeave ?? 'Unavailable', accent: 'bg-amber-50 text-amber-600' },
-              { label: 'New Joiners (30 days)', value: stats?.newJoiners ?? 'Unavailable', accent: 'bg-rose-50 text-rose-600' },
+              { label: 'Total Employee', value: stats?.total ?? 'Unavailable', icon: Users, color: '#202528', badge: 'bg-[#f3def6] text-[#b842c9]' },
+              { label: 'Active', value: stats?.active ?? 'Unavailable', icon: UserCheck, color: '#00c861', badge: 'bg-[#fff0e8] text-[#fb6120]' },
+              { label: 'Inactive', value: stats ? Math.max(0, stats.total - stats.active - stats.onLeave) : 'Unavailable', icon: UserX, color: '#ed1111', badge: 'bg-[#e9eaec] text-[#465468]' },
+              { label: 'New Joiners', value: stats?.newJoiners ?? 'Unavailable', icon: UserPlus, color: '#2488ff', badge: 'bg-[#e8f4f6] text-[#0e5262]' },
             ].map((card) => (
-              <Card key={card.label} className="p-5">
-                <div className="flex items-center justify-between">
-                  <div>
-                    <p className="text-sm font-medium text-muted-foreground">{card.label}</p>
-                    <p className="mt-1 text-2xl font-semibold tracking-tight text-foreground">{card.value}</p>
-                  </div>
-                  <div className={`flex h-10 w-10 items-center justify-center rounded-xl ${card.accent}`}>
-                    <span className="text-xs font-bold">{String(card.value).slice(0, 1)}</span>
+              <Card key={card.label} className="rounded-md border-[#e6e7e9] p-3 shadow-[0_1px_1px_rgba(15,23,42,.08)]">
+                <div className="flex items-center gap-3">
+                  <div className="grid h-9 w-9 shrink-0 place-items-center rounded-full text-white" style={{ backgroundColor: card.color }}><card.icon className="h-4 w-4"/></div>
+                  <div className="min-w-0 flex-1">
+                    <p className="text-xs text-[#65758a]">{card.label}</p>
+                    <p className="mt-0.5 text-lg font-bold tracking-tight text-[#13294b]">{card.value}</p>
                   </div>
                 </div>
               </Card>
             ))}
           </div>
 
-          <div className="rounded-xl border border-border bg-card p-4 shadow-card">
+          <div className="rounded-md border border-[#e6e7e9] bg-white p-4 shadow-[0_1px_1px_rgba(15,23,42,.08)]">
             <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
               <div className="relative flex-1">
                 <IconSearch className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
@@ -314,27 +303,37 @@ export default function EmployeeDirectory() {
             </div>
           </div>
 
-          <div className="mt-4 overflow-x-auto rounded-xl border border-border bg-card">
-            <table className="min-w-full divide-y divide-border text-sm">
-              <thead className="bg-muted/50">
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-[#e6e7e9] bg-white px-5 py-4"><h2 className="font-semibold text-[#13294b]">{viewMode === 'grid' ? 'Employees Grid' : 'Employee List'}</h2><span className="text-xs text-[#718096]">Showing {data.length} of {meta.total}</span></div>
+          {!loading && !error && data.length === 0 ? <EmptyState title="No employees found" description="No employees match the current search and filters." action={<Button onClick={resetFilters}>Reset filters</Button>} className="max-w-md mx-auto" /> : null}
+          {viewMode === 'grid' ? <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">{sortedData.map((emp) => {
+            const name = `${emp.user.firstName} ${emp.user.lastName}`;
+            const isActive = emp.employmentStatus === 'ACTIVE';
+            return <article key={emp.id} className="relative rounded-md border border-[#e5e7eb] bg-white p-5 text-center shadow-[0_1px_1px_rgba(15,23,42,.08)]">
+              <span className="absolute right-3 top-3"><Dropdown trigger={<Button variant="ghost" size="icon" aria-label={`Actions for ${name}`}><MoreVertical className="h-4 w-4"/></Button>} items={[
+                { id: 'view', label: 'View employee', icon: <IconEye className="h-4 w-4"/>, onClick: () => router.push(`/employees/${emp.id}`) },
+                { id: 'edit', label: 'Edit employee', icon: <IconEdit className="h-4 w-4"/>, onClick: () => router.push(`/employees/${emp.id}/edit`) },
+                { id: isActive ? 'deactivate' : 'activate', label: isActive ? 'Deactivate' : 'Activate', danger: isActive, icon: <IconX className="h-4 w-4"/>, onClick: () => { setConfirmTarget({ id: emp.id, to: isActive ? 'TERMINATED' : 'ACTIVE', label: isActive ? 'Deactivate' : 'Activate' }); setConfirmOpen(true); } },
+              ]}/></span>
+              <button type="button" onClick={() => router.push(`/employees/${emp.id}`)} className="mx-auto block rounded-full border border-[#fb6120] p-1"><span className="relative block"><Avatar name={name} src={resolveAvatarUrl(emp.user.avatarUrl, emp.user.id)} size="lg"/><i className={`absolute bottom-0 right-0 h-3 w-3 rounded-full border-2 border-white ${isActive ? 'bg-[#00c861]' : 'bg-[#ed1111]'}`}/></span></button>
+              <h3 className="mt-3 text-sm font-semibold text-[#12294a]">{name}</h3><p className="mt-1 inline-block rounded bg-[#f9eefa] px-2 py-1 text-xs text-[#ad35c1]">{emp.designation?.name ?? emp.department?.name ?? 'Employee'}</p>
+              <div className="mt-5 grid grid-cols-2 gap-3 text-left text-xs"><div><p className="text-[#718096]">Employee ID</p><p className="mt-1 font-medium text-[#13294b]">{emp.employeeId}</p></div><div><p className="text-[#718096]">Department</p><p className="mt-1 truncate font-medium text-[#13294b]">{emp.department?.name ?? '—'}</p></div><div><p className="text-[#718096]">Joining date</p><p className="mt-1 font-medium text-[#13294b]">{new Date(emp.hireDate).toLocaleDateString()}</p></div><div><p className="text-[#718096]">Status</p><p className="mt-1 font-medium text-[#13294b]">{STATUS_LABEL[emp.employmentStatus] ?? labelFor(EMPLOYMENT_STATUSES, emp.employmentStatus)}</p></div></div>
+              <div className="mt-4 truncate border-t border-[#eceef0] pt-3 text-left text-xs text-[#52657b]">{emp.user.email}</div>
+            </article>;
+          })}</div> : <div className="mt-4 overflow-x-auto rounded-md border border-[#e5e7eb] bg-card">
+            <table className="min-w-[1050px] w-full divide-y divide-[#e5e7eb] text-sm">
+              <thead className="bg-[#f1f2f4] text-[#111827]">
                 <tr>
-                  <th scope="col" onClick={() => handleSort('name')}>
-                    Employee <span className={`ml-1 text-xs ${sortBy === 'name' ? (sortDir === 'asc' ? '↑' : '↓') : ''}`} />
-                  </th>
-                  <th scope="col" onClick={() => handleSort('email')}>
+                  <th scope="col" className="px-4 py-3 text-left">Emp ID</th>
+                  <th scope="col" onClick={() => handleSort('name')} className="cursor-pointer px-4 py-3 text-left">Name <span className="ml-1 text-slate-500">↕</span></th>
+                  <th scope="col" onClick={() => handleSort('email')} className="cursor-pointer px-4 py-3 text-left">
                     Email <span className={`ml-1 text-xs ${sortBy === 'email' ? (sortDir === 'asc' ? '↑' : '↓') : ''}`} />
                   </th>
-                  <th scope="col" onClick={() => handleSort('department')}>
-                    Department <span className={`ml-1 text-xs ${sortBy === 'department' ? (sortDir === 'asc' ? '↑' : '↓') : ''}`} />
-                  </th>
-                  <th scope="col" onClick={() => handleSort('designation')}>
+                  <th scope="col" className="px-4 py-3 text-left">Phone</th>
+                  <th scope="col" onClick={() => handleSort('designation')} className="cursor-pointer px-4 py-3 text-left">
                     Designation <span className={`ml-1 text-xs ${sortBy === 'designation' ? (sortDir === 'asc' ? '↑' : '↓') : ''}`} />
                   </th>
                   <th scope="col" onClick={() => handleSort('hireDate')}>
                     Joining Date <span className={`ml-1 text-xs ${sortBy === 'hireDate' ? (sortDir === 'asc' ? '↑' : '↓') : ''}`} />
-                  </th>
-                  <th scope="col" onClick={() => handleSort('employmentType')}>
-                    Type <span className={`ml-1 text-xs ${sortBy === 'employmentType' ? (sortDir === 'asc' ? '↑' : '↓') : ''}`} />
                   </th>
                   <th scope="col">Status</th>
                   <th scope="col">Actions</th>
@@ -347,20 +346,20 @@ export default function EmployeeDirectory() {
                   const name = `${emp.user.firstName} ${emp.user.lastName}`;
                   return (
                     <tr key={emp.id} className="transition-colors hover:bg-muted/50">
+                      <td className="px-4 py-3 text-sm text-[#13294b]">{emp.employeeId}</td>
                       <td className="px-4 py-3">
                         <div className="flex items-center gap-3">
-                          <Avatar name={name} src={emp.user.avatarUrl ?? undefined} size="sm" />
+                          <Avatar name={name} src={resolveAvatarUrl(emp.user.avatarUrl, emp.user.id)} size="sm" />
                           <div className="min-w-0">
                             <p className="text-sm font-medium text-foreground truncate">{name}</p>
-                            <p className="text-xs text-muted-foreground truncate">{emp.employeeId}</p>
+                            <p className="text-xs text-muted-foreground truncate">{emp.designation?.name ?? emp.department?.name ?? 'Employee'}</p>
                           </div>
                         </div>
                       </td>
                       <td className="px-4 py-3 text-sm text-foreground">{emp.user.email}</td>
-                      <td className="px-4 py-3 text-sm text-foreground">{emp.department?.name ?? '—'}</td>
+                      <td className="px-4 py-3 text-sm text-foreground">{emp.user.phone ?? '—'}</td>
                       <td className="px-4 py-3 text-sm text-foreground">{emp.designation?.name ?? '—'}</td>
                       <td className="px-4 py-3 text-sm text-foreground">{new Date(emp.hireDate).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' })}</td>
-                      <td className="px-4 py-3 text-sm text-foreground">{labelFor(EMPLOYMENT_TYPES, emp.employmentType)}</td>
                       <td className="px-4 py-3">
                         <Badge variant={statusVariant}>{STATUS_LABEL[emp.employmentStatus] ?? emp.employmentStatus}</Badge>
                       </td>
@@ -381,7 +380,7 @@ export default function EmployeeDirectory() {
                 })}
               </tbody>
             </table>
-          </div>
+          </div>}
 
           <Pagination
             page={meta.page}

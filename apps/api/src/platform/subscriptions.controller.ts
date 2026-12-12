@@ -11,7 +11,7 @@ import {
   Headers,
   ForbiddenException,
 } from '@nestjs/common';
-import { IsIn, IsString, IsUUID, MinLength } from 'class-validator';
+import { IsIn, IsInt, IsString, IsUUID, Max, Min, MinLength } from 'class-validator';
 import { AuthenticatedRequest } from '../auth/auth.types';
 import { Roles } from '../auth/roles.decorator';
 import { Permissions } from '../auth/permissions.decorator';
@@ -24,6 +24,9 @@ class SubscriptionCheckoutDto {
   @IsUUID() priceId!: string;
   @IsIn(['MONTHLY', 'YEARLY']) interval!: 'MONTHLY' | 'YEARLY';
   @IsIn(['SUBSCRIBE', 'RENEW', 'UPGRADE', 'SWITCH_CYCLE']) action!: 'SUBSCRIBE' | 'RENEW' | 'UPGRADE' | 'SWITCH_CYCLE';
+}
+class AdditionalUserCheckoutDto {
+  @IsInt() @Min(1) @Max(2_147_483_647) quantity!: number;
 }
 class ScheduleDowngradeDto { @IsString() @MinLength(2) planKey!: string; }
 
@@ -63,15 +66,23 @@ export class SubscriptionsController {
   }
 
   @Post('checkout')
-  @Roles('org_admin')
+  @Roles('org_admin', 'hr_manager')
   @Permissions('subscriptions.billing.manage')
   async checkout(@Req() req: AuthenticatedRequest, @Headers('idempotency-key') idempotencyKey: string | undefined, @Body() dto: SubscriptionCheckoutDto) {
     if (!req.user?.orgId) throw new ForbiddenException();
     return this.commerce.createSubscriptionCheckoutSession(req.user, dto, idempotencyKey);
   }
 
+  @Post('add-on-users/checkout')
+  @Roles('org_admin', 'hr_manager')
+  @Permissions('subscriptions.billing.manage')
+  async addOnUsersCheckout(@Req() req: AuthenticatedRequest, @Headers('idempotency-key') idempotencyKey: string | undefined, @Body() dto: AdditionalUserCheckoutDto) {
+    if (!req.user?.orgId) throw new ForbiddenException();
+    return this.commerce.createAdditionalUserCheckoutSession(req.user, dto.quantity, idempotencyKey);
+  }
+
   @Post('downgrade')
-  @Roles('org_admin')
+  @Roles('org_admin', 'hr_manager')
   @Permissions('subscriptions.billing.manage')
   async scheduleDowngrade(@Req() req: AuthenticatedRequest, @Body() dto: ScheduleDowngradeDto) {
     if (!req.user?.orgId) throw new ForbiddenException();
@@ -79,7 +90,7 @@ export class SubscriptionsController {
   }
 
   @Post('downgrade/cancel')
-  @Roles('org_admin')
+  @Roles('org_admin', 'hr_manager')
   @Permissions('subscriptions.billing.manage')
   async cancelDowngrade(@Req() req: AuthenticatedRequest) {
     if (!req.user?.orgId) throw new ForbiddenException();

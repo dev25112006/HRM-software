@@ -45,7 +45,7 @@ import {
   AssignSubscriptionDto,
   UpdateSubscriptionStatusDto,
 } from './dto/phase6c.dto';
-import { CreateProvisionedAdminDto, ResendProvisionedAdminCredentialsDto } from './dto/manual-provisioning.dto';
+import { CreateManualWorkspaceDto, CreateProvisionedAdminDto, ResendProvisionedAdminCredentialsDto } from './dto/manual-provisioning.dto';
 import { planModuleOptions } from './plan-configuration';
 
 // =====================================================
@@ -68,6 +68,12 @@ export class PlatformController {
     return this.service.listOrganizations(req.user as JwtPayload, query);
   }
 
+  @Post('organizations/manual')
+  @PlatformPermissions('platform.tenants.manage')
+  createManualWorkspace(@Req() req: AuthenticatedRequest, @Body() dto: CreateManualWorkspaceDto) {
+    return this.service.createManualWorkspace(req.user as JwtPayload, dto);
+  }
+
   @Get('subscriptions')
   @PlatformPermissions('platform.tenants.view')
   listSubscriptions(
@@ -84,6 +90,12 @@ export class PlatformController {
     @Param('id', ParseUUIDPipe) id: string,
   ) {
     return this.service.getOrganization(req.user as JwtPayload, id);
+  }
+
+  @Post('organizations/:id/admin-invitation/resend')
+  @PlatformPermissions('platform.tenants.manage')
+  resendManualAdminInvitation(@Req() req: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string) {
+    return this.service.resendManualAdminInvitation(req.user as JwtPayload, id);
   }
 
   @Get('organizations/:id/leave-types')

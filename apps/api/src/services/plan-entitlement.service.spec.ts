@@ -25,6 +25,22 @@ describe('PlanEntitlementService', () => {
     expect(prisma.organizationMembership.count).toHaveBeenCalledWith({ where: { organizationId: 'org-1', user: { deletedAt: null, platformRoleId: null } } });
   });
 
+  it('excludes terminal employment records from active employee seat counts without deleting their profiles', async () => {
+    const prisma: any = { organizationMembership: { count: jest.fn().mockResolvedValue(2) } };
+    const service = new PlanEntitlementService(prisma);
+    await expect(service.countBillableEmployees(prisma, 'org-1')).resolves.toBe(2);
+    expect(prisma.organizationMembership.count).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({
+        organizationId: 'org-1',
+        role: { key: 'employee' },
+        user: expect.objectContaining({ OR: [
+          { employeeProfiles: { none: { organizationId: 'org-1' } } },
+          { employeeProfiles: { some: { organizationId: 'org-1', deletedAt: null, employmentStatus: { notIn: ['TERMINATED', 'RESIGNED', 'RETIRED', 'INACTIVE'] } } } },
+        ] }),
+      }),
+    }));
+  });
+
   it('enforces the registered-user seat limit from the subscription snapshot', async () => {
     const subscription = { status: 'ACTIVE', endsAt: null, trialEndsAt: null, entitlements: { maxUsers: 10 }, plan: { isActive: true, entitlements: {} } };
     const prisma: any = { tenantSubscription: { findUnique: jest.fn().mockResolvedValue(subscription) } };

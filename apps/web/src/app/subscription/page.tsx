@@ -4,13 +4,15 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { Activity, AlertCircle, ArrowDownRight, ArrowUpRight, Calendar, Check, CheckCircle2, ChevronDown, Crown, CreditCard, Loader2, ShieldCheck, Users, X } from 'lucide-react';
 import { fetchMe, type AuthUser } from '@/lib/auth';
 import { apiFetch } from '@/lib/http';
+import { formatCurrency } from '@/lib/currency';
 
 type Price = { id: string; amountMinor: number; currency: string; billingInterval: 'MONTHLY' | 'YEARLY' | 'ONE_TIME' };
 type Plan = { id: string; key: string; name: string; description?: string | null; tierRank: number; isActive: boolean; entitlements?: Record<string, unknown> | null; prices: Price[] };
 type ScheduledChange = { eventId: string; targetPlanId: string; targetPlanKey: string; targetPlanName: string; targetPriceId: string; flatMonthlyFeeMinor: number; billingInterval: 'MONTHLY' | 'YEARLY'; seatLimit: number | null; employeeLimit: number | null; effectiveAt: string };
 type Current = { subscription: null | { id: string; status: string; accessRestricted: boolean; renewalRequired: boolean; intentionallyPaused: boolean; suspensionReason?: string | null; startsAt?: string | null; expiresAt?: string | null; graceEndsAt?: string | null; plan: { id: string; key: string; name: string; tierRank: number }; scheduledChange?: ScheduledChange | null; price: Price | null; entitlements: Record<string, unknown> }; usage: null | { billableUsers: number; employeeCount: number; userLimit: number | null; employeeLimit: number | null; availableSeats: number | null; availableEmployees: number | null; perUserMonthlyFeeMinor: number | null; flatMonthlyFeeMinor: number | null; monthlyTotalMinor: number | null; billingTotalMinor: number | null; billingInterval: 'MONTHLY' | 'YEARLY' | null; isWithinLimit: boolean | null; isWithinEmployeeLimit: boolean | null }; daysRemaining: number | null };
-type Payment = { id: string; provider: string; providerPaymentId: string; status: string; amountMinor: number; currency: string; verifiedAt?: string | null; createdAt: string; order: { planSnapshot: { planName?: string; action?: string } | null; status: string } };
+type Payment = { id: string; provider: string; providerPaymentId: string; status: string; amountMinor: number; currency: string; verifiedAt?: string | null; createdAt: string; order: { planSnapshot: { planName?: string; action?: string; purpose?: string; quantity?: number } | null; status: string } };
 type Event = { id: string; action: string; createdAt: string; newValues?: Record<string, unknown> | null; actor?: { firstName: string; lastName: string } | null };
+type PayuSession = { provider: string; fields: Record<string, string>; checkoutUrl: string };
 
 async function load<T>(path: string): Promise<T> {
   const response = await apiFetch(path, { cache: 'no-store' });
@@ -18,7 +20,7 @@ async function load<T>(path: string): Promise<T> {
   if (!response.ok) throw new Error(body?.message ?? `Request failed (${response.status})`);
   return body as T;
 }
-const money = (minor: number, currency = 'INR') => new Intl.NumberFormat('en-IN', { style: 'currency', currency, maximumFractionDigits: 2 }).format(minor / 100);
+const money = (minor: number, currency = 'INR') => formatCurrency(minor / 100, currency);
 const parseDate = (value?: string | null) => {
   if (typeof value !== 'string' || !value.trim()) return null;
   const parsed = new Date(value);
@@ -50,6 +52,26 @@ function statusTone(status: string, accessRestricted: boolean) {
   return 'amber';
 }
 
+function redirectToPayuSession(session: PayuSession) {
+  if (!session || session.provider !== 'payu' || !session.fields ||
+    typeof session.checkoutUrl !== 'string' ||
+    !['test.payu.in', 'secure.payu.in'].includes(new URL(session.checkoutUrl).hostname)) {
+    throw new Error('The PayU checkout response was invalid.');
+  }
+  const form = document.createElement('form');
+  form.method = 'POST';
+  form.action = session.checkoutUrl;
+  Object.entries(session.fields).forEach(([name, value]) => {
+    const input = document.createElement('input');
+    input.type = 'hidden';
+    input.name = name;
+    input.value = value;
+    form.appendChild(input);
+  });
+  document.body.appendChild(form);
+  form.submit();
+}
+
 export default function SubscriptionPage() {
   const [user, setUser] = useState<AuthUser | null>(null);
   const [current, setCurrent] = useState<Current | null>(null);
@@ -64,6 +86,8 @@ export default function SubscriptionPage() {
   const [notice, setNotice] = useState('');
   const [confirmSchedule, setConfirmSchedule] = useState(false);
   const [confirmCancel, setConfirmCancel] = useState(false);
+  const [addOnOpen, setAddOnOpen] = useState(false);
+  const [addOnQuantity, setAddOnQuantity] = useState('1');
   const billingRef = useRef<HTMLElement>(null);
 
   const refresh = useCallback(async () => {
@@ -89,15 +113,20 @@ export default function SubscriptionPage() {
 
   const subscription = current?.subscription ?? null;
   const usage = current?.usage ?? null;
-  const canPay = Boolean(user?.role === 'org_admin' && user.permissions.includes('subscriptions.billing.manage'));
+  const canPay = Boolean(['org_admin', 'hr_manager'].includes(user?.role ?? '') && user?.permissions.includes('subscriptions.billing.manage'));
   const selectedPlan = plans.find((plan) => plan.key === selectedPlanKey) ?? null;
-  const scheduled = subscription?.scheduledChange ?? null;
+  const isEnterprise = subscription?.plan.key === 'enterprise';
+  const isProfessional = subscription?.plan.key === 'professional';
+  const supportsUserAddOns = isEnterprise || isProfessional;
+  const scheduled = supportsUserAddOns ? null : subscription?.scheduledChange ?? null;
+  const visiblePlans = plans.filter((plan) => plan.isActive || plan.id === subscription?.plan.id);
   const lowerPlans = plans.filter((plan) => plan.isActive && subscription && plan.tierRank < subscription.plan.tierRank);
   const usagePercent = usage?.userLimit ? Math.min(100, Math.round(usage.billableUsers / usage.userLimit * 100)) : 0;
   const latestPayment = payments[0] ?? null;
   const status = subscription?.status ?? 'UNASSIGNED';
   const tone = latestPayment?.status === 'PENDING' || latestPayment?.status === 'FAILED' ? 'amber' : statusTone(status, Boolean(subscription?.accessRestricted));
   const statusLabel = !subscription ? 'No active subscription' : latestPayment?.status === 'PENDING' ? 'Payment pending' : latestPayment?.status === 'FAILED' ? 'Latest payment failed' : status.replaceAll('_', ' ');
+  const canPurchaseAddOns = canPay && status === 'ACTIVE' && !subscription?.accessRestricted;
 
   const actionFor = (plan: Plan, cycle: Price['billingInterval']): 'SUBSCRIBE' | 'RENEW' | 'UPGRADE' | 'DOWNGRADE' | 'SWITCH_CYCLE' | null => {
     if (scheduled?.targetPlanKey === plan.key && (status === 'PAST_DUE' || status === 'EXPIRED' || subscription?.renewalRequired)) return 'RENEW';
@@ -110,6 +139,16 @@ export default function SubscriptionPage() {
   const renewalPlan = scheduled ? plans.find((plan) => plan.id === scheduled.targetPlanId) : plans.find((plan) => plan.id === subscription?.plan.id);
   const renewalAction = renewalPlan ? actionFor(renewalPlan, scheduled?.billingInterval ?? subscription?.price?.billingInterval ?? billingInterval) : null;
   const renewalPrice = renewalPlan?.prices.find((item) => item.billingInterval === (scheduled?.billingInterval ?? subscription?.price?.billingInterval));
+  const parsedAddOnQuantity = Number(addOnQuantity);
+  const addOnFee = usage?.perUserMonthlyFeeMinor;
+  const addOnBillingInterval = usage?.billingInterval;
+  const addOnMonths = usage?.billingInterval === 'YEARLY' ? 12 : 1;
+  const addOnTotalMinor = addOnFee != null && Number.isSafeInteger(parsedAddOnQuantity) && parsedAddOnQuantity > 0
+    ? addOnFee * parsedAddOnQuantity * addOnMonths
+    : null;
+  const addOnTotalIsSafe = addOnTotalMinor !== null && Number.isSafeInteger(addOnTotalMinor) && addOnTotalMinor <= 2_147_483_647;
+  const addOnPriceConfigured = usage?.userLimit !== null && usage?.userLimit !== undefined &&
+    addOnFee !== null && addOnFee !== undefined && addOnFee > 0 && Boolean(addOnBillingInterval);
 
   const doCheckout = async (plan: Plan, price: Price, action: 'SUBSCRIBE' | 'RENEW' | 'UPGRADE' | 'SWITCH_CYCLE') => {
     setBusy(`${plan.id}:${price.id}`); setError(''); setNotice('');
@@ -120,12 +159,30 @@ export default function SubscriptionPage() {
       });
       const body = await response.json();
       if (!response.ok) throw new Error(body?.message ?? 'Could not start PayU checkout.');
-      const session = body.paymentSession;
-      if (!session || session.provider !== 'payu' || !session.fields || typeof session.checkoutUrl !== 'string' || !['test.payu.in', 'secure.payu.in'].includes(new URL(session.checkoutUrl).hostname)) throw new Error('The PayU checkout response was invalid.');
-      const form = document.createElement('form'); form.method = 'POST'; form.action = session.checkoutUrl;
-      Object.entries(session.fields as Record<string, string>).forEach(([name, value]) => { const input = document.createElement('input'); input.type = 'hidden'; input.name = name; input.value = value; form.appendChild(input); });
-      document.body.appendChild(form); form.submit();
+      redirectToPayuSession(body.paymentSession as PayuSession);
     } catch (cause) { setError(cause instanceof Error ? cause.message : 'Could not start checkout.'); setBusy(null); }
+  };
+  const purchaseAdditionalUsers = async () => {
+    const quantity = Number(addOnQuantity);
+    if (!Number.isSafeInteger(quantity) || quantity < 1) {
+      setError('Enter a whole number of additional users greater than zero.');
+      return;
+    }
+    setBusy('add-on-users'); setError(''); setNotice('');
+    try {
+      const response = await apiFetch('/subscriptions/add-on-users/checkout', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Idempotency-Key': crypto.randomUUID() },
+        body: JSON.stringify({ quantity }),
+      });
+      const body = await response.json();
+      if (!response.ok) throw new Error(body?.message ?? 'Could not start the additional-user checkout.');
+      setAddOnOpen(false);
+      redirectToPayuSession(body.paymentSession as PayuSession);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'Could not start the additional-user checkout.');
+      setBusy(null);
+    }
   };
   const scheduleDowngrade = async () => {
     if (!selectedPlan) return;
@@ -174,9 +231,14 @@ export default function SubscriptionPage() {
 
       {subscription?.accessRestricted && <section role="alert" className="rounded-2xl border border-amber-300 bg-amber-50 p-4 text-sm text-amber-950"><strong>{subscription.intentionallyPaused ? 'Subscription paused' : status === 'EXPIRED' ? 'Subscription expired' : 'Renewal required'}</strong><p className="mt-1">Workspace access is restricted while billing is resolved. Your HRM data remains stored safely.{subscription.graceEndsAt ? ` Grace period ends ${date(subscription.graceEndsAt)}.` : ''}</p></section>}
 
-      <div className="grid items-start gap-6 xl:grid-cols-[minmax(0,1.65fr)_minmax(310px,.85fr)]">
-        <section aria-labelledby="plans-title" className="space-y-4"><div><p className="text-xs font-semibold uppercase tracking-[.14em] text-amber-700">Choose the right fit</p><h2 id="plans-title" className="mt-1 text-xl font-bold text-[#252943]">Available Plans</h2><p className="mt-1 text-sm text-slate-500">Compare subscription features and registered user limits.</p></div>
-          <div className="grid items-stretch gap-4 md:grid-cols-3">{plans.map((plan) => {
+      {supportsUserAddOns && <section aria-label="Subscription actions" className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-[#e7e3f2] bg-white p-5 shadow-[0_4px_18px_rgba(37,30,79,.04)] sm:p-6">
+        <div><p className="text-xs font-semibold uppercase tracking-[.13em] text-amber-700">Workspace capacity</p><h2 className="mt-1 text-lg font-bold text-[#252943]">{isEnterprise ? 'Enterprise user capacity' : 'Professional plan actions'}</h2><p className="mt-1 text-sm text-slate-500">Add registered-user capacity using your current plan’s configured per-user price.</p></div>
+        {canPay ? <button type="button" disabled={!canPurchaseAddOns} onClick={() => { setError(''); setAddOnOpen(true); }} className="inline-flex items-center justify-center gap-2 rounded-xl bg-amber-700 px-5 py-3 text-sm font-semibold text-white transition hover:bg-amber-800 disabled:cursor-not-allowed disabled:opacity-50"><Users size={17}/> Add-on User</button> : <p className="text-sm text-slate-500">Billing permission required</p>}
+      </section>}
+
+      <div className={`grid items-start gap-6 ${isEnterprise ? 'grid-cols-1' : 'xl:grid-cols-[minmax(0,1.65fr)_minmax(310px,.85fr)]'}`}>
+        <section aria-labelledby="plans-title" className="space-y-4"><div><p className="text-xs font-semibold uppercase tracking-[.14em] text-amber-700">{isProfessional ? 'Upgrade your plan' : isEnterprise ? 'Your plan and other options' : 'Choose the right fit'}</p><h2 id="plans-title" className="mt-1 text-xl font-bold text-[#252943]">{isProfessional ? 'Available Plans' : 'Plan Comparison'}</h2><p className="mt-1 text-sm text-slate-500">Compare configured plan features, pricing, and registered user limits. Actions follow current subscription rules.</p></div>
+          <div className="grid items-stretch gap-4 md:grid-cols-3">{visiblePlans.map((plan) => {
             const isCurrent = subscription?.plan.id === plan.id;
             const selectedCycle = isCurrent ? billingInterval : actionFor(plan, billingInterval) === 'SUBSCRIBE' ? billingInterval : subscription?.price?.billingInterval ?? billingInterval;
             const action = actionFor(plan, selectedCycle); const ent = plan.entitlements ?? {}; const cap = ent.maxEmployees ?? ent.employeeLimit ?? ent.maxUsers; const userCap = typeof ent.maxUsers === 'number' ? ent.maxUsers : null;
@@ -200,13 +262,13 @@ export default function SubscriptionPage() {
               <p className="mt-3 flex items-start gap-2 rounded-lg bg-slate-50 px-3 py-2 text-[11px] leading-4 text-slate-600"><span className="mt-0.5 shrink-0">📷</span>{plan.key === 'enterprise' ? 'Attendance: image capture with location tracking.' : 'Attendance: image capture with optional location.'}</p>
               {isScheduled && <p className="mt-2 rounded-lg bg-amber-50 px-3 py-2 text-xs font-medium text-amber-800">Scheduled for {date(scheduled?.effectiveAt)} renewal</p>}
               {exceedsCapacity && <p role="alert" className="mt-3 rounded-lg bg-amber-50 px-3 py-2 text-[11px] leading-4 text-amber-800">Current employees or registered users exceed this plan’s limit. Reduce the relevant count before checkout.</p>}
-              <div className="mt-4">{isCurrent && action === null ? <div className="flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-50 px-4 py-2.5 text-xs font-semibold text-emerald-700">Current plan</div> : action === 'DOWNGRADE' && canPay ? <button type="button" onClick={() => { setSelectedPlanKey(plan.key); document.getElementById('schedule-title')?.scrollIntoView({ behavior: 'smooth', block: 'center' }); }} className="flex w-full items-center justify-center gap-2 rounded-xl border border-amber-200 bg-amber-50 px-4 py-2.5 text-sm font-semibold text-amber-800 hover:bg-amber-100"><ArrowDownRight size={16}/> Downgrade</button> : action && action !== 'DOWNGRADE' && canPay && price ? <button disabled={Boolean(busy) || exceedsCapacity} onClick={() => void doCheckout(plan, price, action)} className={`flex w-full items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-sm font-semibold transition disabled:cursor-not-allowed disabled:opacity-60 ${action === 'UPGRADE' || action === 'SUBSCRIBE' ? 'bg-amber-700 text-white hover:bg-amber-800' : 'border border-amber-200 bg-amber-50 text-amber-800 hover:bg-amber-100'}`}>{action === 'UPGRADE' ? <><ArrowUpRight size={16}/> Upgrade</> : action === 'SWITCH_CYCLE' ? <><CreditCard size={16}/> Switch billing cycle</> : action === 'RENEW' ? <><CreditCard size={16}/> Renew plan</> : <><ArrowUpRight size={16}/> Subscribe</>}</button> : !canPay ? <p className="text-center text-xs text-slate-400">Billing permission required</p> : null}</div>
+              <div className="mt-4">{isCurrent && action === null ? <div className="flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-50 px-4 py-2.5 text-xs font-semibold text-emerald-700">Current plan</div> : action === 'DOWNGRADE' && canPay ? <button type="button" onClick={() => { setSelectedPlanKey(plan.key); document.getElementById('schedule-title')?.scrollIntoView({ behavior: 'smooth', block: 'center' }); }} className="flex w-full items-center justify-center gap-2 rounded-xl border border-amber-200 bg-amber-50 px-4 py-2.5 text-sm font-semibold text-amber-800 hover:bg-amber-100"><ArrowDownRight size={16}/> Downgrade</button> : action && action !== 'DOWNGRADE' && canPay && price ? <button disabled={Boolean(busy) || exceedsCapacity} onClick={() => void doCheckout(plan, price, action)} className={`flex w-full items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-sm font-semibold transition disabled:cursor-not-allowed disabled:opacity-60 ${action === 'UPGRADE' || action === 'SUBSCRIBE' ? 'bg-amber-700 text-white hover:bg-amber-800' : 'border border-amber-200 bg-amber-50 text-amber-800 hover:bg-amber-100'}`}>{action === 'UPGRADE' ? <><ArrowUpRight size={16}/> Upgrade Plan</> : action === 'SWITCH_CYCLE' ? <><CreditCard size={16}/> Switch billing cycle</> : action === 'RENEW' ? <><CreditCard size={16}/> Renew plan</> : <><ArrowUpRight size={16}/> Subscribe</>}</button> : !canPay ? <p className="text-center text-xs text-slate-400">Billing permission required</p> : null}</div>
             </article>;
-          })}{plans.length === 0 && <div className="rounded-2xl border border-dashed border-[#dcd8e9] bg-white p-8 text-center text-sm text-slate-500 md:col-span-3">No configured subscription plans are available.</div>}</div>
+          })}{visiblePlans.length === 0 && <div className="rounded-2xl border border-dashed border-[#dcd8e9] bg-white p-8 text-center text-sm text-slate-500 md:col-span-3">{isProfessional ? 'No higher active plans are currently available.' : 'No configured subscription plans are available.'}</div>}</div>
         </section>
 
         <aside className="space-y-5">
-          <section aria-labelledby="schedule-title" className="rounded-2xl border border-[#e7e3f2] bg-white p-5 shadow-[0_4px_18px_rgba(37,30,79,.05)] sm:p-6"><div className="flex items-start gap-3"><span className="flex h-10 w-10 items-center justify-center rounded-xl bg-amber-100 text-amber-700"><Calendar size={19}/></span><div><h2 id="schedule-title" className="font-bold text-[#252943]">Schedule Plan Change</h2><p className="mt-1 text-xs leading-5 text-slate-500">Downgrades stay pending until the next manual renewal. Your current plan and access remain active until then.</p></div></div>
+          {!supportsUserAddOns && <section aria-labelledby="schedule-title" className="rounded-2xl border border-[#e7e3f2] bg-white p-5 shadow-[0_4px_18px_rgba(37,30,79,.05)] sm:p-6"><div className="flex items-start gap-3"><span className="flex h-10 w-10 items-center justify-center rounded-xl bg-amber-100 text-amber-700"><Calendar size={19}/></span><div><h2 id="schedule-title" className="font-bold text-[#252943]">Schedule Plan Change</h2><p className="mt-1 text-xs leading-5 text-slate-500">Downgrades stay pending until the next manual renewal. Your current plan and access remain active until then.</p></div></div>
             {scheduled ? <div className="mt-5 rounded-xl border border-amber-200 bg-amber-50 p-4"><p className="text-[10px] font-bold uppercase tracking-wide text-amber-700">Scheduled downgrade</p><p className="mt-1 text-base font-bold text-[#252943]">{subscription?.plan.name} <span className="font-normal text-slate-400">→</span> {scheduled.targetPlanName}</p><p className="mt-1 text-xs text-slate-600">Effective renewal date: <strong>{date(scheduled.effectiveAt)}</strong></p><p className="mt-1 text-xs text-slate-600">Target seat limit: {scheduled.seatLimit ?? 'Unlimited'}</p></div> : <div className="mt-5 rounded-xl bg-[#faf9fd] p-4 text-xs leading-5 text-slate-600">{subscription?.expiresAt ? <>Your selected lower plan will begin on the next renewal date, <strong>{date(subscription.expiresAt)}</strong>, after the renewal is completed.</> : 'A renewal date is not available for this subscription. Contact your billing administrator before scheduling a plan change.'}</div>}
             {subscription && canPay && (lowerPlans.length > 0 || scheduled) && <div className="mt-4 space-y-3">
               <label htmlFor="target-plan" className="block text-xs font-semibold text-slate-600">Target plan</label>
@@ -217,7 +279,7 @@ export default function SubscriptionPage() {
               {scheduled && <button onClick={() => setConfirmCancel(true)} disabled={Boolean(busy)} className="flex w-full items-center justify-center gap-2 rounded-xl border border-[#dedbea] bg-white px-4 py-2.5 text-sm font-semibold text-slate-600 hover:bg-slate-50"><X size={16}/> Cancel scheduled change</button>}
             </div>}
             {!canPay && <p className="mt-4 rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-800">Contact an organization billing administrator to schedule a plan change.</p>}
-          </section>
+          </section>}
 
           <section aria-labelledby="status-title" className={`rounded-2xl border bg-white p-5 shadow-[0_4px_18px_rgba(37,30,79,.05)] ${tone === 'green' ? 'border-emerald-200' : tone === 'red' ? 'border-red-200' : 'border-amber-200'}`}><div className="flex items-start gap-3"><span className={`flex h-10 w-10 items-center justify-center rounded-xl ${tone === 'green' ? 'bg-emerald-50 text-emerald-700' : tone === 'red' ? 'bg-red-50 text-red-700' : 'bg-amber-50 text-amber-700'}`}>{tone === 'green' ? <CheckCircle2 size={20}/> : <AlertCircle size={20}/>}</span><div className="min-w-0 flex-1"><h2 id="status-title" className="font-bold text-[#252943]">Subscription Status</h2><p className={`mt-1 text-sm font-semibold ${tone === 'green' ? 'text-emerald-700' : tone === 'red' ? 'text-red-700' : 'text-amber-700'}`}>{statusLabel}</p><p className="mt-1 text-xs leading-5 text-slate-500">{!subscription ? 'No plan is assigned yet. Contact your organization billing administrator to get started.' : subscription.accessRestricted ? 'Workspace access is restricted. Review billing history and renew to restore access.' : latestPayment?.status === 'PENDING' ? 'A payment is awaiting verification. Status updates after confirmation from the payment provider.' : latestPayment?.status === 'FAILED' ? 'The latest payment did not complete. Review billing history and retry renewal if required.' : status === 'ACTIVE' ? 'Your subscription is active and in good standing.' : status === 'CANCELLED' ? 'This subscription is cancelled. Choose a plan to subscribe again.' : status === 'EXPIRED' || status === 'PAST_DUE' ? 'Renewal is needed to continue workspace access.' : 'Subscription status is based on your organization billing record.'}</p></div></div><button onClick={() => billingRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })} className="mt-4 flex w-full items-center justify-center gap-2 rounded-xl border border-[#dedbea] bg-white px-4 py-2.5 text-sm font-semibold text-amber-800 hover:bg-amber-50"><CreditCard size={16}/> View Billing History</button>{renewalAction === 'RENEW' && renewalPlan && renewalPrice && canPay && <button disabled={Boolean(busy)} onClick={() => void doCheckout(renewalPlan, renewalPrice, 'RENEW')} className="mt-2 flex w-full items-center justify-center gap-2 rounded-xl bg-amber-700 px-4 py-2.5 text-sm font-semibold text-white hover:bg-amber-800 disabled:opacity-60"><CreditCard size={16}/> Renew {renewalPlan.name}</button>}</section>
         </aside>
@@ -231,11 +293,17 @@ export default function SubscriptionPage() {
         </section>
 
         <section ref={billingRef} aria-labelledby="history-title" className="scroll-mt-6 rounded-2xl border border-[#e7e5ef] bg-white p-5 shadow-[0_4px_18px_rgba(37,30,79,.04)] sm:p-6"><div className="flex items-center justify-between gap-3"><div><p className="text-xs font-semibold uppercase tracking-[.13em] text-amber-700">Payments & renewals</p><h2 id="history-title" className="mt-1 text-lg font-bold text-[#252943]">Billing History</h2></div><CreditCard size={20} className="text-amber-700"/></div>
-          <div className="mt-4 overflow-x-auto"><table className="w-full min-w-[420px] text-left text-xs"><thead className="text-[10px] uppercase tracking-wide text-slate-400"><tr><th className="pb-2 font-semibold">Date</th><th className="pb-2 font-semibold">Plan</th><th className="pb-2 font-semibold">Amount</th><th className="pb-2 font-semibold">Status</th></tr></thead><tbody>{payments.slice(0, 5).map((payment) => <tr key={payment.id} className="border-t border-[#f0eef5]"><td className="py-2.5 pr-3 text-slate-600">{date(payment.createdAt)}</td><td className="py-2.5 pr-3 font-medium text-[#252943]">{payment.order.planSnapshot?.planName ?? 'Subscription'}</td><td className="py-2.5 pr-3 text-slate-600">{money(payment.amountMinor, payment.currency)}</td><td className="py-2.5"><span className={`rounded-full px-2 py-1 text-[10px] font-semibold ${payment.status === 'SUCCEEDED' ? 'bg-emerald-50 text-emerald-700' : payment.status === 'PENDING' ? 'bg-amber-50 text-amber-700' : 'bg-slate-100 text-slate-600'}`}>{payment.status.replaceAll('_', ' ')}</span></td></tr>)}{payments.length === 0 && <tr><td className="py-6 text-center text-slate-500" colSpan={4}>No billing records yet.</td></tr>}</tbody></table></div>
+          <div className="mt-4 overflow-x-auto"><table className="w-full min-w-[420px] text-left text-xs"><thead className="text-[10px] uppercase tracking-wide text-slate-400"><tr><th className="pb-2 font-semibold">Date</th><th className="pb-2 font-semibold">Plan</th><th className="pb-2 font-semibold">Amount</th><th className="pb-2 font-semibold">Status</th></tr></thead><tbody>{payments.slice(0, 5).map((payment) => <tr key={payment.id} className="border-t border-[#f0eef5]"><td className="py-2.5 pr-3 text-slate-600">{date(payment.createdAt)}</td><td className="py-2.5 pr-3 font-medium text-[#252943]">{payment.order.planSnapshot?.purpose === 'ADDITIONAL_USER_CAPACITY' ? `Additional user capacity (${payment.order.planSnapshot.quantity ?? 0})` : payment.order.planSnapshot?.planName ?? 'Subscription'}</td><td className="py-2.5 pr-3 text-slate-600">{money(payment.amountMinor, payment.currency)}</td><td className="py-2.5"><span className={`rounded-full px-2 py-1 text-[10px] font-semibold ${payment.status === 'SUCCEEDED' ? 'bg-emerald-50 text-emerald-700' : payment.status === 'PENDING' ? 'bg-amber-50 text-amber-700' : 'bg-slate-100 text-slate-600'}`}>{payment.status.replaceAll('_', ' ')}</span></td></tr>)}{payments.length === 0 && <tr><td className="py-6 text-center text-slate-500" colSpan={4}>No billing records yet.</td></tr>}</tbody></table></div>
           <details className="mt-4 border-t border-[#f0eef5] pt-3"><summary className="cursor-pointer text-xs font-semibold text-amber-800">Subscription event history ({events.length})</summary><div className="mt-3 max-h-40 space-y-2 overflow-y-auto">{events.map((event) => <article key={event.id} className="flex items-start justify-between gap-3 rounded-lg bg-[#faf9fd] px-3 py-2"><div><p className="text-xs font-medium text-slate-700">{event.action.replaceAll('.', ' ').replaceAll('_', ' ')}</p><p className="mt-0.5 text-[10px] text-slate-500">{event.actor ? `${event.actor.firstName} ${event.actor.lastName} · ` : ''}{new Date(event.createdAt).toLocaleString()}</p></div></article>)}{events.length === 0 && <p className="text-xs text-slate-500">No subscription events recorded.</p>}</div></details>
         </section>
       </div>
 
+      {addOnOpen && <div className="fixed inset-0 z-[80] flex items-center justify-center bg-slate-950/40 p-4" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget && !busy) setAddOnOpen(false); }}><section role="dialog" aria-modal="true" aria-labelledby="addon-users-title" className="w-full max-w-md rounded-2xl bg-white p-6 shadow-2xl"><div className="flex items-start justify-between gap-4"><div><span className="flex h-10 w-10 items-center justify-center rounded-xl bg-amber-100 text-amber-700"><Users size={19}/></span><h2 id="addon-users-title" className="mt-4 text-lg font-bold text-[#252943]">Add-on User</h2><p className="mt-1 text-sm leading-5 text-slate-500">Purchase additional registered-user capacity for {subscription?.plan.name}.</p></div><button type="button" onClick={() => setAddOnOpen(false)} aria-label="Close additional-user purchase" className="rounded-lg p-2 text-slate-400 hover:bg-slate-100"><X size={18}/></button></div>
+        <label htmlFor="addon-user-quantity" className="mt-5 block text-sm font-semibold text-slate-700">Additional users</label><input id="addon-user-quantity" type="number" min="1" step="1" value={addOnQuantity} onChange={(event) => setAddOnQuantity(event.target.value)} className="mt-2 w-full rounded-xl border border-[#dedbea] bg-white px-3 py-2.5 text-sm text-[#252943] focus:border-amber-500 focus:outline-none focus:ring-2 focus:ring-amber-100"/>
+        {addOnPriceConfigured ? <div className="mt-4 rounded-xl bg-[#faf9fd] p-4 text-sm"><div className="flex justify-between gap-4"><span className="text-slate-500">Price per user</span><strong>{money(addOnFee ?? 0)} / month</strong></div><div className="mt-2 flex justify-between gap-4"><span className="text-slate-500">Billing cycle</span><strong>{addOnBillingInterval?.toLowerCase()}</strong></div><div className="mt-3 border-t border-[#eeecf4] pt-3 flex justify-between gap-4"><span className="font-semibold text-slate-600">Calculated charge</span><strong>{addOnTotalIsSafe ? money(addOnTotalMinor ?? 0) : 'Amount exceeds supported limit'}</strong></div></div> : <p role="status" className="mt-4 rounded-xl bg-amber-50 p-3 text-sm text-amber-800">A positive additional-user price and user limit are required for this subscription. Contact your billing administrator.</p>}
+        <p className="mt-3 text-xs leading-5 text-slate-500">The charge uses the current plan’s per-user rate and billing interval. Your registered-user limit increases only after successful payment verification; cancelled or failed payments do not change capacity.</p>
+        <div className="mt-6 flex justify-end gap-2"><button type="button" disabled={Boolean(busy)} onClick={() => setAddOnOpen(false)} className="rounded-lg border border-slate-200 px-4 py-2 text-sm font-semibold text-slate-600">Cancel</button><button type="button" disabled={Boolean(busy) || !canPurchaseAddOns || !addOnPriceConfigured || !addOnTotalIsSafe} onClick={() => void purchaseAdditionalUsers()} className="inline-flex items-center gap-2 rounded-lg bg-amber-700 px-4 py-2 text-sm font-semibold text-white disabled:cursor-not-allowed disabled:opacity-50">{busy === 'add-on-users' ? <Loader2 size={16} className="animate-spin"/> : <CreditCard size={16}/>} Continue to payment</button></div>
+      </section></div>}
       {confirmSchedule && selectedPlan && <div className="fixed inset-0 z-[80] flex items-center justify-center bg-slate-950/40 p-4" role="presentation"><section role="dialog" aria-modal="true" aria-labelledby="confirm-plan-change" className="w-full max-w-md rounded-2xl bg-white p-6 shadow-2xl"><div className="flex items-start justify-between"><div><span className="flex h-10 w-10 items-center justify-center rounded-xl bg-amber-100 text-amber-700"><Calendar size={19}/></span><h2 id="confirm-plan-change" className="mt-4 text-lg font-bold text-[#252943]">Confirm scheduled plan change</h2></div><button onClick={() => setConfirmSchedule(false)} aria-label="Close confirmation" className="rounded-lg p-2 text-slate-400 hover:bg-slate-100"><X size={18}/></button></div><p className="mt-3 text-sm leading-6 text-slate-600">Your <strong>{subscription?.plan.name}</strong> plan remains active through its current period. <strong>{selectedPlan.name}</strong> will take effect on {date(subscription?.expiresAt) ?? 'the renewal date'} after you manually renew.</p><p className="mt-3 rounded-lg bg-amber-50 p-3 text-xs leading-5 text-amber-800">Scheduling costs nothing and does not start a payment. The workspace must be within the target plan’s seat limit at renewal. No members or data will be removed automatically.</p><div className="mt-5 flex justify-end gap-2"><button onClick={() => setConfirmSchedule(false)} className="rounded-lg border border-slate-200 px-4 py-2 text-sm font-semibold text-slate-600">Keep current plan</button><button onClick={() => void scheduleDowngrade()} disabled={Boolean(busy)} className="rounded-lg bg-amber-700 px-4 py-2 text-sm font-semibold text-white disabled:opacity-50">{scheduled ? 'Replace schedule' : 'Schedule downgrade'}</button></div></section></div>}
       {confirmCancel && <div className="fixed inset-0 z-[80] flex items-center justify-center bg-slate-950/40 p-4"><section role="dialog" aria-modal="true" aria-labelledby="confirm-cancel-change" className="w-full max-w-md rounded-2xl bg-white p-6 shadow-2xl"><h2 id="confirm-cancel-change" className="text-lg font-bold text-[#252943]">Cancel scheduled plan change?</h2><p className="mt-2 text-sm leading-6 text-slate-600">Your workspace will continue on {subscription?.plan.name} at renewal unless you schedule another change.</p><div className="mt-5 flex justify-end gap-2"><button onClick={() => setConfirmCancel(false)} className="rounded-lg border border-slate-200 px-4 py-2 text-sm font-semibold text-slate-600">Keep schedule</button><button onClick={() => void cancelDowngrade()} disabled={Boolean(busy)} className="rounded-lg bg-amber-700 px-4 py-2 text-sm font-semibold text-white disabled:opacity-50">Cancel scheduled change</button></div></section></div>}
     </div>

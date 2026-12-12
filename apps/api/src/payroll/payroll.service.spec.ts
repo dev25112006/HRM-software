@@ -47,6 +47,8 @@ function createConcurrencyHarness(
       return [{ id: 'employee-1', employeeId: 'EMP-1' }];
     }),
   };
+  const organization = { findUnique: jest.fn().mockResolvedValue({ settings: {} }) };
+  const organizationHoliday = { findMany: jest.fn().mockResolvedValue([]) };
   const employeeSalaryAssignment = {
     findMany: jest.fn().mockResolvedValue([{
       salaryStructure: {
@@ -96,6 +98,9 @@ function createConcurrencyHarness(
           }),
         },
         employeeProfile,
+        organization,
+        organizationHoliday,
+        employeeShiftAssignment: { findMany: jest.fn().mockResolvedValue([]) },
         employeeSalaryAssignment,
         attendanceRecord,
         leaveApplication,
@@ -137,10 +142,53 @@ function createConcurrencyHarness(
 }
 
 describe('PayrollService', () => {
+  it('reports active headcount separately from employees eligible for payroll', async () => {
+    const payrollPeriod = {
+      groupBy: jest.fn().mockResolvedValue([{ status: PayrollPeriodStatus.DRAFT, _count: { _all: 2 } }]),
+      findFirst: jest.fn().mockResolvedValue(null),
+    };
+    const employeeProfile = { count: jest.fn().mockResolvedValueOnce(4).mockResolvedValueOnce(7) };
+    const service = new PayrollService({ payrollPeriod, employeeProfile } as unknown as PrismaService);
+
+    await expect(service.dashboard(user)).resolves.toEqual({
+      activeSalaryAssignments: 4,
+      totalActiveEmployees: 7,
+      periods: { DRAFT: 2 },
+      latestPeriod: null,
+    });
+    expect(employeeProfile.count).toHaveBeenNthCalledWith(1, expect.objectContaining({
+      where: expect.objectContaining({ organizationId: 'org-1', employmentStatus: 'ACTIVE' }),
+    }));
+    expect(employeeProfile.count).toHaveBeenNthCalledWith(2, {
+      where: { organizationId: 'org-1', deletedAt: null, employmentStatus: 'ACTIVE' },
+    });
+  });
+
+  it('rejects unsupported currency codes before creating salary structures', async () => {
+    const tx = {
+      salaryStructure: { create: jest.fn() },
+      auditLog: { create: jest.fn() },
+    };
+    const prisma = {
+      $transaction: jest.fn((callback: (client: typeof tx) => Promise<unknown>) => callback(tx)),
+    } as unknown as PrismaService;
+    const service = new PayrollService(prisma);
+
+    await expect(service.createSalaryStructure(user, {
+      name: 'Invalid currency',
+      currency: 'ZZZ',
+      monthlyBaseSalary: '1000',
+    })).rejects.toThrow('Select a supported ISO 4217 currency');
+    expect(prisma.$transaction).not.toHaveBeenCalled();
+  });
+
   it('uses decimal arithmetic and avoids double-counting unpaid leave and attendance', async () => {
     const savedRecords: Array<Record<string, unknown>> = [];
     const tx = {
       $queryRaw: jest.fn().mockResolvedValue([{ id: 'period-1' }]),
+      organization: { findUnique: jest.fn().mockResolvedValue({ settings: {} }) },
+      organizationHoliday: { findMany: jest.fn().mockResolvedValue([{ date: new Date('2024-02-04T00:00:00.000Z'), paid: true, branchId: null, departmentId: null }, { date: new Date('2024-02-05T00:00:00.000Z'), paid: false, branchId: null, departmentId: null }]) },
+      employeeShiftAssignment: { findMany: jest.fn().mockResolvedValue([]) },
       payrollPeriod: {
         findFirst: jest.fn().mockResolvedValue({
           id: 'period-1',
@@ -175,15 +223,15 @@ describe('PayrollService', () => {
         findMany: jest.fn().mockResolvedValue([
           { date: new Date('2024-02-02T00:00:00.000Z'), status: 'ABSENT' },
           { date: new Date('2024-02-03T00:00:00.000Z'), status: 'HALF_DAY' },
+          { date: new Date('2024-02-04T00:00:00.000Z'), status: 'ABSENT' },
+          { date: new Date('2024-02-06T00:00:00.000Z'), status: 'ABSENT' },
         ]),
       },
       leaveApplication: {
-        findMany: jest.fn().mockResolvedValue([{
-          startDate: new Date('2024-02-02T00:00:00.000Z'),
-          endDate: new Date('2024-02-02T00:00:00.000Z'),
-          halfDayPeriod: 'FULL_DAY',
-          daysRequested: new Prisma.Decimal('1.00'),
-        }]),
+        findMany: jest.fn().mockResolvedValue([
+          { startDate: new Date('2024-02-02T00:00:00.000Z'), endDate: new Date('2024-02-02T00:00:00.000Z'), halfDayPeriod: 'FULL_DAY', daysRequested: new Prisma.Decimal('1.00'), leaveType: { paid: false } },
+          { startDate: new Date('2024-02-06T00:00:00.000Z'), endDate: new Date('2024-02-06T00:00:00.000Z'), halfDayPeriod: 'FULL_DAY', daysRequested: new Prisma.Decimal('1.00'), leaveType: { paid: true } },
+        ]),
       },
       payrollRecord: {
         deleteMany: jest.fn(),
@@ -204,13 +252,20 @@ describe('PayrollService', () => {
     expect(result.recordCount).toBe(1);
     expect(tx.$queryRaw).toHaveBeenCalledTimes(1);
     expect(savedRecords[0]).toEqual(expect.objectContaining({
-      basePay: new Prisma.Decimal('948.28'),
-      grossEarnings: new Prisma.Decimal('1043.11'),
-      totalDeductions: new Prisma.Decimal('18.97'),
-      netPay: new Prisma.Decimal('1024.14'),
-      unpaidDays: new Prisma.Decimal('1.5'),
+      basePay: new Prisma.Decimal('931.03'),
+      grossEarnings: new Prisma.Decimal('1024.13'),
+      totalDeductions: new Prisma.Decimal('18.62'),
+      netPay: new Prisma.Decimal('1005.51'),
+      unpaidDays: new Prisma.Decimal('2.0'),
     }));
     expect(tx.payrollRecord.createMany).toHaveBeenCalledTimes(1);
+    const details = savedRecords[0]?.calculationDetails as { attendanceEvents?: Array<{ date: string; deductionApplied: boolean }>; paidHolidayDates?: string[]; unpaidHolidayDates?: string[]; unpaidHolidayCount?: number };
+    expect(details.attendanceEvents).toHaveLength(4);
+    expect(details.attendanceEvents?.find((event) => event.date === '2024-02-04')?.deductionApplied).toBe(false);
+    expect(details.attendanceEvents?.find((event) => event.date === '2024-02-06')?.deductionApplied).toBe(false);
+    expect(details.paidHolidayDates).toEqual(['2024-02-04']);
+    expect(details.unpaidHolidayDates).toEqual(['2024-02-05']);
+    expect(details.unpaidHolidayCount).toBe(1);
     expect(tx.auditLog.create).toHaveBeenCalledWith(expect.objectContaining({
       data: expect.objectContaining({ action: 'payroll.period.calculate', organizationId: 'org-1' }),
     }));
@@ -341,5 +396,115 @@ describe('PayrollService', () => {
     };
     const result = await new PayrollService(prisma as unknown as PrismaService).findMyPayrollRecords(user);
     expect(result[0]).toMatchObject({ id: 'record-1', payslipDetailLevel: 'DETAILED', calculationDetails: breakdown });
+  });
+
+  it('converts an annual salary to the monthly payroll-engine base without altering the entered amount', async () => {
+    let createdAssignment: Record<string, unknown> | undefined;
+    const tx = {
+      $queryRaw: jest.fn().mockResolvedValue([{ id: 'employee-1' }]),
+      salaryStructure: { findFirst: jest.fn().mockResolvedValue({ id: 'structure-1' }) },
+      employeeSalaryAssignment: {
+        findFirst: jest.fn().mockResolvedValue(null),
+        create: jest.fn().mockImplementation(({ data }) => {
+          createdAssignment = data;
+          return Promise.resolve(data);
+        }),
+      },
+      auditLog: { create: jest.fn().mockResolvedValue(undefined) },
+    };
+    const prisma = {
+      $transaction: jest.fn((callback: (client: typeof tx) => Promise<unknown>) => callback(tx)),
+    } as unknown as PrismaService;
+    const service = new PayrollService(prisma);
+
+    await service.assignSalaryStructure(user, {
+      employeeProfileId: 'employee-1',
+      salaryStructureId: 'structure-1',
+      effectiveFrom: '2026-01-01',
+      salaryType: 'ANNUAL',
+      salaryAmount: '120000',
+      annualCtc: '150000',
+    });
+
+    expect(createdAssignment).toEqual(expect.objectContaining({
+      salaryType: 'ANNUAL',
+      salaryAmount: new Prisma.Decimal('120000'),
+      monthlyBaseSalaryOverride: new Prisma.Decimal('10000'),
+      annualCtc: new Prisma.Decimal('150000'),
+    }));
+  });
+
+  it('requires an explicit monthly equivalent for hourly payroll assignments', async () => {
+    const prisma = { $transaction: jest.fn() } as unknown as PrismaService;
+    const service = new PayrollService(prisma);
+
+    await expect(service.assignSalaryStructure(user, {
+      employeeProfileId: 'employee-1',
+      salaryStructureId: 'structure-1',
+      effectiveFrom: '2026-01-01',
+      salaryType: 'HOURLY',
+      salaryAmount: '50',
+    })).rejects.toThrow('explicit monthly equivalent');
+    expect(prisma.$transaction).not.toHaveBeenCalled();
+  });
+
+  it('does not expose payroll private details outside a manager reporting hierarchy', async () => {
+    const privateDetails = { findUnique: jest.fn() };
+    const prisma = {
+      employeeProfile: {
+        findFirst: jest.fn().mockResolvedValue({ id: 'manager-1' }),
+        findMany: jest.fn()
+          .mockResolvedValueOnce([{ id: 'report-1' }])
+          .mockResolvedValueOnce([]),
+      },
+      employeePayrollPrivateDetails: privateDetails,
+    } as unknown as PrismaService;
+    const service = new PayrollService(prisma);
+    const manager = { ...user, role: 'manager' };
+
+    await expect(service.findEmployeePayrollPrivateDetails(manager, 'unrelated-employee'))
+      .rejects.toThrow('Employee not found');
+    expect(privateDetails.findUnique).not.toHaveBeenCalled();
+  });
+
+  it('encrypts bank and tax details at rest and decrypts them only through the payroll service', async () => {
+    const previousKey = process.env.FILE_STORAGE_ENCRYPTION_KEY;
+    process.env.FILE_STORAGE_ENCRYPTION_KEY = 'c'.repeat(64);
+    let encryptedDetails = '';
+    const privateDetails = {
+      findUnique: jest.fn().mockImplementation(async () => encryptedDetails ? { encryptedDetails } : null),
+      upsert: jest.fn().mockImplementation(async ({ create }) => {
+        encryptedDetails = create.encryptedDetails;
+        return { encryptedDetails };
+      }),
+    };
+    const tx = {
+      employeeProfile: { findFirst: jest.fn().mockResolvedValue({ id: 'employee-1' }) },
+      employeePayrollPrivateDetails: privateDetails,
+      auditLog: { create: jest.fn().mockResolvedValue(undefined) },
+    };
+    const prisma = {
+      $transaction: jest.fn((callback: (client: typeof tx) => Promise<unknown>) => callback(tx)),
+      employeeProfile: { findFirst: jest.fn().mockResolvedValue({ id: 'employee-1' }) },
+      employeePayrollPrivateDetails: privateDetails,
+    } as unknown as PrismaService;
+    const service = new PayrollService(prisma);
+    try {
+      await service.updateEmployeePayrollPrivateDetails(user, 'employee-1', {
+        accountHolderName: 'Alex Doe',
+        accountNumber: '1234567890',
+        pan: 'ABCDE1234F',
+      });
+
+      expect(encryptedDetails).not.toContain('1234567890');
+      await expect(service.findEmployeePayrollPrivateDetails(user, 'employee-1')).resolves.toEqual({
+        accountHolderName: 'Alex Doe',
+        accountNumber: '1234567890',
+        pan: 'ABCDE1234F',
+      });
+    } finally {
+      if (previousKey === undefined) delete process.env.FILE_STORAGE_ENCRYPTION_KEY;
+      else process.env.FILE_STORAGE_ENCRYPTION_KEY = previousKey;
+    }
   });
 });

@@ -1,21 +1,36 @@
 import { config } from 'dotenv';
 import { resolve } from 'node:path';
 import { readFileSync } from 'node:fs';
-import { AttendanceSource, AttendanceStatus, DocumentCategory, EmploymentType, Prisma, PrismaClient, RoleScope, VendorStatus } from '@prisma/client';
+import { AttendanceSource, AttendanceStatus, DocumentCategory, EmploymentType, Prisma, RoleScope, VendorStatus } from '@prisma/client';
 import { hashPassword, verifyPassword } from '../auth/crypto';
 import { PlatformService } from '../platform/platform.service';
 import { PlanEntitlementService } from '../services/plan-entitlement.service';
 import { CommerceService } from '../commerce/commerce.service';
+import { ProvisioningService } from '../provisioning/provisioning.service';
+import { PrismaService } from '../prisma/prisma.service';
+import { ENTERPRISE_MONTHLY_PRICE_MINOR, ENTERPRISE_YEARLY_PRICE_MINOR } from '../platform/plan-configuration';
 
-config({ path: resolve(__dirname, '..', '..', '.env.demo-subscriptions.local') });
-config({ path: resolve(__dirname, '..', '..', '..', '..', '.env') });
+const repoRoot = resolve(__dirname, '..', '..', '..', '..');
+config({ path: resolve(repoRoot, '.env'), override: true });
+const apiDatabaseUrl = process.env.DATABASE_URL;
+config({ path: resolve(__dirname, '..', '..', '.env.demo-subscriptions.local'), override: true });
+const apiEnterpriseOnly = process.argv.includes('--api-enterprise');
+if (apiEnterpriseOnly) {
+  if (!apiDatabaseUrl) throw new Error('The API .env DATABASE_URL is required for API Enterprise demo seeding.');
+  process.env.DATABASE_URL = apiDatabaseUrl;
+  config({ path: resolve(__dirname, '..', '..', '.env.demo-accounts.local'), override: false });
+}
 
-const prisma = new PrismaClient();
+const prisma = new PrismaService();
+const provisioning = new ProvisioningService(prisma);
+const commerce = new CommerceService(prisma, provisioning);
+const planEntitlements = new PlanEntitlementService(prisma);
+const platform = new PlatformService(prisma, planEntitlements, commerce, provisioning);
 const DEMOS = [
   {
     key: 'professional', name: 'Professional Demo Organization', slug: 'people-pilot-professional-demo',
-    plan: 'professional', maxUsers: 15, maxEmployees: 15, flat: 269900, yearly: 2966600, perUser: 4900,
-    modules: ['dashboard', 'employees', 'attendance', 'leave', 'recruitment', 'payroll', 'reports', 'settings'],
+    plan: 'professional', maxUsers: 15, maxEmployees: 15, maxDepartments: 3, flat: 269900, yearly: 2966600, perUser: 4900,
+    modules: ['dashboard', 'employees', 'attendance', 'leave', 'recruitment', 'payroll', 'reports', 'settings', 'documents'],
     locationRequired: false,
     identities: [
       ['org_admin', 'DEMO_PROFESSIONAL_ADMIN_EMAIL', 'DEMO_PROFESSIONAL_ADMIN_PASSWORD', 'Demo Professional', 'Admin', 'PP-ADMIN'],
@@ -25,8 +40,8 @@ const DEMOS = [
   },
   {
     key: 'enterprise', name: 'Enterprise Demo Organization', slug: 'people-pilot-enterprise-demo',
-    plan: 'enterprise', maxUsers: 60, maxEmployees: 60, flat: 599900, yearly: 6599900, perUser: 5900,
-    modules: ['dashboard', 'employees', 'attendance', 'leave', 'recruitment', 'payroll', 'reports', 'settings', 'vendors', 'documents', 'ai-reporting', 'asset-management', 'employee-helpdesk', 'training-development', 'advanced-analytics'],
+    plan: 'enterprise', maxUsers: 60, maxEmployees: 60, maxDepartments: undefined, flat: ENTERPRISE_MONTHLY_PRICE_MINOR, yearly: ENTERPRISE_YEARLY_PRICE_MINOR, perUser: 5900,
+    modules: ['dashboard', 'employees', 'onboarding-offboarding', 'employee-engagement', 'attendance', 'leave', 'recruitment', 'payroll', 'reports', 'settings', 'vendors', 'projects', 'documents', 'ai-reporting', 'asset-management', 'employee-helpdesk', 'training-development', 'advanced-analytics'],
     locationRequired: true,
     identities: [
       ['org_admin', 'DEMO_ENTERPRISE_ADMIN_EMAIL', 'DEMO_ENTERPRISE_ADMIN_PASSWORD', 'Demo Enterprise', 'Admin', 'PE-ADMIN'],
@@ -36,8 +51,8 @@ const DEMOS = [
   },
   {
     key: 'enterprise2', name: 'Enterprise Demo Organization 2', slug: 'enterprise-demo-2',
-    plan: 'enterprise', maxUsers: 60, maxEmployees: 60, flat: 599900, yearly: 6599900, perUser: 5900,
-    modules: ['dashboard', 'employees', 'attendance', 'leave', 'recruitment', 'payroll', 'reports', 'settings', 'vendors', 'documents', 'ai-reporting', 'asset-management', 'employee-helpdesk', 'training-development', 'advanced-analytics'],
+    plan: 'enterprise', maxUsers: 60, maxEmployees: 60, maxDepartments: undefined, flat: ENTERPRISE_MONTHLY_PRICE_MINOR, yearly: ENTERPRISE_YEARLY_PRICE_MINOR, perUser: 5900,
+    modules: ['dashboard', 'employees', 'onboarding-offboarding', 'employee-engagement', 'attendance', 'leave', 'recruitment', 'payroll', 'reports', 'settings', 'vendors', 'projects', 'documents', 'ai-reporting', 'asset-management', 'employee-helpdesk', 'training-development', 'advanced-analytics'],
     locationRequired: true,
     identities: [
       ['org_admin', 'DEMO_ENTERPRISE_2_ADMIN_EMAIL', 'DEMO_ENTERPRISE_2_ADMIN_PASSWORD', 'Enterprise Demo 2', 'Admin', 'PE2-ADMIN'],
@@ -58,9 +73,13 @@ const HR_PERMISSIONS = [
   'payroll.view', 'payroll.manage.salary', 'payroll.manage.periods', 'payroll.calculate', 'payroll.review',
   'vendors.view', 'vendors.manage', 'documents.self', 'documents.view', 'documents.upload',
   'documents.review', 'documents.requirements.manage', 'documents.sensitive.view',
+  'projects.view', 'projects.manage',
   'training.self', 'training.manage', 'helpdesk.self', 'helpdesk.manage', 'helpdesk.internal', 'assets.self', 'assets.manage', 'ai.chat',
+  'lifecycle.view', 'lifecycle.manage', 'lifecycle.tasks.manage', 'lifecycle.templates.manage', 'lifecycle.offboarding.initiate',
+  'lifecycle.approve.manager', 'lifecycle.approve.hr', 'lifecycle.self',
+  'engagement.view', 'engagement.manage',
 ] as const;
-const EMPLOYEE_PERMISSIONS = ['employees.view', 'attendance.view', 'attendance.checkin', 'attendance.checkout', 'leave.view', 'leave.request', 'documents.self', 'training.self', 'helpdesk.self', 'assets.self', 'ai.chat'] as const;
+const EMPLOYEE_PERMISSIONS = ['employees.view', 'attendance.view', 'attendance.checkin', 'attendance.checkout', 'leave.view', 'leave.request', 'documents.self', 'training.self', 'helpdesk.self', 'assets.self', 'lifecycle.self', 'engagement.view', 'ai.chat', 'projects.view'] as const;
 
 class SeedSafetyError extends Error {}
 const DEMO2_PASSWORD_SECTIONS: Record<string, string> = {
@@ -86,10 +105,27 @@ function validateTarget() {
   if (!process.env.DATABASE_URL) throw new SeedSafetyError('DATABASE_URL is required.');
   const url = new URL(process.env.DATABASE_URL);
   const database = decodeURIComponent(url.pathname.replace(/^\/+/, '')).toLowerCase();
-  if (!['localhost', '127.0.0.1', '[::1]'].includes(url.hostname) || database === 'hrm_dev' || /prod|production/.test(database)) {
-    throw new SeedSafetyError('Refusing to seed a remote, production-like, or hrm_dev database. Use a separate local demo database.');
+  const isLoopback = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+  if (!isLoopback || /prod|production/.test(database) || (apiEnterpriseOnly ? database !== 'hrm_dev' : database === 'hrm_dev')) {
+    throw new SeedSafetyError(apiEnterpriseOnly
+      ? 'API Enterprise demo seeding is restricted to the configured local hrm_dev database.'
+      : 'Refusing to seed a remote, production-like, or hrm_dev database. Use a separate local demo database.');
   }
   if (process.env.ALLOW_PEOPLE_PILOT_DEMO_SEED !== 'YES') throw new SeedSafetyError('Set ALLOW_PEOPLE_PILOT_DEMO_SEED=YES only after reviewing DATABASE_URL and confirming it is a disposable local development database.');
+  if (apiEnterpriseOnly && process.argv.includes('--enterprise-demo-2')) throw new SeedSafetyError('Choose only one demo seed target.');
+}
+
+async function verifyConfiguredPlatformAdmin() {
+  const email = process.env.DEMO_PLATFORM_ADMIN_EMAIL?.trim().toLowerCase();
+  if (!email) throw new SeedSafetyError('DEMO_PLATFORM_ADMIN_EMAIL must be configured in .env.demo-accounts.local.');
+  const user = await prisma.user.findUnique({
+    where: { email },
+    include: { memberships: true, platformRole: true },
+  });
+  if (!user || !user.isActive || user.deletedAt || user.memberships.length !== 0 || user.platformRole?.scope !== RoleScope.PLATFORM || user.platformRole.key !== 'platform_admin') {
+    throw new SeedSafetyError(`Configured Platform Admin ${email} is not an active platform-only account; no changes made.`);
+  }
+  return email;
 }
 
 async function ensureRole(tx: Prisma.TransactionClient, organizationId: string, key: string, permissions: readonly string[]) {
@@ -122,8 +158,11 @@ async function ensureAccount(tx: Prisma.TransactionClient, orgId: string, roleId
   let created = false;
   if (user) {
     const membership = user.memberships[0];
-    if (!user.isActive || user.deletedAt || !user.passwordHash || !verifyPassword(password, user.passwordHash) || user.platformRoleId || user.memberships.length !== 1 || !membership?.isActive || membership.organizationId !== orgId || membership.roleId !== roleId) {
+    if (!user.isActive || user.deletedAt || user.platformRoleId || user.memberships.length !== 1 || !membership?.isActive || membership.organizationId !== orgId || membership.roleId !== roleId) {
       throw new SeedSafetyError(`Existing ${roleKey} account ${email} differs from the configured demo identity; no changes made.`);
+    }
+    if (!user.passwordHash || !verifyPassword(password, user.passwordHash)) {
+      user = await tx.user.update({ where: { id: user.id }, data: { passwordHash: hashPassword(password) }, include: { memberships: true } });
     }
   } else {
     user = await tx.user.create({ data: { email, passwordHash: hashPassword(password), firstName, lastName, emailVerified: true, isActive: true }, include: { memberships: true } });
@@ -147,7 +186,7 @@ async function ensurePlan(tx: Prisma.TransactionClient, demo: typeof DEMOS[numbe
   const entitlements = plan.entitlements as Record<string, unknown> | null;
   const actualModules = Array.isArray(entitlements?.modules) ? [...entitlements.modules].sort() : [];
   const expectedModules = [...demo.modules].sort();
-  if (entitlements?.maxUsers !== demo.maxUsers || entitlements?.maxEmployees !== demo.maxEmployees || entitlements?.perUserMonthlyFeeMinor !== demo.perUser || entitlements?.attendanceLocationRequired !== demo.locationRequired || JSON.stringify(actualModules) !== JSON.stringify(expectedModules)) {
+  if (entitlements?.maxUsers !== demo.maxUsers || entitlements?.maxEmployees !== demo.maxEmployees || entitlements?.maxDepartments !== demo.maxDepartments || entitlements?.perUserMonthlyFeeMinor !== demo.perUser || entitlements?.attendanceLocationRequired !== demo.locationRequired || JSON.stringify(actualModules) !== JSON.stringify(expectedModules)) {
     throw new SeedSafetyError(`The existing ${demo.plan} plan configuration does not match the requested demo entitlements. No plan values will be overwritten.`);
   }
   return { plan, price: monthlyPrice };
@@ -179,7 +218,7 @@ async function seedDemo(tx: Prisma.TransactionClient, demo: typeof DEMOS[number]
       if (identity[0] === 'employee') employee = result;
       results.push({ email: required(identity[1]).toLowerCase(), created: result.created });
     }
-    if (admin && employee) {
+    if (!apiEnterpriseOnly && admin && employee) {
       const attendanceDay = new Date(); attendanceDay.setDate(attendanceDay.getDate() - 1); attendanceDay.setHours(0, 0, 0, 0);
       await tx.attendanceRecord.upsert({ where: { organizationId_employeeProfileId_date: { organizationId: organization.id, employeeProfileId: employee.profile.id, date: attendanceDay } }, create: { organizationId: organization.id, employeeProfileId: employee.profile.id, date: attendanceDay, checkInAt: new Date(attendanceDay.getTime() + 9 * 60 * 60_000), checkInLatitude: demo.locationRequired ? 19.076 : null, checkInLongitude: demo.locationRequired ? 72.8777 : null, status: AttendanceStatus.PRESENT, source: AttendanceSource.IMPORT, notes: 'Fictional imported sample attendance; not a self-service check-in.' }, update: {} });
       const leaveType = await tx.leaveType.upsert({ where: { organizationId_code: { organizationId: organization.id, code: 'DEMO-VAC' } }, create: { organizationId: organization.id, code: 'DEMO-VAC', name: 'Demo Annual Leave', annualEntitlementDays: 18, advanceNoticeDays: 1 }, update: {} });
@@ -197,7 +236,7 @@ async function seedDemo(tx: Prisma.TransactionClient, demo: typeof DEMOS[number]
       const period = await tx.payrollPeriod.upsert({ where: { organizationId_startDate_endDate: { organizationId: organization.id, startDate: periodStart, endDate: periodEnd } }, create: { organizationId: organization.id, startDate: periodStart, endDate: periodEnd, status: 'DRAFT', createdById: admin.user.id }, update: {} });
       await tx.payrollRecord.upsert({ where: { payrollPeriodId_employeeProfileId: { payrollPeriodId: period.id, employeeProfileId: employee.profile.id } }, create: { organizationId: organization.id, payrollPeriodId: period.id, employeeProfileId: employee.profile.id, salaryStructureId: salary.id, currency: 'INR', monthlyBaseSalary: 50000, basePay: 50000, grossEarnings: 50000, totalDeductions: 0, netPay: 50000, unpaidDays: 0, calculationDetails: { sample: true, notice: 'Fictional non-finalized payroll data' } }, update: {} });
     }
-    if (admin && employee && demo.key.startsWith('enterprise')) {
+    if (!apiEnterpriseOnly && admin && employee && demo.key.startsWith('enterprise')) {
       const vendorEmail = `vendor@${demo.key}-demo.example.test`;
       await tx.vendor.upsert({ where: { organizationId_email: { organizationId: organization.id, email: vendorEmail } }, create: { organizationId: organization.id, vendorName: 'Demo Northstar Services', category: 'IT Services', contactPerson: 'Jordan Sample', email: vendorEmail, status: VendorStatus.ACTIVE, rating: 4.5, description: 'Fictional vendor record for local demos.', createdById: admin.user.id }, update: {} });
       const documentType = await tx.documentType.upsert({ where: { organizationId_key: { organizationId: organization.id, key: 'demo-identity-proof' } }, create: { organizationId: organization.id, key: 'demo-identity-proof', name: 'Demo Identity Proof', category: DocumentCategory.PERSONAL, description: 'Fictional document checklist entry; no file is attached.', isActive: true, employeeCanUpload: true }, update: {} });
@@ -208,7 +247,7 @@ async function seedDemo(tx: Prisma.TransactionClient, demo: typeof DEMOS[number]
     if (demo.key === 'enterprise2') {
       if (existingSubscription && (existingSubscription.planId !== plan.id || existingSubscription.priceId !== price.id || existingSubscription.status !== 'TRIAL')) throw new SeedSafetyError(`${demo.name} already has a non-demo or differently configured subscription; refusing to replace it.`);
     } else {
-      const snapshot = { modules: [...demo.modules], maxUsers: demo.maxUsers, maxEmployees: demo.maxEmployees, perUserMonthlyFeeMinor: demo.perUser, attendanceLocationRequired: demo.locationRequired };
+      const snapshot = { modules: [...demo.modules], maxUsers: demo.maxUsers, maxEmployees: demo.maxEmployees, ...(demo.maxDepartments === undefined ? {} : { maxDepartments: demo.maxDepartments }), perUserMonthlyFeeMinor: demo.perUser, attendanceLocationRequired: demo.locationRequired };
       if (existingSubscription) {
         if (existingSubscription.planId !== plan.id || existingSubscription.priceId !== price.id || existingSubscription.status !== 'TRIAL') throw new SeedSafetyError(`${demo.name} already has a non-demo or differently configured subscription; refusing to replace it.`);
       } else {
@@ -240,27 +279,24 @@ async function configureEnterpriseCatalogForDemo2(actor: Awaited<ReturnType<type
   if (!plan.product.isActive) throw new SeedSafetyError('The HRM product is inactive; refusing to activate or reparent the product.');
   const currentEntitlements = plan.entitlements && typeof plan.entitlements === 'object' && !Array.isArray(plan.entitlements) ? plan.entitlements as Record<string, unknown> : {};
   const entitlements = { ...currentEntitlements, modules: [...DEMOS[2].modules], maxUsers: 60, maxEmployees: 60, perUserMonthlyFeeMinor: 5900, attendanceLocationRequired: true };
-  const commerce = new CommerceService(prisma as never, {} as never);
   const configured = new Map<string, (typeof plan.prices)[number]>();
   for (const price of plan.prices) if (!configured.has(price.billingInterval) || configured.get(price.billingInterval)!.version < price.version) configured.set(price.billingInterval, price);
-  for (const [interval, amountMinor] of [['MONTHLY', 599900], ['YEARLY', 6599900]] as const) {
+  for (const [interval, amountMinor] of [['MONTHLY', ENTERPRISE_MONTHLY_PRICE_MINOR], ['YEARLY', ENTERPRISE_YEARLY_PRICE_MINOR]] as const) {
     if (configured.get(interval)?.amountMinor !== amountMinor) await commerce.createPrice(plan.id, { amountMinor, currency: 'INR', interval }, actor.id);
   }
-  const platform = new PlatformService(prisma as never, new PlanEntitlementService(prisma as never), {} as never);
   if (!plan.isActive || JSON.stringify(currentEntitlements) !== JSON.stringify(entitlements)) await platform.updatePlan(platformActor(actor), plan.id, { entitlements, isActive: true });
 }
 
 async function assignEnterpriseDemo2Trial(organizationId: string, actor: Awaited<ReturnType<typeof findDemoSuperAdmin>>) {
   const plan = await prisma.subscriptionPlan.findFirst({ where: { key: 'enterprise', isActive: true, product: { slug: 'hrm', isActive: true } }, include: { prices: { where: { isActive: true, currency: 'INR', billingInterval: 'MONTHLY' }, orderBy: { version: 'desc' }, take: 1 } } });
   const price = plan?.prices[0];
-  if (!plan || price?.amountMinor !== 599900) throw new SeedSafetyError('Active Enterprise monthly INR price is unavailable after catalog configuration.');
+  if (!plan || price?.amountMinor !== ENTERPRISE_MONTHLY_PRICE_MINOR) throw new SeedSafetyError('Active Enterprise monthly INR price is unavailable after catalog configuration.');
   const existing = await prisma.tenantSubscription.findUnique({ where: { organizationId }, include: { plan: true, price: true } });
   if (existing) {
     if (existing.plan.key !== 'enterprise' || existing.priceId !== price.id || existing.status !== 'TRIAL') throw new SeedSafetyError('Existing Enterprise Demo Organization 2 subscription differs; refusing to overwrite it.');
     return 'already-assigned';
   }
-  const service = new PlatformService(prisma as never, new PlanEntitlementService(prisma as never), {} as never);
-  await service.assignSubscription(platformActor(actor), organizationId, {
+  await platform.assignSubscription(platformActor(actor), organizationId, {
     planKey: 'enterprise', priceId: price.id, status: 'TRIAL', trialEndsAt: new Date(Date.now() + 365 * 24 * 60 * 60_000).toISOString(),
   });
   return 'assigned';
@@ -269,9 +305,10 @@ async function assignEnterpriseDemo2Trial(organizationId: string, actor: Awaited
 async function main() {
   validateTarget();
   const enterprise2Only = process.argv.includes('--enterprise-demo-2');
+  if (apiEnterpriseOnly) await verifyConfiguredPlatformAdmin();
   const demoAdmin = enterprise2Only ? await findDemoSuperAdmin() : null;
   if (demoAdmin) await configureEnterpriseCatalogForDemo2(demoAdmin);
-  const targetDemos = enterprise2Only ? [DEMOS[2]] : DEMOS.slice(0, 2);
+  const targetDemos = enterprise2Only ? [DEMOS[2]] : apiEnterpriseOnly ? [DEMOS[1]] : DEMOS.slice(0, 2);
   const results = await prisma.$transaction(async (tx) => {
     const seeded = [];
     for (const demo of targetDemos) seeded.push(await seedDemo(tx, demo));
@@ -288,10 +325,12 @@ async function main() {
     console.log(`${demo.name}: ${demo.created ? 'created' : 'already existed'}`);
     for (const account of demo.accounts) console.log(`  ${account.created ? 'created' : 'already existed'}: ${account.email}`);
   }
+  if (apiEnterpriseOnly) console.log(`Platform Admin: already exists (${process.env.DEMO_PLATFORM_ADMIN_EMAIL?.trim().toLowerCase()}).`);
   if (!enterprise2Only) console.log('Subscriptions are non-billing TRIAL records; no payment was created or verified.');
 }
 main().catch((error: unknown) => {
   if (error instanceof SeedSafetyError) console.error(`Demo seeding stopped safely: ${error.message}`);
+  else if (error instanceof Prisma.PrismaClientKnownRequestError) console.error(`Demo seeding failed (${error.code}${error.meta?.modelName ? `, model ${String(error.meta.modelName)}` : ''}); transaction rolled back.`);
   else console.error(`Demo seeding failed (${error instanceof Error ? error.name : 'UnknownError'}); transaction rolled back.`);
   process.exitCode = 1;
 }).finally(async () => prisma.$disconnect());

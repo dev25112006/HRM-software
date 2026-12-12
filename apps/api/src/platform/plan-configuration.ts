@@ -2,8 +2,11 @@ import { BadRequestException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { getConfiguredEmployeeLimit, getConfiguredUserLimit, getPerUserMonthlyFeeMinor } from './subscription-billing';
 
+export const ENTERPRISE_MONTHLY_PRICE_MINOR = 899_900;
+export const ENTERPRISE_YEARLY_PRICE_MINOR = 9_898_900;
+
 const SUPPORTED_ENTITLEMENT_KEYS = new Set([
-  'maxUsers', 'maxEmployees', 'employeeLimit', 'maxStorageMb', 'maxDocumentsPerEmployee',
+  'maxUsers', 'maxEmployees', 'employeeLimit', 'maxDepartments', 'maxStorageMb', 'maxDocumentsPerEmployee',
   'perUserMonthlyFeeMinor', 'modules', 'attendanceLocationRequired', 'attendanceImageCapture',
   'advancedLeaveManagement', 'advancedDocuments', 'detailedPayslips', 'aiChatbot',
   'assetManagement', 'employeeHelpdesk', 'trainingDevelopment', 'advancedAnalytics',
@@ -12,14 +15,17 @@ const SUPPORTED_ENTITLEMENT_KEYS = new Set([
 export const PLAN_MODULES = [
   { key: 'dashboard', label: 'Dashboard', aliases: [], routes: ['/dashboard'] },
   { key: 'employees', label: 'Employee management', aliases: ['employee-management'], routes: ['/employees'] },
+  { key: 'onboarding-offboarding', label: 'Onboarding & offboarding', aliases: ['employee-lifecycle', 'lifecycle'], routes: ['/lifecycle'] },
+  { key: 'employee-engagement', label: 'Employee engagement', aliases: ['engagement'], routes: ['/engagement'] },
   { key: 'attendance', label: 'Attendance', aliases: [], routes: ['/attendance'] },
-  { key: 'leave', label: 'Leave management', aliases: ['leave-basic'], routes: ['/leave'] },
+  { key: 'leave', label: 'Leave management', aliases: ['leave-basic'], routes: ['/leave', '/holidays'] },
   { key: 'recruitment', label: 'Recruitment', aliases: [], routes: ['/recruitment'] },
   { key: 'payroll', label: 'Payroll', aliases: ['payroll-basic'], routes: ['/payroll'] },
   { key: 'vendors', label: 'Vendor management', aliases: [], routes: ['/vendors'] },
+  { key: 'projects', label: 'Projects and tasks', aliases: [], routes: ['/projects'] },
   { key: 'reports', label: 'Reports', aliases: [], routes: ['/reports'] },
   { key: 'advanced-analytics', label: 'Advanced reports & analytics', aliases: [], routes: [] },
-  { key: 'ai-reporting', label: 'AI employee chatbot', aliases: [], routes: ['/ai/chat'] },
+  { key: 'ai-reporting', label: 'AI employee chatbot', aliases: [], routes: ['/ai'] },
   { key: 'asset-management', label: 'Asset management', aliases: [], routes: ['/assets'] },
   { key: 'employee-helpdesk', label: 'Employee helpdesk', aliases: [], routes: ['/helpdesk'] },
   { key: 'training-development', label: 'Training and development', aliases: [], routes: ['/training'] },
@@ -46,7 +52,7 @@ export function validatePlanEntitlements(value: unknown): Prisma.InputJsonValue 
   for (const key of Object.keys(entitlements)) {
     if (!SUPPORTED_ENTITLEMENT_KEYS.has(key)) throw new BadRequestException(`UNSUPPORTED_PLAN_ENTITLEMENT:${key}`);
   }
-  for (const key of ['maxUsers', 'maxEmployees', 'employeeLimit', 'maxStorageMb', 'maxDocumentsPerEmployee', 'perUserMonthlyFeeMinor']) {
+  for (const key of ['maxUsers', 'maxEmployees', 'employeeLimit', 'maxDepartments', 'maxStorageMb', 'maxDocumentsPerEmployee', 'perUserMonthlyFeeMinor']) {
     const limit = entitlements[key];
     if (limit !== undefined && limit !== null && (typeof limit !== 'number' || !Number.isSafeInteger(limit) || limit < 0)) {
       throw new BadRequestException(`INVALID_PLAN_ENTITLEMENT:${key}:expected_non_negative_safe_integer`);

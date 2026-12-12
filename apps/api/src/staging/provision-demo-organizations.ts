@@ -31,8 +31,10 @@ const HR_PERMISSIONS = [
   'vendors.view', 'vendors.manage', 'documents.self', 'documents.view', 'documents.upload', 'documents.review',
   'documents.requirements.manage', 'documents.sensitive.view',
   'training.self', 'training.manage', 'helpdesk.self', 'helpdesk.manage', 'helpdesk.internal', 'assets.self', 'assets.manage',
+  'lifecycle.view', 'lifecycle.manage', 'lifecycle.tasks.manage', 'lifecycle.templates.manage', 'lifecycle.offboarding.initiate',
+  'lifecycle.approve.manager', 'lifecycle.approve.hr', 'lifecycle.self',
 ] as const;
-const EMPLOYEE_PERMISSIONS = ['employees.view', 'attendance.view', 'attendance.checkin', 'attendance.checkout', 'leave.view', 'leave.request', 'documents.self', 'training.self', 'helpdesk.self', 'assets.self', 'ai.chat'] as const;
+const EMPLOYEE_PERMISSIONS = ['employees.view', 'attendance.view', 'attendance.checkin', 'attendance.checkout', 'leave.view', 'leave.request', 'documents.self', 'training.self', 'helpdesk.self', 'assets.self', 'lifecycle.self', 'ai.chat'] as const;
 const SEED_MARKER = 'staging.demo-organizations.v1';
 const CREDENTIALS_PATH = resolve(process.cwd(), '..', '..', '.staging-demo-credentials.json');
 

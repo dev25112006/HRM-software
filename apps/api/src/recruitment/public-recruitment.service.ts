@@ -86,7 +86,7 @@ export class PublicRecruitmentService {
     const job = await this.publishedJob(orgSlug, jobSlug);
     const email = dto.email.trim().toLowerCase();
     let stored: Awaited<ReturnType<DocumentStorage['save']>> | undefined;
-    if (resume) stored = await this.documents.save(resume);
+    if (resume) stored = await this.documents.save(resume, { organizationId: job.organizationId, category: 'recruitment-resumes' });
     const referenceNumber = `PP-${new Date().getUTCFullYear()}-${randomBytes(5).toString('hex').toUpperCase()}`;
     try {
       return await this.prisma.$transaction(async (tx) => {

@@ -5,13 +5,15 @@ import Link from 'next/link';
 import { Button } from '@/components/ui/Button';
 import * as L from '@/lib/leave';
 import { fetchMe } from '@/lib/auth';
+import { localDateInputValue } from '@/lib/date-input';
 
 export default function ApplyLeavePage() {
   const [canManageTypes, setCanManageTypes] = useState(false);
   const [leaveTypes, setLeaveTypes] = useState<L.LeaveType[]>([]);
+  const [balances, setBalances] = useState<L.LeaveBalance[]>([]);
   const [leaveTypeId, setLeaveTypeId] = useState('');
-  const [startDate, setStartDate] = useState('');
-  const [endDate, setEndDate] = useState('');
+  const [startDate, setStartDate] = useState(localDateInputValue());
+  const [endDate, setEndDate] = useState(localDateInputValue());
   const [halfDay, setHalfDay] = useState(false);
   const [halfDayPeriod, setHalfDayPeriod] = useState('FULL_DAY');
   const [reason, setReason] = useState('');
@@ -24,8 +26,9 @@ export default function ApplyLeavePage() {
     void fetchMe().then((currentUser) => setCanManageTypes(currentUser.permissions.includes('leave.manage.types'))).catch(() => undefined);
     (async () => {
       try {
-        const types = await L.fetchLeaveTypes({ activeOnly: true, pageSize: 100 });
+        const [types, currentBalances] = await Promise.all([L.fetchLeaveTypes({ activeOnly: true, pageSize: 100 }), L.fetchBalances({ pageSize: 50 })]);
         setLeaveTypes(types.data);
+        setBalances(currentBalances.data);
         if (types.data.length && types.data[0]) setLeaveTypeId(types.data[0].id);
       } catch (err) {
         setError(err instanceof Error ? err.message : 'Failed to load');
@@ -66,6 +69,9 @@ export default function ApplyLeavePage() {
     }
   };
 
+  const balanceDate = startDate || new Date().toISOString().slice(0, 10);
+  const selectedBalance = balances.find((balance) => balance.leaveTypeId === leaveTypeId && balance.periodStart.slice(0, 10) <= balanceDate && balance.periodEnd.slice(0, 10) >= balanceDate);
+
   if (loading) return <div className="px-4 py-8 text-sm text-slate-500">Loading…</div>;
 
   return (
@@ -75,6 +81,8 @@ export default function ApplyLeavePage() {
         <p className="mt-1 text-sm text-slate-500">Submit a leave request for approval.</p>
       </div>
       {error && <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700" role="alert">Could not load or submit leave: {error}</div>}
+      {leaveTypes.length > 0 && !selectedBalance && <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-900" role="status">No leave allocation is configured for this leave type and period. Ask your organization administrator or authorized HR Manager to create your allocation in Leave balances.</div>}
+      {selectedBalance && <p className="text-sm text-slate-600">Available for {selectedBalance.leaveType?.name ?? 'this leave type'}: {Number(selectedBalance.availableDays).toFixed(1)} days (period {selectedBalance.periodStart.slice(0, 10)} to {selectedBalance.periodEnd.slice(0, 10)}).</p>}
       {success && <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-sm text-emerald-700">{success}</div>}
       <form onSubmit={submit} className="w-full max-w-4xl space-y-4 rounded-xl border border-slate-200 bg-white p-6 shadow-card">
         <div>
@@ -88,7 +96,7 @@ export default function ApplyLeavePage() {
         <div className="grid gap-4 sm:grid-cols-2">
           <div>
             <label className="mb-1 block text-sm font-medium text-slate-700">Start date</label>
-            <input type="date" value={startDate} onChange={(e) => setStartDate(e.target.value)} className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm" required />
+            <input type="date" value={startDate} onChange={(e) => { const next = e.target.value; setStartDate(next); if (endDate < next) setEndDate(next); }} className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm" required />
           </div>
           {!halfDay && (
             <div>
@@ -116,7 +124,7 @@ export default function ApplyLeavePage() {
           <label className="mb-1 block text-sm font-medium text-slate-700">Reason</label>
           <textarea value={reason} onChange={(e) => setReason(e.target.value)} rows={4} className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm" required />
         </div>
-        <Button type="submit" disabled={submitting || !leaveTypes.length}>{submitting ? 'Submitting…' : 'Submit application'}</Button>
+        <Button type="submit" disabled={submitting || !leaveTypes.length || !selectedBalance}>{submitting ? 'Submitting…' : 'Submit application'}</Button>
       </form>
     </div>
   );

@@ -1,7 +1,10 @@
 'use client';
 
+import { formatCurrency } from '@/lib/currency';
+
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import * as P from '@/lib/platform';
+import { localDateInputValue } from '@/lib/date-input';
 
 const pageSize = 25;
 const statusOptions = [
@@ -12,7 +15,7 @@ const statusOptions = [
 const filterStatusOptions = [...statusOptions, { value: 'EXPIRED', label: 'Expired' }];
 
 function money(amountMinor: number, currency: string) {
-  try { return new Intl.NumberFormat(undefined, { style: 'currency', currency }).format(amountMinor / 100); }
+  try { return formatCurrency(amountMinor / 100, currency); }
   catch { return `${currency} ${(amountMinor / 100).toFixed(2)}`; }
 }
 
@@ -40,7 +43,7 @@ export default function PlatformSubscriptionsPage() {
   const [planKey, setPlanKey] = useState('');
   const [priceId, setPriceId] = useState('');
   const [assignmentStatus, setAssignmentStatus] = useState<'TRIAL' | 'ACTIVE'>('TRIAL');
-  const [trialEndsAt, setTrialEndsAt] = useState('');
+  const [trialEndsAt, setTrialEndsAt] = useState(localDateInputValue());
   const [reviewOpen, setReviewOpen] = useState(false);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -202,7 +205,7 @@ export default function PlatformSubscriptionsPage() {
           </select>
         </label>
         {assignmentStatus === 'TRIAL' && <label className="grid gap-1.5 text-sm font-medium text-slate-700">Trial end date (optional)
-          <input type="date" value={trialEndsAt} onChange={(event) => setTrialEndsAt(event.target.value)} min={new Date().toISOString().slice(0, 10)} className="rounded-lg border border-slate-200 px-3 py-2.5" />
+          <input type="date" value={trialEndsAt} onChange={(event) => setTrialEndsAt(event.target.value)} min={localDateInputValue()} className="rounded-lg border border-slate-200 px-3 py-2.5" />
         </label>}
         {selectedPlan && <div className="rounded-lg bg-slate-50 p-4 text-sm text-slate-700 lg:col-span-2">
           <p className="font-semibold text-slate-900">{selectedPlan.name}</p>

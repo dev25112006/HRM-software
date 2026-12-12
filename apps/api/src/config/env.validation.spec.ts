@@ -14,13 +14,20 @@ const productionEnv = {
 };
 
 describe('production environment security configuration', () => {
+  it('requires complete private R2 configuration when R2 storage is selected', () => {
+    const base = { NODE_ENV: 'development', DATABASE_URL: productionEnv.DATABASE_URL, JWT_SECRET: productionEnv.JWT_SECRET, STORAGE_PROVIDER: 'r2' };
+    expect(() => validateEnv(base)).toThrow('R2_ACCOUNT_ID: is required when STORAGE_PROVIDER=r2');
+    expect(() => validateEnv({ ...base, R2_ACCOUNT_ID: 'account', R2_ACCESS_KEY_ID: 'access', R2_SECRET_ACCESS_KEY: 'secret', R2_BUCKET_NAME: 'private-files', R2_ENDPOINT: 'https://account.r2.cloudflarestorage.com' })).not.toThrow();
+    expect(() => validateEnv({ ...base, R2_ACCOUNT_ID: 'account', R2_ACCESS_KEY_ID: 'access', R2_SECRET_ACCESS_KEY: 'secret', R2_BUCKET_NAME: 'private-files', R2_ENDPOINT: 'http://account.r2.cloudflarestorage.com' })).toThrow('R2_ENDPOINT: must use HTTPS');
+  });
+
   it('treats blank optional settings in copied env templates as unset', () => {
     expect(() => validateEnv({
       NODE_ENV: 'development',
       DATABASE_URL: productionEnv.DATABASE_URL,
       JWT_SECRET: productionEnv.JWT_SECRET,
+      FILE_STORAGE_ENCRYPTION_KEY: productionEnv.FILE_STORAGE_ENCRYPTION_KEY,
       AUTH_COOKIE_SAME_SITE: '',
-      FILE_STORAGE_ENCRYPTION_KEY: '',
       EMAIL_PROVIDER_URL: '',
       EMAIL_PROVIDER_API_KEY: '',
       PAYU_MERCHANT_KEY: '',
@@ -64,6 +71,7 @@ describe('production environment security configuration', () => {
       NODE_ENV: 'development',
       DATABASE_URL: productionEnv.DATABASE_URL,
       JWT_SECRET: productionEnv.JWT_SECRET,
+      FILE_STORAGE_ENCRYPTION_KEY: productionEnv.FILE_STORAGE_ENCRYPTION_KEY,
       PAYMENT_PROVIDER_MODE: 'payu',
       PAYU_ENV: 'test',
       PAYU_MERCHANT_KEY: 'test-merchant-key',
@@ -85,6 +93,7 @@ describe('production environment security configuration', () => {
       NODE_ENV: 'development',
       DATABASE_URL: productionEnv.DATABASE_URL,
       JWT_SECRET: productionEnv.JWT_SECRET,
+      FILE_STORAGE_ENCRYPTION_KEY: productionEnv.FILE_STORAGE_ENCRYPTION_KEY,
       EMAIL_PROVIDER_URL: 'https://mailer.example.invalid/send',
     })).toThrow('EMAIL_PROVIDER_API_KEY: must be configured together');
   });
@@ -119,7 +128,13 @@ describe('production environment security configuration', () => {
     expect(() => validateEnv({ ...productionEnv, FILE_STORAGE_ENCRYPTION_KEY: '' })).toThrow('FILE_STORAGE_ENCRYPTION_KEY');
   });
 
-  it.each(['PUBLIC_APP_URL', 'EMAIL_PROVIDER_URL', 'PAYU_SUCCESS_URL', 'PAYU_FAILURE_URL'] as const)(
+  it('fails fast in development when PostgreSQL file storage has no encryption key', () => {
+    const developmentEnv = { NODE_ENV: 'development', DATABASE_URL: productionEnv.DATABASE_URL, JWT_SECRET: productionEnv.JWT_SECRET };
+    expect(() => validateEnv(developmentEnv)).toThrow('FILE_STORAGE_ENCRYPTION_KEY: is required when STORAGE_PROVIDER=postgres');
+    expect(() => validateEnv({ ...developmentEnv, FILE_STORAGE_ENCRYPTION_KEY: 'a'.repeat(64) })).not.toThrow();
+  });
+
+  it.each(['PUBLIC_APP_URL', 'APP_URL', 'EMAIL_PROVIDER_URL', 'PAYU_SUCCESS_URL', 'PAYU_FAILURE_URL'] as const)(
     'requires %s to use HTTPS in production',
     (field) => {
       expect(() => validateEnv({ ...productionEnv, [field]: 'http://provider.example.invalid/path' })).toThrow(`${field} must use HTTPS`);

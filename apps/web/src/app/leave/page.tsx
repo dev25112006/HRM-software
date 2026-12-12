@@ -4,8 +4,6 @@ import { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { Badge } from '@/components/ui/Badge';
 import { Button } from '@/components/ui/Button';
-import { fetchMe } from '@/lib/auth';
-import { fetchEmployees } from '@/lib/employees';
 import * as L from '@/lib/leave';
 
 export default function LeavePage() {
@@ -17,11 +15,10 @@ export default function LeavePage() {
   useEffect(() => {
     (async () => {
       try {
-        const me = await fetchMe();
-        const emps = await fetchEmployees({ search: me.email, pageSize: 5 });
-        const emp = emps.data.find((e) => e.user.email === me.email);
         const [bals, apps] = await Promise.all([
-          emp ? L.fetchEmployeeBalances(emp.id) : L.fetchBalances({ pageSize: 50 }),
+          // The API scopes this query to the authenticated employee unless the
+          // caller has organization-wide balance-management permission.
+          L.fetchBalances({ pageSize: 50 }),
           L.fetchApplications({ page: 1, pageSize: 5 }),
         ]);
         setBalances(bals.data);
@@ -50,14 +47,15 @@ export default function LeavePage() {
     { entitlement: 0, available: 0, used: 0, pending: 0 },
   );
 
-  if (loading) return <div className="px-4 py-8 text-sm text-slate-500">Loading leave…</div>;
-  if (error) return <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700">{error}</div>;
+  if (loading) return <div className="px-4 py-8 text-sm text-muted-foreground">Loading leave…</div>;
+  if (error) return <div className="rounded-lg border border-danger/30 bg-danger/5 px-3 py-2 text-sm text-danger">{error}</div>;
 
   return (
     <div className="space-y-6">
       <div>
-        <h1 className="text-2xl font-semibold tracking-tight text-slate-900">Leave</h1>
-        <p className="mt-1 text-sm text-slate-500">Track leave balances and applications.</p>
+        <p className="text-xs font-semibold uppercase tracking-widest text-primary">People operations</p>
+        <h1 className="mt-1 text-2xl font-semibold tracking-tight text-foreground">Leave</h1>
+        <p className="mt-1 text-sm text-muted-foreground">Track leave balances and applications.</p>
       </div>
 
       <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
@@ -66,26 +64,31 @@ export default function LeavePage() {
           ['Available', totals.available],
           ['Used', totals.used],
           ['Pending', totals.pending],
-        ].map(([label, value]) => (
-          <div key={label} className="rounded-xl border border-slate-200 bg-white p-5 shadow-card">
-            <p className="text-xs font-medium uppercase tracking-wider text-slate-500">{label}</p>
-            <p className="mt-2 text-2xl font-semibold text-slate-900">{Number(value).toFixed(1)}</p>
+        ].map(([label, value], index) => (
+          <div key={label} className={`rounded-2xl border p-5 shadow-card ${[
+            'border-primary/20 bg-primary/5',
+            'border-success/20 bg-success/5',
+            'border-warning/20 bg-warning/5',
+            'border-info/20 bg-info/5',
+          ][index]}`}>
+            <p className="text-xs font-medium uppercase tracking-wider text-muted-foreground">{label}</p>
+            <p className="mt-2 text-2xl font-semibold text-foreground">{Number(value).toFixed(1)}</p>
           </div>
         ))}
       </div>
 
       <div className="grid gap-6 lg:grid-cols-2">
-        <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-card">
-          <h2 className="mb-4 text-base font-semibold text-slate-900">Leave type breakdown</h2>
+        <div className="rounded-2xl border border-border bg-card p-5 shadow-card">
+          <h2 className="mb-4 text-base font-semibold text-foreground">Leave type breakdown</h2>
           {balances.length === 0 ? (
-            <p className="text-sm text-slate-500">No balances found.</p>
+            <p className="text-sm text-muted-foreground">No leave allocations are configured yet. An authorized administrator or HR Manager can create an allocation from the organization’s leave policy in Leave balances.</p>
           ) : (
             <div className="space-y-3">
               {balances.map((b) => (
-                <div key={b.id} className="flex items-center justify-between rounded-lg border border-slate-100 px-3 py-2">
+                <div key={b.id} className="flex items-center justify-between rounded-lg border border-border px-3 py-2">
                   <div>
-                    <p className="text-sm font-medium text-slate-900">{b.leaveType?.name ?? b.leaveTypeId}</p>
-                    <p className="text-xs text-slate-500">Available {Number(b.availableDays).toFixed(1)} / Used {Number(b.usedDays).toFixed(1)}</p>
+                    <p className="text-sm font-medium text-foreground">{b.leaveType?.name ?? b.leaveTypeId}</p>
+                    <p className="text-xs text-muted-foreground">Available {Number(b.availableDays).toFixed(1)} / Used {Number(b.usedDays).toFixed(1)}</p>
                   </div>
                   <Badge variant="default">{Number(b.pendingDays).toFixed(1)} pending</Badge>
                 </div>
@@ -94,20 +97,18 @@ export default function LeavePage() {
           )}
         </div>
 
-        <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-card">
+        <div className="rounded-2xl border border-border bg-card p-5 shadow-card">
           <div className="mb-4 flex items-center justify-between">
-            <h2 className="text-base font-semibold text-slate-900">Recent applications</h2>
-            <Link href="/leave/applications" className="text-xs font-medium text-brand-600 hover:underline">View all</Link>
+            <h2 className="text-base font-semibold text-foreground">Recent applications</h2>
+            <Link href="/leave/applications" className="text-xs font-medium text-primary hover:underline">View all</Link>
           </div>
           {applications.length === 0 ? (
-            <p className="text-sm text-slate-500">No applications found.</p>
+            <p className="text-sm text-muted-foreground">No applications found.</p>
           ) : (
             <div className="space-y-3">
               {applications.map((a) => (
-                <div key={a.id} className="flex items-center justify-between rounded-lg border border-slate-100 px-3 py-2">
+                <div key={a.id} className="flex items-center justify-between rounded-lg border border-border px-3 py-2">
                   <div>
-                    <p className="text-sm font-medium text-slate-900">{a.leaveType?.name ?? a.leaveTypeId}</p>
-                    <p className="text-xs text-slate-500">{a.startDate.slice(0, 10)} → {a.endDate.slice(0, 10)} ({Number(a.daysRequested)} days)</p>
                   </div>
                   <Badge variant={a.status === 'APPROVED' ? 'success' : a.status === 'REJECTED' ? 'danger' : a.status === 'CANCELLED' ? 'default' : 'warning'}>{a.status}</Badge>
                 </div>

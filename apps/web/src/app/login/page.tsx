@@ -1,10 +1,11 @@
 'use client';
 
-import { useState, type FormEvent } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
 import { useRouter } from 'next/navigation';
 import { fetchMe, login, AuthError, requestPasswordReset } from '@/lib/auth';
 import * as P from '@/lib/platform';
 import { BrandLogo } from '@/components/branding/BrandLogo';
+import { API_BASE_URL } from '@/lib/http';
 
 type View = 'login' | 'forgot';
 
@@ -19,6 +20,19 @@ export default function LoginPage() {
   const [loading, setLoading] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
   const [rememberMe, setRememberMe] = useState(true);
+  const [tenantBranding, setTenantBranding] = useState<{ slug: string; companyName: string; hasLogo: boolean } | null>(null);
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const slug = params.get('organization') ?? params.get('org');
+    if (!slug || !/^[a-z0-9-]{1,100}$/i.test(slug)) return;
+    let active = true;
+    void fetch(`${API_BASE_URL}/settings/public/branding/${encodeURIComponent(slug)}`).then(async (response) => {
+      if (!response.ok) return null;
+      return await response.json() as { companyName?: string; hasLogo?: boolean };
+    }).then((branding) => { if (active && branding?.companyName) setTenantBranding({ slug, companyName: branding.companyName, hasLogo: branding.hasLogo === true }); }).catch(() => undefined);
+    return () => { active = false; };
+  }, []);
 
   const readRedirect = (): string | null => {
     if (typeof window === 'undefined') return null;
@@ -93,8 +107,8 @@ export default function LoginPage() {
   const switchView = (next: View) => { setView(next); setError(''); setNotice(''); if (next === 'forgot') setResetEmail(email); };
 
   return (
-    <main className="flex min-h-screen flex-col bg-[#F7F8FA] text-slate-900 lg:grid lg:grid-cols-2">
-      <section className="relative order-1 isolate flex min-h-0 flex-col overflow-hidden bg-[#061D3B] px-6 py-7 text-white sm:px-10 lg:order-none lg:min-h-screen lg:px-12 xl:px-[7vw]" aria-label="People Pilot platform overview">
+    <main className="flex min-h-dvh flex-col bg-[#F7F8FA] text-slate-900 lg:grid lg:h-dvh lg:grid-cols-2 lg:overflow-hidden">
+      <section className="relative order-1 isolate flex min-h-0 flex-col overflow-hidden bg-[#061D3B] px-5 py-3 text-white sm:px-8 sm:py-4 lg:order-1 lg:min-h-0 lg:px-7 lg:py-3 xl:px-9" aria-label="People Pilot platform overview">
         <div className="pointer-events-none absolute inset-0 -z-10 overflow-hidden" aria-hidden="true">
           <div className="login-glow absolute -left-24 top-24 h-72 w-72 rounded-full bg-amber-400/30 blur-[90px]" />
           <div className="login-glow login-glow-delay absolute -right-16 top-1/3 h-80 w-80 rounded-full bg-amber-400/20 blur-[100px]" />
@@ -103,17 +117,17 @@ export default function LoginPage() {
           <span className="absolute right-[13%] top-[20%] h-1.5 w-1.5 rounded-full bg-amber-200/80 shadow-[0_0_18px_7px_rgba(245,166,35,.28)]" />
         </div>
 
-        <div className="mb-6 lg:mb-0"><Brand /></div>
-        <div className="mx-auto flex w-full max-w-[780px] flex-1 flex-col justify-center pb-8 pt-12 lg:pt-4">
-          <div className="mb-5 inline-flex w-fit items-center gap-2 rounded-full border border-white/20 bg-white/[0.08] px-3 py-1.5 text-[11px] font-semibold uppercase tracking-[.14em] text-amber-100 shadow-inner shadow-white/5 backdrop-blur-md">
+        <div className="mb-1 flex flex-wrap items-center gap-x-4 gap-y-2 lg:mb-0"><Brand />{tenantBranding && <div className="flex items-center gap-2 rounded-lg border border-white/15 bg-white/[.07] px-2.5 py-1.5">{tenantBranding.hasLogo && <img src={`${API_BASE_URL}/settings/public/branding/${encodeURIComponent(tenantBranding.slug)}/logo`} alt="" className="h-7 max-w-20 object-contain" />}<span className="max-w-48 truncate text-xs font-semibold text-white">{tenantBranding.companyName}</span></div>}</div>
+        <div className="mx-auto flex w-full max-w-[780px] flex-col justify-center pb-1 pt-1 lg:flex-1 lg:pb-2 lg:pt-0">
+          <div className="mb-2 hidden w-fit items-center gap-2 rounded-full border border-white/20 bg-white/[0.08] px-3 py-1.5 text-[10px] font-semibold uppercase tracking-[.14em] text-amber-100 shadow-inner shadow-white/5 backdrop-blur-md lg:inline-flex">
             <span className="h-1.5 w-1.5 rounded-full bg-emerald-300 shadow-[0_0_10px_2px_rgba(110,231,183,.55)]" />HRM Platform
           </div>
-          <h1 className="max-w-[610px] text-4xl font-semibold leading-[1.12] tracking-[-.04em] sm:text-5xl xl:text-[56px]">All-in-One HRM for <span className="bg-gradient-to-r from-amber-300 to-orange-400 bg-clip-text text-transparent">Modern Teams</span></h1>
-          <p className="mt-4 max-w-[560px] text-sm leading-6 text-slate-200/90 sm:text-base sm:leading-7">Manage your people, attendance, leaves, payroll and more — in one powerful platform.</p>
+          <h1 className="max-w-[610px] text-[21px] font-semibold leading-[1.08] tracking-[-.04em] sm:text-3xl xl:text-4xl">All-in-One HRM for <span className="bg-gradient-to-r from-amber-300 to-orange-400 bg-clip-text text-transparent">Modern Teams</span></h1>
+          <p className="mt-1 max-w-[560px] text-xs leading-[18px] text-slate-200/90 sm:mt-2 sm:text-sm sm:leading-6">Manage your people, attendance, leaves, payroll and more — in one powerful platform.</p>
 
-          <div className="dashboard-float relative mx-auto mt-9 hidden w-full max-w-[710px] rounded-[22px] border border-white/20 bg-white/[0.12] p-2 shadow-[0_35px_90px_rgba(8,6,35,.38)] backdrop-blur-xl sm:mt-11 sm:block sm:p-3" aria-label="Illustrative HRM dashboard preview">
+          <div className="dashboard-float relative mx-auto mt-3 hidden w-full max-w-[710px] rounded-[22px] border border-white/20 bg-white/[0.12] p-2 shadow-[0_35px_90px_rgba(8,6,35,.38)] backdrop-blur-xl sm:p-2.5 lg:block lg:mt-3" aria-label="People Pilot dashboard preview">
             <div className="overflow-hidden rounded-[15px] border border-white/70 bg-[#fafaff] text-slate-800 shadow-2xl">
-              <div className="flex h-[335px] sm:h-[370px]">
+              <div className="flex h-[300px] sm:h-[330px] lg:h-[330px]">
                 <aside className="hidden w-[138px] shrink-0 flex-col bg-[#061D3B] p-3 text-white sm:flex">
                   <div className="mb-6 flex items-center px-1"><BrandLogo className="h-8 w-[118px] rounded-md" label={false} /></div>
                   <div className="space-y-1 text-[9px] font-medium text-slate-300">
@@ -138,33 +152,33 @@ export default function LoginPage() {
             </div>
           </div>
         </div>
-        <div className="mx-auto grid w-full max-w-[780px] grid-cols-2 gap-x-3 gap-y-4 border-t border-white/15 pt-5 sm:grid-cols-4 lg:mt-0 lg:pb-2">
+        <div className="mx-auto hidden w-full max-w-[780px] grid-cols-2 gap-x-3 gap-y-2 border-t border-white/15 pt-3 lg:grid lg:grid-cols-4 lg:mt-0 lg:pb-1">
           <Feature icon="⚡" title="Faster HR" subtitle="Operations"/><Feature icon="◈" title="Secure &" subtitle="Reliable"/><Feature icon="⌁" title="People" subtitle="Analytics"/><Feature icon="↗" title="Scalable for" subtitle="Growth"/>
         </div>
       </section>
 
-      <section className="relative order-2 flex min-h-[640px] items-center justify-center overflow-hidden bg-[#F7F8FA] px-5 py-10 sm:px-10 lg:order-none lg:min-h-screen lg:px-10 xl:px-14" aria-label={view === 'login' ? 'Sign in to People Pilot' : 'Request a password reset'}>
-        <div key={view} className="login-enter relative w-full max-w-[570px] rounded-[26px] border border-slate-100 bg-white px-6 py-8 shadow-[0_24px_70px_rgba(18,31,61,.10)] sm:px-10 sm:py-10 xl:px-12 xl:py-12">
-          <div className="mb-8">
-            <p className="mb-3 text-xs font-semibold uppercase tracking-[.18em] text-amber-600">Your people, in sync</p>
-            <h2 className="text-[34px] font-semibold tracking-[-.045em] text-[#171536] sm:text-[40px]">{view === 'login' ? 'Welcome Back' : 'Reset your password'}</h2>
-            <p className="mt-2 text-sm leading-6 text-slate-500">{view === 'login' ? 'Login to your HRM account' : 'Enter your registered email and we’ll send a secure reset link.'}</p>
+      <section className="relative order-2 flex min-h-0 items-center justify-center overflow-y-auto bg-[#F7F8FA] px-4 py-3 sm:px-8 sm:py-4 lg:order-2 lg:min-h-0 lg:px-6 lg:py-3 xl:px-9" aria-label={view === 'login' ? 'Sign in to People Pilot' : 'Request a password reset'}>
+        <div key={view} className="login-enter relative w-full max-w-[430px] rounded-[20px] border border-slate-100 bg-white px-4 py-4 shadow-[0_24px_70px_rgba(18,31,61,.10)] sm:rounded-[22px] sm:px-7 sm:py-6 xl:px-8">
+          <div className="mb-3 sm:mb-5">
+            <p className="mb-2 text-[10px] font-semibold uppercase tracking-[.18em] text-amber-600 sm:mb-3 sm:text-xs">Your people, in sync</p>
+            <h2 className="text-[26px] font-semibold tracking-[-.045em] text-[#171536] sm:text-[34px]">{view === 'login' ? 'Welcome Back' : 'Reset your password'}</h2>
+            <p className="mt-1 text-sm leading-5 text-slate-500">{view === 'login' ? 'Login to your HRM account' : 'Enter your registered email and we’ll send a secure reset link.'}</p>
           </div>
 
-          {view === 'login' ? <form onSubmit={handleSubmit} className="space-y-5" noValidate>
+          {view === 'login' ? <form onSubmit={handleSubmit} className="space-y-3 sm:space-y-4" noValidate>
             {error && <Alert kind="error" message={error}/>}
             {notice && <Alert kind="success" message={notice}/>}
-            <div><label htmlFor="email" className="mb-2 block text-[13px] font-semibold text-slate-700">Email Address</label><div className="login-input flex h-[54px] items-center gap-3 rounded-xl border border-slate-200 bg-white px-4 shadow-[0_2px_8px_rgba(31,27,75,.025)] transition"><Icon name="mail"/><input id="email" name="email" type="email" placeholder="Enter your email" value={email} onChange={(event) => setEmail(event.target.value)} required autoComplete="username" autoCapitalize="none" spellCheck={false} className="h-full min-w-0 flex-1 bg-transparent text-sm text-slate-800 outline-none placeholder:text-slate-400" /></div></div>
-            <div><label htmlFor="password" className="mb-2 block text-[13px] font-semibold text-slate-700">Password</label><div className="login-input flex h-[54px] items-center gap-3 rounded-xl border border-slate-200 bg-white px-4 shadow-[0_2px_8px_rgba(31,27,75,.025)] transition"><Icon name="lock"/><input id="password" name="password" type={showPassword ? 'text' : 'password'} placeholder="Enter your password" value={password} onChange={(event) => setPassword(event.target.value)} required autoComplete="current-password" className="h-full min-w-0 flex-1 bg-transparent text-sm text-slate-800 outline-none placeholder:text-slate-400"/><button type="button" onClick={() => setShowPassword((current) => !current)} aria-label={showPassword ? 'Hide password' : 'Show password'} aria-pressed={showPassword} className="rounded-md p-1 text-slate-400 transition hover:text-amber-700 focus-visible:text-amber-700"><Icon name={showPassword ? 'eyeOff' : 'eye'}/></button></div></div>
+            <div><label htmlFor="email" className="mb-1.5 block text-[13px] font-semibold text-slate-700 sm:mb-2">Email Address</label><div className="login-input flex h-[50px] items-center gap-3 rounded-xl border border-slate-200 bg-white px-4 shadow-[0_2px_8px_rgba(31,27,75,.025)] transition sm:h-[54px]"><Icon name="mail"/><input id="email" name="email" type="email" placeholder="Enter your email" value={email} onChange={(event) => setEmail(event.target.value)} required autoComplete="username" autoCapitalize="none" spellCheck={false} className="h-full min-w-0 flex-1 bg-transparent text-sm text-slate-800 outline-none placeholder:text-slate-400" /></div></div>
+            <div><label htmlFor="password" className="mb-1.5 block text-[13px] font-semibold text-slate-700 sm:mb-2">Password</label><div className="login-input flex h-[50px] items-center gap-3 rounded-xl border border-slate-200 bg-white px-4 shadow-[0_2px_8px_rgba(31,27,75,.025)] transition sm:h-[54px]"><Icon name="lock"/><input id="password" name="password" type={showPassword ? 'text' : 'password'} placeholder="Enter your password" value={password} onChange={(event) => setPassword(event.target.value)} required autoComplete="current-password" className="h-full min-w-0 flex-1 bg-transparent text-sm text-slate-800 outline-none placeholder:text-slate-400"/><button type="button" onClick={() => setShowPassword((current) => !current)} aria-label={showPassword ? 'Hide password' : 'Show password'} aria-pressed={showPassword} className="rounded-md p-1 text-slate-400 transition hover:text-amber-700 focus-visible:text-amber-700"><Icon name={showPassword ? 'eyeOff' : 'eye'}/></button></div></div>
             <div className="flex items-center justify-between gap-3 pt-0.5 text-[13px]"><label className="flex cursor-pointer items-center gap-2.5 font-medium text-slate-600"><input type="checkbox" checked={rememberMe} onChange={(event) => setRememberMe(event.target.checked)} className="h-4 w-4 rounded border-slate-300 accent-amber-600"/>Remember me</label><button type="button" onClick={() => switchView('forgot')} className="font-semibold text-amber-700 transition hover:text-amber-900">Forgot password?</button></div>
-            <button type="submit" disabled={loading} onClick={(event) => { const form = event.currentTarget.form; if (form && !form.checkValidity()) form.reportValidity(); }} className="login-button group mt-1 flex h-[54px] w-full items-center justify-center gap-2 rounded-xl bg-[#B45309] text-sm font-semibold text-white shadow-[0_12px_24px_rgba(6,29,59,.16)] transition duration-200 hover:-translate-y-0.5 hover:shadow-[0_16px_30px_rgba(6,29,59,.24)] active:translate-y-0 disabled:cursor-wait disabled:opacity-70">{loading ? <><Spinner/>Signing in…</> : <>Login <Icon name="arrow" className="transition-transform group-hover:translate-x-1"/></>}</button>
-          </form> : <form onSubmit={handleResetRequest} className="space-y-5" noValidate>
+            <button type="submit" disabled={loading} onClick={(event) => { const form = event.currentTarget.form; if (form && !form.checkValidity()) form.reportValidity(); }} className="login-button group mt-1 flex h-[50px] w-full items-center justify-center gap-2 rounded-xl bg-[#B45309] text-sm font-semibold text-white shadow-[0_12px_24px_rgba(6,29,59,.16)] transition duration-200 hover:-translate-y-0.5 hover:shadow-[0_16px_30px_rgba(6,29,59,.24)] active:translate-y-0 disabled:cursor-wait disabled:opacity-70 sm:h-[54px]">{loading ? <><Spinner/>Signing in…</> : <>Login <Icon name="arrow" className="transition-transform group-hover:translate-x-1"/></>}</button>
+          </form> : <form onSubmit={handleResetRequest} className="space-y-4" noValidate>
             {error && <Alert kind="error" message={error}/>}{notice && <Alert kind="success" message={notice}/>}
             <div><label htmlFor="reset-email" className="mb-2 block text-[13px] font-semibold text-slate-700">Email Address</label><div className="login-input flex h-[54px] items-center gap-3 rounded-xl border border-slate-200 bg-white px-4 shadow-[0_2px_8px_rgba(31,27,75,.025)] transition"><Icon name="mail"/><input id="reset-email" name="email" type="email" placeholder="Enter your email" value={resetEmail} onChange={(event) => setResetEmail(event.target.value)} required autoComplete="email" autoCapitalize="none" spellCheck={false} className="h-full min-w-0 flex-1 bg-transparent text-sm text-slate-800 outline-none placeholder:text-slate-400"/></div></div>
             <button type="submit" disabled={loading} onClick={(event) => { const form = event.currentTarget.form; if (form && !form.checkValidity()) form.reportValidity(); }} className="login-button flex h-[54px] w-full items-center justify-center gap-2 rounded-xl bg-[#B45309] text-sm font-semibold text-white shadow-[0_12px_24px_rgba(6,29,59,.16)] transition hover:-translate-y-0.5 hover:shadow-[0_16px_30px_rgba(6,29,59,.24)] disabled:cursor-wait disabled:opacity-70">{loading ? <><Spinner/>Sending…</> : <>Send reset link <Icon name="arrow"/></>}</button>
             <button type="button" onClick={() => switchView('login')} className="mx-auto flex items-center gap-2 py-2 text-sm font-semibold text-slate-500 transition hover:text-amber-700"><Icon name="back"/>Back to login</button>
           </form>}
-          <div className="mt-8 flex items-center justify-center gap-2 text-[11px] font-medium text-slate-400"><Icon name="shield"/>Secure access to your HR workspace</div>
+          <div className="mt-3 flex items-center justify-center gap-2 text-[10px] font-medium text-slate-400 sm:mt-5 sm:text-[11px]"><Icon name="shield"/>Secure access to your HR workspace</div>
         </div>
       </section>
       <style jsx global>{`
@@ -189,7 +203,7 @@ export default function LoginPage() {
 }
 
 function Brand() {
-  return <BrandLogo className="login-brand-mark h-[50px] w-[175px] sm:h-[56px] sm:w-[196px] lg:h-[64px] lg:w-[224px]" priority />;
+  return <BrandLogo className="login-brand-mark h-[40px] w-[140px] sm:h-[56px] sm:w-[196px] lg:h-[64px] lg:w-[224px]" priority />;
 }
 
 function Feature({ icon, title, subtitle }: { icon: string; title: string; subtitle: string }) { return <div className="group flex items-center gap-2.5 rounded-xl transition duration-200 hover:-translate-y-0.5"><span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-white/15 bg-white/[.1] text-sm text-amber-100 shadow-inner shadow-white/10 transition group-hover:border-white/30 group-hover:bg-white/[.16]">{icon}</span><span className="text-[10px] leading-[1.45] text-amber-100/70"><b className="block text-[11px] font-semibold text-white">{title}</b>{subtitle}</span></div>; }

@@ -10,6 +10,7 @@ import { getConfiguredEmployeeLimit, getConfiguredUserLimit } from '../platform/
 import { PlanEntitlementService } from '../services/plan-entitlement.service';
 import { SettingsService } from '../settings/settings.service';
 import { randomUUID } from 'node:crypto';
+import { ENTERPRISE_MONTHLY_PRICE_MINOR, ENTERPRISE_YEARLY_PRICE_MINOR } from '../platform/plan-configuration';
 
 config({ path: resolve(__dirname, '..', '..', '.env.demo-subscriptions.local') });
 config({ path: resolve(__dirname, '..', '..', '..', '..', '.env') });
@@ -21,8 +22,8 @@ const ACCOUNTS = [
   { heading: 'HR Manager', email: 'enterprise2-hr@peoplepilot.local', role: 'hr_manager' },
   { heading: 'Employee', email: 'enterprise2-employee@peoplepilot.local', role: 'employee' },
 ] as const;
-const EMPLOYEE_PERMISSIONS = ['employees.view', 'attendance.view', 'attendance.checkin', 'attendance.checkout', 'leave.view', 'leave.request', 'documents.self', 'training.self', 'helpdesk.self', 'assets.self', 'ai.chat'];
-const ENTERPRISE_MODULES = ['dashboard', 'employees', 'attendance', 'leave', 'recruitment', 'payroll', 'reports', 'settings', 'vendors', 'documents', 'ai-reporting', 'asset-management', 'employee-helpdesk', 'training-development', 'advanced-analytics'];
+const EMPLOYEE_PERMISSIONS = ['employees.view', 'attendance.view', 'attendance.checkin', 'attendance.checkout', 'leave.view', 'leave.request', 'documents.self', 'training.self', 'helpdesk.self', 'assets.self', 'lifecycle.self', 'engagement.view', 'ai.chat'];
+const ENTERPRISE_MODULES = ['dashboard', 'employees', 'onboarding-offboarding', 'employee-engagement', 'attendance', 'leave', 'recruitment', 'payroll', 'reports', 'settings', 'vendors', 'projects', 'documents', 'ai-reporting', 'asset-management', 'employee-helpdesk', 'training-development', 'advanced-analytics'];
 
 class VerificationError extends Error {}
 function requireCondition(ok: unknown, message: string): asserts ok {
@@ -47,7 +48,7 @@ async function main() {
   const organization = await prisma.organization.findUnique({ where: { slug: ORG_SLUG } });
   requireCondition(organization?.status === 'ACTIVE', 'The requested active demo organization was not found.');
   const subscription = await prisma.tenantSubscription.findUnique({ where: { organizationId: organization.id }, include: { plan: true, price: true } });
-  requireCondition(subscription?.status === 'TRIAL' && subscription.plan.key === 'enterprise' && subscription.price?.amountMinor === 599900 && subscription.price.billingInterval === 'MONTHLY', 'Enterprise assignment is not the expected non-paid monthly TRIAL.');
+  requireCondition(subscription?.status === 'TRIAL' && subscription.plan.key === 'enterprise' && subscription.price?.amountMinor === ENTERPRISE_MONTHLY_PRICE_MINOR && subscription.price.billingInterval === 'MONTHLY', 'Enterprise assignment is not the expected non-paid monthly TRIAL.');
   requireCondition(subscription.trialEndsAt && subscription.trialEndsAt > new Date(), 'The Enterprise trial is missing or expired.');
   const entitlements = subscription.entitlements as Record<string, unknown>;
   const planEntitlements = subscription.plan.entitlements as Record<string, unknown>;
@@ -55,7 +56,7 @@ async function main() {
   requireCondition(planEntitlements.maxEmployees === 60 && planEntitlements.maxUsers === 60 && planEntitlements.perUserMonthlyFeeMinor === 5900 && planEntitlements.attendanceLocationRequired === true, 'Enterprise plan entitlements do not match the approved configuration.');
   requireCondition(Array.isArray(planEntitlements.modules) && ENTERPRISE_MODULES.every((module) => (planEntitlements.modules as string[]).includes(module)), 'Enterprise module configuration is incomplete.');
   const activePrices = await prisma.planPrice.findMany({ where: { planId: subscription.planId, isActive: true, currency: 'INR', billingInterval: { in: ['MONTHLY', 'YEARLY'] } } });
-  requireCondition(activePrices.filter((price) => price.billingInterval === 'MONTHLY' && price.amountMinor === 599900).length === 1 && activePrices.filter((price) => price.billingInterval === 'YEARLY' && price.amountMinor === 6599900).length === 1, 'Monthly/yearly Enterprise prices are not both active at approved amounts.');
+  requireCondition(activePrices.filter((price) => price.billingInterval === 'MONTHLY' && price.amountMinor === ENTERPRISE_MONTHLY_PRICE_MINOR).length === 1 && activePrices.filter((price) => price.billingInterval === 'YEARLY' && price.amountMinor === ENTERPRISE_YEARLY_PRICE_MINOR).length === 1, 'Monthly/yearly Enterprise prices are not both active at approved amounts.');
   const priceHistory = await prisma.planPrice.findMany({ where: { planId: subscription.planId, currency: 'INR', billingInterval: { in: ['MONTHLY', 'YEARLY'] } }, orderBy: [{ billingInterval: 'asc' }, { version: 'asc' }], select: { billingInterval: true, amountMinor: true, version: true, isActive: true } });
 
   const auth = new AuthService(prisma as never);

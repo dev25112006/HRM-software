@@ -32,6 +32,16 @@ export type LeaveBalance = {
   employeeProfile?: { id: string; employeeId: string; user?: { firstName: string; lastName: string; email: string } };
 };
 
+export type DepartmentLeavePolicy = {
+  id: string;
+  departmentId: string;
+  leaveTypeId: string;
+  year: number;
+  entitlementDays: number;
+  department: { id: string; name: string };
+  leaveType: { id: string; name: string; code: string };
+};
+
 export type LeaveApproval = {
   id: string;
   approverId: string;
@@ -116,6 +126,14 @@ export async function fetchEmployeeBalances(employeeId: string) {
 
 export async function adjustBalance(payload: Record<string, unknown>) {
   return request<LeaveBalance>('/leave/balances/adjust', { method: 'POST', body: JSON.stringify(payload) });
+}
+
+export async function fetchDepartmentLeavePolicies(year: number) {
+  return request<DepartmentLeavePolicy[]>(`/leave/department-policies?year=${year}`);
+}
+
+export async function setDepartmentLeavePolicy(payload: { departmentId: string; leaveTypeId: string; year: number; entitlementDays: number }) {
+  return request<DepartmentLeavePolicy>('/leave/department-policies', { method: 'POST', body: JSON.stringify(payload) });
 }
 
 export async function fetchApplications(params: Record<string, string | number | undefined> = {}) {

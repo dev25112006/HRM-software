@@ -10,6 +10,7 @@ import {
   Req,
   UseInterceptors,
   UploadedFile,
+  Delete,
 } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
 import { UploadedFile as UploadedBinaryFile } from '../common/uploaded-file';
@@ -21,6 +22,8 @@ import { UpdateEmployeeDto } from './dto/update-employee.dto';
 import { UpdateStatusDto } from './dto/update-status.dto';
 import { QueryEmployeesDto } from './dto/query-employees.dto';
 import { UpdateOwnProfileDto } from './dto/update-own-profile.dto';
+import { CreateBranchDto, CreateDesignationDto } from './dto/employee-profile-details.dto';
+import { CreateEmployeeProfileOptionDto } from './dto/employee-profile-option.dto';
 import { Permissions } from '../auth/decorators/permissions.decorator';
 
 @Controller('employees')
@@ -51,6 +54,18 @@ export class EmployeesController {
     return this.service.updateMe(req.user as JwtPayload, dto);
   }
 
+  @Get('profile-options')
+  @Permissions('employees.view')
+  listProfileOptions(@Req() req: AuthenticatedRequest) {
+    return this.service.listProfileOptions(req.user as JwtPayload);
+  }
+
+  @Post('profile-options')
+  @Permissions('employees.update')
+  createProfileOption(@Req() req: AuthenticatedRequest, @Body() dto: CreateEmployeeProfileOptionDto) {
+    return this.service.createProfileOption(req.user as JwtPayload, dto);
+  }
+
   @Get('departments')
   @Permissions('employees.view')
   listDepartments(@Req() req: AuthenticatedRequest) {
@@ -69,10 +84,41 @@ export class EmployeesController {
     return this.service.listDesignations(req.user as JwtPayload);
   }
 
+  @Post('branches')
+  @Permissions('employees.create')
+  createBranch(@Req() req: AuthenticatedRequest, @Body() dto: CreateBranchDto) {
+    return this.service.createBranch(req.user as JwtPayload, dto);
+  }
+
+  @Post('designations')
+  @Permissions('employees.create')
+  createDesignation(@Req() req: AuthenticatedRequest, @Body() dto: CreateDesignationDto) {
+    return this.service.createDesignation(req.user as JwtPayload, dto);
+  }
+
+  @Get(':id/profile')
+  @Permissions('employees.view')
+  findProfile(@Req() req: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string) {
+    return this.service.findProfile(req.user as JwtPayload, id);
+  }
+
   @Get(':id')
   @Permissions('employees.view')
   findOne(@Req() req: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string) {
     return this.service.findOne(req.user as JwtPayload, id);
+  }
+
+  @Post(':id/photo')
+  @Permissions('employees.update')
+  @UseInterceptors(FileInterceptor('file', { limits: { fileSize: 5 * 1024 * 1024, files: 1 } }))
+  uploadProfilePhoto(@Req() req: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string, @UploadedFile() file?: UploadedBinaryFile) {
+    return this.service.uploadProfilePhoto(req.user as JwtPayload, id, file);
+  }
+
+  @Delete(':id/photo')
+  @Permissions('employees.update')
+  removeProfilePhoto(@Req() req: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string) {
+    return this.service.removeProfilePhoto(req.user as JwtPayload, id);
   }
 
   @Post()

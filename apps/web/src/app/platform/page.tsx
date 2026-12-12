@@ -1,12 +1,14 @@
 'use client';
 
+import { formatCurrency } from '@/lib/currency';
+
 import Link from 'next/link';
 import { useEffect, useMemo, useState } from 'react';
 import { Activity, Building2, CreditCard, Users, Wallet } from 'lucide-react';
 import * as P from '@/lib/platform';
 
-const currency = (minor: number) => new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR', maximumFractionDigits: 0 }).format(minor / 100);
-const money = (minor: number, code: string) => new Intl.NumberFormat(undefined, { style: 'currency', currency: code, maximumFractionDigits: 2 }).format(minor / 100);
+const currency = (minor: number) => formatCurrency(minor / 100, 'INR');
+const money = (minor: number, code: string) => formatCurrency(minor / 100, code);
 const monthLabel = (value: string) => new Date(`${value}-01T00:00:00`).toLocaleDateString(undefined, { month: 'short', year: '2-digit' });
 
 function TrendChart({ rows }: { rows: P.PlatformOverview['monthlyMetrics'] }) {

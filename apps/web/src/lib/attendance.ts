@@ -12,14 +12,29 @@ export interface AttendanceRecord {
   checkOutAt?: string | null;
   status: AttendanceStatus;
   lateMinutes: number;
+  actualWorkMinutes?: number | null;
   source: string;
   notes?: string | null;
   employeeProfile?: {
     id: string;
+    employeeId?: string;
     user?: { firstName: string; lastName: string; email: string };
     department?: { id: string; name: string } | null;
   };
   shift?: { id: string; name: string; startTime: string; endTime: string } | null;
+  breaks?: Array<{ id: string; startedAt: string; endedAt: string | null; durationMinutes: number | null }>;
+}
+
+export interface MyAttendanceRecord {
+  id: string;
+  date: string;
+  status: AttendanceStatus;
+  checkInAt: string | null;
+  checkOutAt: string | null;
+  lateMinutes: number;
+  actualWorkMinutes: number | null;
+  shift: { name: string; startTime: string; endTime: string } | null;
+  breaks: Array<{ id: string; startedAt: string; endedAt: string | null; durationMinutes: number | null }>;
 }
 
 export interface AttendanceSummary {
@@ -33,6 +48,36 @@ export interface AttendanceSummary {
   halfDay: number;
   earlyLeave: number;
   notCheckedIn: number;
+}
+
+export interface AdminAttendanceEmployee {
+  id: string;
+  employeeId: string;
+  departmentId: string | null;
+  user: { firstName: string; lastName: string; email: string };
+  department: { id: string; name: string } | null;
+  attendance: AttendanceRecord | null;
+}
+
+export interface AdminAttendanceRoster {
+  date: string;
+  organizationDate: string;
+  timeZone: string;
+  data: AdminAttendanceEmployee[];
+  page: number;
+  pageSize: number;
+  total: number;
+  totalPages: number;
+}
+
+export interface AdminBulkAttendanceResult {
+  action: 'PUNCH_IN' | 'PUNCH_OUT';
+  departmentId: string | null;
+  selected: number;
+  updated: number;
+  skipped: number;
+  failed: number;
+  results: Array<{ employeeId: string; id?: string; status: 'UPDATED' | 'SKIPPED' | 'FAILED'; reason?: string }>;
 }
 
 export interface Shift {
@@ -74,9 +119,31 @@ export async function fetchAttendance(params: Record<string, string | number | u
   return request<{ data: AttendanceRecord[]; meta: { page: number; pageSize: number; total: number; totalPages: number } }>(`/attendance?${search.toString()}`);
 }
 
+export async function fetchMyAttendanceHistory(params: Record<string, string | number | undefined>) {
+  const search = new URLSearchParams();
+  Object.entries(params).forEach(([key, value]) => {
+    if (value !== undefined && value !== '' && value !== null) search.set(key, String(value));
+  });
+  return request<{ data: MyAttendanceRecord[]; meta: { page: number; pageSize: number; total: number; totalPages: number } }>(`/attendance/my/history?${search.toString()}`);
+}
+
 export async function fetchAttendanceSummary(date?: string) {
   const query = date ? `?date=${encodeURIComponent(date)}` : '';
   return request<AttendanceSummary>(`/attendance/summary${query}`);
+}
+
+export async function fetchAdminAttendanceRoster(params: { date?: string; departmentId?: string; search?: string; page?: number; pageSize?: number }) {
+  const search = new URLSearchParams();
+  Object.entries(params).forEach(([key, value]) => { if (value !== undefined && value !== '') search.set(key, String(value)); });
+  return request<AdminAttendanceRoster>(`/attendance/admin/roster?${search.toString()}`);
+}
+
+export async function adminAttendancePunch(action: 'PUNCH_IN' | 'PUNCH_OUT', employeeId: string) {
+  return request<AttendanceRecord>(`/attendance/admin/${action === 'PUNCH_IN' ? 'punch-in' : 'punch-out'}`, { method: 'POST', body: JSON.stringify({ employeeId }) });
+}
+
+export async function bulkAdminAttendance(action: 'PUNCH_IN' | 'PUNCH_OUT', payload: { employeeIds: string[]; departmentId?: string }) {
+  return request<AdminBulkAttendanceResult>(`/attendance/admin/bulk-punch-${action === 'PUNCH_IN' ? 'in' : 'out'}`, { method: 'POST', body: JSON.stringify(payload) });
 }
 
 export async function checkIn(payload: { employeeId?: string; source?: string; notes?: string; date?: string }) {
@@ -99,6 +166,10 @@ export async function createShift(payload: Partial<Shift>) {
   return request<Shift>('/attendance/shifts', { method: 'POST', body: JSON.stringify(payload) });
 }
 
-export async function assignShift(payload: { employeeId: string; shiftId: string; effectiveFrom: string; effectiveTo?: string }) {
+export async function updateShift(id: string, payload: Partial<Shift>) {
+  return request<Shift>(`/attendance/shifts/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(payload) });
+}
+
+export async function assignShift(payload: { employeeId?: string; departmentId?: string; shiftId: string; effectiveFrom: string; effectiveTo?: string }) {
   return request<unknown>('/attendance/shift-assignments', { method: 'POST', body: JSON.stringify(payload) });
 }

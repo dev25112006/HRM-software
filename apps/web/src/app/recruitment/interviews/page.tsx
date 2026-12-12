@@ -2,6 +2,7 @@
 
 import { FormEvent, useCallback, useEffect, useState } from 'react';
 import { apiFetch } from '@/lib/http';
+import { localDateTimeInputValue } from '@/lib/date-input';
 
 interface Application {
   id: string;
@@ -34,7 +35,7 @@ export default function RecruitmentInterviewsPage() {
   const [interviews, setInterviews] = useState<Interview[]>([]);
   const [applications, setApplications] = useState<Application[]>([]);
   const [applicationId, setApplicationId] = useState('');
-  const [scheduledAt, setScheduledAt] = useState('');
+  const [scheduledAt, setScheduledAt] = useState(localDateTimeInputValue());
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -82,7 +83,7 @@ export default function RecruitmentInterviewsPage() {
       const body: unknown = await response.json();
       if (!response.ok) throw new Error(messageFrom(body, `Request failed (${response.status})`));
       setApplicationId('');
-      setScheduledAt('');
+      setScheduledAt(localDateTimeInputValue());
       await load();
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : 'Unable to schedule interview.');

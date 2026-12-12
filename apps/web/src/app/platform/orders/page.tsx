@@ -1,5 +1,7 @@
 'use client';
 
+import { formatCurrency } from '@/lib/currency';
+
 import { useCallback, useEffect, useState } from 'react';
 import { apiFetch } from '@/lib/http';
 
@@ -7,7 +9,7 @@ type Payment = { provider: string; providerPaymentId: string; status: string; am
 type Job = { id: string; status: string; attempts: number; lastError: string | null; updatedAt: string };
 type EmailAttempt = { id: string; kind: string; status: string; attempts: number; lastError: string | null; createdAt: string };
 type Order = { id: string; ownerEmail: string; organizationName: string; status: string; amountMinor: number; currency: string; planSnapshot: { planName?: string }; createdAt: string; payments: Payment[]; outboxEvents: Job[]; emailAttempts: EmailAttempt[]; webhookEvents: Array<{ providerEventId: string; eventType: string; receivedAt: string }> };
-const money = (amount: number, currency: string) => new Intl.NumberFormat(undefined, { style: 'currency', currency }).format(amount / 100);
+const money = (amount: number, currency: string) => formatCurrency(amount / 100, currency);
 
 export default function PlatformOrdersPage() {
   const [orders, setOrders] = useState<Order[]>([]);

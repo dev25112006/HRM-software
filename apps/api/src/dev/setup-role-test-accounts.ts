@@ -52,6 +52,13 @@ const ROLE_PERMISSIONS = {
     'helpdesk.internal',
     'assets.self',
     'assets.manage',
+    'lifecycle.view',
+    'lifecycle.manage',
+    'lifecycle.tasks.manage',
+    'lifecycle.templates.manage',
+    'lifecycle.offboarding.initiate',
+    'lifecycle.approve.manager',
+    'lifecycle.approve.hr',
   ],
   employee: [
     'attendance.view',
@@ -63,6 +70,7 @@ const ROLE_PERMISSIONS = {
     'training.self',
     'helpdesk.self',
     'assets.self',
+    'lifecycle.self',
     'ai.chat',
   ],
 } as const;

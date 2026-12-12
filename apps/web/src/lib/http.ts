@@ -1,5 +1,11 @@
-const API_BASE_URL =
+export const API_BASE_URL =
   process.env.NEXT_PUBLIC_API_BASE_URL?.replace(/\/$/, '') ?? 'http://localhost:4000';
+
+export function resolveAvatarUrl(reference: string | null | undefined, userId?: string | null): string | undefined {
+  if (!reference) return undefined;
+  if (reference.startsWith('profile-photo:') && userId) return `${API_BASE_URL}/settings/profile-photos/${encodeURIComponent(userId)}`;
+  return reference;
+}
 
 let refreshPromise: Promise<boolean> | null = null;
 let redirectingToLogin = false;

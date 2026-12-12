@@ -1,8 +1,8 @@
 import { Test, TestingModule } from '@nestjs/testing';
-import { BadRequestException, ForbiddenException, NotFoundException } from '@nestjs/common';
+import { ConflictException, ForbiddenException } from '@nestjs/common';
 import { AttendanceService } from './attendance.service';
 import { PrismaService } from '../prisma/prisma.service';
-import { AttendanceSource } from '@prisma/client';
+import { AttendanceSource, Prisma } from '@prisma/client';
 import { AttendanceEvidenceStorage } from './attendance-evidence.storage';
 import { NotificationsService } from '../notifications/notifications.service';
 
@@ -13,6 +13,7 @@ describe('AttendanceService', () => {
   let service: AttendanceService;
   let prisma: any;
   let evidence: { save: jest.Mock; read: jest.Mock; remove: jest.Mock };
+  let notifications: { createForRecipients: jest.Mock };
   let rawCheckIn: AttendanceService['checkIn'];
   let rawCheckOut: AttendanceService['checkOut'];
   const testImage: any = { buffer: Buffer.from('image'), size: 5, mimetype: 'image/jpeg', originalname: 'camera.jpg' };
@@ -25,10 +26,19 @@ describe('AttendanceService', () => {
   beforeEach(async () => {
     prisma = {
       $transaction: jest.fn(async (arg: any) => (Array.isArray(arg) ? Promise.all(arg) : arg(prisma))),
-      attendanceRecord: { findUnique: jest.fn(), findFirst: jest.fn(), findMany: jest.fn(), groupBy: jest.fn(), count: jest.fn(), create: jest.fn(), update: jest.fn() },
-      employeeProfile: { findFirst: jest.fn(), count: jest.fn().mockResolvedValue(2) },
+      attendanceRecord: { findUnique: jest.fn(), findFirst: jest.fn(), findMany: jest.fn(), groupBy: jest.fn(), count: jest.fn(), create: jest.fn(), update: jest.fn(), updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
+      employeeProfile: { findFirst: jest.fn(), findMany: jest.fn(), count: jest.fn().mockResolvedValue(2) },
+      organization: { findUnique: jest.fn().mockResolvedValue({ settings: {} }) },
+      attendanceBreak: { findFirst: jest.fn(), findMany: jest.fn().mockResolvedValue([]), create: jest.fn(), updateMany: jest.fn() },
       organizationMembership: { findMany: jest.fn().mockResolvedValue([]) },
-      employeeShiftAssignment: { findFirst: jest.fn() },
+      employeeShiftAssignment: {
+        findFirst: jest.fn(),
+        findMany: jest.fn().mockResolvedValue([]),
+        create: jest.fn(),
+        update: jest.fn(),
+        updateMany: jest.fn(),
+      },
+      department: { findFirst: jest.fn() },
       shift: { findFirst: jest.fn() },
       auditLog: { create: jest.fn() },
       tenantSubscription: { findUnique: jest.fn().mockResolvedValue({ plan: { key: 'professional', entitlements: { attendanceLocationRequired: false } }, entitlements: { attendanceLocationRequired: false } }) },
@@ -45,11 +55,13 @@ describe('AttendanceService', () => {
     prisma.attendanceRecord.count.mockResolvedValue(0);
     prisma.attendanceRecord.create.mockResolvedValue({ id: 'att-1', status: 'PRESENT', lateMinutes: 0 });
     prisma.attendanceRecord.update.mockResolvedValue({ id: 'att-1', status: 'PRESENT' });
+    prisma.attendanceRecord.updateMany.mockResolvedValue({ count: 1 });
     prisma.employeeShiftAssignment.findFirst.mockResolvedValue({ shift });
     prisma.shift.findFirst.mockResolvedValue(shift);
     prisma.auditLog.create.mockResolvedValue({});
     evidence = { save: jest.fn().mockResolvedValue('proof.jpg'), read: jest.fn(), remove: jest.fn() };
-    const module: TestingModule = await Test.createTestingModule({ providers: [AttendanceService, { provide: PrismaService, useValue: prisma }, { provide: AttendanceEvidenceStorage, useValue: evidence }, { provide: NotificationsService, useValue: { createForRecipients: jest.fn().mockResolvedValue(undefined) } }] }).compile();
+    notifications = { createForRecipients: jest.fn().mockResolvedValue(undefined) };
+    const module: TestingModule = await Test.createTestingModule({ providers: [AttendanceService, { provide: PrismaService, useValue: prisma }, { provide: AttendanceEvidenceStorage, useValue: evidence }, { provide: NotificationsService, useValue: notifications }] }).compile();
     service = module.get<AttendanceService>(AttendanceService);
     rawCheckIn = service.checkIn.bind(service);
     service.checkIn = ((...args: Parameters<AttendanceService['checkIn']>) => rawCheckIn(args[0], args[1], args[2] ?? testImage, args[3])) as AttendanceService['checkIn'];
@@ -63,6 +75,75 @@ describe('AttendanceService', () => {
     expect(prisma.attendanceRecord.create).not.toHaveBeenCalled();
   });
 
+  it('allows an administrator to quick punch in without image or GPS and audits the actor separately', async () => {
+    const result = await service.adminPunch(user, 'emp-2', 'PUNCH_IN');
+    expect(result.id).toBe('att-1');
+    expect(prisma.attendanceRecord.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ organizationId: 'org-1', employeeProfileId: 'emp-2', source: AttendanceSource.MANUAL, checkInAt: expect.any(Date) }) }));
+    expect(prisma.auditLog.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ organizationId: 'org-1', userId: 'user-1', action: 'attendance.admin.punch_in', newValues: expect.objectContaining({ employeeProfileId: 'emp-2', actedBy: 'user-1' }) }) }));
+    expect(evidence.save).not.toHaveBeenCalled();
+  });
+
+  it('prevents a duplicate admin punch-in and rejects punch-out without an open record', async () => {
+    prisma.attendanceRecord.findUnique.mockResolvedValueOnce({ id: 'att-existing' });
+    await expect(service.adminPunch(user, 'emp-2', 'PUNCH_IN')).rejects.toBeInstanceOf(ConflictException);
+    prisma.attendanceRecord.findFirst.mockResolvedValueOnce(null);
+    await expect(service.adminPunch(user, 'emp-2', 'PUNCH_OUT')).rejects.toThrow('Punch in is required before punch out');
+    expect(prisma.attendanceRecord.create).not.toHaveBeenCalled();
+    expect(prisma.attendanceRecord.updateMany).not.toHaveBeenCalled();
+  });
+
+  it('allows an administrator to punch out an open record and calculates worked minutes', async () => {
+    const checkInAt = new Date(Date.now() - 2 * 60 * 60 * 1000);
+    const open = { id: 'att-open', checkInAt, checkOutAt: null, shiftId: 'shift-1', date: new Date(), status: 'PRESENT', notes: null };
+    prisma.attendanceRecord.findFirst.mockResolvedValue(open);
+    prisma.attendanceRecord.updateMany.mockResolvedValue({ count: 1 });
+    await service.adminPunch(user, 'emp-2', 'PUNCH_OUT');
+    expect(prisma.attendanceRecord.updateMany).toHaveBeenCalledWith(expect.objectContaining({ where: { id: 'att-open', organizationId: 'org-1', checkOutAt: null }, data: expect.objectContaining({ checkOutAt: expect.any(Date), actualWorkMinutes: expect.any(Number) }) }));
+    expect(prisma.auditLog.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ userId: 'user-1', action: 'attendance.admin.punch_out', newValues: expect.objectContaining({ employeeProfileId: 'emp-2', actedBy: 'user-1' }) }) }));
+    expect(evidence.save).not.toHaveBeenCalled();
+  });
+
+  it('rejects administrative attendance for employees outside the active organization', async () => {
+    await expect(service.adminPunch(user, 'foreign-employee', 'PUNCH_IN')).rejects.toThrow('Active employee not found in this organization');
+    expect(prisma.employeeProfile.findFirst).toHaveBeenCalledWith(expect.objectContaining({ where: { id: 'foreign-employee', organizationId: 'org-1', deletedAt: null, employmentStatus: 'ACTIVE' } }));
+  });
+
+  it('loads the management roster only from the authenticated tenant and selected department', async () => {
+    prisma.employeeProfile.findMany.mockResolvedValue([{ id: 'emp-2', employeeId: 'E-2', departmentId: 'dept-1', user: { firstName: 'John', lastName: 'Smith', email: 'john@example.com' }, department: { id: 'dept-1', name: 'Engineering' } }]);
+    prisma.attendanceRecord.findMany.mockResolvedValue([]);
+    const roster = await service.adminRoster(user, { departmentId: 'dept-1', page: 1, pageSize: 25 } as any);
+    expect(roster.organizationDate).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+    expect(prisma.employeeProfile.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({ organizationId: 'org-1', departmentId: 'dept-1', employmentStatus: 'ACTIVE', deletedAt: null }), take: 25 }));
+    expect(prisma.attendanceRecord.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({ organizationId: 'org-1', employeeProfileId: { in: ['emp-2'] } }) }));
+  });
+
+  it('returns per-employee results for a mixed bulk punch without rolling back successful records', async () => {
+    prisma.employeeProfile.findMany.mockResolvedValue([{ id: 'emp-1', employeeId: 'E-1' }, { id: 'emp-2', employeeId: 'E-2' }]);
+    prisma.attendanceRecord.findUnique.mockImplementation(async ({ where }: any) => where.organizationId_employeeProfileId_date.employeeProfileId === 'emp-1' ? { id: 'already-punched' } : null);
+    const result = await service.bulkAdminPunch(user, { employeeIds: ['emp-1', 'emp-2', 'foreign-employee'] } as any, 'PUNCH_IN');
+    expect(result.updated).toBe(1);
+    expect(result.skipped).toBe(1);
+    expect(result.failed).toBe(1);
+    expect(result.results.map((item: any) => item.status)).toEqual(['SKIPPED', 'UPDATED', 'FAILED']);
+  });
+
+  it('processes department bulk punch-out with a per-employee outcome', async () => {
+    prisma.employeeProfile.findMany.mockResolvedValue([{ id: 'emp-1', employeeId: 'E-1' }, { id: 'emp-2', employeeId: 'E-2' }]);
+    const open = { id: 'att-open', checkInAt: new Date(Date.now() - 2 * 60 * 60 * 1000), checkOutAt: null, shiftId: 'shift-1', date: new Date(), status: 'PRESENT', notes: null };
+    prisma.attendanceRecord.findFirst.mockResolvedValueOnce(open).mockResolvedValueOnce(open).mockResolvedValueOnce(null);
+    const result = await service.bulkAdminPunch(user, { employeeIds: ['emp-1', 'emp-2'], departmentId: 'dept-1' } as any, 'PUNCH_OUT');
+    expect(result.departmentId).toBe('dept-1');
+    expect(result.updated).toBe(1);
+    expect(result.skipped).toBe(1);
+    expect(result.results.map((item: any) => item.status)).toEqual(['UPDATED', 'SKIPPED']);
+  });
+
+  it('maps a concurrent duplicate insert to a useful conflict and cleans up the unused photo', async () => {
+    prisma.attendanceRecord.create.mockRejectedValue(new Prisma.PrismaClientKnownRequestError('Unique constraint failed', { code: 'P2002', clientVersion: 'test' }));
+    await expect(rawCheckIn(user, {} as any, testImage)).rejects.toBeInstanceOf(ConflictException);
+    expect(evidence.remove).toHaveBeenCalledWith('proof.jpg');
+  });
+
   it('requires an attendance image even when Professional location is optional', async () => {
     await expect(rawCheckIn(user, {} as any)).rejects.toThrow('Attendance photo is required');
     expect(prisma.attendanceRecord.create).not.toHaveBeenCalled();
@@ -71,6 +152,29 @@ describe('AttendanceService', () => {
   it('allows Professional attendance with an image and no location', async () => {
     await rawCheckIn(user, {} as any, testImage);
     expect(prisma.attendanceRecord.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ checkInImageRef: 'proof.jpg', checkInLatitude: undefined }) }));
+  });
+
+  it.each(['starter', 'growth'])('allows %s users to punch in and out with photo evidence and no GPS', async (planKey) => {
+    prisma.tenantSubscription.findUnique.mockResolvedValue({ plan: { key: planKey, entitlements: {} }, entitlements: {} });
+
+    await rawCheckIn(user, {} as any, testImage);
+    expect(prisma.attendanceRecord.create).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ organizationId: 'org-1', employeeProfileId: 'emp-1', checkInImageRef: 'proof.jpg' }),
+    }));
+
+    prisma.attendanceRecord.findFirst.mockResolvedValue({
+      id: 'att-1',
+      checkInAt: new Date(Date.now() - 60_000),
+      shiftId: 'shift-1',
+      date: new Date(),
+      status: 'PRESENT',
+      notes: null,
+    });
+    await rawCheckOut(user, {} as any, testImage);
+    expect(prisma.attendanceRecord.update).toHaveBeenCalledWith(expect.objectContaining({
+      where: { id: 'att-1', checkOutAt: null },
+      data: expect.objectContaining({ checkOutImageRef: 'proof.jpg', checkOutLatitude: undefined }),
+    }));
   });
 
   it('does not accept or persist GPS evidence on Professional', async () => {
@@ -95,12 +199,59 @@ describe('AttendanceService', () => {
     await expect(rawCheckOut(user, dto)).rejects.toThrow('Attendance photo is required');
   });
 
+  it.each([50, 100, 150, 200])('accepts Enterprise GPS accuracy of %i meters', async (accuracy) => {
+    prisma.tenantSubscription.findUnique.mockResolvedValue({ plan: { key: 'enterprise', entitlements: {} }, entitlements: { attendanceLocationRequired: true } });
+    const dto = { latitude: 12.3, longitude: 77.5, accuracy, locationCapturedAt: new Date().toISOString() } as any;
+    await rawCheckIn(user, dto, testImage);
+    expect(prisma.attendanceRecord.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ checkInAccuracy: accuracy }) }));
+  });
+
+  it('rejects Enterprise GPS accuracy above 200 meters with a clear message', async () => {
+    prisma.tenantSubscription.findUnique.mockResolvedValue({ plan: { key: 'enterprise', entitlements: {} }, entitlements: { attendanceLocationRequired: true } });
+    const dto = { latitude: 12.3, longitude: 77.5, accuracy: 201, locationCapturedAt: new Date().toISOString() } as any;
+    await expect(rawCheckIn(user, dto, testImage)).rejects.toThrow("Location accuracy (201 m) exceeds your organization's 200 m attendance limit.");
+    expect(evidence.save).not.toHaveBeenCalled();
+    expect(prisma.attendanceRecord.create).not.toHaveBeenCalled();
+  });
+
+  it('uses the organization-configured Enterprise GPS accuracy threshold', async () => {
+    prisma.tenantSubscription.findUnique.mockResolvedValue({ plan: { key: 'enterprise', entitlements: {} }, entitlements: { attendanceLocationRequired: true } });
+    prisma.organization.findUnique.mockResolvedValue({ settings: { attendancePolicy: { maxGpsAccuracyMeters: 500 } } });
+    await rawCheckIn(user, { latitude: 12.3, longitude: 77.5, accuracy: 250, locationCapturedAt: new Date().toISOString() } as any, testImage);
+    expect(prisma.attendanceRecord.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ checkInAccuracy: 250 }) }));
+
+    prisma.attendanceRecord.create.mockClear();
+    await expect(rawCheckIn(user, { latitude: 12.3, longitude: 77.5, accuracy: 501, locationCapturedAt: new Date().toISOString() } as any, testImage))
+      .rejects.toThrow("Location accuracy (501 m) exceeds your organization's 500 m attendance limit.");
+    expect(prisma.attendanceRecord.create).not.toHaveBeenCalled();
+  });
+
+  it('returns the tenant-specific effective location policy to the authorized capture flow', async () => {
+    prisma.tenantSubscription.findUnique.mockResolvedValue({ plan: { key: 'enterprise', entitlements: {} }, entitlements: { attendanceLocationRequired: true } });
+    prisma.organization.findUnique.mockResolvedValue({ settings: { attendancePolicy: { maxGpsAccuracyMeters: 450 } } });
+    await expect(service.requirements(user)).resolves.toMatchObject({ requireLocation: true, maxGpsAccuracyMeters: 450 });
+  });
+
+  it.each(['employee', 'hr_admin', 'org_admin', 'platform_admin'])('applies the same 200 meter GPS limit to %s users', async (role) => {
+    prisma.tenantSubscription.findUnique.mockResolvedValue({ plan: { key: 'enterprise', entitlements: {} }, entitlements: { attendanceLocationRequired: true } });
+    const dto = { latitude: 12.3, longitude: 77.5, accuracy: 200, locationCapturedAt: new Date().toISOString() } as any;
+    await rawCheckIn({ ...user, role }, dto, testImage);
+    expect(prisma.attendanceRecord.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ checkInAccuracy: 200 }) }));
+  });
+
+  it('continues to reject invalid Enterprise coordinates before storing the image', async () => {
+    prisma.tenantSubscription.findUnique.mockResolvedValue({ plan: { key: 'enterprise', entitlements: {} }, entitlements: { attendanceLocationRequired: true } });
+    const dto = { latitude: 91, longitude: 77.5, accuracy: 250, locationCapturedAt: new Date().toISOString() } as any;
+    await expect(rawCheckIn(user, dto, testImage)).rejects.toThrow('Attendance location could not be verified');
+    expect(evidence.save).not.toHaveBeenCalled();
+  });
+
   it('persists employee check-in image and location proof', async () => {
     prisma.tenantSubscription.findUnique.mockResolvedValue({ plan: { key: 'enterprise', entitlements: {} }, entitlements: { attendanceLocationRequired: true } });
     const employeeUser = { ...user, role: 'employee' };
     const image = { buffer: Buffer.from('image'), size: 5, mimetype: 'image/jpeg', originalname: 'camera.jpg' };
     await service.checkIn(employeeUser, { latitude: 12.3, longitude: 77.5, accuracy: 9, locationCapturedAt: new Date().toISOString() } as any, image);
-    expect(evidence.save).toHaveBeenCalledWith(image);
+    expect(evidence.save).toHaveBeenCalledWith(image, 'org-1', 'emp-1');
     expect(prisma.attendanceRecord.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ checkInImageRef: 'proof.jpg', checkInLatitude: 12.3, checkInLongitude: 77.5, checkInAccuracy: 9 }) }));
   });
 
@@ -111,13 +262,36 @@ describe('AttendanceService', () => {
     prisma.attendanceRecord.findFirst.mockResolvedValue({ id: 'att-1', checkInAt: new Date(Date.now() - 60_000), shiftId: 'shift-1', date: new Date(), status: 'PRESENT', notes: null });
     const result = await service.checkOut(employeeUser, { latitude: 12.3, longitude: 77.5, accuracy: 9, locationCapturedAt: new Date().toISOString() } as any, image);
     expect(result.id).toBe('att-1');
-    expect(evidence.save).toHaveBeenCalledWith(image);
+    expect(evidence.save).toHaveBeenCalledWith(image, 'org-1', 'emp-1');
     expect(prisma.attendanceRecord.update).toHaveBeenCalledWith(expect.objectContaining({ where: { id: 'att-1', checkOutAt: null }, data: expect.objectContaining({ checkOutImageRef: 'proof.jpg', checkOutLatitude: 12.3, checkOutLongitude: 77.5, checkOutAccuracy: 9 }) }));
   });
 
   it('rejects check-out when no open record exists', async () => {
     prisma.attendanceRecord.findFirst.mockResolvedValue(null);
     await expect(service.checkOut(user, { employeeId: 'emp-1' } as any)).rejects.toThrow('No open attendance record found');
+  });
+
+  it('stores the daily work duration after deducting multiple break sessions', async () => {
+    jest.useFakeTimers().setSystemTime(new Date('2026-12-09T17:00:00.000Z'));
+    prisma.attendanceRecord.findFirst.mockResolvedValue({
+      id: 'att-1',
+      checkInAt: new Date('2026-12-09T08:00:00.000Z'),
+      shiftId: 'shift-1',
+      date: new Date('2026-12-09T00:00:00.000Z'),
+      status: 'PRESENT',
+      notes: null,
+    });
+    prisma.attendanceBreak.findMany.mockResolvedValue([
+      { startedAt: new Date('2026-12-09T10:00:00.000Z'), endedAt: new Date('2026-12-09T10:15:00.000Z'), durationMinutes: 15 },
+      { startedAt: new Date('2026-12-09T14:00:00.000Z'), endedAt: new Date('2026-12-09T14:30:00.000Z'), durationMinutes: 30 },
+    ]);
+
+    await service.checkOut(user, { employeeId: 'emp-1' } as any);
+
+    expect(prisma.attendanceRecord.update).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ actualWorkMinutes: 495 }),
+    }));
+    jest.useRealTimers();
   });
 
   it('rejects check-out before check-in', async () => {
@@ -129,6 +303,15 @@ describe('AttendanceService', () => {
     prisma.employeeShiftAssignment.findFirst.mockResolvedValue({ shift: { ...shift, startTime: '00:00', gracePeriodMinutes: 0 } });
     await service.checkIn(user, { employeeId: 'emp-1' } as any);
     expect(prisma.attendanceRecord.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ status: 'LATE' }) }));
+  });
+
+  it('keeps a committed punch and photo if a late-attendance notification fails', async () => {
+    prisma.employeeShiftAssignment.findFirst.mockResolvedValue({ shift: { ...shift, startTime: '00:00', gracePeriodMinutes: 0 } });
+    prisma.organizationMembership.findMany.mockResolvedValue([{ userId: 'hr-user' }]);
+    notifications.createForRecipients.mockRejectedValue(new Error('notification provider unavailable'));
+    await expect(rawCheckIn(user, {} as any, testImage)).resolves.toMatchObject({ id: 'att-1' });
+    expect(prisma.attendanceRecord.create).toHaveBeenCalled();
+    expect(evidence.remove).not.toHaveBeenCalled();
   });
 
   it('marks an on-time check-in as present', async () => {
@@ -190,8 +373,8 @@ describe('AttendanceService', () => {
     );
   });
 
-  it('allows attendance.manage to check in and out another employee', async () => {
-    const manager = { ...user, permissions: ['attendance.manage'] };
+  it.each(['org_admin', 'hr_admin'])('allows %s with attendance.manage to check in and out another employee', async (role) => {
+    const manager = { ...user, role, permissions: ['attendance.manage'] };
     await service.checkIn(manager, { employeeId: 'emp-2' } as any);
     prisma.attendanceRecord.findFirst.mockResolvedValue({
       id: 'att-2',
@@ -208,6 +391,12 @@ describe('AttendanceService', () => {
     expect(prisma.attendanceRecord.findFirst).toHaveBeenCalledWith(
       expect.objectContaining({ where: expect.objectContaining({ organizationId: 'org-1', employeeProfileId: 'emp-2' }) }),
     );
+  });
+
+  it('does not allow a platform administrator to punch without an organization context', async () => {
+    const platformAdmin = { ...user, role: 'platform_admin', orgId: undefined };
+    await expect(service.checkIn(platformAdmin, {} as any, testImage)).rejects.toBeInstanceOf(ForbiddenException);
+    expect(prisma.attendanceRecord.create).not.toHaveBeenCalled();
   });
   it('creates an audit log when correcting attendance', async () => {
     prisma.attendanceRecord.findFirst.mockResolvedValue({
@@ -258,6 +447,20 @@ describe('AttendanceService', () => {
     );
     await expect(service.employeeHistory(user, 'emp-2', {} as any)).rejects.toBeInstanceOf(ForbiddenException);
     await expect(service.findAll(user, { employeeId: 'emp-2' } as any)).rejects.toBeInstanceOf(ForbiddenException);
+  });
+
+  it('returns only the authenticated employee history with break and work-minute details', async () => {
+    await service.myHistory(user, { dateFrom: '2026-12-01', dateTo: '2026-12-31', page: 1, pageSize: 31 } as any);
+    expect(prisma.attendanceRecord.findMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({ organizationId: 'org-1', employeeProfileId: 'emp-1' }),
+      select: expect.objectContaining({
+        actualWorkMinutes: true,
+        breaks: expect.objectContaining({ select: expect.objectContaining({ durationMinutes: true }) }),
+      }),
+    }));
+    expect(prisma.attendanceRecord.count).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({ organizationId: 'org-1', employeeProfileId: 'emp-1' }),
+    }));
   });
 
   it('scopes attendance record and summary reads to the authenticated employee', async () => {
@@ -443,6 +646,126 @@ describe('AttendanceService', () => {
     );
   });
 
+  it('normalizes ISO shift dates and closes a prior assignment when replacing it', async () => {
+    prisma.employeeShiftAssignment.findFirst
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce({ effectiveFrom: new Date('2026-07-10T00:00:00.000Z') });
+    prisma.employeeShiftAssignment.findMany.mockResolvedValue([{ id: 'previous-assignment' }]);
+    prisma.employeeShiftAssignment.create.mockImplementation(async ({ data }: any) => data);
+
+    await service.assignShift(user, {
+      employeeId: 'emp-1',
+      shiftId: 'shift-1',
+      effectiveFrom: '2026-07-01T00:00:00.000Z',
+    });
+
+    expect(prisma.employeeShiftAssignment.updateMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({ effectiveFrom: { lt: new Date('2026-07-01T00:00:00.000Z') } }),
+      data: { effectiveTo: new Date('2026-06-30T00:00:00.000Z') },
+    }));
+    expect(prisma.employeeShiftAssignment.create).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({
+        effectiveFrom: new Date('2026-07-01T00:00:00.000Z'),
+        effectiveTo: new Date('2026-07-09T00:00:00.000Z'),
+      }),
+    }));
+  });
+
+  it('creates a department-targeted shift assignment', async () => {
+    prisma.department.findFirst.mockResolvedValue({ id: 'dept-1' });
+    prisma.employeeShiftAssignment.findFirst.mockResolvedValue(null);
+    prisma.employeeShiftAssignment.create.mockImplementation(async ({ data }: any) => data);
+
+    await service.assignShift(user, {
+      departmentId: 'dept-1',
+      shiftId: 'shift-1',
+      effectiveFrom: '2026-12-10',
+    });
+
+    expect(prisma.department.findFirst).toHaveBeenCalledWith(expect.objectContaining({
+      where: { id: 'dept-1', organizationId: 'org-1', deletedAt: null },
+    }));
+    expect(prisma.employeeShiftAssignment.create).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({
+        organizationId: 'org-1',
+        employeeProfileId: null,
+        departmentId: 'dept-1',
+        shiftId: 'shift-1',
+      }),
+    }));
+  });
+
+  it('updates an existing department assignment for the effective date', async () => {
+    prisma.department.findFirst.mockResolvedValue({ id: 'dept-1' });
+    prisma.employeeShiftAssignment.findFirst
+      .mockResolvedValueOnce({ id: 'existing-assignment' })
+      .mockResolvedValueOnce(null);
+    prisma.employeeShiftAssignment.update.mockResolvedValue({ id: 'existing-assignment', shiftId: 'shift-1' });
+
+    await service.assignShift(user, {
+      departmentId: 'dept-1',
+      shiftId: 'shift-1',
+      effectiveFrom: '2026-12-10',
+    });
+
+    expect(prisma.employeeShiftAssignment.update).toHaveBeenCalledWith({
+      where: { id: 'existing-assignment' },
+      data: { shiftId: 'shift-1', effectiveTo: null },
+    });
+  });
+
+  it('lists shift assignments within the current organization with frontend relations', async () => {
+    const rows = [{
+      id: 'assignment-1',
+      organizationId: 'org-1',
+      employeeProfileId: null,
+      departmentId: 'dept-1',
+      shift: { id: 'shift-1', name: 'Day Shift', startTime: '09:00', endTime: '17:00', isActive: true },
+      employeeProfile: null,
+      department: { id: 'dept-1', name: 'Engineering' },
+    }];
+    prisma.employeeShiftAssignment.findMany.mockResolvedValue(rows);
+
+    await expect(service.listShiftAssignments(user)).resolves.toEqual(rows);
+
+    expect(prisma.employeeShiftAssignment.findMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: { organizationId: 'org-1' },
+      include: expect.objectContaining({ shift: expect.any(Object), employeeProfile: expect.any(Object), department: expect.any(Object) }),
+    }));
+  });
+
+  it('uses the department shift when there is no individual override', async () => {
+    prisma.employeeProfile.findFirst.mockResolvedValue({ ...employee, departmentId: 'dept-1' });
+    const departmentShift = { ...shift, id: 'department-shift', name: 'Engineering shift' };
+    prisma.employeeShiftAssignment.findFirst
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce({ shift: departmentShift });
+
+    await rawCheckIn(user, {} as any, testImage);
+
+    expect(prisma.employeeShiftAssignment.findFirst).toHaveBeenNthCalledWith(1, expect.objectContaining({
+      where: expect.objectContaining({ employeeProfileId: 'emp-1', departmentId: null }),
+    }));
+    expect(prisma.employeeShiftAssignment.findFirst).toHaveBeenNthCalledWith(2, expect.objectContaining({
+      where: expect.objectContaining({ departmentId: 'dept-1', employeeProfileId: null }),
+    }));
+    expect(prisma.attendanceRecord.create).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ shiftId: 'department-shift' }),
+    }));
+  });
+
+  it('prefers an individual shift over the department assignment', async () => {
+    prisma.employeeProfile.findFirst.mockResolvedValue({ ...employee, departmentId: 'dept-1' });
+    prisma.employeeShiftAssignment.findFirst.mockResolvedValueOnce({ shift });
+
+    await rawCheckIn(user, {} as any, testImage);
+
+    expect(prisma.employeeShiftAssignment.findFirst).toHaveBeenCalledTimes(1);
+    expect(prisma.attendanceRecord.create).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ shiftId: shift.id }),
+    }));
+  });
+
   it('handles employee with custom timeZone for check-in', async () => {
     prisma.employeeProfile.findFirst.mockResolvedValue({
       ...employee,
@@ -451,5 +774,62 @@ describe('AttendanceService', () => {
     prisma.employeeShiftAssignment.findFirst.mockResolvedValue({ shift: { ...shift, startTime: '09:00', gracePeriodMinutes: 0 } });
     await service.checkIn(user, { employeeId: 'emp-1' } as any);
     expect(prisma.attendanceRecord.create).toHaveBeenCalled();
+  });
+
+  it('restores persisted break countdown state after loading employee attendance', async () => {
+    const startedAt = new Date(Date.now() - 6 * 60_000);
+    prisma.organization.findUnique.mockResolvedValue({ settings: { attendancePolicy: { maxShortBreakMinutes: 10, permittedShortBreaks: 2, totalShortBreakMinutes: 20 } } });
+    prisma.attendanceRecord.findUnique.mockResolvedValue({ id: 'att-1', checkInAt: new Date(Date.now() - 60 * 60_000), checkOutAt: null, status: 'PRESENT', lateMinutes: 0, breaks: [{ id: 'break-1', startedAt, endedAt: null }], shift });
+
+    const result = await service.myStatus(user);
+
+    expect(result.status).toBe('ON_BREAK');
+    expect(result.activeBreak?.remainingMinutes).toBe(4);
+    expect(result.activeBreak?.startedAt).toEqual(startedAt);
+  });
+
+  it('uses the baseline short-break allowance when the organization has no custom policy', async () => {
+    prisma.organization.findUnique.mockResolvedValue({ settings: {} });
+    prisma.attendanceRecord.findUnique.mockResolvedValue({ id: 'att-1', checkInAt: new Date(Date.now() - 60_000), checkOutAt: null, breaks: [] });
+    prisma.attendanceBreak.create.mockResolvedValue({ id: 'break-1', attendanceRecordId: 'att-1', organizationId: 'org-1' });
+
+    await expect(service.startBreak(user)).resolves.toMatchObject({ allowedMinutes: 15 });
+  });
+
+  it('automatically ends expired breaks and returns the post-break duty status with productive time', async () => {
+    const startedAt = new Date(Date.now() - 16 * 60_000);
+    const record = {
+      id: 'att-1',
+      date: new Date(new Date().toISOString().slice(0, 10)),
+      checkInAt: new Date(Date.now() - 60 * 60_000),
+      checkOutAt: null,
+      status: 'PRESENT',
+      lateMinutes: 0,
+      breaks: [{ id: 'break-1', startedAt, endedAt: null, durationMinutes: null }],
+      shift,
+    };
+    prisma.attendanceRecord.findUnique.mockResolvedValue(record);
+    prisma.organization.findUnique.mockResolvedValue({ settings: {} });
+    prisma.attendanceBreak.updateMany.mockResolvedValue({ count: 1 });
+
+    const result = await service.myStatus(user);
+
+    expect(result.status).toBe('ON_DUTY');
+    expect(result.activeBreak).toBeNull();
+    expect(result.productiveSeconds).toBeGreaterThanOrEqual(45 * 60);
+    expect(prisma.attendanceBreak.updateMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: { id: 'break-1', organizationId: 'org-1', endedAt: null },
+      data: expect.objectContaining({ durationMinutes: 15 }),
+    }));
+  });
+
+  it('persists a short break against the current organization attendance record', async () => {
+    prisma.organization.findUnique.mockResolvedValue({ settings: { attendancePolicy: { maxShortBreakMinutes: 10, permittedShortBreaks: 2, totalShortBreakMinutes: 20 } } });
+    prisma.attendanceRecord.findUnique.mockResolvedValue({ id: 'att-1', checkInAt: new Date(Date.now() - 60 * 60_000), checkOutAt: null, breaks: [] });
+    prisma.attendanceBreak.create.mockResolvedValue({ id: 'break-1', attendanceRecordId: 'att-1', organizationId: 'org-1' });
+
+    await expect(service.startBreak(user)).resolves.toMatchObject({ id: 'break-1', allowedMinutes: 10 });
+    expect(prisma.attendanceBreak.create).toHaveBeenCalledWith({ data: { organizationId: 'org-1', attendanceRecordId: 'att-1', employeeProfileId: 'emp-1' } });
+    expect(prisma.auditLog.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ action: 'attendance.break.start' }) }));
   });
 });

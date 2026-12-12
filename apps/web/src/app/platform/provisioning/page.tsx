@@ -1,5 +1,7 @@
 'use client';
 
+import { formatCurrency } from '@/lib/currency';
+
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import * as P from '@/lib/platform';
 
@@ -40,7 +42,7 @@ function ProvisioningCard({ row, plans, onChanged }: { row: P.PaidProvisioning; 
 
   return <article className="rounded-xl border border-border bg-card p-5 shadow-sm">
     <div className="flex flex-wrap items-start justify-between gap-4">
-      <div><h2 className="font-semibold">{row.organization.name}</h2><p className="mt-1 text-sm text-muted-foreground">Paid order {row.order.id} · {row.order.plan.name} · {new Intl.NumberFormat(undefined, { style: 'currency', currency: row.order.currency }).format(row.order.amountMinor / 100)}</p><p className="mt-1 text-xs text-muted-foreground">Payment verified {row.order.payments[0]?.verifiedAt ? new Date(row.order.payments[0].verifiedAt).toLocaleString() : '—'}</p></div>
+      <div><h2 className="font-semibold">{row.organization.name}</h2><p className="mt-1 text-sm text-muted-foreground">Paid order {row.order.id} · {row.order.plan.name} · {formatCurrency(row.order.amountMinor / 100, row.order.currency)}</p><p className="mt-1 text-xs text-muted-foreground">Payment verified {row.order.payments[0]?.verifiedAt ? new Date(row.order.payments[0].verifiedAt).toLocaleString() : '—'}</p></div>
       <span className="rounded-full bg-muted px-3 py-1 text-xs font-medium">{pending ? 'Account provisioning pending' : 'Admin account created'}</span>
     </div>
     {latestEmail && <p className="mt-3 text-sm text-muted-foreground">Latest welcome email: {latestEmail.status.toLowerCase().replaceAll('_', ' ')} · {new Date(latestEmail.createdAt).toLocaleString()}</p>}
