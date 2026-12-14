@@ -18,6 +18,7 @@ import { EmployeeProfileDetailsDto, CreateBranchDto, CreateDesignationDto } from
 import { CreateEmployeeProfileOptionDto } from './dto/employee-profile-option.dto';
 import { CommerceService } from '../commerce/commerce.service';
 import { EmailService } from '../email/email.service';
+import { standardDepartmentLabel } from './department-standards';
 
 type EmployeeProfileDetailsData = Omit<
   Prisma.EmployeeProfileDetailsUncheckedCreateInput,
@@ -278,6 +279,14 @@ export class EmployeesService {
     if (data.departmentId) {
       const dept = await client.department.findFirst({ where: { id: data.departmentId, organizationId: orgId, deletedAt: null } });
       if (!dept) throw new BadRequestException('Department not found in organization');
+      if (!standardDepartmentLabel(dept.name)) {
+        const current = currentEmployeeId
+          ? await client.employeeProfile.findFirst({ where: { id: currentEmployeeId, organizationId: orgId, deletedAt: null }, select: { departmentId: true } })
+          : null;
+        if (current?.departmentId !== data.departmentId) {
+          throw new BadRequestException('Choose one of the supported organization department options');
+        }
+      }
     }
     if (data.designationId) {
       const des = await client.designation.findFirst({ where: { id: data.designationId, organizationId: orgId, deletedAt: null } });
@@ -676,10 +685,17 @@ export class EmployeesService {
   }
 
   private async generateEmployeeId(orgId: string, client: PrismaService | Prisma.TransactionClient = this.prisma): Promise<string> {
+    const organization = await client.organization.findFirst({ where: { id: orgId, deletedAt: null }, select: { settings: true } });
+    const settings = organization?.settings && typeof organization.settings === 'object' && !Array.isArray(organization.settings)
+      ? organization.settings as Record<string, unknown> : {};
+    const prefixes = settings.recordPrefixes && typeof settings.recordPrefixes === 'object' && !Array.isArray(settings.recordPrefixes)
+      ? settings.recordPrefixes as Record<string, unknown> : {};
+    const configuredPrefix = typeof prefixes.employee === 'string' ? prefixes.employee : 'EMP-';
+    const prefix = /^[A-Za-z0-9-]{1,16}$/.test(configuredPrefix) ? configuredPrefix : 'EMP-';
     const count = await client.employeeProfile.count({ where: { organizationId: orgId } });
     let sequence = count + 1;
     while (true) {
-      const candidate = `EMP-${String(sequence).padStart(4, '0')}`;
+      const candidate = `${prefix}${String(sequence).padStart(4, '0')}`;
       const existing = await client.employeeProfile.findFirst({ where: { organizationId: orgId, employeeId: candidate }, select: { id: true } });
       if (!existing) return candidate;
       sequence += 1;

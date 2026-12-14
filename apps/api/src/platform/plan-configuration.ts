@@ -23,6 +23,7 @@ export const PLAN_MODULES = [
   { key: 'payroll', label: 'Payroll', aliases: ['payroll-basic'], routes: ['/payroll'] },
   { key: 'vendors', label: 'Vendor management', aliases: [], routes: ['/vendors'] },
   { key: 'projects', label: 'Projects and tasks', aliases: [], routes: ['/projects'] },
+  { key: 'policy-compliance', label: 'Company policies and compliance', aliases: [], routes: ['/policies'] },
   { key: 'reports', label: 'Reports', aliases: [], routes: ['/reports'] },
   { key: 'advanced-analytics', label: 'Advanced reports & analytics', aliases: [], routes: [] },
   { key: 'ai-reporting', label: 'AI employee chatbot', aliases: [], routes: ['/ai'] },

@@ -20,9 +20,12 @@ FROM dependencies AS build
 COPY . .
 ARG NEXT_PUBLIC_URL
 ARG RENDER_EXTERNAL_URL
+ARG API_INTERNAL_HOSTPORT
+ARG API_INTERNAL_URL=http://127.0.0.1:4000
 ENV NEXT_PUBLIC_URL=$NEXT_PUBLIC_URL
 ENV RENDER_EXTERNAL_URL=$RENDER_EXTERNAL_URL
-ENV API_INTERNAL_URL=http://127.0.0.1:4000
+ENV API_INTERNAL_HOSTPORT=$API_INTERNAL_HOSTPORT
+ENV API_INTERNAL_URL=$API_INTERNAL_URL
 RUN DATABASE_URL=postgresql://build:build@127.0.0.1:5432/build pnpm --filter @hrm/shared build \
   && DATABASE_URL=postgresql://build:build@127.0.0.1:5432/build pnpm --filter @hrm/api build \
   && DATABASE_URL=postgresql://build:build@127.0.0.1:5432/build pnpm --filter @hrm/web build

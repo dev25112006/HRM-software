@@ -41,7 +41,11 @@ const envSchema = z.object({
   SMTP_FROM_EMAIL: optional(z.string().email()),
   SMTP_FROM_NAME: optional(z.string().min(1).max(120)),
   FILE_STORAGE_ENCRYPTION_KEY: optional(z.string().regex(/^[a-fA-F0-9]{64}$/, 'must be 64 hex characters')),
-  STORAGE_PROVIDER: z.enum(['postgres', 'r2']).default('postgres'),
+  STORAGE_PROVIDER: z.enum(['postgres', 'r2', 'cloudinary']).default('postgres'),
+  CLOUDINARY_CLOUD_NAME: optional(z.string().min(1)),
+  CLOUDINARY_API_KEY: optional(z.string().min(1)),
+  CLOUDINARY_API_SECRET: optional(z.string().min(1)),
+  CLOUDINARY_SECURE: z.enum(['true', 'false']).default('true'),
   R2_ACCOUNT_ID: optional(z.string().min(1)),
   R2_ACCESS_KEY_ID: optional(z.string().min(1)),
   R2_SECRET_ACCESS_KEY: optional(z.string().min(1)),
@@ -98,6 +102,16 @@ const envSchema = z.object({
     for (const field of ['R2_ACCOUNT_ID', 'R2_ACCESS_KEY_ID', 'R2_SECRET_ACCESS_KEY', 'R2_BUCKET_NAME', 'R2_ENDPOINT'] as const) {
       if (!env[field]) context.addIssue({ code: z.ZodIssueCode.custom, path: [field], message: `is required when STORAGE_PROVIDER=r2` });
     }
+  }
+  if (env.NODE_ENV === 'production' && env.STORAGE_PROVIDER === 'cloudinary') {
+    for (const field of ['CLOUDINARY_CLOUD_NAME', 'CLOUDINARY_API_KEY', 'CLOUDINARY_API_SECRET'] as const) {
+      if (!env[field]) context.addIssue({ code: z.ZodIssueCode.custom, path: [field], message: 'is required in production when STORAGE_PROVIDER=cloudinary' });
+    }
+    if (env.CLOUDINARY_SECURE !== 'true') context.addIssue({ code: z.ZodIssueCode.custom, path: ['CLOUDINARY_SECURE'], message: 'must be true in production' });
+  }
+  const hasCompleteCloudinaryCredentials = Boolean(env.CLOUDINARY_CLOUD_NAME && env.CLOUDINARY_API_KEY && env.CLOUDINARY_API_SECRET);
+  if (hasCompleteCloudinaryCredentials && env.STORAGE_PROVIDER !== 'cloudinary') {
+    context.addIssue({ code: z.ZodIssueCode.custom, path: ['STORAGE_PROVIDER'], message: 'must be explicitly set to cloudinary when Cloudinary credentials are configured; refusing a silent PostgreSQL fallback' });
   }
   if (env.NODE_ENV === 'production') {
     if (!env.FILE_STORAGE_ENCRYPTION_KEY) context.addIssue({ code: z.ZodIssueCode.custom, path: ['FILE_STORAGE_ENCRYPTION_KEY'], message: 'is required in production for encrypted file data in PostgreSQL' });

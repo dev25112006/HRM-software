@@ -9,8 +9,9 @@ import { Avatar } from '@/components/ui/Avatar';
 import { useLocale } from '@/components/providers/LocaleProvider';
 
 export function ProfileMenu({ user, onLogout }: { user?: AuthUser | null; onLogout?: () => void }) {
-  const { t } = useLocale();
+  const { t, locale, availableLocales, languageSwitcherEnabled, setLocale } = useLocale();
   const [open, setOpen] = useState(false);
+  const [languageError, setLanguageError] = useState('');
   const ref = useRef<HTMLDivElement>(null);
 
   const displayName = user
@@ -85,6 +86,7 @@ export function ProfileMenu({ user, onLogout }: { user?: AuthUser | null; onLogo
               <IconMail className="h-4 w-4 shrink-0" aria-hidden="true" />
               {t('settings')}
             </Link>
+            {languageSwitcherEnabled && <label className="mx-2 my-1 block rounded-lg px-2 py-2 text-xs font-medium text-muted-foreground">{t('language')}<select aria-label={t('language')} value={locale} onChange={(event) => { setLanguageError(''); void setLocale(event.target.value as 'en' | 'hi').catch((cause: unknown) => setLanguageError(cause instanceof Error ? cause.message : 'Could not save language preference.')); }} className="mt-1.5 h-9 w-full rounded-md border border-border bg-background px-2 text-sm text-foreground"><option value="en" disabled={!availableLocales.includes('en')}>English</option><option value="hi" disabled={!availableLocales.includes('hi')}>हिन्दी</option></select>{languageError && <span role="alert" className="mt-1 block text-[11px] text-red-600">{languageError}</span>}</label>}
             <div className="my-1 h-px bg-muted" />
             <button
               type="button"

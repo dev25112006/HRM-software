@@ -10,7 +10,6 @@ import {
   AlertCircle,
   ClipboardList,
   RefreshCw,
-  Search,
   Users,
 } from "lucide-react";
 import { useAuth } from "@/lib/use-auth";
@@ -19,7 +18,6 @@ import {
   LifecycleCase,
   LifecycleDashboard,
   LifecycleEmployeeOption,
-  LifecycleTask,
   LifecycleTemplate,
   lifecycleApi,
   lifecycleDate,
@@ -29,7 +27,7 @@ import {
 const input =
   "h-10 w-full rounded-lg border border-border bg-background px-3 text-sm";
 const card = "rounded-2xl border border-border bg-card p-5 shadow-sm";
-type LifecycleTab = "overview" | "onboarding" | "offboarding" | "templates" | "reports";
+type LifecycleTab = "onboarding" | "offboarding" | "templates";
 
 export default function EmployeeLifecyclePage() {
   const { user, loading: authLoading } = useAuth();
@@ -70,7 +68,7 @@ export default function EmployeeLifecyclePage() {
   const [type, setType] = useState("ALL");
   const [status, setStatus] = useState("ALL");
   const [search, setSearch] = useState("");
-  const [activeTab, setActiveTab] = useState<LifecycleTab>("overview");
+  const [activeTab, setActiveTab] = useState<LifecycleTab>("onboarding");
   const [employeeProfileId, setEmployeeProfileId] = useState("");
   const [caseType, setCaseType] = useState<"ONBOARDING" | "OFFBOARDING">(
     "ONBOARDING",
@@ -134,12 +132,6 @@ export default function EmployeeLifecyclePage() {
   useEffect(() => {
     void load();
   }, [load]);
-  useEffect(() => {
-    if (!canViewWorkflowData && !isEmployee && user?.permissions.includes("lifecycle.templates.manage")) {
-      setActiveTab("templates");
-    }
-  }, [canViewWorkflowData, isEmployee, user]);
-
   const availableTemplates = useMemo(
     () =>
       templates.filter(
@@ -165,10 +157,6 @@ export default function EmployeeLifecyclePage() {
       ),
     [cases, isEmployee, user?.id],
   );
-  const departments = useMemo(
-    () => [...new Set(taskRows.map(({ item }) => item.employeeProfile.department?.name).filter((name): name is string => Boolean(name)))].sort(),
-    [taskRows],
-  );
   const isActiveCase = (item: LifecycleCase) => ["IN_PROGRESS", "PENDING_APPROVAL"].includes(item.status);
   const onboardingCases = cases.filter((item) => item.type === "ONBOARDING");
   const completedOnboarding = onboardingCases.filter((item) => item.status === "COMPLETED").length;
@@ -178,8 +166,11 @@ export default function EmployeeLifecyclePage() {
   const overdueTasks = taskRows.filter(({ task }) => task.dueAt && new Date(task.dueAt).getTime() < Date.now() && !["COMPLETED", "NOT_APPLICABLE"].includes(task.status)).length;
   const completedCases = cases.filter((item) => item.status === "COMPLETED").length;
   const completionRate = cases.length ? Math.round((completedCases / cases.length) * 100) : 0;
-  const tabs: Array<{ id: LifecycleTab; label: string }> =
-    canViewWorkflowData || isEmployee ? [{ id: "overview", label: "Onboarding & Offboarding" }] : [];
+  const tabs: Array<{ id: LifecycleTab; label: string }> = [
+    ...(canViewWorkflowData ? [{ id: "onboarding" as const, label: "Onboarding" }, { id: "offboarding" as const, label: "Offboarding" }] : []),
+    ...(isEmployee ? [{ id: "offboarding" as const, label: "Offboarding" }] : []),
+    ...(user?.permissions.includes("lifecycle.templates.manage") ? [{ id: "templates" as const, label: "Templates" }] : []),
+  ];
   const displayedCases = cases.filter((item) =>
     activeTab === "onboarding"
       ? item.type === "ONBOARDING"
@@ -272,6 +263,15 @@ export default function EmployeeLifecyclePage() {
     );
   }
 
+  const cardToneStyles: Record<string, string> = {
+    blue: "border-blue-700 bg-blue-700 text-white dark:border-blue-500 dark:bg-blue-800",
+    indigo: "border-indigo-700 bg-indigo-700 text-white dark:border-indigo-500 dark:bg-indigo-800",
+    green: "border-emerald-700 bg-emerald-700 text-white dark:border-emerald-500 dark:bg-emerald-800",
+    purple: "border-violet-700 bg-violet-700 text-white dark:border-violet-500 dark:bg-violet-800",
+    amber: "border-amber-800 bg-amber-700 text-white dark:border-amber-500 dark:bg-amber-800",
+    red: "border-rose-700 bg-rose-700 text-white dark:border-rose-500 dark:bg-rose-800",
+    teal: "border-teal-700 bg-teal-700 text-white dark:border-teal-500 dark:bg-teal-800",
+  };
   return (
     <main className="mx-auto max-w-6xl space-y-6">
       <header className="flex items-start gap-3">
@@ -279,19 +279,12 @@ export default function EmployeeLifecyclePage() {
           <Briefcase className="h-6 w-6" />
         </span>
         <div>
-          <p className="text-xs font-semibold uppercase tracking-widest text-primary">
-            Employee lifecycle
-          </p>
           <h1 className="mt-1 text-2xl font-bold">
             {isEmployee
-              ? "My Onboarding & Offboarding"
+              ? "My Lifecycle"
               : "Onboarding & Offboarding"}
           </h1>
-          <p className="mt-1 text-sm text-muted-foreground">
-            {isEmployee
-              ? "View your lifecycle tasks and submit a resignation request."
-              : "Coordinate employee transitions with assigned tasks, approvals, and an auditable timeline."}
-          </p>
+          {isEmployee && <p className="mt-1 text-sm text-muted-foreground">View your lifecycle tasks and submit a resignation request.</p>}
         </div>
         <button
           type="button"
@@ -346,22 +339,22 @@ export default function EmployeeLifecyclePage() {
       </div>
       <div id="lifecycle-tab-panel" role="tabpanel" aria-labelledby={`lifecycle-tab-${activeTab}`} className="space-y-6">
 
-      {activeTab === "overview" && canManage && (
+      {canManage && (
         <>
-          <section className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4 xl:grid-cols-7" aria-label="Lifecycle overview metrics">
+          <section className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4 xl:grid-cols-7" aria-label="Lifecycle statistics">
             {[
-              { label: "Onboarding employees", value: onboardingCases.length, icon: Users },
-              { label: "Active onboarding", value: activeOnboarding, icon: Briefcase, iconColor: "text-blue-600 dark:text-blue-400" },
-              { label: "Completed onboarding", value: completedOnboarding, icon: CheckCircle2, iconColor: "text-emerald-600 dark:text-emerald-400" },
-              { label: "Active offboarding", value: activeOffboardingCount, icon: ClipboardList, iconColor: "text-violet-600 dark:text-violet-400" },
-              { label: "Pending tasks", value: pendingTasks, icon: Calendar, iconColor: "text-amber-600 dark:text-amber-400" },
-              { label: "Overdue tasks", value: overdueTasks, icon: AlertCircle, iconColor: "text-rose-600 dark:text-rose-400" },
-              { label: "Completion rate", value: `${completionRate}%`, icon: CheckCircle2, iconColor: "text-teal-600 dark:text-teal-400" },
-            ].map(({ label, value, icon: Icon, iconColor }) => (
-              <article key={label} className={`${card} min-w-0 p-4`}>
+              { label: "Onboarding employees", value: onboardingCases.length, icon: Users, tone: "blue" },
+              { label: "Active onboarding", value: activeOnboarding, icon: Briefcase, tone: "indigo" },
+              { label: "Completed onboarding", value: completedOnboarding, icon: CheckCircle2, tone: "green" },
+              { label: "Active offboarding", value: activeOffboardingCount, icon: ClipboardList, tone: "purple" },
+              { label: "Pending tasks", value: pendingTasks, icon: Calendar, tone: "amber" },
+              { label: "Overdue tasks", value: overdueTasks, icon: AlertCircle, tone: "red" },
+              { label: "Completion rate", value: `${completionRate}%`, icon: CheckCircle2, tone: "teal" },
+            ].map(({ label, value, icon: Icon, tone }) => (
+              <article key={label} className={`min-w-0 rounded-2xl border p-4 shadow-sm ${cardToneStyles[tone]}`}>
                 <div className="flex items-start justify-between gap-2">
-                  <p className="text-xs leading-5 text-muted-foreground">{label}</p>
-                  <Icon className={`h-4 w-4 shrink-0 ${iconColor}`} />
+                  <p className="text-xs leading-5 text-white/90 dark:text-white/90">{label}</p>
+                  <Icon className="h-4 w-4 shrink-0 text-white" />
                 </div>
                 <p className="mt-3 text-2xl font-bold tracking-tight">{value}</p>
               </article>
@@ -374,7 +367,7 @@ export default function EmployeeLifecyclePage() {
         </>
       )}
 
-      {canManage && user?.permissions.includes("lifecycle.manage") && ["overview", "onboarding", "offboarding"].includes(activeTab) && (
+      {canManage && user?.permissions.includes("lifecycle.manage") && (
         <section className={card}>
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div>
@@ -506,7 +499,7 @@ export default function EmployeeLifecyclePage() {
         </section>
       )}
 
-      {isEmployee && ["overview", "offboarding"].includes(activeTab) && (
+      {isEmployee && activeTab === "offboarding" && (
         <section className={card}>
           <h2 className="font-semibold">Request resignation</h2>
           <p className="mt-1 text-sm text-muted-foreground">
@@ -548,7 +541,7 @@ export default function EmployeeLifecyclePage() {
         </section>
       )}
 
-      {["overview", "onboarding", "offboarding"].includes(activeTab) && <section className={card}>
+      {activeTab !== "templates" && <section className={card}>
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h2 className="font-semibold">
@@ -650,35 +643,12 @@ export default function EmployeeLifecyclePage() {
         </div>
       </section>}
 
-      {activeTab === "overview" && user?.permissions.includes("lifecycle.templates.manage") && (
-        <section className={`${card} flex flex-wrap items-center gap-4`}>
-          <div className="grid h-11 w-11 shrink-0 place-items-center rounded-xl bg-primary/10 text-primary"><ClipboardList className="h-5 w-5" /></div>
-          <div className="min-w-[220px] flex-1">
-            <h2 className="font-semibold">Workflow templates</h2>
-            <p className="mt-1 text-sm text-muted-foreground">{templates.length} reusable onboarding and offboarding templates are available in this workspace.</p>
-          </div>
-          <Link href="/lifecycle/templates" className="rounded-lg bg-primary px-4 py-2 text-sm font-semibold text-primary-foreground">Manage workflow templates</Link>
-        </section>
-      )}
+      {activeTab === "templates" && user?.permissions.includes("lifecycle.templates.manage") && <section className={`${card} flex flex-wrap items-center gap-4`}>
+        <div className="grid h-11 w-11 shrink-0 place-items-center rounded-xl bg-primary/10 text-primary"><ClipboardList className="h-5 w-5" /></div>
+        <div className="min-w-[220px] flex-1"><h2 className="font-semibold">Workflow templates</h2><p className="mt-1 text-sm text-muted-foreground">{templates.length} reusable onboarding and offboarding templates are available in this workspace.</p></div>
+        <Link href="/lifecycle/templates" className="rounded-lg bg-primary px-4 py-2 text-sm font-semibold text-primary-foreground">Manage workflow templates</Link>
+      </section>}
 
-      {activeTab === "overview" && (user?.permissions.includes("lifecycle.view") || user?.permissions.includes("lifecycle.manage")) && (
-        <section className={`${card} space-y-5`}>
-          <div><h2 className="font-semibold">Lifecycle report</h2><p className="mt-1 text-sm text-muted-foreground">A live summary of the cases visible to your role. Employee-level exit reasons are not included here.</p></div>
-          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-            {[
-              ["Onboarding cases", onboardingCases.length],
-              ["Completed onboarding", completedOnboarding],
-              ["Offboarding cases", cases.filter((item) => item.type === "OFFBOARDING").length],
-              ["Tasks needing attention", pendingTasks],
-            ].map(([label, value]) => <article key={label} className="rounded-xl border border-border bg-background p-4"><p className="text-sm text-muted-foreground">{label}</p><p className="mt-2 text-2xl font-bold">{value}</p></article>)}
-          </div>
-          <div className="rounded-xl border border-border p-4">
-            <div className="flex items-center justify-between text-sm"><span>Workflow completion</span><strong>{completionRate}%</strong></div>
-            <div className="mt-2 h-2 overflow-hidden rounded-full bg-muted"><div className="h-full rounded-full bg-primary transition-all" style={{ width: `${completionRate}%` }} /></div>
-            <p className="mt-2 text-xs text-muted-foreground">{completedCases} of {cases.length} visible workflows are complete.</p>
-          </div>
-        </section>
-      )}
       </div>
     </main>
   );

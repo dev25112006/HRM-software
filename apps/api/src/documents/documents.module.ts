@@ -3,7 +3,7 @@ import { DocumentsController } from './documents.controller';
 import { DocumentStorage } from './document-storage';
 import { DocumentsService } from './documents.service';
 import { OrganizationBrandingService } from './organization-branding.service';
-import { R2StorageProvider } from './r2-storage.provider';
+import { StorageModule } from '../storage/storage.module';
 
-@Module({ controllers: [DocumentsController], providers: [DocumentsService, DocumentStorage, OrganizationBrandingService, R2StorageProvider], exports: [DocumentStorage, DocumentsService, OrganizationBrandingService] })
+@Module({ imports: [StorageModule], controllers: [DocumentsController], providers: [DocumentsService, DocumentStorage, OrganizationBrandingService], exports: [DocumentStorage, DocumentsService, OrganizationBrandingService] })
 export class DocumentsModule {}

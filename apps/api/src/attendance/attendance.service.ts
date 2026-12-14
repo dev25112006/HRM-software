@@ -64,7 +64,7 @@ export class AttendanceService {
     ]);
     if (!record) {
       record = await this.prisma.attendanceRecord.findFirst({
-        where: { organizationId: orgId, employeeProfileId: employee.id, checkInAt: { not: null }, checkOutAt: null, shift: { is: { crossesMidnight: true } } },
+        where: { organizationId: orgId, employeeProfileId: employee.id, checkInAt: { not: null }, checkOutAt: null, source: { not: AttendanceSource.IMPORT }, shift: { is: { crossesMidnight: true } } },
         include: { breaks: { orderBy: { startedAt: 'asc' } }, shift: true },
         orderBy: { date: 'desc' },
       });
@@ -135,12 +135,13 @@ export class AttendanceService {
   }
 
   async startBreak(user: JwtPayload) {
+    if (user.role === 'org_admin') throw new ForbiddenException('Organization administrators cannot start personal attendance breaks');
     const { orgId, employee } = await this.resolveEmployee(user);
     const date = this.toDateOnly(new Date(), this.employeeTimeZone(employee));
     const policy = await this.getAttendancePolicy(orgId);
     let record = await this.prisma.attendanceRecord.findUnique({ where: { organizationId_employeeProfileId_date: { organizationId: orgId, employeeProfileId: employee.id, date: new Date(`${date}T00:00:00Z`) } }, include: { breaks: true } });
     if (!record) record = await this.prisma.attendanceRecord.findFirst({
-      where: { organizationId: orgId, employeeProfileId: employee.id, checkInAt: { not: null }, checkOutAt: null, shift: { is: { crossesMidnight: true } } },
+      where: { organizationId: orgId, employeeProfileId: employee.id, checkInAt: { not: null }, checkOutAt: null, source: { not: AttendanceSource.IMPORT }, shift: { is: { crossesMidnight: true } } },
       include: { breaks: true },
       orderBy: { date: 'desc' },
     });
@@ -355,7 +356,7 @@ export class AttendanceService {
     if (action === 'PUNCH_IN') {
       const existing = await this.prisma.attendanceRecord.findUnique({ where: { organizationId_employeeProfileId_date: { organizationId, employeeProfileId: employee.id, date: new Date(`${date}T00:00:00.000Z`) } } });
       if (existing) throw new ConflictException('Attendance already exists for this employee today.');
-      const openRecord = await this.prisma.attendanceRecord.findFirst({ where: { organizationId, employeeProfileId: employee.id, checkInAt: { not: null }, checkOutAt: null }, select: { id: true } });
+      const openRecord = await this.prisma.attendanceRecord.findFirst({ where: { organizationId, employeeProfileId: employee.id, checkInAt: { not: null }, checkOutAt: null, source: { not: AttendanceSource.IMPORT } }, select: { id: true } });
       if (openRecord) throw new ConflictException('Employee already has an open attendance punch.');
       const shift = await this.activeShift(organizationId, employee.id, date);
       const effectiveShift = shift ? { ...shift, startTime: policy.officialStartTime ?? shift.startTime, gracePeriodMinutes: policy.gracePeriodMinutes ?? shift.gracePeriodMinutes } : null;
@@ -374,7 +375,7 @@ export class AttendanceService {
       }
     }
 
-    const openRecord = await this.prisma.attendanceRecord.findFirst({ where: { organizationId, employeeProfileId: employee.id, checkInAt: { not: null }, checkOutAt: null }, orderBy: { date: 'desc' } });
+    const openRecord = await this.prisma.attendanceRecord.findFirst({ where: { organizationId, employeeProfileId: employee.id, checkInAt: { not: null }, checkOutAt: null, source: { not: AttendanceSource.IMPORT } }, orderBy: { date: 'desc' } });
     if (!openRecord?.checkInAt) throw new BadRequestException('Punch in is required before punch out.');
     const checkInAt = openRecord.checkInAt;
     if (now <= checkInAt) throw new BadRequestException('Punch out must be after punch in.');
@@ -436,7 +437,7 @@ export class AttendanceService {
     });
     if (existing) throw new BadRequestException('Attendance already recorded for this date');
     const openRecord = await this.prisma.attendanceRecord.findFirst({
-      where: { organizationId: orgId, employeeProfileId: employee.id, checkInAt: { not: null }, checkOutAt: null },
+      where: { organizationId: orgId, employeeProfileId: employee.id, checkInAt: { not: null }, checkOutAt: null, source: { not: AttendanceSource.IMPORT } },
       select: { id: true },
     });
     if (openRecord) throw new BadRequestException('You already have an open attendance record. Punch out before starting another workday.');

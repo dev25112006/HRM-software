@@ -36,3 +36,4 @@ export type EngagementPostInput = Pick<EngagementPost, 'type' | 'title' | 'conte
 export function createEngagementPost(input: EngagementPostInput) { return request<EngagementPost>('/engagement', { method: 'POST', body: JSON.stringify(input) }); }
 export function updateEngagementPost(id: string, input: EngagementPostInput) { return request<EngagementPost>(`/engagement/${id}`, { method: 'PATCH', body: JSON.stringify(input) }); }
 export function archiveEngagementPost(id: string) { return request<{ archived: boolean }>(`/engagement/${id}`, { method: 'DELETE' }); }
+export function sendBirthdayWish(employeeProfileId: string, message: string) { return request<{ sent: boolean; employee: string }>(`/engagement/birthdays/${encodeURIComponent(employeeProfileId)}/wish`, { method: 'POST', body: JSON.stringify({ message }) }); }

@@ -190,15 +190,19 @@ export class AuthService {
     meta: { ipAddress?: string; userAgent?: string },
   ) {
     const refreshToken = randomToken(48);
-    const session = await this.prisma.session.create({
-      data: {
-        userId: user.id,
-        organizationId: membership?.organizationId ?? null,
-        refreshTokenHash: sha256(refreshToken),
-        expiresAt: new Date(Date.now() + REFRESH_TTL * 1000),
-        ipAddress: meta.ipAddress,
-        userAgent: meta.userAgent,
-      },
+    const session = await this.prisma.$transaction(async (tx) => {
+      const created = await tx.session.create({
+        data: {
+          userId: user.id,
+          organizationId: membership?.organizationId ?? null,
+          refreshTokenHash: sha256(refreshToken),
+          expiresAt: new Date(Date.now() + REFRESH_TTL * 1000),
+          ipAddress: meta.ipAddress,
+          userAgent: meta.userAgent,
+        },
+      });
+      await tx.auditLog.create({ data: { userId: user.id, organizationId: membership?.organizationId ?? null, action: 'auth.login', entityType: 'Session', entityId: created.id, ipAddress: meta.ipAddress, userAgent: meta.userAgent } });
+      return created;
     });
     const accessToken = signJwt(
       { sub: user.id, email: user.email, orgId: membership?.organizationId ?? null, role, permissions, sid: session.id, mustChangePassword: user.mustChangePassword },
@@ -410,10 +414,11 @@ export class AuthService {
     // is never accepted for authentication when expired.
     const payload = accessToken ? verifyJwt(accessToken, this.jwtSecret, { allowExpired: true }) : null;
     if (payload?.sid) {
-      await this.prisma.session.updateMany({
+      const revoked = await this.prisma.session.updateMany({
         where: { id: payload.sid, userId: payload.sub, revokedAt: null },
         data: { revokedAt: new Date() },
       });
+      if (revoked.count > 0) await this.prisma.auditLog.create({ data: { userId: payload.sub, organizationId: payload.orgId, action: 'auth.logout', entityType: 'Session', entityId: payload.sid } });
     }
     if (refreshToken) {
       await this.prisma.session.updateMany({

@@ -5,11 +5,20 @@ import nodemailer, { type Transporter } from 'nodemailer';
 import { PrismaService } from '../prisma/prisma.service';
 import { JwtPayload } from '../auth/crypto';
 
-export type EmailTemplate = 'employee_welcome' | 'account_access' | 'account_activated' | 'password_reset' | 'password_reset_confirmation' | 'interview_invitation' | 'interview_rescheduled' | 'interview_cancelled' | 'payslip_available';
+export type EmailTemplate = 'employee_welcome' | 'account_access' | 'account_activated' | 'password_reset' | 'password_reset_confirmation' | 'interview_invitation' | 'interview_rescheduled' | 'interview_cancelled' | 'payslip_available' | 'policy_assignment';
 type TemplateData = Record<string, string>;
 type QueueClient = Prisma.TransactionClient | PrismaService;
 type QueuedEmail = { organizationId?: string | null; recipient: string; category: string; templateKey: EmailTemplate; data: TemplateData; relatedEntityType?: string; relatedEntityId?: string; idempotencyKey: string; };
 type RenderedEmail = { subject: string; text: string; html: string };
+type OrganizationEmailTemplate = { templateKey: EmailTemplate; name: string; subject: string; body: string; enabled: boolean };
+const EDITABLE_TEMPLATES: Array<{ key: EmailTemplate; name: string; variables: string[] }> = [
+  { key: 'employee_welcome', name: 'Welcome Email', variables: ['companyName', 'employeeName', 'employeeId', 'loginEmail', 'activationUrl', 'loginUrl', 'supportEmail', 'expiry'] },
+  { key: 'interview_invitation', name: 'Interview Invitation', variables: ['companyName', 'candidateName', 'jobTitle', 'interviewDate', 'interviewTime', 'timeZone', 'mode', 'meetingUrl', 'location', 'interviewer', 'instructions', 'loginUrl', 'supportEmail'] },
+  { key: 'interview_rescheduled', name: 'Interview Rescheduled', variables: ['companyName', 'candidateName', 'jobTitle', 'interviewDate', 'interviewTime', 'timeZone', 'mode', 'meetingUrl', 'location', 'interviewer', 'instructions', 'loginUrl', 'supportEmail'] },
+  { key: 'interview_cancelled', name: 'Interview Cancelled', variables: ['companyName', 'candidateName', 'jobTitle', 'interviewDate', 'interviewTime', 'timeZone', 'mode', 'meetingUrl', 'location', 'interviewer', 'instructions', 'loginUrl', 'supportEmail'] },
+  { key: 'payslip_available', name: 'Payslip Available', variables: ['companyName', 'employeeName', 'employeeId', 'payrollMonth', 'payrollYear', 'generatedAt', 'payslipUrl', 'loginUrl', 'supportEmail'] },
+  { key: 'policy_assignment', name: 'Policy Assignment', variables: ['companyName', 'employeeName', 'policyTitle', 'version', 'loginUrl', 'supportEmail'] },
+];
 
 const escapeHtml = (value: string) => value.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!);
 
@@ -19,6 +28,7 @@ export class EmailService implements OnModuleInit, OnModuleDestroy {
   private timer?: NodeJS.Timeout;
   private processing = false;
   private stopping = false;
+  private queueSchemaReady = false;
   private consecutiveQueueFailures = 0;
   private lastQueueErrorAt = 0;
 
@@ -113,6 +123,11 @@ export class EmailService implements OnModuleInit, OnModuleDestroy {
         const subject = `Your payslip is available - ${d.payrollMonth || ''} ${d.payrollYear || ''}`; const body = `<p>Hello ${escapeHtml(name)},</p><p>Your approved payslip for <strong>${escapeHtml(d.payrollMonth || '')} ${escapeHtml(d.payrollYear || '')}</strong> is available in People Pilot Payroll.</p><p>Employee ID: ${escapeHtml(d.employeeId || '')}<br>Generated: ${escapeHtml(d.generatedAt || '')}</p>${link('View payslip securely', d.payslipUrl || login)}`;
         result = plain(subject, [`Your approved payslip for ${d.payrollMonth || ''} ${d.payrollYear || ''} is available.`, `Employee ID: ${d.employeeId || ''}`, `View securely: ${d.payslipUrl || login}`]); result.html = shell('Your payslip is available', body); return result;
       }
+      case 'policy_assignment': {
+        const subject = `Policy review required: ${d.policyTitle || 'Company policy'}`;
+        const body = `<p>Hello ${escapeHtml(name)},</p><p>A company policy has been published for you to review: <strong>${escapeHtml(d.policyTitle || 'Company policy')}</strong>.</p><p>Version: ${escapeHtml(d.version || '1')}</p>${link('Review assigned policies', this.appUrl('/policies'))}`;
+        result = plain(subject, [`A company policy has been published for your review: ${d.policyTitle || 'Company policy'}.`, `Version: ${d.version || '1'}`, `Review: ${this.appUrl('/policies')}`]); result.html = shell(subject, body); return result;
+      }
     }
   }
 
@@ -132,7 +147,9 @@ export class EmailService implements OnModuleInit, OnModuleDestroy {
       const prefKey = input.templateKey === 'employee_welcome' ? 'employeeWelcome' : input.templateKey === 'account_access' ? 'accountAccess' : input.templateKey.startsWith('interview_') ? 'interviewNotifications' : input.templateKey === 'payslip_available' ? 'payslipNotifications' : undefined;
       if (prefKey && prefs[prefKey] === false) return null;
     }
-    const rendered = this.render(input.templateKey, input.data);
+    const organizationTemplate = input.organizationId ? await this.findOrganizationTemplate(client, input.organizationId, input.templateKey) : null;
+    if (organizationTemplate?.enabled === false) return null;
+    const rendered = organizationTemplate ? this.renderOrganizationTemplate(organizationTemplate, input.data) : this.render(input.templateKey, input.data);
     const appBase = process.env.APP_URL?.trim() || process.env.PUBLIC_APP_URL?.trim();
     const payload = this.encrypt({ ...rendered, text: `${rendered.text}\n\nLogin: ${appBase ? new URL('/login', appBase).toString() : 'http://localhost:3000/login'}` });
     return client.emailNotification.upsert({ where: { idempotencyKey: input.idempotencyKey }, create: { organizationId: input.organizationId ?? null, recipient: input.recipient.trim().toLowerCase(), category: input.category, templateKey: input.templateKey, subject: rendered.subject.slice(0, 255), relatedEntityType: input.relatedEntityType, relatedEntityId: input.relatedEntityId, idempotencyKey: input.idempotencyKey, encryptedPayload: payload }, update: {} });
@@ -220,6 +237,77 @@ export class EmailService implements OnModuleInit, OnModuleDestroy {
     return this.render(template, { companyName: 'Your organization', employeeName: 'Sample employee', candidateName: 'Sample candidate', employeeId: 'EMP-001', loginEmail: 'person@example.com', activationUrl: this.appUrl('/activate-account'), resetUrl: this.appUrl('/reset-password'), loginUrl: this.appUrl('/login'), payrollMonth: 'January', payrollYear: '2026', generatedAt: 'Sample date', payslipUrl: this.appUrl('/payroll'), jobTitle: 'Sample position', interviewDate: 'Sample date', interviewTime: 'Sample time', timeZone: 'Organization time zone', mode: 'video', meetingUrl: 'https://example.com/meeting', interviewer: 'Hiring team', instructions: 'Sample instructions' });
   }
 
+  private async findOrganizationTemplate(client: QueueClient, organizationId: string, templateKey: EmailTemplate) {
+    const organization = await client.organization.findFirst({ where: { id: organizationId, deletedAt: null }, select: { settings: true } });
+    const settings = organization?.settings && typeof organization.settings === 'object' && !Array.isArray(organization.settings) ? organization.settings as Record<string, unknown> : {};
+    const templates = settings.emailTemplates && typeof settings.emailTemplates === 'object' && !Array.isArray(settings.emailTemplates) ? settings.emailTemplates as Record<string, unknown> : {};
+    const value = templates[templateKey];
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+    const item = value as Record<string, unknown>;
+    return typeof item.subject === 'string' && typeof item.body === 'string' && typeof item.enabled === 'boolean'
+      ? { subject: item.subject, body: item.body, enabled: item.enabled } : null;
+  }
+
+  private renderOrganizationTemplate(template: { subject: string; body: string }, data: TemplateData): RenderedEmail {
+    const interpolate = (source: string) => source.replace(/\{\{\s*([A-Za-z][A-Za-z0-9]*)\s*\}\}/g, (_match, key: string) => data[key] ?? '');
+    const subject = interpolate(template.subject).trim().slice(0, 255);
+    const text = interpolate(template.body);
+    const htmlBody = escapeHtml(text).replace(/\r?\n/g, '<br>');
+    const company = data.companyName || 'People Pilot';
+    const html = `<!doctype html><html><body style="margin:0;background:#f4f6f8;font-family:Arial,sans-serif;color:#172033"><table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="padding:24px 10px"><tr><td align="center"><table role="presentation" width="600" cellspacing="0" cellpadding="0" style="max-width:600px;background:#fff;border:1px solid #e2e8f0;border-radius:12px"><tr><td style="padding:30px"><p style="margin:0;color:#f76522;font-size:18px;font-weight:700">${escapeHtml(company)} · People Pilot</p><h1 style="font-size:23px;margin:22px 0 10px">${escapeHtml(subject)}</h1><p>${htmlBody}</p><hr style="border:0;border-top:1px solid #e2e8f0;margin:26px 0"><p style="font-size:12px;color:#64748b">This message was sent by People Pilot for ${escapeHtml(company)}.</p></td></tr></table></td></tr></table></body></html>`;
+    return { subject, text, html };
+  }
+
+  private validateTemplate(templateKey: EmailTemplate, subject: string, body: string) {
+    const definition = EDITABLE_TEMPLATES.find((item) => item.key === templateKey);
+    if (!definition) throw new BadRequestException('This email template is system-protected and cannot be edited.');
+    if (!subject.trim() || subject.trim().length > 255 || !body.trim() || body.length > 12000) throw new BadRequestException('Enter a subject and body within the allowed lengths.');
+    const variables = [...subject.matchAll(/\{\{\s*([A-Za-z][A-Za-z0-9]*)\s*\}\}/g), ...body.matchAll(/\{\{\s*([A-Za-z][A-Za-z0-9]*)\s*\}\}/g)].map((match) => match[1]!);
+    if (variables.some((variable) => !definition.variables.includes(variable))) throw new BadRequestException('The template contains a variable that is not supported for this message.');
+    if ((subject.match(/\{\{/g)?.length ?? 0) !== (subject.match(/\}\}/g)?.length ?? 0) || (body.match(/\{\{/g)?.length ?? 0) !== (body.match(/\}\}/g)?.length ?? 0)) throw new BadRequestException('Template variables must use the format {{variableName}}.');
+    return definition;
+  }
+
+  private async editableTemplateSettings(actor: JwtPayload) {
+    this.assertAdmin(actor);
+    const organization = await this.prisma.organization.findFirst({ where: { id: actor.orgId!, deletedAt: null }, select: { settings: true } });
+    if (!organization) throw new ForbiddenException('Organization is unavailable');
+    const settings = organization.settings && typeof organization.settings === 'object' && !Array.isArray(organization.settings) ? organization.settings as Record<string, unknown> : {};
+    const templates = settings.emailTemplates && typeof settings.emailTemplates === 'object' && !Array.isArray(settings.emailTemplates) ? settings.emailTemplates as Record<string, unknown> : {};
+    return { settings, templates };
+  }
+
+  async getOrganizationTemplates(actor: JwtPayload) {
+    const { templates } = await this.editableTemplateSettings(actor);
+    const samples: TemplateData = { companyName: 'Your organization', employeeName: 'Alex Morgan', candidateName: 'Alex Morgan', employeeId: 'EMP-0001', loginEmail: 'alex@example.com', activationUrl: 'https://example.test/activate', resetUrl: 'https://example.test/reset', loginUrl: 'https://example.test/login', payrollMonth: 'January', payrollYear: '2026', generatedAt: '2026-01-31', payslipUrl: 'https://example.test/payroll', jobTitle: 'People Partner', interviewDate: '2026-02-15', interviewTime: '10:00', timeZone: 'UTC', mode: 'video', meetingUrl: 'https://example.test/meeting', location: 'Office', interviewer: 'Hiring team', instructions: 'Please join on time.', policyTitle: 'Employee Handbook', version: '1', supportEmail: 'support@example.com', expiry: '24 hours' };
+    return EDITABLE_TEMPLATES.map(({ key, name }) => {
+      const stored = templates[key] && typeof templates[key] === 'object' && !Array.isArray(templates[key]) ? templates[key] as Record<string, unknown> : {};
+      const fallback = this.render(key, samples);
+      return { templateKey: key, name, subject: typeof stored.subject === 'string' ? stored.subject : fallback.subject, body: typeof stored.body === 'string' ? stored.body : fallback.text, enabled: typeof stored.enabled === 'boolean' ? stored.enabled : true, customized: typeof stored.subject === 'string' && typeof stored.body === 'string', variables: EDITABLE_TEMPLATES.find((item) => item.key === key)!.variables };
+    });
+  }
+
+  async saveOrganizationTemplate(actor: JwtPayload, templateKey: EmailTemplate, subject: string, body: string, enabled: boolean) {
+    this.assertAdmin(actor);
+    this.validateTemplate(templateKey, subject, body);
+    const { settings, templates } = await this.editableTemplateSettings(actor);
+    const old = templates[templateKey] ?? null;
+    const nextTemplates = { ...templates, [templateKey]: { subject: subject.trim(), body, enabled } };
+    await this.prisma.$transaction(async (tx) => {
+      await tx.organization.update({ where: { id: actor.orgId! }, data: { settings: { ...settings, emailTemplates: nextTemplates } as Prisma.InputJsonValue } });
+      await tx.auditLog.create({ data: { organizationId: actor.orgId!, userId: actor.sub, action: 'email.template.updated', entityType: 'OrganizationEmailTemplate', entityId: templateKey, oldValues: old ? { customized: true } : { customized: false }, newValues: { enabled, subjectChanged: true, bodyChanged: true } } });
+    });
+    return { templateKey, saved: true, enabled };
+  }
+
+  async previewOrganizationTemplate(actor: JwtPayload, templateKey: EmailTemplate, subject: string, body: string) {
+    this.assertAdmin(actor);
+    this.validateTemplate(templateKey, subject, body);
+    const samples: TemplateData = { companyName: 'Your organization', employeeName: 'Alex Morgan', candidateName: 'Alex Morgan', employeeId: 'EMP-0001', loginEmail: 'alex@example.com', activationUrl: 'https://example.test/activate', resetUrl: 'https://example.test/reset', loginUrl: 'https://example.test/login', payrollMonth: 'January', payrollYear: '2026', generatedAt: '2026-01-31', payslipUrl: 'https://example.test/payroll', jobTitle: 'People Partner', interviewDate: '2026-02-15', interviewTime: '10:00', timeZone: 'UTC', mode: 'video', meetingUrl: 'https://example.test/meeting', location: 'Office', interviewer: 'Hiring team', instructions: 'Please join on time.', policyTitle: 'Employee Handbook', version: '1', supportEmail: 'support@example.com', expiry: '24 hours' };
+    const rendered = this.renderOrganizationTemplate({ subject, body }, samples);
+    return { subject: rendered.subject, text: rendered.text, html: rendered.html };
+  }
+
   async list(actor: JwtPayload, page = 1, pageSize = 25, category?: string, status?: EmailNotificationStatus, search?: string) {
     this.assertAdmin(actor); page = Math.max(1, Math.min(100000, Math.floor(page))); pageSize = Math.max(1, Math.min(100, Math.floor(pageSize)));
     const where: Prisma.EmailNotificationWhereInput = { organizationId: actor.orgId, ...(category ? { category } : {}), ...(status ? { status } : {}), ...(search ? { recipient: { contains: search.trim().slice(0, 160), mode: 'insensitive' } } : {}) };
@@ -304,6 +392,26 @@ export class EmailService implements OnModuleInit, OnModuleDestroy {
     this.processing = true;
     let failed = false;
     try {
+      if (!this.queueSchemaReady) {
+        const [schema] = await this.prisma.$queryRaw<Array<{ ready: boolean }>>`
+          SELECT (
+            to_regclass(format('%I.%I', current_schema(), 'EmailNotification')) IS NOT NULL
+            AND to_regclass(format('%I.%I', current_schema(), 'EmailDeliveryAttempt')) IS NOT NULL
+            AND to_regtype(format('%I.%I', current_schema(), 'EmailNotificationStatus')) IS NOT NULL
+          ) AS ready
+        `;
+        if (!schema?.ready) {
+          failed = true;
+          this.consecutiveQueueFailures += 1;
+          const now = Date.now();
+          if (this.consecutiveQueueFailures === 1 || now - this.lastQueueErrorAt >= 5 * 60_000) {
+            this.logger.warn(JSON.stringify({ event: 'email.queue.schema_unavailable', requiredMigration: '20261212160000_email_notifications', failures: this.consecutiveQueueFailures }));
+            this.lastQueueErrorAt = now;
+          }
+          return;
+        }
+        this.queueSchemaReady = true;
+      }
       for (let i = 0; i < 10; i += 1) {
         const item = await this.claimNext();
         if (!item) break;
@@ -323,6 +431,9 @@ export class EmailService implements OnModuleInit, OnModuleDestroy {
     } catch (error) {
       failed = true;
       this.consecutiveQueueFailures += 1;
+      const known = error instanceof Prisma.PrismaClientKnownRequestError ? error : null;
+      const modelName = (known?.meta as Record<string, unknown> | undefined)?.modelName;
+      if (known?.code === 'P2021' && ['EmailNotification', 'EmailDeliveryAttempt'].includes(String(modelName))) this.queueSchemaReady = false;
       const now = Date.now();
       if (this.consecutiveQueueFailures === 1 || now - this.lastQueueErrorAt >= 5 * 60_000) {
         this.logger.error(JSON.stringify({ event: 'email.queue.failed', query: 'email_notification_claim_or_update', failures: this.consecutiveQueueFailures, ...this.queueErrorDetails(error) }));

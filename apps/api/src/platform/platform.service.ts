@@ -8,6 +8,7 @@ import { findLatestPlanChange, parseScheduledDowngrade } from './scheduled-plan-
 import { CommerceService } from '../commerce/commerce.service';
 import { CreateManualWorkspaceDto, CreateProvisionedAdminDto } from './dto/manual-provisioning.dto';
 import { ProvisioningService } from '../provisioning/provisioning.service';
+import { AuthService } from '../auth/auth.service';
 import { PlatformOrganizationsQueryDto } from './dto/platform-organizations-query.dto';
 import { PlatformSubscriptionsQueryDto } from './dto/platform-subscriptions-query.dto';
 import { calculateBillingTotalMinor, calculateMonthlyTotalMinor, getConfiguredEmployeeLimit, getConfiguredUserLimit, getPerUserMonthlyFeeMinor } from './subscription-billing';
@@ -19,6 +20,7 @@ export class PlatformService {
     private readonly planEntitlementService: PlanEntitlementService,
     private readonly commerce: CommerceService,
     private readonly provisioning: ProvisioningService,
+    private readonly auth: AuthService,
   ) {}
 
   async getDocumentPlatformOverview(user: JwtPayload) {
@@ -327,9 +329,11 @@ export class PlatformService {
     if (duplicateOrganizationEmail) throw new ConflictException('ORGANIZATION_EMAIL_ALREADY_IN_USE');
     const plan = await this.prisma.subscriptionPlan.findUnique({ where: { id: dto.planId } });
     if (!plan) throw new NotFoundException('SUBSCRIPTION_PLAN_NOT_FOUND');
-    const temporaryPassword = dto.temporaryPassword ?? randomToken(18);
+    // The account gets an undisclosed random initial password. The administrator
+    // sets their own password through the existing single-use reset flow below.
+    const temporaryPassword = randomToken(32);
     const [firstName = 'Admin', ...lastNameParts] = dto.adminFullName.trim().split(/\s+/);
-    const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000);
+    const expiresAt = new Date(Date.now() + 60 * 60 * 1000);
     let created: { id: string; email: string; firstName: string; lastName: string };
     try {
       created = await this.prisma.$transaction(async (tx) => {
@@ -347,33 +351,35 @@ export class PlatformService {
         await tx.provisioningRequest.update({ where: { id: current.id }, data: { status: 'COMPLETED', primaryAdminUserId: admin.id } });
         await tx.auditLog.create({ data: { userId: user.sub, organizationId: current.organization.id, action: 'tenant.organization_account.created', entityType: 'Organization', entityId: current.organization.id, newValues: { orderId, organizationEmail, status: dto.organizationStatus, planId: plan.id } as Prisma.InputJsonValue } });
         await tx.auditLog.create({ data: { userId: user.sub, organizationId: current.organization.id, action: 'tenant.primary_admin.created', entityType: 'User', entityId: admin.id, newValues: { email: admin.email, role: role.key, temporaryCredentialRequired: true } as Prisma.InputJsonValue } });
-        await tx.auditLog.create({ data: { userId: user.sub, organizationId: current.organization.id, action: 'tenant.credential.issued', entityType: 'User', entityId: admin.id, newValues: { delivery: 'welcome_email', expiresAt: expiresAt.toISOString(), requiresPasswordChange: true } as Prisma.InputJsonValue } });
+        await tx.auditLog.create({ data: { userId: user.sub, organizationId: current.organization.id, action: 'tenant.credential.issued', entityType: 'User', entityId: admin.id, newValues: { delivery: 'password_setup_email', expiresAt: expiresAt.toISOString(), requiresPasswordChange: true } as Prisma.InputJsonValue } });
         return { id: admin.id, email: admin.email, firstName: admin.firstName, lastName: admin.lastName };
       }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
     } catch (error) {
       if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') throw new ConflictException('ADMIN_EMAIL_ALREADY_IN_USE');
       throw error;
     }
-    const emailDelivery = await this.commerce.sendProvisioningWelcomeEmail({ orderId, organizationId: provisioning.organization.id, adminUserId: created.id, actorId: user.sub, organizationName: dto.organizationName.trim(), loginEmail: adminEmail, temporaryPassword });
+    await this.auth.requestPasswordReset(adminEmail);
+    const emailDelivery = await this.commerce.sendProvisioningWelcomeEmail({ orderId, organizationId: provisioning.organization.id, adminUserId: created.id, actorId: user.sub, organizationName: dto.organizationName.trim(), loginEmail: adminEmail });
     return { organizationId: provisioning.organization.id, admin: created, emailDelivery };
   }
 
-  async resendProvisionedAdminCredentials(user: JwtPayload, orderId: string, dto: { temporaryPassword?: string }) {
+  async resendProvisionedAdminCredentials(user: JwtPayload, orderId: string) {
     await this.assertAccess(user, 'platform.tenants.manage');
     const provisioning = await this.prisma.provisioningRequest.findUnique({ where: { orderId }, include: { organization: true, order: { include: { payments: true } }, primaryAdmin: true } });
     if (!provisioning?.organization || !provisioning.primaryAdmin || provisioning.status !== 'COMPLETED') throw new NotFoundException('PROVISIONED_ADMIN_NOT_FOUND');
     if (provisioning.order.status !== 'COMPLETED' || !provisioning.order.payments.some((payment) => payment.status === 'SUCCEEDED' && payment.verifiedAt)) throw new ConflictException('VERIFIED_PAYMENT_REQUIRED');
-    const temporaryPassword = dto.temporaryPassword ?? randomToken(18);
-    const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000);
+    const temporaryPassword = randomToken(32);
+    const expiresAt = new Date(Date.now() + 60 * 60 * 1000);
     await this.prisma.$transaction(async (tx) => {
       const current = await tx.provisioningRequest.findUnique({ where: { id: provisioning.id }, include: { primaryAdmin: true } });
       if (!current?.primaryAdmin || current.primaryAdmin.id !== provisioning.primaryAdmin!.id || current.status !== 'COMPLETED') throw new ConflictException('PROVISIONED_ADMIN_NOT_FOUND');
       await tx.user.update({ where: { id: current.primaryAdmin.id }, data: { passwordHash: hashPassword(temporaryPassword), mustChangePassword: true, temporaryPasswordExpiresAt: expiresAt } });
       await tx.session.updateMany({ where: { userId: current.primaryAdmin.id, revokedAt: null }, data: { revokedAt: new Date() } });
-      await tx.auditLog.create({ data: { userId: user.sub, organizationId: provisioning.organization!.id, action: 'tenant.credential.reset', entityType: 'User', entityId: current.primaryAdmin.id, newValues: { delivery: 'welcome_email', expiresAt: expiresAt.toISOString(), requiresPasswordChange: true } as Prisma.InputJsonValue } });
-      await tx.auditLog.create({ data: { userId: user.sub, organizationId: provisioning.organization!.id, action: 'tenant.credential.issued', entityType: 'User', entityId: current.primaryAdmin.id, newValues: { delivery: 'welcome_email', expiresAt: expiresAt.toISOString(), requiresPasswordChange: true } as Prisma.InputJsonValue } });
+      await tx.auditLog.create({ data: { userId: user.sub, organizationId: provisioning.organization!.id, action: 'tenant.credential.reset', entityType: 'User', entityId: current.primaryAdmin.id, newValues: { delivery: 'password_setup_email', expiresAt: expiresAt.toISOString(), requiresPasswordChange: true } as Prisma.InputJsonValue } });
+      await tx.auditLog.create({ data: { userId: user.sub, organizationId: provisioning.organization!.id, action: 'tenant.credential.issued', entityType: 'User', entityId: current.primaryAdmin.id, newValues: { delivery: 'password_setup_email', expiresAt: expiresAt.toISOString(), requiresPasswordChange: true } as Prisma.InputJsonValue } });
     }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
-    const emailDelivery = await this.commerce.sendProvisioningWelcomeEmail({ orderId, organizationId: provisioning.organization.id, adminUserId: provisioning.primaryAdmin.id, actorId: user.sub, organizationName: provisioning.organization.name, loginEmail: provisioning.primaryAdmin.email, temporaryPassword });
+    await this.auth.requestPasswordReset(provisioning.primaryAdmin.email);
+    const emailDelivery = await this.commerce.sendProvisioningWelcomeEmail({ orderId, organizationId: provisioning.organization.id, adminUserId: provisioning.primaryAdmin.id, actorId: user.sub, organizationName: provisioning.organization.name, loginEmail: provisioning.primaryAdmin.email });
     return { organizationId: provisioning.organization.id, emailDelivery };
   }
 

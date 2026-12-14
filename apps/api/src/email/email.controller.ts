@@ -1,5 +1,5 @@
 import { BadRequestException, Body, Controller, DefaultValuePipe, Get, ParseEnumPipe, ParseIntPipe, Post, Query, Param, Req, Put } from '@nestjs/common';
-import { IsBoolean, IsEmail, IsInt, IsOptional, IsString, Max, MaxLength, Min } from 'class-validator';
+import { IsBoolean, IsEmail, IsIn, IsInt, IsOptional, IsString, Max, MaxLength, Min, MinLength } from 'class-validator';
 import { EmailNotificationStatus } from '@prisma/client';
 import { AuthenticatedRequest } from '../auth/auth.types';
 import { EmailService } from './email.service';
@@ -21,6 +21,14 @@ class EmailNotificationSettingsDto {
   @IsOptional() @IsBoolean() payslipNotifications?: boolean;
 }
 
+const EDITABLE_EMAIL_TEMPLATE_KEYS = ['employee_welcome', 'interview_invitation', 'interview_rescheduled', 'interview_cancelled', 'payslip_available', 'policy_assignment'] as const;
+class EmailTemplateDto {
+  @IsIn(EDITABLE_EMAIL_TEMPLATE_KEYS) templateKey!: typeof EDITABLE_EMAIL_TEMPLATE_KEYS[number];
+  @IsString() @MinLength(1) @MaxLength(255) subject!: string;
+  @IsString() @MinLength(1) @MaxLength(12000) body!: string;
+  @IsOptional() @IsBoolean() enabled?: boolean;
+}
+
 @Controller('email-management')
 export class EmailController {
   constructor(private readonly email: EmailService) {}
@@ -33,6 +41,9 @@ export class EmailController {
     return this.email.sendTest(req.user!, recipient);
   }
   @Get('templates/preview') templatePreview(@Req() req: AuthenticatedRequest, @Query('template') template: Parameters<EmailService['preview']>[1]) { return this.email.preview(req.user!, template); }
+  @Get('templates') templates(@Req() req: AuthenticatedRequest) { return this.email.getOrganizationTemplates(req.user!); }
+  @Put('templates') saveTemplate(@Req() req: AuthenticatedRequest, @Body() dto: EmailTemplateDto) { return this.email.saveOrganizationTemplate(req.user!, dto.templateKey, dto.subject, dto.body, dto.enabled ?? true); }
+  @Post('templates/preview') previewTemplate(@Req() req: AuthenticatedRequest, @Body() dto: EmailTemplateDto) { return this.email.previewOrganizationTemplate(req.user!, dto.templateKey, dto.subject, dto.body); }
   @Get('logs') logs(@Req() req: AuthenticatedRequest, @Query('page', new DefaultValuePipe(1), ParseIntPipe) page: number, @Query('pageSize', new DefaultValuePipe(25), ParseIntPipe) pageSize: number, @Query('category') category?: string, @Query('status', new ParseEnumPipe(EmailNotificationStatus, { optional: true })) status?: EmailNotificationStatus, @Query('search') search?: string) {
     return this.email.list(req.user!, page, pageSize, category, status, search);
   }

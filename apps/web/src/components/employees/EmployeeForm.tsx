@@ -6,7 +6,6 @@ import { currencyLabel, formatCurrency } from '@/lib/currency';
 import { useRouter } from 'next/navigation';
 import {
   createBranch,
-  createDepartment,
   createDesignation,
   createEmployee,
   createEmployeeProfileOption,
@@ -709,7 +708,6 @@ export function EmployeeForm({ mode, initial, onSave, onCancel }: EmployeeFormPr
           value={form.departmentId}
           options={departmentOptions}
           onChange={(value) => updateField('departmentId', value)}
-          onCreate={canCreateMasterData ? (name) => createNamedOption(createDepartment, setDepartments, name) : undefined}
         />
         <SearchableCreatableSelect
           label="Designation"

@@ -59,7 +59,19 @@ export class PublicRecruitmentService {
   async metadata(orgSlug: string, jobSlug: string) {
     const job = await this.publishedJob(orgSlug, jobSlug);
     const { id: _id, organizationId: _organizationId, ...publicJob } = job;
-    return publicJob;
+    const organization = await this.prisma.organization.findFirst({ where: { id: job.organizationId, status: 'ACTIVE', deletedAt: null }, select: { settings: true } });
+    const stored = organization?.settings && typeof organization.settings === 'object' && !Array.isArray(organization.settings)
+      ? organization.settings as Record<string, unknown> : {};
+    const seo = stored.seoSettings && typeof stored.seoSettings === 'object' && !Array.isArray(stored.seoSettings)
+      ? stored.seoSettings as Record<string, unknown> : {};
+    return { ...publicJob, seoSettings: {
+      metaTitle: typeof seo.metaTitle === 'string' ? seo.metaTitle : null,
+      metaDescription: typeof seo.metaDescription === 'string' ? seo.metaDescription : null,
+      canonicalUrl: typeof seo.canonicalUrl === 'string' ? seo.canonicalUrl : null,
+      ogTitle: typeof seo.ogTitle === 'string' ? seo.ogTitle : null,
+      ogDescription: typeof seo.ogDescription === 'string' ? seo.ogDescription : null,
+      ogImageUrl: typeof seo.ogImageUrl === 'string' ? seo.ogImageUrl : null,
+    } };
   }
 
   async detail(orgSlug: string, jobSlug: string, ip: string, utm: Pick<PublicJobEventDto, 'utmSource'|'utmMedium'|'utmCampaign'> = {}, authenticatedStaff = false) {

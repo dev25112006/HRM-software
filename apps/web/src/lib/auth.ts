@@ -84,7 +84,7 @@ function mapMe(body: unknown): AuthUser {
     firstName: String(user.firstName ?? ''),
     lastName: String(user.lastName ?? ''),
     avatarUrl: (user.avatarUrl as string | null | undefined) ?? null,
-    locale: user.locale === 'ar' ? 'ar' : 'en',
+    locale: user.locale === 'hi' ? 'hi' : 'en',
     role: body.role == null ? null : String(body.role),
     organization: org
       ? {

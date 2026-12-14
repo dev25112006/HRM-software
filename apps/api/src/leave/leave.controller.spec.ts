@@ -44,4 +44,14 @@ describe('LeaveController', () => {
 
     expect(guard.canActivate(context)).toBe(true);
   });
+
+  it('restricts leave application creation and personal application reads to employees', () => {
+    const controller = new LeaveController({ createApplication: jest.fn(), listMyApplications: jest.fn() } as any);
+    const admin = { user: { role: 'org_admin', permissions: ['leave.view', 'leave.request'] } } as any;
+    expect(() => controller.createApplication(admin, {} as any)).toThrow('available to employees only');
+    expect(() => controller.listMyApplications(admin, {} as any)).toThrow('available to employees only');
+    const employee = { user: { role: 'employee', permissions: ['leave.view', 'leave.request'] } } as any;
+    expect(() => controller.createApplication(employee, {} as any)).not.toThrow();
+    expect(() => controller.listMyApplications(employee, {} as any)).not.toThrow();
+  });
 });

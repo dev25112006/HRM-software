@@ -35,4 +35,10 @@ export class PersonalSettingsDto {
   @IsIn(['en', 'hi'])
   locale?: string;
 
+  @IsOptional() @IsString() @MaxLength(1000) currentAddress?: string;
+  @IsOptional() @IsString() @MaxLength(120) city?: string;
+  @IsOptional() @IsString() @MaxLength(120) state?: string;
+  @IsOptional() @IsString() @MaxLength(120) country?: string;
+  @IsOptional() @IsString() @MaxLength(24) @Matches(/^[\p{L}\p{N} \-]{0,24}$/u) postalCode?: string;
+
 }

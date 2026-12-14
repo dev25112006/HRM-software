@@ -219,6 +219,24 @@ enum EmployeeProfileOptionCategory {
   MARITAL_STATUS
 }
 
+enum PolicyStatus {
+  DRAFT
+  PUBLISHED
+  ARCHIVED
+}
+
+enum PolicyFieldType {
+  SHORT_TEXT
+  LONG_TEXT
+  NUMBER
+  DATE
+  DROPDOWN
+  MULTI_SELECT
+  CHECKBOX
+  URL
+  ATTACHMENT
+}
+
 model Organization {
   id       String             @id @default(uuid())
   name     String
@@ -308,6 +326,12 @@ model Organization {
   projectMembers                ProjectMember[]
   projectTaskAssignments        ProjectTaskAssignee[]
   projectTaskComments           ProjectTaskComment[]
+  projectTaskAttachments        ProjectTaskAttachment[]
+  policyCategories              PolicyCategory[]
+  policies                      Policy[]
+  policyVersions                PolicyVersion[]
+  policyCustomFields            PolicyCustomField[]
+  policyAcknowledgements        PolicyAcknowledgement[]
 
   @@index([slug])
   @@index([status])
@@ -335,6 +359,7 @@ model User {
   projectTasksCreated         ProjectTask[] @relation("ProjectTaskCreator")
   projectTaskAssignments      ProjectTaskAssignee[]
   projectTaskComments         ProjectTaskComment[]
+  projectTaskAttachments      ProjectTaskAttachment[]
   isActive                   Boolean   @default(true)
   lastLoginAt                DateTime?
 
@@ -398,6 +423,8 @@ model User {
   engagementPostsCreated           EngagementPost[]               @relation("EngagementPostCreator")
   engagementPostsUpdated           EngagementPost[]               @relation("EngagementPostUpdater")
   organizationHolidaysCreated       OrganizationHoliday[]          @relation("OrganizationHolidayCreator")
+  policyVersionsAuthored            PolicyVersion[]                @relation("PolicyVersionAuthor")
+  policyAcknowledgements            PolicyAcknowledgement[]        @relation("PolicyAcknowledgementUser")
 
   @@index([email])
   @@index([deletedAt])
@@ -423,6 +450,7 @@ model Role {
   platformInvitations     PlatformInvitation[]
   organizationInvitations OrganizationInvitation[]
   engagementAudienceRoles EngagementAudienceRole[]
+  policyAudience          PolicyAudienceRole[]
   // NOTE: Partial unique index for platform role keys cannot be expressed in
   // Prisma schema DSL. Required raw SQL (see migration plan):
   // CREATE UNIQUE INDEX IF NOT EXISTS role_platform_key_unique
@@ -589,6 +617,7 @@ model Department {
   shiftAssignments     EmployeeShiftAssignment[]
   employmentRecords    EmploymentRecord[]    @relation("EmploymentRecordDepartment")
   jobOpenings          JobOpening[]
+  policyAudience       PolicyAudienceDepartment[]
   holidays             OrganizationHoliday[]
   isActive             Boolean               @default(true)
 
@@ -624,6 +653,7 @@ model Designation {
   documentRequirements DocumentRequirement[]
   employmentRecords    EmploymentRecord[]    @relation("EmploymentRecordDesignation")
   jobOpenings          JobOpening[]
+  policyAudience       PolicyAudienceDesignation[]
 
   @@unique([organizationId, code])
   @@unique([id, organizationId])
@@ -680,6 +710,8 @@ model EmployeeProfile {
   assetRequests             AssetRequest[]
   lifecycleCases            EmployeeLifecycleCase[]
   engagementAudience        EngagementAudienceMember[]
+  policyAudience            PolicyAudienceEmployee[]
+  policyAcknowledgements    PolicyAcknowledgement[]
 
   @@unique([organizationId, employeeId])
   @@unique([id, organizationId])
@@ -1200,11 +1232,182 @@ model ProjectTask {
   creator User @relation("ProjectTaskCreator", fields: [createdById], references: [id], onDelete: Restrict)
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
+  archivedAt DateTime?
   assignees ProjectTaskAssignee[]
   comments ProjectTaskComment[]
+  attachments ProjectTaskAttachment[]
   @@unique([id, organizationId])
   @@index([organizationId, projectId, status, dueDate])
   @@index([organizationId, createdAt])
+}
+
+model ProjectTaskAttachment {
+  id String @id @default(uuid())
+  organizationId String
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  taskId String
+  task ProjectTask @relation(fields: [taskId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  storageKey String @unique
+  fileName String @db.VarChar(180)
+  mimeType String @db.VarChar(120)
+  fileSize Int
+  uploadedById String
+  uploadedBy User @relation(fields: [uploadedById], references: [id], onDelete: Restrict)
+  createdAt DateTime @default(now())
+  @@index([organizationId, taskId, createdAt])
+}
+
+model PolicyCategory {
+  id             String       @id @default(uuid())
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  name           String
+  description    String?      @db.VarChar(500)
+  icon           String       @default("shield-check") @db.VarChar(40)
+  color          String       @default("orange") @db.VarChar(24)
+  isSystem       Boolean      @default(false)
+  archivedAt     DateTime?
+  createdAt      DateTime     @default(now())
+  updatedAt      DateTime     @updatedAt
+  policies       PolicyVersion[]
+  @@unique([organizationId, name])
+  @@unique([id, organizationId])
+  @@index([organizationId, archivedAt])
+}
+
+model Policy {
+  id             String       @id @default(uuid())
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  reference      String       @db.VarChar(40)
+  currentVersion Int          @default(1)
+  archivedAt     DateTime?
+  deletedAt      DateTime?
+  createdAt      DateTime     @default(now())
+  updatedAt      DateTime     @updatedAt
+  versions       PolicyVersion[]
+  @@unique([organizationId, reference])
+  @@unique([id, organizationId])
+  @@index([organizationId, archivedAt, deletedAt])
+}
+
+model PolicyVersion {
+  id                     String       @id @default(uuid())
+  organizationId         String
+  organization           Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  policyId               String
+  policy                 Policy       @relation(fields: [policyId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  version                Int
+  title                  String       @db.VarChar(200)
+  description            String?      @db.VarChar(3000)
+  content                String       @db.Text
+  categoryId             String
+  category               PolicyCategory @relation(fields: [categoryId, organizationId], references: [id, organizationId], onDelete: Restrict)
+  status                 PolicyStatus @default(DRAFT)
+  storageKey             String?
+  documentName           String?      @db.VarChar(180)
+  documentMimeType       String?      @db.VarChar(120)
+  documentSize           Int?
+  effectiveDate          DateTime?    @db.Date
+  reviewDate             DateTime?    @db.Date
+  publishedAt            DateTime?
+  authorId               String
+  author                 User         @relation("PolicyVersionAuthor", fields: [authorId], references: [id], onDelete: Restrict)
+  acknowledgementRequired Boolean     @default(true)
+  acknowledgementDeadline DateTime?   @db.Date
+  renewAcknowledgement   Boolean      @default(false)
+  revisionNotes          String?      @db.VarChar(2000)
+  customValues           Json         @default("{}")
+  allEmployees           Boolean      @default(false)
+  createdAt              DateTime     @default(now())
+  updatedAt              DateTime     @updatedAt
+  departments            PolicyAudienceDepartment[]
+  designations           PolicyAudienceDesignation[]
+  employees              PolicyAudienceEmployee[]
+  roles                  PolicyAudienceRole[]
+  acknowledgements       PolicyAcknowledgement[]
+  @@unique([policyId, version])
+  @@unique([id, organizationId])
+  @@index([organizationId, status, publishedAt])
+  @@index([organizationId, categoryId, status])
+  @@index([policyId, version])
+  @@index([reviewDate])
+}
+
+model PolicyCustomField {
+  id             String          @id @default(uuid())
+  organizationId String
+  organization   Organization    @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  label          String          @db.VarChar(100)
+  helpText       String?         @db.VarChar(500)
+  type           PolicyFieldType
+  required       Boolean         @default(false)
+  options        Json            @default("[]")
+  position       Int             @default(0)
+  isActive       Boolean         @default(true)
+  createdAt      DateTime        @default(now())
+  updatedAt      DateTime        @updatedAt
+  @@unique([organizationId, label])
+  @@unique([id, organizationId])
+  @@index([organizationId, isActive, position])
+}
+
+model PolicyAudienceDepartment {
+  organizationId String
+  policyVersionId String
+  version PolicyVersion @relation(fields: [policyVersionId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  departmentId String
+  department Department @relation(fields: [departmentId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  @@id([policyVersionId, departmentId])
+  @@index([organizationId, departmentId])
+}
+
+model PolicyAudienceDesignation {
+  organizationId String
+  policyVersionId String
+  version PolicyVersion @relation(fields: [policyVersionId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  designationId String
+  designation Designation @relation(fields: [designationId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  @@id([policyVersionId, designationId])
+  @@index([organizationId, designationId])
+}
+
+model PolicyAudienceEmployee {
+  organizationId String
+  policyVersionId String
+  version PolicyVersion @relation(fields: [policyVersionId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  employeeProfileId String
+  employeeProfile EmployeeProfile @relation(fields: [employeeProfileId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  @@id([policyVersionId, employeeProfileId])
+  @@index([organizationId, employeeProfileId])
+}
+
+model PolicyAudienceRole {
+  organizationId String
+  policyVersionId String
+  version PolicyVersion @relation(fields: [policyVersionId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  roleId String
+  role Role @relation(fields: [roleId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  @@id([policyVersionId, roleId])
+  @@index([organizationId, roleId])
+}
+
+model PolicyAcknowledgement {
+  id String @id @default(uuid())
+  organizationId String
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  policyVersionId String
+  version PolicyVersion @relation(fields: [policyVersionId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  employeeProfileId String
+  employeeProfile EmployeeProfile @relation(fields: [employeeProfileId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  userId String
+  user User @relation("PolicyAcknowledgementUser", fields: [userId], references: [id], onDelete: Restrict)
+  readAt DateTime?
+  acknowledgedAt DateTime?
+  createdAt DateTime @default(now())
+  @@unique([organizationId, policyVersionId, employeeProfileId])
+  @@index([organizationId, employeeProfileId, acknowledgedAt])
+  @@index([organizationId, policyVersionId, acknowledgedAt])
 }
 
 model ProjectTaskAssignee {
@@ -1388,17 +1591,29 @@ model DocumentVersion {
 }
 
 model StoredFile {
-  storageKey     String   @id
-  content        Bytes?  @db.ByteA
-  provider       String   @default("postgres")
-  objectKey      String?  @unique
-  organizationId String?
-  ownerId        String?
-  category       String?
-  originalName   String?
-  mimeType       String?
-  fileSize       Int?
-  createdAt      DateTime @default(now())
+  storageKey                  String   @id
+  content                     Bytes?  @db.ByteA
+  provider                    String   @default("postgres")
+  objectKey                   String?  @unique
+  assetId                     String?  @unique
+  resourceType                String?
+  deliveryType                String?
+  format                      String?
+  organizationId              String?
+  ownerId                     String?
+  category                    String?
+  originalName                String?
+  mimeType                    String?
+  fileSize                    Int?
+  cloudinaryMigrationStatus   String   @default("NOT_STARTED")
+  cloudinaryMigratedAt        DateTime?
+  cloudinaryMigrationError    String?
+  migrationSourceProvider     String?
+  migrationSourceObjectKey    String?
+  createdAt                   DateTime @default(now())
+
+  @@index([provider, cloudinaryMigrationStatus, createdAt])
+  @@index([organizationId, category, createdAt])
 }
 
 model DocumentReview {

@@ -15,18 +15,18 @@ const PERMISSION: Record<string, string> = {
   projects: 'projects.view', assets: 'assets.manage', helpdesk: 'helpdesk.manage', training: 'training.manage', onboarding: 'lifecycle.view',
 };
 const REPORT_EXPORT_FIELDS: Record<string, Record<string, string | string[]>> = {
-  workforce: { headcount: ['total', 'active', 'inactive'], directory: 'rows', 'employee-status': 'byStatus', department: 'byDepartment', designation: 'byDesignation', 'employment-type': 'byEmploymentType', joiners: 'joinersByMonth' },
-  attendance: { 'daily-register': 'history', 'status-summary': 'byStatus', department: 'byDepartment', 'late-arrivals': 'history', absenteeism: 'history' },
-  leave: { 'leave-register': 'recentApplications', status: 'byStatus', type: 'byType', department: 'byDepartment' },
+  workforce: { headcount: ['total', 'active', 'inactive'], directory: 'rows', 'employee-status': 'byStatus', department: 'byDepartment', designation: 'byDesignation', 'employment-type': 'byEmploymentType', joiners: 'joinersByMonth', 'joiner-register': 'recentJoiners', 'exit-summary': 'exits' },
+  attendance: { 'daily-register': 'history', 'status-summary': 'byStatus', department: 'byDepartment', 'late-arrivals': 'history', absenteeism: 'history', 'monthly-summary': 'trendByStatus', 'early-departures': 'history' },
+  leave: { 'leave-register': 'recentApplications', status: 'byStatus', type: 'byType', department: 'byDepartment', balances: 'balanceSummary', 'monthly-trends': 'byMonthAndType' },
   payroll: { summary: 'totals', 'period-status': 'byStatus', 'monthly-cost': 'byMonth', 'department-cost': 'byDepartment' },
-  recruitment: { pipeline: 'applicationsByStage' },
-  documents: { verification: 'currentVersionsByStatus', department: 'byDepartment' },
-  vendors: { register: 'rows', status: 'byStatus', category: 'byCategory' },
-  projects: { tasks: 'rows', 'task-status': 'byTaskStatus', 'project-status': 'byProjectStatus' },
-  assets: { inventory: 'rows', status: 'byStatus', category: 'byCategory' },
-  helpdesk: { register: 'rows', status: 'byStatus', priority: 'byPriority', category: 'byCategory' },
-  training: { programs: 'rows', completion: 'byStatus', department: 'byDepartment' },
-  onboarding: { cases: 'rows', status: 'byStatus' },
+  recruitment: { pipeline: 'applicationsByStage', 'application-register': 'applicationRows', 'opening-status': 'jobsByStatus', 'application-trend': 'applicationsByMonth', 'hiring-activity': 'hiringActivity' },
+  documents: { verification: 'currentVersionsByStatus', department: 'byDepartment', 'completion-summary': 'completion' },
+  vendors: { register: 'rows', status: 'byStatus', category: 'byCategory', purchases: 'purchases', 'purchases-by-vendor': 'purchasesByVendor' },
+  projects: { tasks: 'rows', 'task-status': 'byTaskStatus', 'project-status': 'byProjectStatus', 'overdue-tasks': 'rows' },
+  assets: { inventory: 'rows', status: 'byStatus', category: 'byCategory', 'assignment-status': 'assignmentsByStatus' },
+  helpdesk: { register: 'rows', status: 'byStatus', priority: 'byPriority', category: 'byCategory', 'monthly-trend': 'createdByMonth' },
+  training: { programs: 'rows', completion: 'byStatus', department: 'byDepartment', 'completion-summary': 'trainingSummary' },
+  onboarding: { cases: 'rows', status: 'byStatus', 'task-status': 'requiredTasksByStatus' },
 };
 
 @Injectable()
@@ -247,15 +247,21 @@ export class ReportsService {
   async recruitment(actor: Actor, query: ReportQueryDto) {
     const { organizationId } = await this.authorize(actor, 'recruitment'); const { from, to } = this.range(query);
     const jobDimensions: Prisma.JobOpeningWhereInput = { organizationId, ...(query.departmentId ? { departmentId: query.departmentId } : {}), ...(query.designationId ? { designationId: query.designationId } : {}) };
-    const [openJobs, openPositions, closedJobs, applicants, stages, interviews] = await Promise.all([
+    const applicationWhere: Prisma.JobApplicationWhereInput = { organizationId, appliedAt: { gte: from, lte: to }, jobOpening: { is: jobDimensions } };
+    const [openJobs, openPositions, closedJobs, applicants, stages, interviews, jobsByStatus, applicationDates, applicationRows] = await Promise.all([
       this.prisma.jobOpening.count({ where: { ...jobDimensions, isArchived: false, status: { in: ['OPEN', 'ACTIVE', 'PUBLISHED'] }, createdAt: { gte: from, lte: to } } }),
       this.prisma.jobOpening.count({ where: { ...jobDimensions, isArchived: false, status: { in: ['OPEN', 'ACTIVE', 'PUBLISHED'] } } }),
       this.prisma.jobOpening.count({ where: { ...jobDimensions, OR: [{ isArchived: true }, { status: { in: ['CLOSED', 'CANCELLED'] } }], createdAt: { gte: from, lte: to } } }),
-      this.prisma.jobApplication.count({ where: { organizationId, appliedAt: { gte: from, lte: to }, jobOpening: { is: jobDimensions } } }),
-      this.prisma.jobApplication.groupBy({ by: ['stage'], where: { organizationId, appliedAt: { gte: from, lte: to }, jobOpening: { is: jobDimensions } }, _count: { _all: true } }),
+      this.prisma.jobApplication.count({ where: applicationWhere }),
+      this.prisma.jobApplication.groupBy({ by: ['stage'], where: applicationWhere, _count: { _all: true } }),
       this.prisma.interview.count({ where: { organizationId, createdAt: { gte: from, lte: to }, ...(query.departmentId || query.designationId ? { jobOpening: { is: jobDimensions } } : {}) } }),
+      this.prisma.jobOpening.groupBy({ by: ['status'], where: { ...jobDimensions, isArchived: false, createdAt: { gte: from, lte: to } }, _count: { _all: true } }),
+      this.prisma.jobApplication.groupBy({ by: ['appliedAt'], where: applicationWhere, _count: { _all: true }, orderBy: { appliedAt: 'asc' } }),
+      this.prisma.jobApplication.findMany({ where: applicationWhere, orderBy: { appliedAt: 'desc' }, skip: (query.page - 1) * query.limit, take: query.limit, select: { referenceNumber: true, stage: true, appliedAt: true, source: true, jobOpening: { select: { title: true } } } }),
     ]);
-    return { openJobs, openPositions, closedJobs, applicants, interviews, applicationsByStage: stages.map((r) => ({ stage: r.stage, count: r._count._all })) };
+    const applicationMonths = new Map<string, number>();
+    for (const row of applicationDates) { const month = row.appliedAt.toISOString().slice(0, 7); applicationMonths.set(month, (applicationMonths.get(month) ?? 0) + row._count._all); }
+    return { openJobs, openPositions, closedJobs, applicants, interviews, applicationRows, hiringActivity: { openJobs, openPositions, closedJobs, applicants, interviews }, applicationsByStage: stages.map((r) => ({ stage: r.stage, count: r._count._all })), jobsByStatus: jobsByStatus.map((row) => ({ status: row.status, count: row._count._all })), applicationsByMonth: [...applicationMonths].map(([month, count]) => ({ month, count })) };
   }
 
   async documents(actor: Actor, query: ReportQueryDto) {
@@ -324,15 +330,20 @@ export class ReportsService {
     if (query.status && !['ACTIVE', 'PENDING', 'ON_HOLD', 'INACTIVE'].includes(query.status)) throw new BadRequestException('Invalid vendor status filter');
     const where: Prisma.VendorWhereInput = { organizationId, archivedAt: null, ...(query.status ? { status: query.status as Prisma.EnumVendorStatusFilter['equals'] } : {}) };
     const { from, to } = this.range(query);
-    const [total, byStatus, byCategory, rows, created] = await Promise.all([
+    const purchaseWhere: Prisma.VendorPurchaseWhereInput = { organizationId, status: 'VALID', purchaseDate: { gte: from, lte: to } };
+    const [total, byStatus, byCategory, rows, created, purchaseCount, purchaseTotal, purchaseGroups] = await Promise.all([
       this.prisma.vendor.count({ where }),
       this.prisma.vendor.groupBy({ by: ['status'], where, _count: { _all: true } }),
       this.prisma.vendor.groupBy({ by: ['category'], where, _count: { _all: true }, orderBy: { category: 'asc' } }),
       this.prisma.vendor.findMany({ where: { ...where, createdAt: { gte: from, lte: to } }, orderBy: { createdAt: 'desc' }, skip: (query.page - 1) * query.limit, take: query.limit, select: { id: true, vendorCode: true, vendorName: true, category: true, status: true, createdAt: true } }),
       this.prisma.vendor.groupBy({ by: ['createdAt'], where: { ...where, createdAt: { gte: from, lte: to } }, _count: { _all: true }, orderBy: { createdAt: 'asc' } }),
+      this.prisma.vendorPurchase.count({ where: purchaseWhere }),
+      this.prisma.vendorPurchase.aggregate({ where: purchaseWhere, _sum: { totalAmount: true } }),
+      this.prisma.vendorPurchase.groupBy({ by: ['vendorId'], where: purchaseWhere, _sum: { totalAmount: true }, _count: { _all: true } }),
     ]);
     const trends = new Map<string, number>(); for (const row of created) { const month = row.createdAt.toISOString().slice(0, 7); trends.set(month, (trends.get(month) ?? 0) + row._count._all); }
-    return { total, byStatus: byStatus.map((r) => ({ status: r.status, count: r._count._all })), byCategory: byCategory.map((r) => ({ category: r.category, count: r._count._all })), rows, page: query.page, limit: query.limit, trend: [...trends].map(([month, count]) => ({ month, count })), note: 'Vendor records only. Purchase orders, invoices, and payments are not tracked in this report.' };
+    const purchaseVendors = await this.prisma.vendor.findMany({ where: { organizationId, id: { in: purchaseGroups.map((row) => row.vendorId) } }, select: { id: true, vendorName: true } });
+    return { total, byStatus: byStatus.map((r) => ({ status: r.status, count: r._count._all })), byCategory: byCategory.map((r) => ({ category: r.category, count: r._count._all })), rows, page: query.page, limit: query.limit, trend: [...trends].map(([month, count]) => ({ month, count })), purchases: { count: purchaseCount, totalAmount: Number(purchaseTotal._sum.totalAmount ?? 0) }, purchasesByVendor: purchaseGroups.map((row) => ({ vendor: purchaseVendors.find((vendor) => vendor.id === row.vendorId)?.vendorName ?? 'Unknown vendor', purchaseCount: row._count._all, totalAmount: row._sum.totalAmount })), note: 'Vendor records and valid vendor purchases only. Sales revenue and a formal invoice register are not tracked.' };
   }
 
   async projects(actor: Actor, query: ReportQueryDto) {
@@ -365,21 +376,24 @@ export class ReportsService {
   async helpdesk(actor: Actor, query: ReportQueryDto) {
     const { organizationId } = await this.authorize(actor, 'helpdesk'); const { from, to } = this.range(query);
     const where: Prisma.SupportTicketWhereInput = { organizationId, createdAt: { gte: from, lte: to }, ...(query.status ? { status: query.status } : {}), ...(query.priority ? { priority: query.priority } : {}), ...(query.departmentId ? { departmentId: query.departmentId } : {}), ...(query.designationId ? { employeeProfile: { designationId: query.designationId, deletedAt: null } } : {}) };
-    const [total, byStatus, byPriority, byCategory, rows, resolution] = await Promise.all([
+    const [total, byStatus, byPriority, byCategory, rows, resolution, createdDates] = await Promise.all([
       this.prisma.supportTicket.count({ where }), this.prisma.supportTicket.groupBy({ by: ['status'], where, _count: { _all: true } }),
       this.prisma.supportTicket.groupBy({ by: ['priority'], where, _count: { _all: true } }), this.prisma.supportTicket.groupBy({ by: ['category'], where, _count: { _all: true } }),
       this.prisma.supportTicket.findMany({ where, orderBy: { createdAt: 'desc' }, skip: (query.page - 1) * query.limit, take: query.limit, select: { id: true, subject: true, category: true, priority: true, status: true, createdAt: true, resolvedAt: true, department: { select: { name: true } }, employeeProfile: { select: { employeeId: true, user: { select: { firstName: true, lastName: true } } } } } }),
       this.prisma.$queryRaw<Array<{ averageHours: number | null }>>(Prisma.sql`
-        SELECT AVG(EXTRACT(EPOCH FROM ("resolvedAt" - "createdAt")) / 3600)::float8 AS "averageHours"
+        SELECT AVG(EXTRACT(EPOCH FROM (st."resolvedAt" - st."createdAt")) / 3600)::float8 AS "averageHours"
         FROM "SupportTicket" st JOIN "EmployeeProfile" ep ON ep."id" = st."employeeProfileId" AND ep."organizationId" = st."organizationId" AND ep."deletedAt" IS NULL
         WHERE st."organizationId" = ${organizationId} AND st."createdAt" >= ${from} AND st."createdAt" <= ${to}
           AND st."resolvedAt" IS NOT NULL ${query.departmentId ? Prisma.sql`AND st."departmentId" = ${query.departmentId}` : Prisma.empty}
           ${query.designationId ? Prisma.sql`AND ep."designationId" = ${query.designationId}` : Prisma.empty}
           ${query.status ? Prisma.sql`AND st."status" = ${query.status}` : Prisma.empty}
           ${query.priority ? Prisma.sql`AND st."priority" = ${query.priority}` : Prisma.empty}`),
+      this.prisma.supportTicket.groupBy({ by: ['createdAt'], where, _count: { _all: true }, orderBy: { createdAt: 'asc' } }),
     ]);
     const averageResolutionHours = resolution[0]?.averageHours == null ? null : Math.round(resolution[0].averageHours * 10) / 10;
-    return { total, byStatus: byStatus.map((r) => ({ status: r.status, count: r._count._all })), byPriority: byPriority.map((r) => ({ priority: r.priority, count: r._count._all })), byCategory: byCategory.map((r) => ({ category: r.category, count: r._count._all })), averageResolutionHours, rows, page: query.page, limit: query.limit, note: 'Average resolution time is the database average of resolved tickets in the selected period.' };
+    const ticketMonths = new Map<string, number>();
+    for (const row of createdDates) { const month = row.createdAt.toISOString().slice(0, 7); ticketMonths.set(month, (ticketMonths.get(month) ?? 0) + row._count._all); }
+    return { total, byStatus: byStatus.map((r) => ({ status: r.status, count: r._count._all })), byPriority: byPriority.map((r) => ({ priority: r.priority, count: r._count._all })), byCategory: byCategory.map((r) => ({ category: r.category, count: r._count._all })), averageResolutionHours, createdByMonth: [...ticketMonths].map(([month, count]) => ({ month, count })), rows, page: query.page, limit: query.limit, note: 'Average resolution time is the database average of resolved tickets in the selected period.' };
   }
 
   async training(actor: Actor, query: ReportQueryDto) {
@@ -395,21 +409,23 @@ export class ReportsService {
     const departmentIds = byDepartment.map((r) => r.employeeProfileId);
     const employeeDepartments = await this.prisma.employeeProfile.findMany({ where: { organizationId, id: { in: departmentIds } }, select: { id: true, department: { select: { name: true } } } });
     const departments = new Map<string, number>(); for (const e of employeeDepartments) { const d = e.department?.name ?? 'Unassigned'; departments.set(d, (departments.get(d) ?? 0) + 1); }
-    return { programs, activePrograms, totalEnrollments, completed, completionRate: totalEnrollments ? Math.round(100 * completed / totalEnrollments) : 0, byStatus: byStatus.map((r) => ({ status: r.status, count: r._count._all })), byDepartment: [...departments].map(([department, employees]) => ({ department, employees })), rows, page: query.page, limit: query.limit };
+    const completionRate = totalEnrollments ? Math.round(100 * completed / totalEnrollments) : 0;
+    return { programs, activePrograms, totalEnrollments, completed, completionRate, trainingSummary: { programs, activePrograms, totalEnrollments, completed, completionRate }, byStatus: byStatus.map((r) => ({ status: r.status, count: r._count._all })), byDepartment: [...departments].map(([department, employees]) => ({ department, employees })), rows, page: query.page, limit: query.limit };
   }
 
   async onboarding(actor: Actor, query: ReportQueryDto) {
     const { organizationId } = await this.authorize(actor, 'onboarding'); const { from, to } = this.range(query);
     const where: Prisma.EmployeeLifecycleCaseWhereInput = { organizationId, type: 'ONBOARDING', effectiveDate: { gte: from, lte: to }, employeeProfile: { deletedAt: null, ...(query.departmentId ? { departmentId: query.departmentId } : {}), ...(query.designationId ? { designationId: query.designationId } : {}) }, status: query.status ? query.status as never : { not: 'CANCELLED' } };
-    const [total, byStatus, rows, pendingTasks, taskTotal, completedTasks] = await Promise.all([
+    const [total, byStatus, rows, pendingTasks, taskTotal, completedTasks, requiredTasksByStatus] = await Promise.all([
       this.prisma.employeeLifecycleCase.count({ where }), this.prisma.employeeLifecycleCase.groupBy({ by: ['status'], where, _count: { _all: true } }),
       this.prisma.employeeLifecycleCase.findMany({ where, orderBy: { effectiveDate: 'desc' }, skip: (query.page - 1) * query.limit, take: query.limit, select: { id: true, title: true, status: true, effectiveDate: true, completedAt: true, employeeProfile: { select: { employeeId: true, department: { select: { name: true } }, user: { select: { firstName: true, lastName: true } } } }, tasks: { where: { required: true }, select: { status: true, dueAt: true } } } }),
       this.prisma.employeeLifecycleTask.count({ where: { organizationId, caseId: { in: (await this.prisma.employeeLifecycleCase.findMany({ where, select: { id: true } })).map((r) => r.id) }, required: true, status: { not: 'COMPLETED' } } }),
       this.prisma.employeeLifecycleTask.count({ where: { organizationId, lifecycleCase: { is: where }, required: true } }),
       this.prisma.employeeLifecycleTask.count({ where: { organizationId, lifecycleCase: { is: where }, required: true, status: 'COMPLETED' } }),
+      this.prisma.employeeLifecycleTask.groupBy({ by: ['status'], where: { organizationId, lifecycleCase: { is: where }, required: true }, _count: { _all: true } }),
     ]);
     const completed = byStatus.find((r) => r.status === 'COMPLETED')?._count._all ?? 0;
-    return { total, completed, inProgress: byStatus.find((r) => r.status === 'IN_PROGRESS')?._count._all ?? 0, pendingApproval: byStatus.find((r) => r.status === 'PENDING_APPROVAL')?._count._all ?? 0, completionRate: total ? Math.round(100 * completed / total) : 0, pendingTasks, taskCompletionRate: taskTotal ? Math.round(100 * completedTasks / taskTotal) : 0, byStatus: byStatus.map((r) => ({ status: r.status, count: r._count._all })), rows, page: query.page, limit: query.limit, note: 'Onboarding cases only. Completion duration is not shown because case creation and effective dates represent different workflow events.' };
+    return { total, completed, inProgress: byStatus.find((r) => r.status === 'IN_PROGRESS')?._count._all ?? 0, pendingApproval: byStatus.find((r) => r.status === 'PENDING_APPROVAL')?._count._all ?? 0, completionRate: total ? Math.round(100 * completed / total) : 0, pendingTasks, taskCompletionRate: taskTotal ? Math.round(100 * completedTasks / taskTotal) : 0, requiredTasksByStatus: requiredTasksByStatus.map((row) => ({ status: row.status, count: row._count._all })), byStatus: byStatus.map((r) => ({ status: r.status, count: r._count._all })), rows, page: query.page, limit: query.limit, note: 'Onboarding cases only. Completion duration is not shown because case creation and effective dates represent different workflow events.' };
   }
 
   async personal(actor: Actor, query: ReportQueryDto) {

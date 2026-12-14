@@ -3,6 +3,7 @@ import { resolve } from 'node:path';
 import { readFileSync } from 'node:fs';
 import { AttendanceSource, AttendanceStatus, DocumentCategory, EmploymentType, Prisma, RoleScope, VendorStatus } from '@prisma/client';
 import { hashPassword, verifyPassword } from '../auth/crypto';
+import { AuthService } from '../auth/auth.service';
 import { PlatformService } from '../platform/platform.service';
 import { PlanEntitlementService } from '../services/plan-entitlement.service';
 import { CommerceService } from '../commerce/commerce.service';
@@ -25,7 +26,7 @@ const prisma = new PrismaService();
 const provisioning = new ProvisioningService(prisma);
 const commerce = new CommerceService(prisma, provisioning);
 const planEntitlements = new PlanEntitlementService(prisma);
-const platform = new PlatformService(prisma, planEntitlements, commerce, provisioning);
+const platform = new PlatformService(prisma, planEntitlements, commerce, provisioning, new AuthService(prisma));
 const DEMOS = [
   {
     key: 'professional', name: 'Professional Demo Organization', slug: 'people-pilot-professional-demo',
@@ -41,7 +42,7 @@ const DEMOS = [
   {
     key: 'enterprise', name: 'Enterprise Demo Organization', slug: 'people-pilot-enterprise-demo',
     plan: 'enterprise', maxUsers: 60, maxEmployees: 60, maxDepartments: undefined, flat: ENTERPRISE_MONTHLY_PRICE_MINOR, yearly: ENTERPRISE_YEARLY_PRICE_MINOR, perUser: 5900,
-    modules: ['dashboard', 'employees', 'onboarding-offboarding', 'employee-engagement', 'attendance', 'leave', 'recruitment', 'payroll', 'reports', 'settings', 'vendors', 'projects', 'documents', 'ai-reporting', 'asset-management', 'employee-helpdesk', 'training-development', 'advanced-analytics'],
+    modules: ['dashboard', 'employees', 'onboarding-offboarding', 'employee-engagement', 'attendance', 'leave', 'recruitment', 'payroll', 'reports', 'settings', 'vendors', 'projects', 'policy-compliance', 'documents', 'ai-reporting', 'asset-management', 'employee-helpdesk', 'training-development', 'advanced-analytics'],
     locationRequired: true,
     identities: [
       ['org_admin', 'DEMO_ENTERPRISE_ADMIN_EMAIL', 'DEMO_ENTERPRISE_ADMIN_PASSWORD', 'Demo Enterprise', 'Admin', 'PE-ADMIN'],
@@ -52,7 +53,7 @@ const DEMOS = [
   {
     key: 'enterprise2', name: 'Enterprise Demo Organization 2', slug: 'enterprise-demo-2',
     plan: 'enterprise', maxUsers: 60, maxEmployees: 60, maxDepartments: undefined, flat: ENTERPRISE_MONTHLY_PRICE_MINOR, yearly: ENTERPRISE_YEARLY_PRICE_MINOR, perUser: 5900,
-    modules: ['dashboard', 'employees', 'onboarding-offboarding', 'employee-engagement', 'attendance', 'leave', 'recruitment', 'payroll', 'reports', 'settings', 'vendors', 'projects', 'documents', 'ai-reporting', 'asset-management', 'employee-helpdesk', 'training-development', 'advanced-analytics'],
+    modules: ['dashboard', 'employees', 'onboarding-offboarding', 'employee-engagement', 'attendance', 'leave', 'recruitment', 'payroll', 'reports', 'settings', 'vendors', 'projects', 'policy-compliance', 'documents', 'ai-reporting', 'asset-management', 'employee-helpdesk', 'training-development', 'advanced-analytics'],
     locationRequired: true,
     identities: [
       ['org_admin', 'DEMO_ENTERPRISE_2_ADMIN_EMAIL', 'DEMO_ENTERPRISE_2_ADMIN_PASSWORD', 'Enterprise Demo 2', 'Admin', 'PE2-ADMIN'],

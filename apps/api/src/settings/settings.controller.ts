@@ -101,6 +101,13 @@ export class SettingsController {
     );
   }
 
+  @Get('organization/languages')
+  async getOrganizationLanguageSettings(@Req() req: AuthenticatedRequest) {
+    const organizationId = req.user?.orgId;
+    if (!organizationId) throw new ForbiddenException('Organization ID required');
+    return this.settingsService.getOrganizationLanguageSettings(organizationId, this.getUserId(req));
+  }
+
   @Patch('organization')
   async updateOrganizationSettings(
     @Body() dto: OrganizationSettingsDto,
@@ -216,6 +223,7 @@ export class SettingsController {
   ) {
     return this.settingsService.getPersonalSettings(
       this.getUserId(req),
+      req.user?.orgId ?? null,
     );
   }
 
@@ -269,6 +277,11 @@ export class SettingsController {
   @Get('personal/sessions')
   listPersonalSessions(@Req() req: AuthenticatedRequest) {
     return this.settingsService.listPersonalSessions(this.getUserId(req), req.user?.sid);
+  }
+
+  @Get('personal/security-activity')
+  listPersonalSecurityActivity(@Req() req: AuthenticatedRequest) {
+    return this.settingsService.listPersonalSecurityActivity(this.getUserId(req));
   }
 
   @Delete('personal/sessions/:sessionId')

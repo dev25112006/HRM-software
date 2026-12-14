@@ -121,7 +121,7 @@ export function Topbar({
           {hasOrganizationLogo
             ? <PrivateImage src={`${API_BASE_URL}/settings/organization/logo`} alt="" className="h-8 w-8 rounded-md object-contain" />
             : <DashboardBrandLogo user={user} className="h-6 w-20" />}
-          <span title={organizationName || user.organization.name} className="hidden max-w-40 truncate text-sm font-semibold text-foreground sm:block">{organizationName || user.organization.name}</span>
+          <span title={organizationName || user.organization.name} className="hidden max-w-[28vw] truncate text-sm font-semibold text-foreground sm:block xl:max-w-96">{organizationName || user.organization.name}</span>
         </div>}
 
         <button

@@ -7,7 +7,7 @@ describe('DocumentStorage', () => {
   const prisma: any = {
     $executeRaw: jest.fn(async (query: TemplateStringsArray, ...values: unknown[]) => {
       const sql = query.join('');
-      if (sql.includes('INSERT INTO "StoredFile"')) rows.set(String(values[0]), { storageKey: values[0], content: values[1], provider: values[2], objectKey: values[3], organizationId: values[4], ownerId: values[5], category: values[6], originalName: values[7], mimeType: values[8], fileSize: values[9] });
+      if (sql.includes('INSERT INTO "StoredFile"')) rows.set(String(values[0]), { storageKey: values[0], content: values[1], provider: values[2], objectKey: values[3], assetId: values[4], resourceType: values[5], deliveryType: values[6], format: values[7], organizationId: values[8], ownerId: values[9], category: values[10], originalName: values[11], mimeType: values[12], fileSize: values[13], cloudinaryMigrationStatus: values[14] });
       else if (sql.includes('DELETE FROM "StoredFile"')) rows.delete(String(values[0]));
       return 1;
     }),
@@ -91,7 +91,7 @@ describe('DocumentStorage', () => {
     const cloudPrisma = {
       $executeRaw: jest.fn(async (query: TemplateStringsArray, ...values: unknown[]) => {
         const sql = query.join('');
-        if (sql.includes('INSERT INTO "StoredFile"')) storedRows.set(String(values[0]), { storageKey: values[0], content: values[1], provider: values[2], objectKey: values[3], organizationId: values[4], ownerId: values[5], category: values[6], originalName: values[7], mimeType: values[8], fileSize: values[9] });
+        if (sql.includes('INSERT INTO "StoredFile"')) storedRows.set(String(values[0]), { storageKey: values[0], content: values[1], provider: values[2], objectKey: values[3], assetId: values[4], resourceType: values[5], deliveryType: values[6], format: values[7], organizationId: values[8], ownerId: values[9], category: values[10], originalName: values[11], mimeType: values[12], fileSize: values[13], cloudinaryMigrationStatus: values[14] });
         else if (sql.includes('DELETE FROM "StoredFile"')) storedRows.delete(String(values[0]));
         return 1;
       }),
@@ -106,6 +106,37 @@ describe('DocumentStorage', () => {
       await expect(cloudStorage.fileExists(file.storageKey)).resolves.toBe(true);
       await cloudStorage.remove(file.storageKey);
       expect(cloud.remove).toHaveBeenCalledWith(cloud.upload.mock.calls[0]?.[0]);
+    } finally {
+      if (previousProvider === undefined) delete process.env.STORAGE_PROVIDER; else process.env.STORAGE_PROVIDER = previousProvider;
+    }
+  });
+
+  it('stores Cloudinary documents as authenticated raw assets under generated tenant folders', async () => {
+    const previousProvider = process.env.STORAGE_PROVIDER;
+    process.env.STORAGE_PROVIDER = 'cloudinary';
+    const pdf = Buffer.from('%PDF-1.7\n%%EOF');
+    const storedRows = new Map<string, Record<string, unknown>>();
+    const prismaMock = {
+      $executeRaw: jest.fn(async (query: TemplateStringsArray, ...values: unknown[]) => {
+        if (query.join('').includes('INSERT INTO "StoredFile"')) storedRows.set(String(values[0]), { storageKey: values[0], content: values[1], provider: values[2], objectKey: values[3], assetId: values[4], resourceType: values[5], deliveryType: values[6], format: values[7], organizationId: values[8], ownerId: values[9], category: values[10], originalName: values[11], mimeType: values[12], fileSize: values[13], cloudinaryMigrationStatus: values[14] });
+        return 1;
+      }),
+      $queryRaw: jest.fn(async (_query: TemplateStringsArray, ...values: unknown[]) => { const row = storedRows.get(String(values[0])); return row ? [row] : []; }),
+    } as never;
+    const cloud = {
+      upload: jest.fn().mockResolvedValue({ assetId: 'asset-id', publicId: 'people-pilot-hrm/organizations/org-a/employee-documents/file.pdf', resourceType: 'raw', deliveryType: 'authenticated', format: 'pdf', bytes: pdf.length }),
+      read: jest.fn().mockResolvedValue(pdf), exists: jest.fn().mockResolvedValue(true), remove: jest.fn().mockResolvedValue(undefined),
+    };
+    try {
+      const cloudStorage = new DocumentStorage(prismaMock, undefined, cloud as never);
+      const organizationId = '4bd59a84-8204-4bb2-a30b-c6b6782e1378';
+      const stored = await cloudStorage.save({ buffer: pdf, size: pdf.length, originalname: 'offer.pdf', mimetype: 'application/pdf' }, { organizationId, category: 'employee-documents' });
+      expect(cloud.upload).toHaveBeenCalledWith(expect.objectContaining({ resourceType: 'raw', organizationId, category: 'employee-documents', data: pdf, publicId: expect.stringMatching(new RegExp(`^people-pilot-hrm/organizations/${organizationId}/employee-documents/[0-9a-f-]+\\.pdf$`)) }));
+      expect(storedRows.get(stored.storageKey)).toMatchObject({ provider: 'cloudinary', resourceType: 'raw', deliveryType: 'authenticated', organizationId, category: 'employee-documents', content: null, cloudinaryMigrationStatus: 'NOT_REQUIRED' });
+      await expect(cloudStorage.read(stored.storageKey)).resolves.toEqual(pdf);
+      await expect(cloudStorage.fileExists(stored.storageKey)).resolves.toBe(true);
+      await cloudStorage.remove(stored.storageKey);
+      expect(cloud.remove).toHaveBeenCalledWith('people-pilot-hrm/organizations/org-a/employee-documents/file.pdf', 'raw');
     } finally {
       if (previousProvider === undefined) delete process.env.STORAGE_PROVIDER; else process.env.STORAGE_PROVIDER = previousProvider;
     }

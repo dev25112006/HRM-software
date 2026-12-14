@@ -1,4 +1,4 @@
-import { BadRequestException, Controller, Get, HttpCode, HttpStatus, Post, Query, Req, Res, UploadedFile, UseGuards, UseInterceptors } from '@nestjs/common';
+import { BadRequestException, Controller, Get, HttpCode, HttpStatus, Post, Query, Req, Res, StreamableFile, UploadedFile, UseGuards, UseInterceptors } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
 import type { Response } from 'express';
 import { AuthenticatedRequest } from '../auth/auth.types';
@@ -40,7 +40,7 @@ export class ReportsController {
     const result = await this.reports.exportReport(req.user as JwtPayload, query.section ?? 'overview', query, query.format ?? 'csv');
     res.setHeader('Content-Type', result.contentType);
     res.setHeader('Content-Disposition', `attachment; filename="${result.filename}"`);
-    return result.body;
+    return result.body instanceof Buffer ? new StreamableFile(result.body) : result.body;
   }
 
   @Get('import/employees/template') @Permissions('employees.create')

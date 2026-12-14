@@ -373,7 +373,7 @@ export function AppShell({
         onLogout={handleLogout}
       />
 
-      <div className="flex min-w-0 flex-1 flex-col">
+      <div className="flex min-h-screen min-w-0 flex-1 flex-col">
         <Topbar
           onMenuClick={() =>
             setSidebarOpen((value) => !value)
@@ -430,4 +430,6 @@ export function AppShell({
 
       {user && ['employee', 'hr_manager', 'org_admin'].includes(user.role ?? '') && user.planModules?.includes('ai-reporting') && <EnterpriseEmployeeChatbot />}
     </div>
-    </EngagementAccessP
+    </EngagementAccessProvider>
+  );
+}

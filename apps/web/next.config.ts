@@ -3,7 +3,10 @@ import { PHASE_DEVELOPMENT_SERVER } from 'next/constants';
 import path from 'node:path';
 
 const nextConfig = (phase: string): NextConfig => {
-  const configuredApiUrl = process.env.API_INTERNAL_URL?.trim() || 'http://127.0.0.1:4000';
+  const configuredApiHostPort = process.env.API_INTERNAL_HOSTPORT?.trim();
+  const configuredApiUrl = configuredApiHostPort
+    ? `http://${configuredApiHostPort}`
+    : process.env.API_INTERNAL_URL?.trim() || 'http://127.0.0.1:4000';
   let apiInternalOrigin: string;
   try {
     const apiUrl = new URL(configuredApiUrl);

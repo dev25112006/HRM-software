@@ -2,7 +2,7 @@ import { Body, Controller, Delete, Get, Param, ParseIntPipe, ParseUUIDPipe, Patc
 import { JwtPayload } from '../auth/crypto';
 import { AuthenticatedRequest } from '../auth/auth.types';
 import { Permissions } from '../auth/decorators/permissions.decorator';
-import { CreateEngagementPostDto, EngagementQueryDto, UpdateEngagementPostDto } from './engagement.dto';
+import { BirthdayWishDto, CreateEngagementPostDto, EngagementQueryDto, UpdateEngagementPostDto } from './engagement.dto';
 import { EngagementService } from './engagement.service';
 
 @Controller('engagement')
@@ -28,6 +28,12 @@ export class EngagementController {
     const organizationId = user.orgId;
     if (!organizationId) return { data: [] };
     return this.engagement.listBirthdays(organizationId, month, user);
+  }
+
+  @Post('birthdays/:employeeProfileId/wish')
+  @Permissions('engagement.manage')
+  sendBirthdayWish(@Req() req: AuthenticatedRequest, @Param('employeeProfileId', ParseUUIDPipe) employeeProfileId: string, @Body() dto: BirthdayWishDto) {
+    return this.engagement.sendBirthdayWish(req.user as JwtPayload, employeeProfileId, dto);
   }
 
   @Post()

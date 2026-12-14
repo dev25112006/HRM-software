@@ -793,7 +793,7 @@ describe('AttendanceService', () => {
     prisma.attendanceRecord.findUnique.mockResolvedValue({ id: 'att-1', checkInAt: new Date(Date.now() - 60_000), checkOutAt: null, breaks: [] });
     prisma.attendanceBreak.create.mockResolvedValue({ id: 'break-1', attendanceRecordId: 'att-1', organizationId: 'org-1' });
 
-    await expect(service.startBreak(user)).resolves.toMatchObject({ allowedMinutes: 15 });
+    await expect(service.startBreak({ ...user, role: 'hr_manager' })).resolves.toMatchObject({ allowedMinutes: 15 });
   });
 
   it('automatically ends expired breaks and returns the post-break duty status with productive time', async () => {
@@ -828,8 +828,13 @@ describe('AttendanceService', () => {
     prisma.attendanceRecord.findUnique.mockResolvedValue({ id: 'att-1', checkInAt: new Date(Date.now() - 60 * 60_000), checkOutAt: null, breaks: [] });
     prisma.attendanceBreak.create.mockResolvedValue({ id: 'break-1', attendanceRecordId: 'att-1', organizationId: 'org-1' });
 
-    await expect(service.startBreak(user)).resolves.toMatchObject({ id: 'break-1', allowedMinutes: 10 });
+    await expect(service.startBreak({ ...user, role: 'hr_manager' })).resolves.toMatchObject({ id: 'break-1', allowedMinutes: 10 });
     expect(prisma.attendanceBreak.create).toHaveBeenCalledWith({ data: { organizationId: 'org-1', attendanceRecordId: 'att-1', employeeProfileId: 'emp-1' } });
     expect(prisma.auditLog.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ action: 'attendance.break.start' }) }));
+  });
+
+  it('rejects organization administrator break starts before reading attendance records', async () => {
+    await expect(service.startBreak(user)).rejects.toThrow('Organization administrators cannot start personal attendance breaks');
+    expect(prisma.attendanceRecord.findUnique).not.toHaveBeenCalled();
   });
 });
