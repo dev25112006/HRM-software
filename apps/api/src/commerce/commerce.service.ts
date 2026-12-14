@@ -1362,7 +1362,7 @@ export class CommerceService implements OnModuleInit, OnModuleDestroy {
     return { accepted: true };
   }
 
-  async sendProvisioningWelcomeEmail(input: { orderId: string; organizationId: string; adminUserId: string; actorId: string; organizationName: string; loginEmail: string; temporaryPassword: string }) {
+  async sendProvisioningWelcomeEmail(input: { orderId: string; organizationId: string; adminUserId: string; actorId: string; organizationName: string; loginEmail: string }) {
     const order = await this.prisma.commerceOrder.findUnique({ where: { id: input.orderId }, include: { payments: true } });
     if (!order || order.status !== CommerceOrderStatus.COMPLETED || !order.payments.some((payment) => payment.status === CommercePaymentStatus.SUCCEEDED && payment.verifiedAt)) throw new ConflictException('ORDER_NOT_COMPLETED_OR_PAYMENT_UNVERIFIED');
     let loginUrl: string | null = null;
@@ -1381,11 +1381,10 @@ export class CommerceService implements OnModuleInit, OnModuleDestroy {
     const escapeHtml = (value: string) => value.replace(/[&<>"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]!);
     const org = escapeHtml(input.organizationName);
     const email = escapeHtml(input.loginEmail);
-    const password = escapeHtml(input.temporaryPassword);
     const supportLine = support ? `<p style="color:#64748b">Need help? Contact <a href="mailto:${escapeHtml(support)}">${escapeHtml(support)}</a>.</p>` : '';
     const subject = `Your People Pilot account for ${input.organizationName}`;
-    const text = `Welcome to People Pilot\n\nOrganization: ${input.organizationName}\nLogin email: ${input.loginEmail}\nTemporary password: ${input.temporaryPassword}\nSign in: ${loginUrl ?? ''}\n\nFor your security, you must change this temporary password the first time you sign in. It expires in 24 hours.`;
-    const html = `<!doctype html><html><body style="margin:0;background:#f7f8fa;font-family:Arial,sans-serif;color:#172033"><table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="padding:32px 12px"><tr><td align="center"><table role="presentation" width="600" cellspacing="0" cellpadding="0" style="max-width:600px;background:#fff;border:1px solid #e5e7eb;border-radius:12px"><tr><td style="padding:32px"><p style="margin:0;color:#4f46e5;font-weight:700;letter-spacing:.08em">People Pilot</p><h1 style="font-size:24px;margin:24px 0 8px">Welcome to your HRM workspace</h1><p style="color:#475569">Your organization account is ready for first sign-in.</p><p><strong>Organization</strong><br>${org}</p><p><strong>Login email</strong><br>${email}</p><p><strong>Temporary password</strong><br><code style="display:inline-block;padding:10px 12px;background:#f1f5f9;border-radius:6px;font-size:16px">${password}</code></p><p>This temporary password expires in 24 hours and must be changed after you sign in. Do not share it.</p><p style="margin:28px 0"><a href="${escapeHtml(loginUrl ?? '')}" style="display:inline-block;background:#4f46e5;color:#fff;text-decoration:none;padding:12px 18px;border-radius:7px">Sign in to People Pilot</a></p><p style="color:#64748b;font-size:13px">If the button does not work, visit ${escapeHtml(loginUrl ?? '')}.</p>${supportLine}</td></tr></table></td></tr></table></body></html>`;
+    const text = `Welcome to People Pilot\n\nOrganization: ${input.organizationName}\nLogin email: ${input.loginEmail}\nSign in: ${loginUrl ?? ''}\n\nA separate secure password setup email has been sent. Its single-use link expires after one hour. If you did not request this account, contact your organization administrator.`;
+    const html = `<!doctype html><html><body style="margin:0;background:#f7f8fa;font-family:Arial,sans-serif;color:#172033"><table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="padding:32px 12px"><tr><td align="center"><table role="presentation" width="600" cellspacing="0" cellpadding="0" style="max-width:600px;background:#fff;border:1px solid #e5e7eb;border-radius:12px"><tr><td style="padding:32px"><p style="margin:0;color:#4f46e5;font-weight:700;letter-spacing:.08em">People Pilot</p><h1 style="font-size:24px;margin:24px 0 8px">Welcome to your HRM workspace</h1><p style="color:#475569">Your organization account is ready for first sign-in.</p><p><strong>Organization</strong><br>${org}</p><p><strong>Login email</strong><br>${email}</p><p>A separate secure password setup email has been sent. Its single-use link expires after one hour. If you did not request this account, contact your organization administrator.</p><p style="margin:28px 0"><a href="${escapeHtml(loginUrl ?? '')}" style="display:inline-block;background:#4f46e5;color:#fff;text-decoration:none;padding:12px 18px;border-radius:7px">Sign in to People Pilot</a></p><p style="color:#64748b;font-size:13px">If the button does not work, visit ${escapeHtml(loginUrl ?? '')}.</p>${supportLine}</td></tr></table></td></tr></table></body></html>`;
     const development = !process.env.EMAIL_PROVIDER_URL || !process.env.EMAIL_PROVIDER_API_KEY;
     let status = 'FAILED';
     try {
@@ -1397,7 +1396,7 @@ export class CommerceService implements OnModuleInit, OnModuleDestroy {
       await this.prisma.commerceEmailAttempt.create({ data: { orderId: order.id, kind: 'MANUAL_WELCOME', recipient: input.loginEmail, status: 'FAILED', attempts: 1, lastError: loginUrl ? 'EMAIL_DELIVERY_FAILED' : 'PUBLIC_APP_URL_NOT_CONFIGURED' } });
     }
     const auditAction = status === 'FAILED' ? 'account.welcome_email.failed' : status === 'DEVELOPMENT_CAPTURED' ? 'account.welcome_email.development_captured' : 'account.welcome_email.sent';
-    await this.prisma.auditLog.create({ data: { userId: input.actorId, organizationId: input.organizationId, action: auditAction, entityType: 'User', entityId: input.adminUserId, newValues: { orderId: order.id, emailStatus: status, credentialIncluded: status !== 'FAILED' } } });
+    await this.prisma.auditLog.create({ data: { userId: input.actorId, organizationId: input.organizationId, action: auditAction, entityType: 'User', entityId: input.adminUserId, newValues: { orderId: order.id, emailStatus: status, setupInstructionsIncluded: status !== 'FAILED' } } });
     return { status, sent: status === 'SENT' || status === 'DEVELOPMENT_CAPTURED' };
   }
 

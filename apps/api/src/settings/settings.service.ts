@@ -399,6 +399,10 @@ export class SettingsService {
       timezone: settings.timezone ?? 'UTC',
       currency: typeof settings.currency === 'string' ? settings.currency : 'USD',
       locale: settings.locale ?? 'en',
+      seoSettings: settings.seoSettings ?? { metaTitle: '', metaKeywords: '', metaDescription: '', canonicalUrl: '', ogTitle: '', ogDescription: '', ogImageUrl: '' },
+      recordPrefixes: settings.recordPrefixes ?? { employee: 'EMP-', invoice: 'INV-', candidate: 'CAND-', referral: 'REF-', client: 'CLI-', ticket: 'TIC-', job: 'JOB-', asset: 'AST-' },
+      languageSettings: settings.languageSettings ?? { defaultLanguage: 'en', availableLanguages: ['en'], languageSwitcher: false, timezone: 'UTC', dateFormat: 'DD/MM/YYYY', timeFormat: '24h', financialYearStart: 'APRIL', startingMonth: 'JANUARY' },
+      modulePreferences: settings.modulePreferences ?? { employees: true, clients: true, projects: true, contacts: true, companies: true, deals: true, leads: true, pipeline: true, activities: true, sales: true, accounting: true, reports: true },
       branchManagement: settings.branchManagement ?? true,
       departmentManagement: settings.departmentManagement ?? true,
       designationManagement: settings.designationManagement ?? true,
@@ -438,12 +442,29 @@ export class SettingsService {
       companyLogoRef: result.companyLogoRef,
       timezone: result.timezone,
       locale: result.locale,
+      ...(keys.has('settings.hr.manage') ? { seoSettings: result.seoSettings, recordPrefixes: result.recordPrefixes, languageSettings: result.languageSettings, modulePreferences: result.modulePreferences } : {}),
       ...(keys.has('attendance.manage') || keys.has('attendance.view') ? { workSchedules: result.workSchedules, shiftManagement: result.shiftManagement, attendancePolicies: result.attendancePolicies } : {}),
       ...(keys.has('attendance.manage') || keys.has('settings.attendance.manage') ? { attendancePolicy: result.attendancePolicy } : {}),
       ...(keys.has('leave.manage') || keys.has('leave.view') ? { leavePolicies: result.leavePolicies, holidayCalendar: result.holidayCalendar } : {}),
       ...(keys.has('payroll.manage.salary') || keys.has('payroll.view') || keys.has('settings.payroll.manage') ? { payrollConfiguration: result.payrollConfiguration, currency: result.currency } : {}),
       ...(keys.has('recruitment.manage.job-openings') || keys.has('recruitment.view.dashboard') ? { recruitmentConfiguration: result.recruitmentConfiguration } : {}),
     };
+  }
+
+  async getOrganizationLanguageSettings(organizationId: string, userId: string) {
+    const membership = await this.prisma.organizationMembership.findFirst({
+      where: { organizationId, userId, isActive: true, organization: { deletedAt: null } },
+      select: { organization: { select: { settings: true } } },
+    });
+    if (!membership) throw new ForbiddenException('No active organization membership');
+    const settings = this.getSettingsObject(membership.organization.settings);
+    const language = settings.languageSettings && typeof settings.languageSettings === 'object' && !Array.isArray(settings.languageSettings)
+      ? settings.languageSettings as Record<string, unknown> : {};
+    const requested = Array.isArray(language.availableLanguages) ? language.availableLanguages : ['en'];
+    const availableLanguages = requested.filter((value): value is 'en' | 'hi' => value === 'en' || value === 'hi');
+    const safeLanguages = availableLanguages.length ? availableLanguages : ['en'];
+    const defaultLanguage = safeLanguages.includes(language.defaultLanguage as 'en' | 'hi') ? language.defaultLanguage as 'en' | 'hi' : safeLanguages[0]!;
+    return { defaultLanguage, availableLanguages: safeLanguages, languageSwitcher: language.languageSwitcher === true };
   }
 
   async updateOrganizationSettings(
@@ -475,6 +496,10 @@ export class SettingsService {
       holidayCalendar: ['leave.manage', 'settings.leave.manage'],
       payrollConfiguration: ['payroll.manage.salary', 'settings.payroll.manage'],
       recruitmentConfiguration: ['recruitment.manage.job-openings', 'settings.hr.manage'],
+      seoSettings: ['settings.hr.manage'],
+      recordPrefixes: ['settings.hr.manage'],
+      languageSettings: ['settings.hr.manage'],
+      modulePreferences: ['settings.hr.manage'],
     };
     const updates = Object.fromEntries(Object.entries(dto).filter(([key, value]) => {
       if (value === undefined) return false;
@@ -496,14 +521,30 @@ export class SettingsService {
         throw new BadRequestException('Select a valid IANA time zone');
       }
     }
+    if (dto.languageSettings?.timezone !== undefined) {
+      try { new Intl.DateTimeFormat('en', { timeZone: dto.languageSettings.timezone }); }
+      catch { throw new BadRequestException('Select a valid IANA time zone'); }
+    }
+    const storedLanguage = currentSettings.languageSettings && typeof currentSettings.languageSettings === 'object' && !Array.isArray(currentSettings.languageSettings)
+      ? currentSettings.languageSettings as Record<string, unknown> : {};
+    const nextLanguages = { ...storedLanguage, ...dto.languageSettings };
+    const enabledLanguages: unknown[] = Array.isArray(nextLanguages.availableLanguages) ? nextLanguages.availableLanguages : ['en'];
+    const defaultLanguage = typeof nextLanguages.defaultLanguage === 'string' ? nextLanguages.defaultLanguage : 'en';
+    if (dto.languageSettings && (!enabledLanguages.length || !enabledLanguages.includes(defaultLanguage))) {
+      throw new BadRequestException('The default language must be enabled in the available language list');
+    }
     if (!isOrganizationAdmin && typeof dto.companyName === 'string') {
       throw new ForbiddenException('Only organization administrators can change the organization profile');
     }
 
     const { companyEmail, ...settingUpdates } = updates;
-    const updatedSettings = {
+    const updatedSettings: Record<string, unknown> = {
       ...currentSettings,
       ...settingUpdates,
+      ...(dto.seoSettings ? { seoSettings: { ...(currentSettings.seoSettings as object ?? {}), ...dto.seoSettings } } : {}),
+      ...(dto.recordPrefixes ? { recordPrefixes: { ...(currentSettings.recordPrefixes as object ?? {}), ...dto.recordPrefixes } } : {}),
+      ...(dto.languageSettings ? { languageSettings: { ...(currentSettings.languageSettings as object ?? {}), ...dto.languageSettings } } : {}),
+      ...(dto.modulePreferences ? { modulePreferences: { ...(currentSettings.modulePreferences as object ?? {}), ...dto.modulePreferences } } : {}),
     };
 
     const changedKeys = Object.keys(updates);
@@ -529,12 +570,14 @@ export class SettingsService {
     );
   }
 
-  async getPersonalSettings(userId: string) {
+  async getPersonalSettings(userId: string, organizationId: string | null = null) {
     const user = await this.prisma.user.findUnique({
       where: {
         id: userId,
       },
       select: {
+        email: true,
+        emailVerified: true,
         firstName: true,
         lastName: true,
         phone: true,
@@ -549,13 +592,25 @@ export class SettingsService {
       throw new NotFoundException('Active user not found');
     }
 
+    const employee = organizationId ? await this.prisma.employeeProfile.findFirst({
+      where: { userId, organizationId, deletedAt: null },
+      select: { profileDetails: { select: { currentAddress: true, city: true, state: true, country: true, postalCode: true } } },
+    }) : null;
     return {
+      email: user.email,
+      emailVerified: user.emailVerified,
       firstName: user.firstName,
       lastName: user.lastName,
       phone: user.phone ?? '',
       timeZone: user.timeZone,
       locale: user.locale,
       profilePhoto: user.avatarUrl,
+      currentAddress: employee?.profileDetails?.currentAddress ?? '',
+      city: employee?.profileDetails?.city ?? '',
+      state: employee?.profileDetails?.state ?? '',
+      country: employee?.profileDetails?.country ?? '',
+      postalCode: employee?.profileDetails?.postalCode ?? '',
+      employeeProfileAddressAvailable: Boolean(employee),
     };
   }
 
@@ -640,9 +695,26 @@ export class SettingsService {
       timeZone: dto.timeZone,
       locale: dto.locale,
     };
-    const changedFields = Object.keys(updates).filter((key) => updates[key as keyof typeof updates] !== undefined);
+    const addressFields = ['currentAddress', 'city', 'state', 'country', 'postalCode'] as const;
+    const hasAddressUpdate = addressFields.some((key) => dto[key] !== undefined);
+    const employee = hasAddressUpdate && organizationId ? await this.prisma.employeeProfile.findFirst({
+      where: { userId, organizationId, deletedAt: null }, select: { id: true },
+    }) : null;
+    if (hasAddressUpdate && !employee) throw new ForbiddenException('A current organization employee profile is required to update address information');
+    const changedFields = [
+      ...Object.keys(updates).filter((key) => updates[key as keyof typeof updates] !== undefined),
+      ...addressFields.filter((key) => dto[key] !== undefined),
+    ];
     await this.prisma.$transaction(async (tx) => {
       await tx.user.update({ where: { id: userId }, data: updates });
+      if (employee && hasAddressUpdate) {
+        const address = Object.fromEntries(addressFields.map((key) => [key, dto[key] === undefined ? undefined : dto[key]?.trim() || null]));
+        await tx.employeeProfileDetails.upsert({
+          where: { employeeProfileId_organizationId: { employeeProfileId: employee.id, organizationId: organizationId! } },
+          create: { employeeProfileId: employee.id, organizationId: organizationId!, ...address },
+          update: address,
+        });
+      }
       if (changedFields.length) {
         await tx.auditLog.create({
           data: {
@@ -657,7 +729,7 @@ export class SettingsService {
       }
     });
 
-    return this.getPersonalSettings(userId);
+    return this.getPersonalSettings(userId, organizationId);
   }
 
   async changePassword(
@@ -711,18 +783,10 @@ export class SettingsService {
       );
     }
 
-    await this.prisma.user.update({
-      where: {
-        id: userId,
-      },
-      data: {
-        passwordHash: hashPassword(dto.newPassword),
-      },
-    });
-
-    await this.prisma.session.updateMany({
-      where: { userId, revokedAt: null, ...(sessionId ? { id: { not: sessionId } } : {}) },
-      data: { revokedAt: new Date() },
+    await this.prisma.$transaction(async (tx) => {
+      await tx.user.update({ where: { id: userId }, data: { passwordHash: hashPassword(dto.newPassword) } });
+      await tx.session.updateMany({ where: { userId, revokedAt: null, ...(sessionId ? { id: { not: sessionId } } : {}) }, data: { revokedAt: new Date() } });
+      await tx.auditLog.create({ data: { userId, action: 'settings.password.change', entityType: 'User', entityId: userId, newValues: { passwordChanged: true, otherSessionsRevoked: true } } });
     });
 
     return {
@@ -743,12 +807,32 @@ export class SettingsService {
   async revokePersonalSession(userId: string, sessionId: string) {
     const result = await this.prisma.session.updateMany({ where: { id: sessionId, userId, revokedAt: null }, data: { revokedAt: new Date() } });
     if (result.count !== 1) throw new NotFoundException('Active session not found');
+    await this.prisma.auditLog.create({ data: { userId, action: 'session.revoke', entityType: 'Session', entityId: sessionId } });
     return { revoked: true };
+  }
+
+  async listPersonalSecurityActivity(userId: string) {
+    const account = await this.prisma.user.findUnique({ where: { id: userId }, select: { id: true, isActive: true } });
+    if (!account?.isActive) throw new NotFoundException('Active user not found');
+    const events = await this.prisma.auditLog.findMany({
+      where: { userId, OR: [
+        { action: { startsWith: 'auth.' } }, { action: { startsWith: 'settings.password.' } },
+        { action: { startsWith: 'security.' } }, { action: { startsWith: 'session.' } },
+      ] },
+      orderBy: { createdAt: 'desc' }, take: 50,
+      select: { id: true, action: true, entityType: true, createdAt: true, ipAddress: true, userAgent: true },
+    });
+    const passwordChange = events.find((event) => ['settings.password.change', 'auth.first_login_password_change', 'auth.password_reset.completed'].includes(event.action));
+    return { lastPasswordChangedAt: passwordChange?.createdAt ?? null, events };
   }
 
   async revokeOtherSessions(userId: string, currentSessionId?: string) {
     if (!currentSessionId) throw new BadRequestException('Sign in again to identify the current device securely');
-    const result = await this.prisma.session.updateMany({ where: { userId, id: { not: currentSessionId }, revokedAt: null }, data: { revokedAt: new Date() } });
+    const result = await this.prisma.$transaction(async (tx) => {
+      const revoked = await tx.session.updateMany({ where: { userId, id: { not: currentSessionId }, revokedAt: null }, data: { revokedAt: new Date() } });
+      if (revoked.count > 0) await tx.auditLog.create({ data: { userId, action: 'session.revoke_others', entityType: 'Session', entityId: currentSessionId, newValues: { revokedCount: revoked.count } } });
+      return revoked;
+    });
     return { revokedCount: result.count };
   }
 }

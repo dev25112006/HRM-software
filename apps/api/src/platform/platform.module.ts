@@ -8,9 +8,10 @@ import { PlatformGuard } from './platform.guard';
 import { SubscriptionsModule } from './subscriptions.module';
 import { CommerceModule } from '../commerce/commerce.module';
 import { ProvisioningModule } from '../provisioning/provisioning.module';
+import { AuthModule } from '../auth/auth.module';
 
 @Module({
-  imports: [SubscriptionsModule, CommerceModule, ProvisioningModule],
+  imports: [SubscriptionsModule, CommerceModule, ProvisioningModule, AuthModule],
   controllers: [PlatformController, PublicController],
   providers: [PlatformService, PlatformGuard],
   exports: [PlatformService],

@@ -1,4 +1,4 @@
-import { BadRequestException, ForbiddenException, Injectable, NotFoundException, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, Injectable, Logger, NotFoundException, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { EngagementAudienceType, EngagementContentStatus, Prisma } from '@prisma/client';
 import { JwtPayload } from '../auth/crypto';
 import { getSubscriptionLifecycle } from '../auth/subscription-lifecycle';
@@ -17,6 +17,7 @@ type AudienceSelection = { audienceType: EngagementAudienceType; employeeProfile
 
 @Injectable()
 export class EngagementService implements OnModuleInit, OnModuleDestroy {
+  private readonly logger = new Logger(EngagementService.name);
   private timer: NodeJS.Timeout | null = null;
   private running = false;
 
@@ -24,8 +25,9 @@ export class EngagementService implements OnModuleInit, OnModuleDestroy {
 
   onModuleInit() {
     if (process.env.NODE_ENV === 'test') return;
-    void this.sendBirthdayNotifications().catch(() => undefined);
-    this.timer = setInterval(() => { void this.sendBirthdayNotifications().catch(() => undefined); }, 24 * 60 * 60 * 1000);
+    void this.sendBirthdayNotifications().catch((error: unknown) => this.logger.error('Birthday notification run failed', error instanceof Error ? error.stack : undefined));
+    // Hourly checks cover organizations in different timezones. Notification event keys make re-runs idempotent.
+    this.timer = setInterval(() => { void this.sendBirthdayNotifications().catch((error: unknown) => this.logger.error('Birthday notification run failed', error instanceof Error ? error.stack : undefined)); }, 60 * 60 * 1000);
     this.timer.unref();
   }
 
@@ -183,7 +185,14 @@ export class EngagementService implements OnModuleInit, OnModuleDestroy {
   async listBirthdays(organizationId: string, month?: number, user?: JwtPayload) {
     if (user && !user.permissions?.some((permission) => ['employees.view', 'employees.view.team', 'employees.view.all'].includes(permission))) return [];
     const today = new Date();
-    const todayStart = Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate());
+    const organization = await this.prisma.organization.findFirst({ where: { id: organizationId, deletedAt: null }, select: { settings: true } });
+    const settings = organization?.settings && typeof organization.settings === 'object' && !Array.isArray(organization.settings) ? organization.settings as Record<string, unknown> : {};
+    const candidateTimeZone = typeof settings.timezone === 'string' ? settings.timezone : 'UTC';
+    let timeZone = 'UTC';
+    try { new Intl.DateTimeFormat('en-US', { timeZone: candidateTimeZone }); timeZone = candidateTimeZone; } catch { /* Invalid legacy timezone falls back to UTC. */ }
+    const localParts = Object.fromEntries(new Intl.DateTimeFormat('en-CA', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(today).map(({ type, value }) => [type, value]));
+    const localYear = Number(localParts.year); const localMonth = Number(localParts.month); const localDay = Number(localParts.day);
+    const todayStart = Date.UTC(localYear, localMonth - 1, localDay);
     const employees = await this.prisma.employeeProfile.findMany({
       where: { organizationId, deletedAt: null, employmentStatus: 'ACTIVE', dateOfBirth: { not: null }, user: { isActive: true, deletedAt: null } },
       select: { id: true, dateOfBirth: true, department: { select: { name: true } }, user: { select: { firstName: true, lastName: true } } },
@@ -191,8 +200,15 @@ export class EngagementService implements OnModuleInit, OnModuleDestroy {
     return employees.flatMap((employee) => {
       const birthDate = employee.dateOfBirth;
       if (!birthDate || (month !== undefined && birthDate.getUTCMonth() + 1 !== month)) return [];
-      let next = new Date(Date.UTC(today.getUTCFullYear(), birthDate.getUTCMonth(), birthDate.getUTCDate()));
-      if (next.getTime() < todayStart) next = new Date(Date.UTC(today.getUTCFullYear() + 1, birthDate.getUTCMonth(), birthDate.getUTCDate()));
+      const birthMonth = birthDate.getUTCMonth();
+      const birthDay = birthDate.getUTCDate();
+      const nextDay = birthMonth === 1 && birthDay === 29 && !this.isLeapYear(localYear) ? 28 : birthDay;
+      let next = new Date(Date.UTC(localYear, birthMonth, nextDay));
+      if (next.getTime() < todayStart) {
+        const nextYear = localYear + 1;
+        const nextYearDay = birthMonth === 1 && birthDay === 29 && !this.isLeapYear(nextYear) ? 28 : birthDay;
+        next = new Date(Date.UTC(nextYear, birthMonth, nextYearDay));
+      }
       const daysUntil = Math.round((next.getTime() - todayStart) / 86_400_000);
       if (daysUntil > 7) return [];
       return [{ id: employee.id, employeeName: `${employee.user.firstName} ${employee.user.lastName}`, department: employee.department?.name ?? 'Unassigned', date: next.toISOString().slice(0, 10), daysUntil }];
@@ -278,11 +294,7 @@ export class EngagementService implements OnModuleInit, OnModuleDestroy {
     if (this.running) return;
     this.running = true;
     try {
-      const today = new Date();
-      const month = today.getUTCMonth();
-      const day = today.getUTCDate();
-      const year = today.getUTCFullYear();
-      const subscriptions = await this.prisma.tenantSubscription.findMany({ where: { status: { in: ['ACTIVE', 'TRIAL'] }, plan: { key: 'enterprise' }, organization: { deletedAt: null } }, include: { plan: { select: { key: true, entitlements: true } } } });
+      const subscriptions = await this.prisma.tenantSubscription.findMany({ where: { status: { in: ['ACTIVE', 'TRIAL'] }, plan: { key: 'enterprise' }, organization: { deletedAt: null } }, include: { plan: { select: { key: true, entitlements: true } }, organization: { select: { settings: true } } } });
       const organizationIds = subscriptions.filter((subscription) => {
         if (getSubscriptionLifecycle(subscription).accessRestricted) return false;
         const snapshot = subscription.entitlements && typeof subscription.entitlements === 'object' && !Array.isArray(subscription.entitlements) ? subscription.entitlements as Record<string, unknown> : {};
@@ -291,15 +303,54 @@ export class EngagementService implements OnModuleInit, OnModuleDestroy {
         return Array.isArray(modules) && modules.some((module) => ['employee-engagement', 'engagement'].includes(String(module)));
       }).map(({ organizationId }) => organizationId);
       if (!organizationIds.length) return;
-      const profiles = await this.prisma.employeeProfile.findMany({ where: { organizationId: { in: organizationIds }, deletedAt: null, employmentStatus: 'ACTIVE', dateOfBirth: { not: null }, user: { isActive: true, deletedAt: null } }, select: { id: true, organizationId: true, dateOfBirth: true, user: { select: { firstName: true, lastName: true } } } });
-      const birthdays = profiles.filter(({ dateOfBirth }) => dateOfBirth?.getUTCMonth() === month && dateOfBirth?.getUTCDate() === day);
+      const settingsByOrganization = new Map(subscriptions.filter(({ organizationId }) => organizationIds.includes(organizationId)).map(({ organizationId, organization }) => {
+        const settings = organization.settings && typeof organization.settings === 'object' && !Array.isArray(organization.settings) ? organization.settings as Record<string, unknown> : {};
+        const candidate = typeof settings.timezone === 'string' ? settings.timezone : 'UTC';
+        try { new Intl.DateTimeFormat('en-US', { timeZone: candidate }); return [organizationId, candidate] as const; } catch { return [organizationId, 'UTC'] as const; }
+      }));
+      const profiles = await this.prisma.employeeProfile.findMany({ where: { organizationId: { in: organizationIds }, deletedAt: null, employmentStatus: 'ACTIVE', dateOfBirth: { not: null }, user: { isActive: true, deletedAt: null } }, select: { id: true, organizationId: true, dateOfBirth: true, userId: true, user: { select: { firstName: true, lastName: true } } } });
+      const today = new Date();
+      const localDateByOrganization = new Map(organizationIds.map((organizationId) => {
+        const parts = new Intl.DateTimeFormat('en-CA', { timeZone: settingsByOrganization.get(organizationId) ?? 'UTC', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(today);
+        const values = Object.fromEntries(parts.map(({ type, value }) => [type, value]));
+        return [organizationId, { year: Number(values.year), month: Number(values.month), day: Number(values.day) }] as const;
+      }));
+      const birthdays = profiles.filter((profile) => {
+        if (!profile.dateOfBirth) return false;
+        const local = localDateByOrganization.get(profile.organizationId);
+        if (!local) return false;
+        const birthMonth = profile.dateOfBirth.getUTCMonth() + 1;
+        const birthDay = profile.dateOfBirth.getUTCDate();
+        const leapDayObserved = birthMonth === 2 && birthDay === 29 && !this.isLeapYear(local.year) && local.month === 2 && local.day === 28;
+        return leapDayObserved || (birthMonth === local.month && birthDay === local.day);
+      });
       if (!birthdays.length) return;
       const members = await this.prisma.organizationMembership.findMany({ where: { organizationId: { in: [...new Set(birthdays.map((profile) => profile.organizationId))] }, isActive: true, accountAccessStatus: 'ACTIVE', user: { isActive: true, deletedAt: null }, role: { key: { in: ['org_admin', 'hr_manager', 'employee'] } } }, select: { organizationId: true, userId: true } });
       const recipientsByOrg = new Map<string, string[]>();
       for (const member of members) recipientsByOrg.set(member.organizationId, [...(recipientsByOrg.get(member.organizationId) ?? []), member.userId]);
-      await this.notifications.createForRecipients(birthdays.flatMap((birthday) => (recipientsByOrg.get(birthday.organizationId) ?? []).map((recipientUserId) => ({ organizationId: birthday.organizationId, recipientUserId, eventKey: `engagement:birthday:${birthday.id}:${year}`, eventType: 'ENGAGEMENT_BIRTHDAY', title: 'Team birthday today', message: `${birthday.user.firstName} ${birthday.user.lastName} is celebrating a birthday today.`, relatedEntityType: 'EmployeeProfile', relatedEntityId: birthday.id }))));
+      await this.notifications.createForRecipients(birthdays.flatMap((birthday) => {
+        const year = localDateByOrganization.get(birthday.organizationId)?.year;
+        if (!year) return [];
+        const teamNotice = (recipientsByOrg.get(birthday.organizationId) ?? []).filter((recipientUserId) => recipientUserId !== birthday.userId).map((recipientUserId) => ({ organizationId: birthday.organizationId, recipientUserId, eventKey: `engagement:birthday:${birthday.id}:${year}`, eventType: 'ENGAGEMENT_BIRTHDAY', title: 'Team birthday today', message: `${birthday.user.firstName} ${birthday.user.lastName} is celebrating a birthday today.`, relatedEntityType: 'EmployeeProfile', relatedEntityId: birthday.id }));
+        return [...teamNotice, { organizationId: birthday.organizationId, recipientUserId: birthday.userId, eventKey: `engagement:birthday:self:${birthday.id}:${year}`, eventType: 'ENGAGEMENT_BIRTHDAY', title: 'Happy birthday!', message: `Happy birthday, ${birthday.user.firstName}! Wishing you a wonderful day from everyone at your organization.`, relatedEntityType: 'EmployeeProfile', relatedEntityId: birthday.id }];
+      }));
     } finally {
       this.running = false;
     }
+  }
+
+  private isLeapYear(year: number) { return year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0); }
+
+  async sendBirthdayWish(user: JwtPayload, employeeProfileId: string, dto: { message: string }) {
+    const organizationId = this.organizationId(user);
+    if (!this.canManage(user)) throw new ForbiddenException('Engagement management permission required');
+    const message = dto.message.trim();
+    if (!message) throw new BadRequestException('A birthday message is required');
+    const employee = await this.prisma.employeeProfile.findFirst({ where: { id: employeeProfileId, organizationId, deletedAt: null, employmentStatus: 'ACTIVE', user: { isActive: true, deletedAt: null } }, select: { id: true, userId: true, user: { select: { firstName: true, lastName: true } } } });
+    if (!employee) throw new NotFoundException('Active employee not found');
+    const notification = { organizationId, recipientUserId: employee.userId, eventKey: `engagement:birthday-manual:${employee.id}:${Date.now()}`, eventType: 'ENGAGEMENT_BIRTHDAY', title: 'Birthday wishes from your HR team', message, relatedEntityType: 'EmployeeProfile', relatedEntityId: employee.id };
+    await this.notifications.createForRecipients([notification]);
+    await this.prisma.auditLog.create({ data: { organizationId, userId: user.sub, action: 'engagement.birthday.wish', entityType: 'EmployeeProfile', entityId: employee.id, newValues: { messageLength: message.length } } });
+    return { sent: true, employee: `${employee.user.firstName} ${employee.user.lastName}` };
   }
 }

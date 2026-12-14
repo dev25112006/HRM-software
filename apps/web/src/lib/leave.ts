@@ -144,6 +144,12 @@ export async function fetchApplications(params: Record<string, string | number |
   return request<Paginated<LeaveApplication>>(`/leave/applications?${search.toString()}`);
 }
 
+export async function fetchMyApplications(params: Record<string, string | number | undefined> = {}) {
+  const search = new URLSearchParams();
+  Object.entries(params).forEach(([key, value]) => { if (value !== undefined && value !== '' && value !== null) search.set(key, String(value)); });
+  return request<Paginated<LeaveApplication>>(`/leave/applications/mine?${search.toString()}`);
+}
+
 export async function fetchApplication(id: string) {
   return request<LeaveApplication>(`/leave/applications/${id}`);
 }

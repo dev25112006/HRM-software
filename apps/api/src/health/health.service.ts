@@ -1,10 +1,11 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Optional } from '@nestjs/common';
 import { HealthResponse } from '@hrm/shared';
 import { PrismaService } from '../prisma/prisma.service';
+import { CloudinaryStorageProvider } from '../documents/cloudinary-storage.provider';
 
 @Injectable()
 export class HealthService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(private readonly prisma: PrismaService, @Optional() private readonly cloudinary?: CloudinaryStorageProvider) {}
 
   getStatus(): HealthResponse {
     return {
@@ -19,6 +20,7 @@ export class HealthService {
     let databaseConnected = false;
     let commerceSchemaReady = false;
     let subscriptionPriceSchemaReady = false;
+    let cloudinaryStorageReady: boolean | null = null;
     try {
       await this.prisma.$queryRaw`SELECT 1`;
       databaseConnected = true;
@@ -35,11 +37,15 @@ export class HealthService {
     } catch {
       // Keep readiness details limited to capability status; never expose connection errors.
     }
+    if ((process.env.STORAGE_PROVIDER ?? 'postgres') === 'cloudinary') {
+      cloudinaryStorageReady = this.cloudinary ? await this.cloudinary.healthCheck() : false;
+    }
     return {
-      ready: databaseConnected && commerceSchemaReady && subscriptionPriceSchemaReady,
+      ready: databaseConnected && commerceSchemaReady && subscriptionPriceSchemaReady && cloudinaryStorageReady !== false,
       databaseConnected,
       commerceSchemaReady,
       subscriptionPriceSchemaReady,
+      cloudinaryStorageReady,
       timestamp: new Date().toISOString(),
     };
   }

@@ -24,7 +24,7 @@ export class SubscriptionAccessGuard implements CanActivate {
       '/attendance/break/resume',
     ]);
     const coreAttendanceRoute = coreAttendanceRoutes.has(path);
-    const enterpriseOnly = module?.key === 'onboarding-offboarding' || module?.key === 'employee-engagement';
+    const enterpriseOnly = module?.key === 'onboarding-offboarding' || module?.key === 'employee-engagement' || module?.key === 'policy-compliance';
     const billingRoutes = [
       '/subscriptions/current', '/subscriptions/plans', '/subscriptions/history', '/subscriptions/payments', '/subscriptions/checkout',
       '/api/v1/subscriptions/checkout',
@@ -33,7 +33,7 @@ export class SubscriptionAccessGuard implements CanActivate {
 
     const subscription = await this.prisma.tenantSubscription.findUnique({
       where: { organizationId },
-      include: { plan: { select: { entitlements: true } } },
+      include: { plan: { select: { key: true, entitlements: true } } },
     });
     // Keep legacy tenants without subscription rows accessible for existing
     // modules. Enterprise-only modules always require a concrete entitlement.
@@ -45,6 +45,10 @@ export class SubscriptionAccessGuard implements CanActivate {
     const lifecycle = getSubscriptionLifecycle(subscription);
     if (lifecycle.accessRestricted) {
       throw new ForbiddenException({ code: 'SUBSCRIPTION_RESTRICTED', status: lifecycle.effectiveStatus, renewalRequired: lifecycle.renewalRequired, intentionallyPaused: lifecycle.intentionallyPaused, message: 'This organization subscription does not currently allow workspace access.' });
+    }
+
+    if (module?.key === 'policy-compliance' && subscription.plan.key !== 'enterprise') {
+      throw new ForbiddenException({ code: 'PLAN_FEATURE_UNAVAILABLE', feature: module.key, message: 'Company Policies & Compliance requires an Enterprise subscription.' });
     }
 
     const featureGroups: string[][] = module && !coreAttendanceRoute ? [[module.key, ...module.aliases]] : [];

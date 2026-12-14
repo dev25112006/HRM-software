@@ -5,6 +5,8 @@ import { NotificationsService } from '../notifications/notifications.service';
 
 describe('EngagementService', () => {
   const prisma = {
+    organization: { findFirst: jest.fn().mockResolvedValue({ settings: { timezone: 'UTC' } }) },
+    tenantSubscription: { findMany: jest.fn() },
     engagementPost: { findMany: jest.fn(), count: jest.fn() },
     employeeProfile: { findMany: jest.fn(), findFirst: jest.fn(), count: jest.fn() },
     organizationMembership: { findMany: jest.fn() },
@@ -56,6 +58,23 @@ describe('EngagementService', () => {
     ]));
     await expect(service.listBirthdays('org-a', undefined, { ...employee, permissions: ['engagement.view'] })).resolves.toEqual([]);
     expect(prisma.employeeProfile.findMany).toHaveBeenCalledTimes(1);
+  });
+
+  it('sends one idempotent annual greeting to the birthday employee and team notices to coworkers', async () => {
+    jest.useFakeTimers().setSystemTime(new Date('2026-12-14T12:00:00.000Z'));
+    prisma.tenantSubscription.findMany.mockResolvedValue([{ organizationId: 'org-a', status: 'ACTIVE', endsAt: new Date('2027-12-31T00:00:00Z'), trialEndsAt: null, entitlements: null, plan: { key: 'enterprise', entitlements: { modules: ['employee-engagement'] } }, organization: { settings: { timezone: 'UTC' } } }]);
+    prisma.employeeProfile.findMany.mockResolvedValue([{ id: 'profile-a', organizationId: 'org-a', userId: 'birthday-user', dateOfBirth: new Date('1990-12-14T00:00:00Z'), user: { firstName: 'Asha', lastName: 'Rao' } }]);
+    prisma.organizationMembership.findMany.mockResolvedValue([{ organizationId: 'org-a', userId: 'birthday-user' }, { organizationId: 'org-a', userId: 'coworker' }]);
+    notifications.createForRecipients.mockResolvedValue([]);
+
+    await service.sendBirthdayNotifications();
+
+    const messages = notifications.createForRecipients.mock.calls[0]?.[0] as Array<{ recipientUserId: string; eventKey: string; title: string }>;
+    expect(messages).toEqual(expect.arrayContaining([
+      expect.objectContaining({ recipientUserId: 'birthday-user', eventKey: 'engagement:birthday:self:profile-a:2026', title: 'Happy birthday!' }),
+      expect.objectContaining({ recipientUserId: 'coworker', eventKey: 'engagement:birthday:profile-a:2026', title: 'Team birthday today' }),
+    ]));
+    jest.useRealTimers();
   });
 
   it('filters the employee feed by specific employee, department, designation and organization role', async () => {

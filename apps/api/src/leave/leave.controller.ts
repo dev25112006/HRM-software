@@ -111,6 +111,12 @@ export class LeaveController {
     return this.service.listApplications(req.user as JwtPayload, query);
   }
 
+  @Get('applications/mine')
+  listMyApplications(@Req() req: AuthenticatedRequest, @Query() query: QueryLeaveApplicationsDto) {
+    if (req.user?.role !== 'employee' || !req.user.permissions?.includes('leave.view')) throw new ForbiddenException('Personal leave applications are available to employees only');
+    return this.service.listMyApplications(req.user as JwtPayload, query);
+  }
+
   @Get('applications/:id')
   getApplication(@Req() req: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string) {
     this.requireAnyPermission(req, 'leave.view', 'leave.approve');
@@ -118,9 +124,10 @@ export class LeaveController {
   }
 
   @Post('applications')
-  @Permissions('leave.request')
   createApplication(@Req() req: AuthenticatedRequest, @Body() dto: CreateLeaveApplicationDto) {
-    return this.service.createApplication(req.user as JwtPayload, dto);
+    const user = req.user as JwtPayload;
+    if (user.role !== 'employee' || !user.permissions?.includes('leave.request')) throw new ForbiddenException('Leave request is available to employees only');
+    return this.service.createApplication(user, dto);
   }
   // ---- Leave approvals ----
 

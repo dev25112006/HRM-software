@@ -35,3 +35,7 @@ export class UpdateEngagementPostDto extends EngagementAudienceSelectionDto {
   @IsOptional() @IsDateString() publishAt?: string | null;
   @IsOptional() @IsDateString() expiresAt?: string | null;
 }
+
+export class BirthdayWishDto {
+  @IsString() @MinLength(1) @MaxLength(1000) message!: string;
+}

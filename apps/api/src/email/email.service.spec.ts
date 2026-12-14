@@ -6,27 +6,46 @@ describe('EmailService', () => {
   const key = 'a'.repeat(64);
   let service: EmailService;
   const prisma: any = {
+    organization: { findFirst: jest.fn().mockResolvedValue(null), update: jest.fn() },
     emailConfiguration: { findUnique: jest.fn().mockResolvedValue(null), upsert: jest.fn(), update: jest.fn() },
     emailNotification: { upsert: jest.fn(), findMany: jest.fn(), findFirst: jest.fn(), updateMany: jest.fn(), update: jest.fn() },
     emailDeliveryAttempt: { create: jest.fn() },
     auditLog: { create: jest.fn() },
+    $queryRaw: jest.fn().mockResolvedValue([{ ready: true }]),
     $transaction: jest.fn((work: (client: unknown) => unknown) => typeof work === 'function' ? work(prisma) : Promise.all(work as unknown as Promise<unknown>[])),
   };
   const admin = { sub: 'user-1', orgId: 'org-1', role: 'org_admin' } as any;
   beforeEach(() => {
     process.env.FILE_STORAGE_ENCRYPTION_KEY = key;
     process.env.PUBLIC_APP_URL = 'https://app.example.test';
-    jest.clearAllMocks(); service = new EmailService(prisma);
+    jest.clearAllMocks();
+    prisma.$queryRaw.mockResolvedValue([{ ready: true }]);
+    service = new EmailService(prisma);
   });
   afterAll(() => { delete process.env.FILE_STORAGE_ENCRYPTION_KEY; delete process.env.PUBLIC_APP_URL; });
 
   it('stores rendered invitation payload encrypted and keeps idempotency in the outbox', async () => {
-    const client: any = { emailConfiguration: { findUnique: jest.fn().mockResolvedValue(null) }, emailNotification: { upsert: jest.fn().mockResolvedValue({ id: 'mail-1' }) } };
+    const client: any = { organization: { findFirst: jest.fn().mockResolvedValue(null) }, emailConfiguration: { findUnique: jest.fn().mockResolvedValue(null) }, emailNotification: { upsert: jest.fn().mockResolvedValue({ id: 'mail-1' }) } };
     await service.enqueue(client, { organizationId: 'org-1', recipient: 'person@example.test', category: 'EMPLOYEE_WELCOME', templateKey: 'employee_welcome', idempotencyKey: 'employee-welcome:invite-1', data: { companyName: 'Acme', employeeName: 'Alex', employeeId: 'EMP-1', loginEmail: 'person@example.test', activationUrl: 'https://app.example.test/activate#token=highly-secret-token' } });
     const saved = client.emailNotification.upsert.mock.calls[0][0];
     expect(saved.where.idempotencyKey).toBe('employee-welcome:invite-1');
     expect(saved.create.encryptedPayload).not.toContain('highly-secret-token');
     expect(saved.create.encryptedPayload).not.toContain('person@example.test');
+  });
+
+  it('uses tenant email-template overrides with escaped variables and preserves queued-message encryption', async () => {
+    const client: any = {
+      organization: { findFirst: jest.fn().mockResolvedValue({ settings: { emailTemplates: { employee_welcome: { subject: 'Welcome {{employeeName}}', body: 'Hello {{employeeName}}\n{{activationUrl}}', enabled: true } } } }) },
+      emailConfiguration: { findUnique: jest.fn().mockResolvedValue(null) },
+      emailNotification: { upsert: jest.fn().mockResolvedValue({ id: 'mail-custom' }) },
+    };
+    await service.enqueue(client, { organizationId: 'org-1', recipient: 'alex@example.test', category: 'EMPLOYEE_WELCOME', templateKey: 'employee_welcome', idempotencyKey: 'custom-template:1', data: { companyName: 'Acme', employeeName: '<Alex>', activationUrl: 'https://example.test/activate' } });
+    const saved = client.emailNotification.upsert.mock.calls[0][0].create;
+    expect(saved.subject).toBe('Welcome <Alex>');
+    const rendered = (service as any).decrypt(saved.encryptedPayload);
+    expect(rendered.text).toContain('Hello <Alex>');
+    expect(rendered.html).toContain('&lt;Alex&gt;');
+    expect(rendered.html).not.toContain('<Alex>');
   });
 
   it('never returns the SMTP password and encrypts it when configuration is saved', async () => {
@@ -69,6 +88,19 @@ describe('EmailService', () => {
     expect(details.message).toContain('relation "EmailNotification" does not exist');
     expect(details.message).not.toContain('user@example.test');
     expect(details.message).not.toContain('password=secret');
+  });
+
+  it('checks queue schema before polling and backs off with an actionable migration warning when tables are absent', async () => {
+    prisma.$queryRaw.mockResolvedValue([{ ready: false }]);
+    const schedule = jest.spyOn(service as any, 'schedule').mockImplementation(() => undefined);
+    const warning = jest.spyOn((service as any).logger, 'warn').mockImplementation(() => undefined);
+
+    await service.processQueue();
+
+    expect(prisma.emailNotification.findMany).not.toHaveBeenCalled();
+    expect(warning).toHaveBeenCalledWith(expect.stringContaining('20261212160000_email_notifications'));
+    expect(schedule).toHaveBeenCalledWith(expect.any(Number));
+    expect((service as any).consecutiveQueueFailures).toBe(1);
   });
 
   it('claims a due queue item with a tenant-scoped compare-and-set update', async () => {

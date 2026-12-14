@@ -53,7 +53,7 @@ async function readResponse(response: Response) {
   return body;
 }
 
-export function EmployeeAttendanceQuickActions({ centerOnMobile = false }: { centerOnMobile?: boolean }) {
+export function EmployeeAttendanceQuickActions({ centerOnMobile = false, role, compact = false }: { centerOnMobile?: boolean; role?: string | null; compact?: boolean }) {
   const [today, setToday] = useState<Today | null>(null);
   const [now, setNow] = useState(Date.now());
   const [error, setError] = useState('');
@@ -124,6 +124,7 @@ export function EmployeeAttendanceQuickActions({ centerOnMobile = false }: { cen
   }, [today, remaining, breakAction]);
 
   const align = centerOnMobile ? 'text-center sm:text-left' : '';
+  if (compact) return <><button type="button" disabled={busy || !today || !punchMode} onClick={() => setProofOpen(true)} className="inline-flex h-10 items-center rounded-md bg-[#fb6120] px-4 text-sm font-semibold text-white hover:bg-[#e95313] disabled:cursor-not-allowed disabled:opacity-50">{!today ? 'Loading…' : punchMode === 'check-out' ? 'Punch Out' : today?.record?.checkInAt ? 'Punched In' : 'Punch In'}</button>{error && <span role="alert" className="sr-only">{error}</span>}{proofOpen && punchMode && <AttendanceProofCapture actionMode={punchMode} onComplete={() => { setProofOpen(false); void refresh().catch((cause) => setError(cause instanceof Error ? cause.message : 'Attendance state unavailable.')); }}/>}</>;
   return (
     <section aria-label="Today's attendance" className="flex h-full min-w-0 flex-col overflow-hidden rounded-2xl border border-primary/25 bg-card shadow-sm">
       <div className="flex items-start justify-between gap-3 border-b border-border bg-primary/5 px-5 py-4 sm:px-6">
@@ -176,7 +177,7 @@ export function EmployeeAttendanceQuickActions({ centerOnMobile = false }: { cen
           )}
           {today?.activeBreak
             ? <button type="button" disabled={busy} onClick={() => void breakAction('/attendance/break/resume')} className="flex-1 rounded-lg border border-border px-3 py-2.5 text-sm font-semibold transition-colors hover:bg-muted disabled:opacity-50">Resume work</button>
-            : <button type="button" disabled={busy || !breakAllowed} onClick={() => void breakAction('/attendance/break/start')} className="flex-1 rounded-lg border border-border px-3 py-2.5 text-sm font-semibold transition-colors hover:bg-muted disabled:cursor-not-allowed disabled:opacity-50">{today?.nextBreakMinutes ? `Take a break · ${today.nextBreakMinutes} min` : 'Take a break'}</button>}
+            : role !== 'org_admin' && <button type="button" disabled={busy || !breakAllowed} onClick={() => void breakAction('/attendance/break/start')} className="flex-1 rounded-lg border border-border px-3 py-2.5 text-sm font-semibold transition-colors hover:bg-muted disabled:cursor-not-allowed disabled:opacity-50">{today?.nextBreakMinutes ? `Take a break · ${today.nextBreakMinutes} min` : 'Take a break'}</button>}
         </div>
       </div>
       {proofOpen && punchMode && (

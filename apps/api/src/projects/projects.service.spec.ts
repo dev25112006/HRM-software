@@ -11,7 +11,7 @@ describe('ProjectsService tenancy and access', () => {
     };
     const service = new ProjectsService(prisma as never);
     await service.list(actor, { page: 1, limit: 10 });
-    expect(prisma.project.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({ organizationId: 'org-a', members: { some: { userId: 'member-a' } } }) }));
+    expect(prisma.project.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({ organizationId: 'org-a', OR: [{ members: { some: { userId: 'member-a' } } }, { managerId: 'member-a' }] }) }));
   });
 
   it('rejects a user without an active organization membership', async () => {

@@ -555,6 +555,11 @@ export class LeaveService {
     return this.withDevelopmentDiagnostics('listApplications', () => this.listApplicationsQuery(user, query));
   }
 
+  async listMyApplications(user: JwtPayload, query: QueryLeaveApplicationsDto): Promise<LeavePaginatedResult<any>> {
+    const { employee } = await this.resolveEmployee(user);
+    return this.withDevelopmentDiagnostics('listMyApplications', () => this.listApplicationsQuery(user, { ...query, employeeId: employee.id }));
+  }
+
   private async listApplicationsQuery(user: JwtPayload, query: QueryLeaveApplicationsDto): Promise<LeavePaginatedResult<any>> {
     const orgId = this.getOrgId(user);
     const page = query.page ?? 1;

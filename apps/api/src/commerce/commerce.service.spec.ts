@@ -232,12 +232,15 @@ describe('CommerceService payment webhook', () => {
     prisma.auditLog = { create: jest.fn() };
     const fetch = jest.spyOn(globalThis, 'fetch').mockResolvedValue({ ok: true } as Response);
     try {
-      const result = await service.sendProvisioningWelcomeEmail({ orderId: 'order-1', organizationId: 'org-1', adminUserId: 'admin-1', actorId: 'platform-1', organizationName: 'Acme', loginEmail: 'admin@acme.test', temporaryPassword: 'secret-temporary-value' });
+      const result = await service.sendProvisioningWelcomeEmail({ orderId: 'order-1', organizationId: 'org-1', adminUserId: 'admin-1', actorId: 'platform-1', organizationName: 'Acme', loginEmail: 'admin@acme.test' });
       expect(result).toEqual({ status: 'SENT', sent: true });
       expect(fetch).toHaveBeenCalledWith('https://mail.test/send', expect.objectContaining({ method: 'POST' }));
-      expect(JSON.stringify(result)).not.toContain('secret-temporary-value');
-      expect(JSON.stringify(prisma.auditLog.create.mock.calls)).not.toContain('secret-temporary-value');
-      expect(JSON.stringify(prisma.commerceEmailAttempt.create.mock.calls)).not.toContain('secret-temporary-value');
+      const emailPayload = String(fetch.mock.calls[0][1]?.body);
+      expect(emailPayload).toContain('separate secure password setup email');
+      expect(emailPayload).not.toMatch(/temporary password|password\s*[:<]/i);
+      expect(JSON.stringify(result)).not.toMatch(/password|credential/i);
+      expect(JSON.stringify(prisma.auditLog.create.mock.calls)).not.toMatch(/password|credential/i);
+      expect(JSON.stringify(prisma.commerceEmailAttempt.create.mock.calls)).not.toMatch(/password|credential/i);
     } finally {
       fetch.mockRestore();
       if (oldUrl === undefined) delete process.env.EMAIL_PROVIDER_URL; else process.env.EMAIL_PROVIDER_URL = oldUrl;
@@ -255,10 +258,10 @@ describe('CommerceService payment webhook', () => {
     prisma.auditLog = { create: jest.fn() };
     const fetch = jest.spyOn(globalThis, 'fetch').mockResolvedValue({ ok: false } as Response);
     try {
-      const result = await service.sendProvisioningWelcomeEmail({ orderId: 'order-1', organizationId: 'org-1', adminUserId: 'admin-1', actorId: 'platform-1', organizationName: 'Acme', loginEmail: 'admin@acme.test', temporaryPassword: 'secret-temporary-value' });
+      const result = await service.sendProvisioningWelcomeEmail({ orderId: 'order-1', organizationId: 'org-1', adminUserId: 'admin-1', actorId: 'platform-1', organizationName: 'Acme', loginEmail: 'admin@acme.test' });
       expect(result).toEqual({ status: 'FAILED', sent: false });
       expect(prisma.commerceEmailAttempt.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ kind: 'MANUAL_WELCOME', status: 'FAILED', lastError: 'EMAIL_DELIVERY_FAILED' }) }));
-      expect(JSON.stringify(prisma.auditLog.create.mock.calls)).not.toContain('secret-temporary-value');
+      expect(JSON.stringify(prisma.auditLog.create.mock.calls)).not.toMatch(/password|credential/i);
     } finally {
       fetch.mockRestore();
       if (oldUrl === undefined) delete process.env.EMAIL_PROVIDER_URL; else process.env.EMAIL_PROVIDER_URL = oldUrl;
@@ -280,7 +283,7 @@ describe('CommerceService payment webhook', () => {
     prisma.auditLog = { create: jest.fn() };
     const fetch = jest.spyOn(globalThis, 'fetch');
     try {
-      const result = await service.sendProvisioningWelcomeEmail({ orderId: 'order-1', organizationId: 'org-1', adminUserId: 'admin-1', actorId: 'platform-1', organizationName: 'Acme', loginEmail: 'admin@acme.test', temporaryPassword: 'secret-temporary-value' });
+      const result = await service.sendProvisioningWelcomeEmail({ orderId: 'order-1', organizationId: 'org-1', adminUserId: 'admin-1', actorId: 'platform-1', organizationName: 'Acme', loginEmail: 'admin@acme.test' });
       expect(result).toEqual({ status: 'FAILED', sent: false });
       expect(fetch).not.toHaveBeenCalled();
       expect(prisma.commerceEmailAttempt.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ status: 'FAILED', lastError: 'PUBLIC_APP_URL_NOT_CONFIGURED' }) }));

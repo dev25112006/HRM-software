@@ -13,9 +13,6 @@ export class CreateProvisionedAdminDto {
   @IsEmail() @MaxLength(254)
   adminEmail!: string;
 
-  @IsOptional() @IsString() @MinLength(12) @MaxLength(128)
-  temporaryPassword?: string;
-
   @IsUUID()
   planId!: string;
 
@@ -23,10 +20,7 @@ export class CreateProvisionedAdminDto {
   organizationStatus!: 'ACTIVE' | 'SUSPENDED' | 'CLOSED';
 }
 
-export class ResendProvisionedAdminCredentialsDto {
-  @IsOptional() @IsString() @MinLength(12) @MaxLength(128)
-  temporaryPassword?: string;
-}
+export class ResendProvisionedAdminCredentialsDto {}
 
 export class CreateManualWorkspaceDto {
   @IsString() @MinLength(2) @MaxLength(120)

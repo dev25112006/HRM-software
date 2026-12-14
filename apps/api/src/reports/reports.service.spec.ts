@@ -21,6 +21,8 @@ describe('ReportsService access boundaries', () => {
     employeeDocument: { findMany: jest.fn() },
     documentRequirement: { findMany: jest.fn() },
     payrollRecord: { findMany: jest.fn() },
+    vendor: { count: jest.fn(), groupBy: jest.fn(), findMany: jest.fn() },
+    vendorPurchase: { count: jest.fn(), aggregate: jest.fn() },
   };
   let service: ReportsService;
   const branding = { resolve: jest.fn().mockResolvedValue({ organizationId: 'org-own', name: 'Example Org', addressLines: ['1 Example Road'], email: 'hr@example.test' }) };
@@ -34,6 +36,23 @@ describe('ReportsService access boundaries', () => {
     prisma.organizationMembership.findFirst.mockResolvedValue({ role: { key: 'employee', permissions: [{ permission: { key: 'employees.view' } }] } });
     await expect(service.workforce(actor, {})).rejects.toBeInstanceOf(ForbiddenException);
     expect(prisma.employeeProfile.count).not.toHaveBeenCalled();
+  });
+
+  it('qualifies ticket timestamps in the helpdesk resolution query', async () => {
+    const rawQuery = jest.fn().mockResolvedValue([{ averageHours: null }]);
+    Object.assign(prisma, {
+      supportTicket: {
+        count: jest.fn().mockResolvedValue(0),
+        groupBy: jest.fn().mockResolvedValue([]),
+        findMany: jest.fn().mockResolvedValue([]),
+      },
+      $queryRaw: rawQuery,
+    });
+
+    await service.helpdesk({ ...actor, role: 'org_admin' }, { page: 1, limit: 25 } as never);
+
+    const query = rawQuery.mock.calls[0]?.[0] as { sql?: string; strings?: string[] };
+    expect(query.sql ?? query.strings?.join('')).toContain('st."resolvedAt" - st."createdAt"');
   });
 
   it('denies employee access to organization filter choices', async () => {
@@ -105,6 +124,17 @@ describe('ReportsService access boundaries', () => {
     expect(prisma.employeeProfile.count).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({ organizationId: 'org-own' }) }));
     expect(prisma.employeeProfile.count).not.toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({ organizationId: 'org-other' }) }));
     expect(prisma.employeeProfile.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({ organizationId: 'org-own' }), take: 8 }));
+  });
+
+  it('returns only this organization’s valid vendor purchases for the selected dates', async () => {
+    prisma.vendor.count.mockResolvedValue(0);
+    prisma.vendor.groupBy.mockResolvedValue([]);
+    prisma.vendor.findMany.mockResolvedValue([]);
+    prisma.vendorPurchase.count.mockResolvedValue(2);
+    prisma.vendorPurchase.aggregate.mockResolvedValue({ _sum: { totalAmount: 125.5 } });
+    const result = await service.vendors({ ...actor, role: 'org_admin' }, { page: 1, limit: 25, from: '2026-01-01', to: '2026-01-31' } as never);
+    expect(prisma.vendorPurchase.count).toHaveBeenCalledWith({ where: { organizationId: 'org-own', status: 'VALID', purchaseDate: { gte: new Date('2026-01-01T00:00:00.000Z'), lte: new Date('2026-01-31T23:59:59.999Z') } } });
+    expect(result.purchases).toEqual({ count: 2, totalAmount: 125.5 });
   });
 
   it('denies platform aggregates to a non-platform session before querying organizations', async () => {

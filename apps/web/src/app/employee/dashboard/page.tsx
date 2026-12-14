@@ -79,9 +79,10 @@ type TrainingEnrollment = { enrollmentId: string; status: string; assignedAt: st
 type Birthday = { id: string; employeeName: string; department: string; date: string; daysUntil: number };
 type DashboardNotification = { id: string; title: string; message: string; eventType: string; createdAt: string; readAt: string | null };
 type TeamEmployee = { employeeId: string; hireDate: string; user: { id: string; firstName: string; lastName: string; avatarUrl: string | null }; department: { name: string } | null; designation: { name: string } | null };
-type AuthSnapshot = { planModules?: string[] | null; permissions?: string[] };
+type AuthSnapshot = { role?: string; planModules?: string[] | null; permissions?: string[] };
 type EventItem = { label: string; detail: string; date: string; kind: 'attendance' | 'leave' | 'payroll' | 'document' };
 type DashboardData = {
+  role: string | null;
   profile: Profile;
   report: PersonalReport | null;
   documents: Documents | null;
@@ -542,6 +543,7 @@ export default function EmployeeDashboard() {
           && (!holiday.departmentId || holiday.departmentId === profile.department?.id))
         : null;
       setData({
+        role: authResult.value?.role ?? null,
         profile,
         report: reportResult.status === 'fulfilled' ? reportResult.value : null,
         documents: documentsResult.status === 'fulfilled' ? documentsResult.value : null,
@@ -763,7 +765,7 @@ export default function EmployeeDashboard() {
               {data.attendanceError && <p role="status" className="text-xs text-warning">Live attendance history unavailable: {data.attendanceError}</p>}
             </div>
             <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-5">
-              <div className="xl:col-span-1"><EmployeeAttendanceQuickActions /></div>
+              <div className="xl:col-span-1"><EmployeeAttendanceQuickActions role={data?.role ?? undefined} /></div>
               <MetricCard label="Today" value={todayWorkLabel} caption="Live total is shown in Attendance while on duty" icon={Clock3} accent="primary" />
               <MetricCard label="This week" value={`${weekWorkHours.toFixed(1)} h`} caption={`Completed records since ${formatDate(weekStartKey)}`} icon={Activity} accent="success" />
               <MetricCard label="This month" value={`${monthWorkHours.toFixed(1)} h`} caption="Completed records this calendar month" icon={Calendar} accent="warning" />

@@ -171,7 +171,7 @@ export class PlatformController {
   @Post('provisioning/:orderId/resend-credentials')
   @PlatformPermissions('platform.tenants.manage')
   resendProvisionedAdminCredentials(@Req() req: AuthenticatedRequest, @Param('orderId') orderId: string, @Body() dto: ResendProvisionedAdminCredentialsDto) {
-    return this.service.resendProvisionedAdminCredentials(req.user as JwtPayload, orderId, dto);
+    return this.service.resendProvisionedAdminCredentials(req.user as JwtPayload, orderId);
   }
 
   // ---------------- ORGANIZATION INVITATIONS ----------------

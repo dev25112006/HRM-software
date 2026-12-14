@@ -161,8 +161,36 @@ export async function fetchEmployeeStats(): Promise<EmployeeStats> {
   return request<EmployeeStats>('/employees/stats');
 }
 
+export const STANDARD_DEPARTMENTS = [
+  'Operations',
+  'Marketing',
+  'Sales',
+  'Finance & Accounting',
+  'Human Resources (HR)',
+  'Information Technology (IT)',
+] as const;
+
+const departmentAliases: Record<(typeof STANDARD_DEPARTMENTS)[number], string[]> = {
+  Operations: ['operations'],
+  Marketing: ['marketing'],
+  Sales: ['sales'],
+  'Finance & Accounting': ['finance & accounting', 'finance', 'accounting'],
+  'Human Resources (HR)': ['human resources (hr)', 'human resources', 'hr'],
+  'Information Technology (IT)': ['information technology (it)', 'information technology', 'it'],
+};
+
+/** Maps existing tenant-owned department IDs to the standard labels without changing stored rows. */
+export function standardDepartmentOptions(rows: { id: string; name: string }[]): { id: string; name: string }[] {
+  const normalizedRows = rows.map((row) => ({ ...row, normalized: row.name.trim().toLocaleLowerCase() }));
+  return STANDARD_DEPARTMENTS.flatMap((name) => {
+    const aliases = departmentAliases[name];
+    const match = normalizedRows.find((row) => aliases.includes(row.normalized));
+    return match ? [{ id: match.id, name }] : [];
+  });
+}
+
 export async function fetchDepartments(): Promise<{ id: string; name: string }[]> {
-  return request<{ id: string; name: string }[]>('/employees/departments');
+  return standardDepartmentOptions(await request<{ id: string; name: string }[]>('/employees/departments'));
 }
 
 export async function fetchDepartmentOptions(): Promise<{ id: string; name: string }[]> {
@@ -170,7 +198,7 @@ export async function fetchDepartmentOptions(): Promise<{ id: string; name: stri
   if (!Array.isArray(response.data)) {
     throw new Error('The departments API returned an invalid response.');
   }
-  return response.data;
+  return standardDepartmentOptions(response.data);
 }
 
 export async function createDepartment(name: string): Promise<{ id: string; name: string }> {

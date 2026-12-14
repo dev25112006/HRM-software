@@ -1,11 +1,14 @@
 'use client';
 
+import { useEffect, useState, type CSSProperties } from 'react';
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import { AuthUser } from '@/lib/auth';
 import { DashboardBrandLogo } from '@/components/branding/DashboardBrandLogo';
 import { BrandMark } from '@/components/branding/BrandLogo';
 import { useLocale } from '@/components/providers/LocaleProvider';
+import { useTheme } from '@/app/theme-provider';
+import { apiFetch } from '@/lib/http';
 import { ClipboardCheck, Clock3, GraduationCap, LifeBuoy, Laptop, Megaphone, Briefcase } from 'lucide-react';
 import {
   IconDashboard,
@@ -41,6 +44,7 @@ export const mainNav: NavItem[] = [
   { href: '/recruitment', label: 'Recruitment', icon: IconRecruitment, permission: 'recruitment.view.dashboard', module: 'recruitment' },
   { href: '/vendors', label: 'Vendors', icon: IconVendors, permission: 'vendors.view', module: 'vendors' },
   { href: '/projects', label: 'Projects & Tasks', icon: Briefcase, permission: 'projects.view', module: 'projects' },
+  { href: '/policies', label: 'Policies & Compliance', icon: ClipboardCheck, permission: 'policies.manage', module: 'policy-compliance' },
   { href: '/reports', label: 'Reports', icon: IconReports, permission: 'reports.view', module: 'reports' },
   { href: '/assets', label: 'Asset Management', icon: Laptop, permission: 'assets.manage', module: 'asset-management' },
   { href: '/helpdesk', label: 'Employee Helpdesk', icon: LifeBuoy, permission: 'helpdesk.manage', module: 'employee-helpdesk' },
@@ -54,6 +58,7 @@ export const settingsNav: NavItem[] = [
 export const employeePrimaryNav: NavItem[] = [
   { href: '/employee/dashboard', label: 'Dashboard', icon: IconDashboard, module: 'dashboard' },
   { href: '/projects', label: 'Projects & Tasks', icon: Briefcase, permission: 'projects.view', module: 'projects' },
+  { href: '/policies', label: 'My Policies', icon: ClipboardCheck, permission: 'policies.employee.view', module: 'policy-compliance' },
   { href: '/employee/profile', label: 'My Profile', icon: IconEmployees, module: 'employees' },
   { href: '/lifecycle', label: 'Onboarding & Offboarding', icon: ClipboardCheck, module: 'onboarding-offboarding' },
   { href: '/engagement', label: 'Engagement & Culture', icon: Megaphone, module: 'employee-engagement' },
@@ -93,6 +98,21 @@ export function Sidebar({
 }) {
   const pathname = usePathname() || '/';
   const { t } = useLocale();
+  const { sidebarSize } = useTheme();
+  const [modulePreferences, setModulePreferences] = useState<Record<string, boolean> | null>(null);
+  const preferenceUserId = user?.id;
+  const preferenceUserRole = user?.role;
+  useEffect(() => {
+    if (!preferenceUserId || !['org_admin', 'hr_manager'].includes(preferenceUserRole ?? '')) { setModulePreferences(null); return; }
+    let active = true;
+    void apiFetch('/settings/organization').then((response) => response.ok ? response.json() : null).then((settings: { modulePreferences?: Record<string, boolean> } | null) => { if (active) setModulePreferences(settings?.modulePreferences ?? null); }).catch(() => { if (active) setModulePreferences(null); });
+    return () => { active = false; };
+  }, [preferenceUserId, preferenceUserRole]);
+  useEffect(() => {
+    const update = (event: Event) => setModulePreferences((event as CustomEvent<Record<string, boolean>>).detail);
+    window.addEventListener('organization-module-preferences-updated', update);
+    return () => window.removeEventListener('organization-module-preferences-updated', update);
+  }, []);
 
   const isActive = (href: string) => {
     if (href === '/documents') return pathname === href;
@@ -105,22 +125,30 @@ export function Sidebar({
   const hasNavigationPermission = (item: NavItem) => !item.permission
     || user?.permissions.includes(item.permission)
     || (item.href === '/projects' && user?.permissions.includes('projects.manage'))
+    || (item.href === '/policies' && user?.permissions.some((permission) => ['policies.manage', 'policies.view', 'policies.employee.view', 'policies.acknowledge'].includes(permission)))
     || (item.href === '/lifecycle' && user?.permissions.some((permission) => ['lifecycle.view', 'lifecycle.self', 'lifecycle.approve.manager', 'lifecycle.approve.hr', 'lifecycle.offboarding.initiate', 'lifecycle.manage', 'lifecycle.tasks.manage', 'lifecycle.templates.manage'].includes(permission)))
     || (item.href === '/reports' && user?.role === 'platform_admin' && user.permissions.includes('platform.tenants.view'));
-  const navigation = user?.role === 'employee'
+  const roleNavigation = user?.role === 'employee'
     ? employeePrimaryNav.filter((item) => hasNavigationPermission(item) && (item.href !== '/lifecycle' || (lifecycleEnabled && user.permissions.includes('lifecycle.self'))) && (item.href !== '/engagement' || engagementEnabled) && (!item.module || entitled(item.module)))
-    : [...mainNav.filter((item) => (item.href !== '/lifecycle' || lifecycleEnabled) && (item.href !== '/engagement' || engagementEnabled) && hasNavigationPermission(item) && (!item.module || entitled(item.module))),
+      : [...mainNav.filter((item) => (item.href !== '/lifecycle' || lifecycleEnabled) && (item.href !== '/engagement' || engagementEnabled) && hasNavigationPermission(item) && (!item.module || item.href === '/policies' || entitled(item.module))),
       ...(user && ['org_admin', 'hr_manager'].includes(user.role ?? '') && user.permissions.includes('subscriptions.view')
         ? [{ href: '/subscription', label: 'Subscription', icon: IconSettings } as NavItem]
         : []),
       ...(entitled('documents') && (user?.role === 'org_admin' || user?.permissions.includes('documents.view') || user?.permissions.includes('documents.self'))
         ? [{ href: '/documents', label: 'Documents', icon: IconEmployees } as NavItem]
         : [])];
+  const preferenceAllowed = (item: NavItem) => {
+    if (!modulePreferences) return true;
+    const routePreference: Record<string, string[]> = { '/employees': ['employees'], '/projects': ['projects'], '/reports': ['reports'], '/recruitment': ['leads', 'pipeline'], '/engagement': ['activities'], '/payroll': ['accounting'] };
+    return (routePreference[item.href] ?? []).every((key) => modulePreferences[key] !== false);
+  };
+  const navigation = roleNavigation.filter(preferenceAllowed);
 
   return (
     <>
       <aside
-        className={`fixed inset-y-0 start-0 z-40 flex shrink-0 flex-col bg-sidebar text-sidebar-foreground shadow-xl transition-all duration-200 md:static md:translate-x-0 ${open ? 'translate-x-0' : '-translate-x-full'} ${collapsed ? 'w-64 md:w-16' : 'w-64'}`}>
+        style={{ '--sidebar-expanded-width': sidebarSize === 'compact' ? '13rem' : sidebarSize === 'wide' ? '19rem' : '16rem' } as CSSProperties}
+        className={`fixed inset-y-0 start-0 z-40 flex h-dvh min-h-0 shrink-0 flex-col overflow-hidden bg-sidebar text-sidebar-foreground shadow-xl transition-all duration-200 md:translate-x-0 ${open ? 'translate-x-0' : '-translate-x-full'} ${collapsed ? 'w-64 md:w-16' : 'w-64 md:w-[var(--sidebar-expanded-width)]'}`}>
         <div className={`${collapsed ? 'relative flex h-16 items-center justify-center border-b border-white/10 px-1' : 'flex h-16 items-center gap-2 border-b border-white/10 px-3'}`}>
           {collapsed
             ? <BrandMark className="h-6 w-8" priority />
@@ -153,7 +181,7 @@ export function Sidebar({
           </button>
         </div>
 
-        <nav className={`flex flex-1 flex-col overflow-y-auto py-4 ${collapsed ? 'px-3 md:px-2' : 'px-3'}`}>
+        <nav className={`sidebar-scroll flex min-h-0 flex-1 flex-col overflow-x-hidden overflow-y-auto overscroll-contain py-2 ${collapsed ? 'px-3 md:px-2' : 'px-3'}`}>
           <ul className="space-y-1">
             {navigation.map((item) => {
               const active = isActive(item.href);
@@ -254,6 +282,7 @@ export function Sidebar({
           </div>
         </nav>
       </aside>
+      <div aria-hidden="true" className="hidden shrink-0 md:block" style={{ width: collapsed ? '4rem' : sidebarSize === 'compact' ? '13rem' : sidebarSize === 'wide' ? '19rem' : '16rem' }} />
 
       {open && (
         <button

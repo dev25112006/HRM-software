@@ -14,6 +14,17 @@ const productionEnv = {
 };
 
 describe('production environment security configuration', () => {
+  it('requires secure Cloudinary configuration in production but keeps missing development setup optional', () => {
+    const development = { NODE_ENV: 'development', DATABASE_URL: productionEnv.DATABASE_URL, JWT_SECRET: productionEnv.JWT_SECRET, STORAGE_PROVIDER: 'cloudinary' };
+    expect(() => validateEnv(development)).not.toThrow();
+    const cloudinaryProduction = { ...productionEnv, STORAGE_PROVIDER: 'cloudinary' };
+    expect(() => validateEnv(cloudinaryProduction)).toThrow('CLOUDINARY_CLOUD_NAME: is required in production');
+    const configured = { ...cloudinaryProduction, CLOUDINARY_CLOUD_NAME: 'test-cloud', CLOUDINARY_API_KEY: 'test-key', CLOUDINARY_API_SECRET: 'test-secret', CLOUDINARY_SECURE: 'true' };
+    expect(() => validateEnv(configured)).not.toThrow();
+    expect(() => validateEnv({ ...configured, CLOUDINARY_SECURE: 'false' })).toThrow('CLOUDINARY_SECURE: must be true in production');
+    expect(() => validateEnv({ NODE_ENV: 'development', DATABASE_URL: productionEnv.DATABASE_URL, JWT_SECRET: productionEnv.JWT_SECRET, CLOUDINARY_CLOUD_NAME: 'test-cloud', CLOUDINARY_API_KEY: 'test-key', CLOUDINARY_API_SECRET: 'test-secret' })).toThrow('STORAGE_PROVIDER: must be explicitly set to cloudinary');
+  });
+
   it('requires complete private R2 configuration when R2 storage is selected', () => {
     const base = { NODE_ENV: 'development', DATABASE_URL: productionEnv.DATABASE_URL, JWT_SECRET: productionEnv.JWT_SECRET, STORAGE_PROVIDER: 'r2' };
     expect(() => validateEnv(base)).toThrow('R2_ACCOUNT_ID: is required when STORAGE_PROVIDER=r2');
@@ -53,8 +64,8 @@ describe('production environment security configuration', () => {
   });
 
   it('requires a complete email provider configuration in production', () => {
-    expect(() => validateEnv({ ...productionEnv, EMAIL_PROVIDER_URL: undefined })).toThrow('EMAIL_PROVIDER_URL and EMAIL_PROVIDER_API_KEY are required in production');
-    expect(() => validateEnv({ ...productionEnv, EMAIL_PROVIDER_API_KEY: undefined })).toThrow('EMAIL_PROVIDER_URL and EMAIL_PROVIDER_API_KEY are required in production');
+    expect(() => validateEnv({ ...productionEnv, EMAIL_PROVIDER_URL: undefined })).toThrow('Configure a complete SMTP connection or EMAIL_PROVIDER_URL and EMAIL_PROVIDER_API_KEY in production');
+    expect(() => validateEnv({ ...productionEnv, EMAIL_PROVIDER_API_KEY: undefined })).toThrow('Configure a complete SMTP connection or EMAIL_PROVIDER_URL and EMAIL_PROVIDER_API_KEY in production');
   });
 
   it('rejects a production PayU environment outside production', () => {

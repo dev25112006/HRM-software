@@ -65,6 +65,7 @@ let shuttingDown = false;
 const forwardSignal = (signal) => {
   if (shuttingDown) return;
   shuttingDown = true;
+  process.stderr.write(`${JSON.stringify({ event: 'api.launcher.signal_received', signal })}\n`);
   if (child.exitCode === null && child.signalCode === null) child.kill(signal);
 };
 process.on('SIGINT', forwardSignal);
@@ -77,6 +78,7 @@ child.once('error', (error) => {
 child.once('exit', (code, signal) => {
   process.off('SIGINT', forwardSignal);
   process.off('SIGTERM', forwardSignal);
+  process.stdout.write(`${JSON.stringify({ event: 'api.launcher.child_exit', code, signal })}\n`);
   if (signal) {
     process.exitCode = signal === 'SIGINT' ? 130 : signal === 'SIGTERM' ? 143 : 1;
     return;

@@ -10,14 +10,15 @@ if (demoConfig.error) throw new Error('Enterprise Demo 2 local API config is una
 
 const databaseUrl = new URL(process.env.DATABASE_URL ?? '');
 const databaseName = decodeURIComponent(databaseUrl.pathname.replace(/^\/+/, '')).toLowerCase();
-if (process.env.NODE_ENV !== 'development' || process.env.ALLOW_PEOPLE_PILOT_DEMO_SEED !== 'YES' || !['localhost', '127.0.0.1', '[::1]'].includes(databaseUrl.hostname) || databaseName !== 'hrm_demo_subscriptions') {
+const databaseSchema = databaseUrl.searchParams.get('schema') ?? 'public';
+if (process.env.NODE_ENV !== 'development' || process.env.ALLOW_PEOPLE_PILOT_DEMO_SEED !== 'YES' || databaseUrl.hostname !== '127.0.0.1' || databaseUrl.port !== '15432' || databaseName !== 'hrm_demo_subscriptions' || databaseSchema !== 'public') {
   throw new Error('Refusing to start the demo API outside the exact authorized loopback hrm_demo_subscriptions database.');
 }
 
 // Bind to loopback and override the root .env database only in this process;
 // never edit that file. The Enterprise Demo web app targets 4001 by default.
 const port = Number(process.env.DEMO_API_PORT ?? 4001);
-if (!Number.isInteger(port) || ![4000, 4001].includes(port)) throw new Error('DEMO_API_PORT must be 4000 or 4001.');
+if (port !== 4001) throw new Error('DEMO_API_PORT must be 4001 for Enterprise Demo 2.');
 process.env.PORT = String(port);
 process.env.API_PORT = String(port);
 process.env.API_HOST = '127.0.0.1';

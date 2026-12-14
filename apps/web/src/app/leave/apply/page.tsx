@@ -6,8 +6,10 @@ import { Button } from '@/components/ui/Button';
 import * as L from '@/lib/leave';
 import { fetchMe } from '@/lib/auth';
 import { localDateInputValue } from '@/lib/date-input';
+import { useRouter } from 'next/navigation';
 
 export default function ApplyLeavePage() {
+  const router = useRouter();
   const [canManageTypes, setCanManageTypes] = useState(false);
   const [leaveTypes, setLeaveTypes] = useState<L.LeaveType[]>([]);
   const [balances, setBalances] = useState<L.LeaveBalance[]>([]);
@@ -23,7 +25,10 @@ export default function ApplyLeavePage() {
   const [success, setSuccess] = useState<string | null>(null);
 
   useEffect(() => {
-    void fetchMe().then((currentUser) => setCanManageTypes(currentUser.permissions.includes('leave.manage.types'))).catch(() => undefined);
+    void fetchMe().then((currentUser) => {
+      if (currentUser.role !== 'employee') { router.replace('/leave'); return; }
+      setCanManageTypes(currentUser.permissions.includes('leave.manage.types'));
+    }).catch(() => router.replace('/login'));
     (async () => {
       try {
         const [types, currentBalances] = await Promise.all([L.fetchLeaveTypes({ activeOnly: true, pageSize: 100 }), L.fetchBalances({ pageSize: 50 })]);
@@ -36,7 +41,7 @@ export default function ApplyLeavePage() {
         setLoading(false);
       }
     })();
-  }, []);
+  }, [router]);
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();

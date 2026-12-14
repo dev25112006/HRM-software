@@ -11,10 +11,14 @@ export default function LeavePage() {
   const [applications, setApplications] = useState<L.LeaveApplication[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [role, setRole] = useState<string | null>(null);
 
   useEffect(() => {
     (async () => {
       try {
+        const { fetchMe } = await import('@/lib/auth');
+        const currentUser = await fetchMe();
+        setRole(currentUser.role);
         const [bals, apps] = await Promise.all([
           // The API scopes this query to the authenticated employee unless the
           // caller has organization-wide balance-management permission.
@@ -66,10 +70,10 @@ export default function LeavePage() {
           ['Pending', totals.pending],
         ].map(([label, value], index) => (
           <div key={label} className={`rounded-2xl border p-5 shadow-card ${[
-            'border-primary/20 bg-primary/5',
-            'border-success/20 bg-success/5',
-            'border-warning/20 bg-warning/5',
-            'border-info/20 bg-info/5',
+            'border-blue-500/25 bg-blue-500/10',
+            'border-emerald-500/25 bg-emerald-500/10',
+            'border-violet-500/25 bg-violet-500/10',
+            'border-orange-500/25 bg-orange-500/10',
           ][index]}`}>
             <p className="text-xs font-medium uppercase tracking-wider text-muted-foreground">{label}</p>
             <p className="mt-2 text-2xl font-semibold text-foreground">{Number(value).toFixed(1)}</p>
@@ -100,7 +104,7 @@ export default function LeavePage() {
         <div className="rounded-2xl border border-border bg-card p-5 shadow-card">
           <div className="mb-4 flex items-center justify-between">
             <h2 className="text-base font-semibold text-foreground">Recent applications</h2>
-            <Link href="/leave/applications" className="text-xs font-medium text-primary hover:underline">View all</Link>
+            {role === 'employee' && <Link href="/leave/applications" className="text-xs font-medium text-primary hover:underline">View all</Link>}
           </div>
           {applications.length === 0 ? (
             <p className="text-sm text-muted-foreground">No applications found.</p>
@@ -119,8 +123,8 @@ export default function LeavePage() {
       </div>
 
       <div className="flex flex-wrap gap-3">
-        <Link href="/leave/apply"><Button>Apply for leave</Button></Link>
-        <Link href="/leave/applications"><Button variant="outline">My applications</Button></Link>
+        {role === 'employee' && <><Link href="/leave/apply"><Button>Apply for leave</Button></Link>
+        <Link href="/leave/applications"><Button variant="outline">My applications</Button></Link></>}
         <Link href="/leave/approvals"><Button variant="outline">Approvals</Button></Link>
         <Link href="/leave/types"><Button variant="outline">Leave types</Button></Link>
         <Link href="/leave/balances"><Button variant="outline">Balances</Button></Link>

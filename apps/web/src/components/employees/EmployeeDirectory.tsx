@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
-import { LayoutGrid, List, Users, UserCheck, UserX, UserPlus, MoreVertical } from 'lucide-react';
+import { LayoutGrid, List, Users, UserCheck, UserX, UserPlus, MoreVertical, Filter } from 'lucide-react';
 import {
   fetchDepartments,
   fetchEmployeeStats,
@@ -83,6 +83,7 @@ export default function EmployeeDirectory() {
   const [departments, setDepartments] = useState<{ id: string; name: string }[]>([]);
   const [statusActionError, setStatusActionError] = useState<string | null>(null);
   const [viewMode, setViewMode] = useState<'list' | 'grid'>('list');
+  const [filtersOpen, setFiltersOpen] = useState(false);
 
   const [search, setSearch] = useState('');
   const [department, setDepartment] = useState('');
@@ -143,6 +144,7 @@ export default function EmployeeDirectory() {
     setSortDir('desc');
     setMeta((m) => ({ ...m, page: 1 }));
   };
+  const activeFilterCount = Number(Boolean(department)) + Number(Boolean(employmentStatus));
 
   const sortedData = useMemo(() => {
     const getSortValue = (employee: Employee): string => {
@@ -211,6 +213,15 @@ export default function EmployeeDirectory() {
         description="Home  ›  Employee  ›  Employee List"
         actions={
           <div className="flex items-center gap-2">
+            <div className="relative">
+              <Button type="button" variant="outline" size="sm" aria-expanded={filtersOpen} onClick={() => setFiltersOpen((open) => !open)}><Filter className="mr-2 h-4 w-4"/>Filter{activeFilterCount > 0 ? <span className="ml-2 rounded-full bg-primary px-1.5 text-[10px] text-primary-foreground">{activeFilterCount}</span> : null}</Button>
+              {filtersOpen && <div className="absolute right-0 top-full z-30 mt-2 grid w-[min(22rem,calc(100vw-2rem))] gap-4 rounded-xl border border-border bg-card p-4 shadow-xl">
+                <div className="flex items-center justify-between"><h2 className="text-sm font-semibold">Employee filters</h2><button type="button" aria-label="Close filters" onClick={() => setFiltersOpen(false)} className="rounded p-1 text-muted-foreground hover:bg-muted"><IconX className="h-4 w-4"/></button></div>
+                <Select label="Department" placeholder="All departments" value={department} onChange={(e) => { setDepartment(e.target.value); setMeta((m) => ({ ...m, page: 1 })); }} options={departments.map((d) => ({ value: d.id, label: d.name }))}/>
+                <Select label="Employment status" placeholder="All statuses" value={employmentStatus} onChange={(e) => { setEmploymentStatus(e.target.value); setMeta((m) => ({ ...m, page: 1 })); }} options={EMPLOYMENT_STATUSES.map((s) => ({ value: s.id, label: s.label }))}/>
+                <div className="flex justify-between gap-2"><Button type="button" variant="outline" size="sm" onClick={resetFilters}>Clear filters</Button><Button type="button" size="sm" onClick={() => setFiltersOpen(false)}>Apply filters</Button></div>
+              </div>}
+            </div>
             <div className="inline-flex rounded-md border border-border bg-card p-1" aria-label="Employee view">
               <button type="button" onClick={() => setViewMode('list')} aria-label="List view" aria-pressed={viewMode === 'list'} className={`grid h-8 w-8 place-items-center rounded ${viewMode === 'list' ? 'bg-[#fb6120] text-white' : 'text-muted-foreground hover:bg-muted'}`}><List className="h-4 w-4"/></button>
               <button type="button" onClick={() => setViewMode('grid')} aria-label="Grid view" aria-pressed={viewMode === 'grid'} className={`grid h-8 w-8 place-items-center rounded ${viewMode === 'grid' ? 'bg-[#fb6120] text-white' : 'text-muted-foreground hover:bg-muted'}`}><LayoutGrid className="h-4 w-4"/></button>
@@ -284,22 +295,6 @@ export default function EmployeeDirectory() {
                   className="pl-10"
                 />
               </div>
-              <Select
-                label="Department"
-                placeholder="All departments"
-                value={department}
-                onChange={(e) => { setDepartment(e.target.value); setMeta((m) => ({ ...m, page: 1 })); }}
-                options={departments.map((d) => ({ value: d.id, label: d.name }))}
-                className="w-full sm:w-auto max-w-[220px]"
-              />
-              <Select
-                label="Status"
-                placeholder="All statuses"
-                value={employmentStatus}
-                onChange={(e) => { setEmploymentStatus(e.target.value); setMeta((m) => ({ ...m, page: 1 })); }}
-                options={EMPLOYMENT_STATUSES.map((s) => ({ value: s.id, label: s.label }))}
-                className="w-full sm:w-auto max-w-[200px]"
-              />
             </div>
           </div>
 

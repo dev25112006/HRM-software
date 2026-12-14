@@ -2,10 +2,11 @@
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { usePathname, useRouter } from 'next/navigation';
-import { Download, RefreshCw, Calendar, BarChart, Users, Clock3, Banknote, Briefcase, Package, GraduationCap, FileText, LifeBuoy, Building2, Layers } from 'lucide-react';
+import { Download, Calendar, BarChart, Filter, Users, Clock3, Banknote, Briefcase, Package, GraduationCap, FileText, LifeBuoy, Building2, Layers } from 'lucide-react';
 import { apiFetch } from '@/lib/http';
+import { standardDepartmentOptions } from '@/lib/employees';
 import { resolveReportSection } from './report-navigation';
-import { PageHeader } from '@/components/ui/PageHeader';
+import { ReportVisualizations } from './ReportVisualizations';
 
 type Row = Record<string, unknown>;
 type ReportPayload = Record<string, unknown>;
@@ -35,7 +36,9 @@ const REPORT_LIBRARY: Record<string, ReportCard[]> = {
     { id: 'department', title: 'Department-wise Employees', description: 'Employee distribution by department.', dataKey: 'byDepartment' },
     { id: 'designation', title: 'Designation-wise Employees', description: 'Employee distribution by designation.', dataKey: 'byDesignation' },
     { id: 'employment-type', title: 'Employment Type Mix', description: 'Headcount by recorded employment type.', dataKey: 'byEmploymentType' },
-    { id: 'joiners', title: 'New Joiners', description: 'Recent joiners and joiner trend for the selected period.', dataKey: 'joinersByMonth' },
+    { id: 'joiners', title: 'New Joiner Trend', description: 'Monthly employee joining counts in the selected period.', dataKey: 'joinersByMonth' },
+    { id: 'joiner-register', title: 'Recent Joiner Register', description: 'Recent joiners with hire date and department.', dataKey: 'recentJoiners' },
+    { id: 'exit-summary', title: 'Employee Exit Summary', description: 'Employment record exits recorded in the selected period.', dataKey: 'exits' },
   ],
   attendance: [
     { id: 'daily-register', title: 'Daily Attendance Register', description: 'Paginated attendance records for the selected dates.', dataKey: 'history' },
@@ -43,12 +46,16 @@ const REPORT_LIBRARY: Record<string, ReportCard[]> = {
     { id: 'department', title: 'Department-wise Attendance', description: 'Attendance record volume grouped by department.', dataKey: 'byDepartment' },
     { id: 'late-arrivals', title: 'Late Arrival Report', description: 'Late attendance records in the selected period.', dataKey: 'history' },
     { id: 'absenteeism', title: 'Absenteeism Report', description: 'Absence records in the selected period.', dataKey: 'history' },
+    { id: 'monthly-summary', title: 'Monthly Attendance Summary', description: 'Daily attendance status counts in the selected period.', dataKey: 'trendByStatus' },
+    { id: 'early-departures', title: 'Early Departure Report', description: 'Attendance records marked early departure.', dataKey: 'history' },
   ],
   leave: [
     { id: 'leave-register', title: 'Leave Register', description: 'Recent requests with employee, type, dates and status.', dataKey: 'recentApplications' },
     { id: 'status', title: 'Leave Approval Status', description: 'Requests grouped by approval status.', dataKey: 'byStatus' },
     { id: 'type', title: 'Leave Type Utilization', description: 'Requests and requested days grouped by leave type.', dataKey: 'byType' },
     { id: 'department', title: 'Department-wise Leave', description: 'Request volume and days grouped by department.', dataKey: 'byDepartment' },
+    { id: 'balances', title: 'Leave Balance Summary', description: 'Available and used leave day totals for active employees.', dataKey: 'balanceSummary' },
+    { id: 'monthly-trends', title: 'Monthly Leave Trends', description: 'Leave request counts and days by month and leave type.', dataKey: 'byMonthAndType' },
   ],
   payroll: [
     { id: 'summary', title: 'Payroll Summary', description: 'Finalized payroll totals for the selected period.', dataKey: 'totals' },
@@ -58,40 +65,52 @@ const REPORT_LIBRARY: Record<string, ReportCard[]> = {
   ],
   recruitment: [
     { id: 'pipeline', title: 'Recruitment Pipeline', description: 'Applications grouped by current recruitment stage.', dataKey: 'applicationsByStage' },
+    { id: 'application-register', title: 'Candidate Application Register', description: 'Application reference, job, stage, source and application date.', dataKey: 'applicationRows' },
+    { id: 'opening-status', title: 'Job Opening Status Summary', description: 'Openings grouped by recorded status.', dataKey: 'jobsByStatus' },
+    { id: 'application-trend', title: 'Applications Over Time', description: 'Applications received by month in the selected period.', dataKey: 'applicationsByMonth' },
+    { id: 'hiring-activity', title: 'Hiring Activity Summary', description: 'Open, closed and filled opening counts with interviews.', dataKey: 'hiringActivity' },
   ],
   documents: [
     { id: 'verification', title: 'Document Verification Status', description: 'Current document versions grouped by review status.', dataKey: 'currentVersionsByStatus' },
     { id: 'department', title: 'Department Document Completion', description: 'Required and approved documents by department.', dataKey: 'byDepartment' },
+    { id: 'completion-summary', title: 'Required Document Completion Summary', description: 'Required, approved, pending, rejected and missing counts.', dataKey: 'completion' },
   ],
   vendors: [
     { id: 'register', title: 'Vendor Register', description: 'Paginated vendor records in this organization.', dataKey: 'rows' },
     { id: 'status', title: 'Vendor Status Report', description: 'Vendor counts by status.', dataKey: 'byStatus' },
     { id: 'category', title: 'Vendor Category Report', description: 'Vendor counts by category.', dataKey: 'byCategory' },
+    { id: 'purchases', title: 'Vendor Purchase Summary', description: 'Valid purchase count and total amount for the selected period.', dataKey: 'purchases' },
+    { id: 'purchases-by-vendor', title: 'Vendor Purchase Comparison', description: 'Valid purchase value grouped by vendor.', dataKey: 'purchasesByVendor' },
   ],
   projects: [
     { id: 'tasks', title: 'Task Register', description: 'Paginated tasks with project, due date and assignees.', dataKey: 'rows' },
     { id: 'task-status', title: 'Task Status Report', description: 'Tasks grouped by workflow status.', dataKey: 'byTaskStatus' },
     { id: 'project-status', title: 'Project Status Report', description: 'Projects grouped by status.', dataKey: 'byProjectStatus' },
+    { id: 'overdue-tasks', title: 'Overdue Tasks Report', description: 'Uncompleted tasks past their recorded due date.', dataKey: 'rows' },
   ],
   assets: [
     { id: 'inventory', title: 'Asset Inventory', description: 'Paginated assets and recorded assignments.', dataKey: 'rows' },
     { id: 'status', title: 'Asset Status Report', description: 'Inventory grouped by asset status.', dataKey: 'byStatus' },
     { id: 'category', title: 'Asset Category Report', description: 'Inventory grouped by category.', dataKey: 'byCategory' },
+    { id: 'assignment-status', title: 'Asset Assignment Status', description: 'Assignments grouped by their recorded status.', dataKey: 'assignmentsByStatus' },
   ],
   helpdesk: [
     { id: 'register', title: 'Ticket Register', description: 'Paginated tickets in the selected reporting period.', dataKey: 'rows' },
     { id: 'status', title: 'Ticket Status Report', description: 'Tickets grouped by status.', dataKey: 'byStatus' },
     { id: 'priority', title: 'Ticket Priority Report', description: 'Tickets grouped by recorded priority.', dataKey: 'byPriority' },
     { id: 'category', title: 'Ticket Category Report', description: 'Tickets grouped by support category.', dataKey: 'byCategory' },
+    { id: 'monthly-trend', title: 'Monthly Ticket Trend', description: 'Tickets created by month in the selected period.', dataKey: 'createdByMonth' },
   ],
   training: [
     { id: 'programs', title: 'Training Program Register', description: 'Paginated programs and enrollment summaries.', dataKey: 'rows' },
     { id: 'completion', title: 'Training Completion Report', description: 'Enrollment counts grouped by completion status.', dataKey: 'byStatus' },
     { id: 'department', title: 'Department Participation', description: 'Training participation grouped by department.', dataKey: 'byDepartment' },
+    { id: 'completion-summary', title: 'Training Completion Summary', description: 'Completed enrollments and overall completion rate.', dataKey: 'trainingSummary' },
   ],
   onboarding: [
     { id: 'cases', title: 'Onboarding Case Register', description: 'Paginated onboarding cases and required checklist tasks.', dataKey: 'rows' },
     { id: 'status', title: 'Onboarding Status Report', description: 'Cases grouped by lifecycle status.', dataKey: 'byStatus' },
+    { id: 'task-status', title: 'Required Onboarding Task Status', description: 'Required onboarding checklist tasks by status.', dataKey: 'requiredTasksByStatus' },
   ],
 };
 const REPORTS_UNAVAILABLE: Array<{ section: string; title: string; description: string }> = [
@@ -146,8 +165,8 @@ const dateRangeForFilters = (year: number, month: string, week: string, customFr
     if (weekStart > start) start = weekStart;
     if (weekEnd < end) end = weekEnd;
   }
-  if (customFrom) { const value = new Date(`${customFrom}T00:00:00.000Z`); if (value > start) start = value; }
-  if (customTo) { const value = new Date(`${customTo}T00:00:00.000Z`); if (value < end) end = value; }
+  if (customFrom) { const value = new Date(`${customFrom}T00:00:00.000Z`); start = value; }
+  if (customTo) { const value = new Date(`${customTo}T00:00:00.000Z`); end = value; }
   const today = new Date();
   const todayUtc = new Date(Date.UTC(today.getFullYear(), today.getMonth(), today.getDate()));
   if (year === today.getFullYear() && end > todayUtc) end = todayUtc;
@@ -184,6 +203,7 @@ export default function ReportsDashboard({ initialSection = 'overview' }: { init
   const [permissions, setPermissions] = useState<string[]>([]);
   const [exportFormat, setExportFormat] = useState<'csv' | 'xlsx' | 'pdf'>('csv');
   const [selectedReport, setSelectedReport] = useState('');
+  const [filtersOpen, setFiltersOpen] = useState(false);
 
   const dateRange = useMemo(() => dateRangeForFilters(selectedYear, selectedMonth, selectedWeek, customFrom, customTo), [selectedYear, selectedMonth, selectedWeek, customFrom, customTo]);
   const queryDraft = useMemo(() => {
@@ -199,10 +219,10 @@ export default function ReportsDashboard({ initialSection = 'overview' }: { init
   }, [active, dateRange.from, dateRange.to, departmentId, designationId, organizationId, organizationStatus, planId, reportPriority, reportStatus, tablePage]);
   const [query, setQuery] = useState<string | null>(null);
   useEffect(() => {
-    if (!dateRange.valid) return;
+    if (!dateRange.valid || filtersOpen) return;
     const timeout = window.setTimeout(() => setQuery(queryDraft), 300);
     return () => window.clearTimeout(timeout);
-  }, [dateRange.valid, queryDraft]);
+  }, [dateRange.valid, filtersOpen, queryDraft]);
 
   useEffect(() => {
     if (role !== 'org_admin' && role !== 'hr_manager') return;
@@ -212,7 +232,8 @@ export default function ReportsDashboard({ initialSection = 'overview' }: { init
     apiFetch(`/reports/filter-options${params.size ? `?${params}` : ''}`, { signal: controller.signal }).then(async (res) => {
       if (!res.ok) return;
       const options = await res.json() as { departments?: Row[]; designations?: Row[]; years?: number[] };
-      setFilterOptions({ departments: arrayRows(options.departments), designations: arrayRows(options.designations), years: Array.isArray(options.years) ? options.years : [] });
+      const departmentRows = arrayRows(options.departments).map((row) => ({ id: text(row.id), name: text(row.name) }));
+      setFilterOptions({ departments: standardDepartmentOptions(departmentRows), designations: arrayRows(options.designations), years: Array.isArray(options.years) ? options.years : [] });
     }).catch((error) => { if (error?.name !== 'AbortError') setFilterOptions((current) => ({ ...current, designations: [] })); });
     return () => controller.abort();
   }, [role, departmentId]);
@@ -258,6 +279,7 @@ export default function ReportsDashboard({ initialSection = 'overview' }: { init
 
   const selectSection = (section: string) => {
     setSelectedReport('');
+    setFiltersOpen(false);
     setTablePage(1);
     setTableSearch('');
     setReportStatus('');
@@ -407,6 +429,7 @@ export default function ReportsDashboard({ initialSection = 'overview' }: { init
     const dec28Monday = new Date(dec28.getTime() - ((dec28.getUTCDay() + 6) % 7) * 86400000);
     return Math.round((dec28Monday.getTime() - jan4Monday.getTime()) / (7 * 86400000)) + 1;
   }, [selectedYear, selectedMonth]);
+  const activeFilterCount = [customFrom || customTo || selectedMonth || selectedYear, departmentId, designationId, reportStatus, reportPriority].filter(Boolean).length;
   const supportsOrganizationDimensions = role !== 'platform_admin' && role !== 'employee';
   const departmentFilterSections = ['overview', 'workforce', 'attendance', 'leave', 'payroll', 'recruitment', 'documents', 'helpdesk', 'training', 'onboarding'];
   const designationFilterSections = ['overview', 'workforce', 'attendance', 'leave', 'payroll', 'recruitment', 'documents', 'helpdesk', 'training', 'onboarding'];
@@ -416,48 +439,42 @@ export default function ReportsDashboard({ initialSection = 'overview' }: { init
     return `${x},${y}`;
   }).join(' ');
 
-  return <div className="space-y-6">
-    <PageHeader title="Reports" />
-    <div className="overflow-x-auto rounded-xl border border-border bg-card p-3 shadow-sm">
-      <div className="flex w-max min-w-full items-end gap-2 pb-0.5">
-        <label className="grid shrink-0 gap-1 text-xs font-medium text-muted-foreground"><span>Year</span><select value={selectedYear} onChange={(e) => { setSelectedYear(Number(e.target.value)); setSelectedWeek(''); }} className="h-10 min-w-24 rounded-lg border border-input bg-background px-3 text-sm text-foreground"><option value={selectedYear}>{selectedYear}</option>{filterOptions.years.filter((year) => year !== selectedYear).map((year) => <option key={year} value={year}>{year}</option>)}</select></label>
-        <label className="grid shrink-0 gap-1 text-xs font-medium text-muted-foreground"><span>Month</span><select value={selectedMonth} onChange={(e) => { setSelectedMonth(e.target.value); setSelectedWeek(''); }} className="h-10 min-w-32 rounded-lg border border-input bg-background px-3 text-sm text-foreground"><option value="">All months</option>{Array.from({ length: 12 }, (_, index) => <option key={index + 1} value={index + 1}>{new Date(Date.UTC(2020, index, 1)).toLocaleString(undefined, { month: 'long', timeZone: 'UTC' })}</option>)}</select></label>
-        <label className="grid shrink-0 gap-1 text-xs font-medium text-muted-foreground"><span>Week <span className="font-normal">(Mon-Sun)</span></span><select value={selectedWeek} onChange={(e) => setSelectedWeek(e.target.value)} className="h-10 min-w-24 rounded-lg border border-input bg-background px-3 text-sm text-foreground"><option value="">All weeks</option>{Array.from({ length: availableWeekCount }, (_, index) => <option key={index + 1} value={index + 1}>Week {String(index + 1).padStart(2, '0')}</option>)}</select></label>
-        {supportsOrganizationDimensions && departmentFilterSections.includes(active) && <>
-          <label className="grid shrink-0 gap-1 text-xs font-medium text-muted-foreground"><span>Department</span><select value={departmentId} onChange={(e) => { setDepartmentId(e.target.value); setDesignationId(''); setTablePage(1); }} className="h-10 min-w-40 rounded-lg border border-input bg-background px-3 text-sm text-foreground"><option value="">All departments</option>{filterOptions.departments.map((row) => <option key={text(row.id)} value={text(row.id)}>{text(row.name)}</option>)}</select></label>
-          {designationFilterSections.includes(active) && <label className="grid shrink-0 gap-1 text-xs font-medium text-muted-foreground"><span>Designation</span><select value={designationId} onChange={(e) => { setDesignationId(e.target.value); setTablePage(1); }} className="h-10 min-w-40 rounded-lg border border-input bg-background px-3 text-sm text-foreground"><option value="">All designations</option>{filterOptions.designations.map((row) => <option key={text(row.id)} value={text(row.id)}>{text(row.name)}</option>)}</select></label>}
-        </>}
-        <div className="grid shrink-0 gap-1 text-xs font-medium text-muted-foreground"><span>Custom Date Range</span><div className="flex items-center gap-1"><input aria-label="Custom range start date" type="date" value={customFrom} max={customTo || undefined} onChange={(e) => setCustomFrom(e.target.value)} className="h-10 w-36 rounded-lg border border-input bg-background px-2 text-sm text-foreground"/><span aria-hidden="true">–</span><input aria-label="Custom range end date" type="date" value={customTo} min={customFrom || undefined} onChange={(e) => setCustomTo(e.target.value)} className="h-10 w-36 rounded-lg border border-input bg-background px-2 text-sm text-foreground"/></div></div>
-        {role === 'platform_admin' && <>
-          <label className="grid shrink-0 gap-1 text-xs font-medium text-muted-foreground"><span>Organization</span><select value={organizationId} onChange={(e) => setOrganizationId(e.target.value)} className="h-10 min-w-40 rounded-lg border border-input bg-background px-3 text-sm text-foreground"><option value="">All organizations</option>{arrayRows(payload?.organizationsForFilter).map((row) => <option key={text(row.id)} value={text(row.id)}>{text(row.name)}</option>)}</select></label>
-          <label className="grid shrink-0 gap-1 text-xs font-medium text-muted-foreground"><span>Organization status</span><select value={organizationStatus} onChange={(e) => setOrganizationStatus(e.target.value)} className="h-10 rounded-lg border border-input bg-background px-3 text-sm text-foreground"><option value="">All statuses</option><option value="ACTIVE">Active</option><option value="SUSPENDED">Suspended</option><option value="CLOSED">Closed</option></select></label>
-          <label className="grid shrink-0 gap-1 text-xs font-medium text-muted-foreground"><span>Subscription plan</span><select value={planId} onChange={(e) => setPlanId(e.target.value)} className="h-10 rounded-lg border border-input bg-background px-3 text-sm text-foreground"><option value="">All plans</option>{arrayRows(payload?.subscriptionsByPlan).map((row) => <option key={text(row.planId)} value={text(row.planId)}>{text(row.plan)}</option>)}</select></label>
-        </>}
-        {role !== 'platform_admin' && role !== 'employee' && STATUS_FILTERS[active]?.length ? <label className="grid shrink-0 gap-1 text-xs font-medium text-muted-foreground"><span>Status</span><select value={reportStatus} onChange={(e) => setReportStatus(e.target.value)} className="h-10 rounded-lg border border-input bg-background px-3 text-sm text-foreground"><option value="">All statuses</option>{STATUS_FILTERS[active].map((status) => <option key={status} value={status}>{status.replaceAll('_', ' ')}</option>)}</select></label> : null}
-        {active === 'helpdesk' && role !== 'platform_admin' && role !== 'employee' && <label className="grid shrink-0 gap-1 text-xs font-medium text-muted-foreground"><span>Ticket priority</span><select value={reportPriority} onChange={(e) => setReportPriority(e.target.value)} className="h-10 rounded-lg border border-input bg-background px-3 text-sm text-foreground"><option value="">All priorities</option>{['LOW', 'MEDIUM', 'HIGH', 'URGENT', 'CRITICAL'].map((priority) => <option key={priority} value={priority}>{priority}</option>)}</select></label>}
-        <button onClick={resetFilters} className="h-10 shrink-0 rounded-lg border border-input bg-background px-3 text-sm font-medium text-foreground hover:bg-muted">Reset</button>
-        <button onClick={() => void load(role ?? undefined, active)} className="inline-flex h-10 shrink-0 items-center gap-2 rounded-lg border border-input bg-background px-3 text-sm font-medium text-foreground hover:bg-muted" disabled={loading || !dateRange.valid}><RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />Refresh</button>
-        <select aria-label="Export format" value={exportFormat} onChange={(event) => setExportFormat(event.target.value as 'csv' | 'xlsx' | 'pdf')} className="h-10 shrink-0 rounded-lg border border-input bg-background px-2 text-sm text-foreground">
-          <option value="csv">CSV</option><option value="xlsx">Excel</option><option value="pdf">PDF</option>
-        </select>
-        <button onClick={() => void exportReport()} disabled={!dateRange.valid} className="inline-flex h-10 shrink-0 items-center gap-2 rounded-lg bg-primary px-4 text-sm font-semibold text-primary-foreground shadow-sm hover:brightness-95 disabled:cursor-not-allowed disabled:opacity-50"><Download className="h-4 w-4" />Export</button>
+  return <div className="relative space-y-6">
+    {active === 'overview' ? <header className="flex flex-wrap items-end justify-between gap-4">
+      <div><p className="text-sm font-medium text-primary">Enterprise analytics workspace</p><h1 className="mt-1 text-2xl font-semibold tracking-tight text-foreground">Reports &amp; Analytics</h1><p className="mt-1 text-sm text-muted-foreground">Explore tenant scoped workforce and business reports.</p></div>
+      <div className="flex gap-3"><div className="rounded-xl border border-border bg-card px-4 py-2"><p className="text-xs text-muted-foreground">Available reports</p><p className="text-lg font-semibold text-foreground">{availableReportCount}</p></div><div className="rounded-xl border border-border bg-card px-4 py-2"><p className="text-xs text-muted-foreground">Categories</p><p className="text-lg font-semibold text-foreground">{visibleCategories.length}</p></div></div>
+    </header> : <header className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-card px-5 py-4 shadow-sm">
+      <div><button type="button" onClick={() => selectSection('overview')} className="text-xs text-muted-foreground hover:text-primary">Reports <span aria-hidden="true">/</span></button><h1 className="mt-1 text-xl font-semibold text-foreground">{LABELS[active] ?? active} Report</h1><p className="mt-1 text-sm text-muted-foreground">{CATEGORIES.find((item) => item.key === active)?.description ?? 'Reporting workspace'} | {dateRange.from} to {dateRange.to}</p></div>
+      <div className="flex items-center gap-2">
+        {active !== 'personal' && active !== 'platform' && role !== 'employee' && <div className="relative"><button type="button" aria-expanded={filtersOpen} aria-controls="report-filters-popover" onClick={() => setFiltersOpen((open) => !open)} className="inline-flex h-10 items-center gap-2 rounded-lg border border-input bg-background px-3 text-sm font-medium text-foreground hover:bg-muted"><Filter className="h-4 w-4"/>Filter{activeFilterCount > 0 && <span className="rounded-full bg-primary px-2 py-0.5 text-xs text-primary-foreground">{activeFilterCount}</span>}</button></div>}
+        <select aria-label="Export format" value={exportFormat} onChange={(event) => setExportFormat(event.target.value as 'csv' | 'xlsx' | 'pdf')} className="h-10 rounded-lg border border-input bg-background px-2 text-sm text-foreground"><option value="csv">CSV</option><option value="xlsx">Excel</option><option value="pdf">PDF</option></select>
+        <button onClick={() => void exportReport()} disabled={!dateRange.valid} className="inline-flex h-10 items-center gap-2 rounded-lg bg-primary px-4 text-sm font-semibold text-primary-foreground shadow-sm hover:brightness-95 disabled:opacity-50"><Download className="h-4 w-4"/>Export</button>
       </div>
-    </div>
-    {!dateRange.valid && <p role="alert" className="-mt-4 text-sm text-destructive">The selected custom range does not overlap the year, month, and week filters. Adjust the date filters to continue.</p>}
+    </header>}
+    {active !== 'overview' && filtersOpen && <section id="report-filters-popover" aria-label="Report filters" className="absolute right-0 top-20 z-30 w-full max-w-4xl rounded-xl border border-border bg-card p-4 shadow-xl">
+      <div className="grid min-w-0 grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+        <label className="grid gap-1 text-xs font-medium text-muted-foreground"><span>Year</span><select value={selectedYear} onChange={(e) => { setSelectedYear(Number(e.target.value)); setSelectedWeek(''); }} className="h-10 rounded-lg border border-input bg-background px-3 text-sm text-foreground"><option value={selectedYear}>{selectedYear}</option>{filterOptions.years.filter((year) => year !== selectedYear).map((year) => <option key={year} value={year}>{year}</option>)}</select></label>
+        <label className="grid gap-1 text-xs font-medium text-muted-foreground"><span>Month</span><select value={selectedMonth} onChange={(e) => { setSelectedMonth(e.target.value); setSelectedWeek(''); }} className="h-10 rounded-lg border border-input bg-background px-3 text-sm text-foreground"><option value="">All months</option>{Array.from({ length: 12 }, (_, index) => <option key={index + 1} value={index + 1}>{new Date(Date.UTC(2020, index, 1)).toLocaleString(undefined, { month: 'long', timeZone: 'UTC' })}</option>)}</select></label>
+        <label className="grid gap-1 text-xs font-medium text-muted-foreground"><span>Week (Monday to Sunday)</span><select value={selectedWeek} onChange={(e) => setSelectedWeek(e.target.value)} className="h-10 rounded-lg border border-input bg-background px-3 text-sm text-foreground"><option value="">All weeks</option>{Array.from({ length: availableWeekCount }, (_, index) => <option key={index + 1} value={index + 1}>Week {String(index + 1).padStart(2, '0')}</option>)}</select></label>
+        <div className="grid gap-1 text-xs font-medium text-muted-foreground sm:col-span-2"><span>Custom date range</span><div className="grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-2"><input aria-label="Custom range start date" type="date" value={customFrom} max={customTo || undefined} onChange={(e) => setCustomFrom(e.target.value)} className="h-10 min-w-0 rounded-lg border border-input bg-background px-2 text-sm text-foreground"/><span aria-hidden="true">to</span><input aria-label="Custom range end date" type="date" value={customTo} min={customFrom || undefined} onChange={(e) => setCustomTo(e.target.value)} className="h-10 min-w-0 rounded-lg border border-input bg-background px-2 text-sm text-foreground"/></div></div>
+        {supportsOrganizationDimensions && departmentFilterSections.includes(active) && <>
+          <label className="grid gap-1 text-xs font-medium text-muted-foreground"><span>Department</span><select value={departmentId} onChange={(e) => { setDepartmentId(e.target.value); setDesignationId(''); setTablePage(1); }} className="h-10 rounded-lg border border-input bg-background px-3 text-sm text-foreground"><option value="">All departments</option>{filterOptions.departments.map((row) => <option key={text(row.id)} value={text(row.id)}>{text(row.name)}</option>)}</select></label>
+          {designationFilterSections.includes(active) && <label className="grid gap-1 text-xs font-medium text-muted-foreground"><span>Designation</span><select value={designationId} onChange={(e) => { setDesignationId(e.target.value); setTablePage(1); }} className="h-10 rounded-lg border border-input bg-background px-3 text-sm text-foreground"><option value="">All designations</option>{filterOptions.designations.map((row) => <option key={text(row.id)} value={text(row.id)}>{text(row.name)}</option>)}</select></label>}
+        </>}
+        {role !== 'platform_admin' && role !== 'employee' && STATUS_FILTERS[active]?.length ? <label className="grid gap-1 text-xs font-medium text-muted-foreground"><span>Status</span><select value={reportStatus} onChange={(e) => setReportStatus(e.target.value)} className="h-10 rounded-lg border border-input bg-background px-3 text-sm text-foreground"><option value="">All statuses</option>{STATUS_FILTERS[active].map((status) => <option key={status} value={status}>{status.replaceAll('_', ' ')}</option>)}</select></label> : null}
+        {active === 'helpdesk' && role !== 'platform_admin' && role !== 'employee' && <label className="grid gap-1 text-xs font-medium text-muted-foreground"><span>Ticket priority</span><select value={reportPriority} onChange={(e) => setReportPriority(e.target.value)} className="h-10 rounded-lg border border-input bg-background px-3 text-sm text-foreground"><option value="">All priorities</option>{['LOW', 'MEDIUM', 'HIGH', 'URGENT', 'CRITICAL'].map((priority) => <option key={priority} value={priority}>{priority}</option>)}</select></label>}
+      </div>
+      {!dateRange.valid && <p role="alert" className="mt-3 text-sm text-destructive">Adjust the date range so its start is on or before its end.</p>}
+      <div className="mt-4 flex flex-wrap justify-end gap-2 border-t border-border pt-3"><button onClick={resetFilters} className="h-9 rounded-lg border border-input px-3 text-sm hover:bg-muted">Clear filters</button><button onClick={() => { if (!dateRange.valid) return; setTablePage(1); setFiltersOpen(false); setQuery(queryDraft); }} disabled={!dateRange.valid || loading} className="h-9 rounded-lg bg-primary px-4 text-sm font-semibold text-primary-foreground disabled:opacity-50">Apply filters</button></div>
+    </section>}
+    {!dateRange.valid && active !== 'overview' && !filtersOpen && <p role="alert" className="text-sm text-destructive">The selected date range is invalid. Open filters and adjust the dates.</p>}
 
-    {sections.length > 1 && <div className="flex gap-2 overflow-x-auto border-b border-slate-200 pb-1">{sections.map((section) => <button key={section} onClick={() => selectSection(section)} className={`whitespace-nowrap rounded-t-lg px-4 py-2 text-sm font-medium ${active === section ? 'border-b-2 border-amber-600 text-amber-700' : 'text-slate-600 hover:bg-slate-50'}`}>{LABELS[section] ?? section}</button>)}</div>}
     {error && <div role="alert" className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-rose-200 bg-rose-50 p-4 text-sm text-rose-800">{error}<button onClick={() => void load(role ?? undefined, active)} className="font-semibold underline">Retry</button></div>}
     {loading && <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">{[1,2,3,4].map((i) => <div key={i} className="h-28 animate-pulse rounded-xl bg-slate-200" />)}</div>}
     {!loading && payload && <>
       {active === 'overview' && role !== 'employee' && <section className="space-y-4">
         <div className="flex flex-wrap items-end justify-between gap-3"><div><h2 className="text-lg font-semibold text-foreground">Explore report categories</h2><p className="text-sm text-muted-foreground">Open a library to choose a report backed by your organization data.</p></div><div className="rounded-xl border border-border bg-card px-4 py-2 text-sm"><span className="text-muted-foreground">Available reports</span><strong className="ml-2 text-foreground">{availableReportCount}</strong></div></div>
-        <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">{CATEGORIES.filter((category) => sections.includes(category.key) && (role === 'org_admin' || permissions.includes(category.permission)) && (planModules === null || planModules.includes(category.module)) && `${LABELS[category.key]} ${category.description}`.toLowerCase().includes(reportSearch.toLowerCase())).map((category) => { const reportData = ((payload.sections as Row | undefined)?.[category.key] as Row | undefined) ?? {}; const Icon = CATEGORY_ICONS[category.key] ?? BarChart; const reportCount = (REPORT_LIBRARY[category.key] ?? []).length; return <button key={category.key} type="button" onClick={() => selectSection(category.key)} className={`rounded-2xl border p-4 text-left shadow-sm transition hover:-translate-y-0.5 hover:shadow-md ${category.color}`}><div className="flex items-start justify-between gap-3"><span className="inline-flex h-10 w-10 items-center justify-center rounded-xl bg-white/70"><Icon aria-hidden="true" className="h-5 w-5" /></span><span className="rounded-full bg-white/70 px-2.5 py-1 text-xs font-semibold">{reportCount} reports</span></div><span className="mt-3 block text-xs font-semibold uppercase tracking-wide">{LABELS[category.key]}</span><p className="mt-1 text-2xl font-semibold">{category.metric(reportData)}</p><p className="mt-1 text-sm opacity-80">{category.description}</p><span className="mt-4 inline-flex text-sm font-semibold">Open report library ?</span></button>; })}</div>
-        <div className="rounded-2xl border border-dashed border-border bg-muted/30 p-4"><p className="font-medium text-foreground">Performance reports</p><p className="mt-1 text-sm text-muted-foreground">Unavailable: this workspace has no appraisal, goals, or performance-review data model or reporting API. Performance metrics are not inferred.</p></div>
-      </section>}
-      {active !== 'overview' && active !== 'personal' && active !== 'platform' && role !== 'employee' && <section className="space-y-4 rounded-2xl border border-border bg-card p-5 shadow-sm">
-        <div className="flex flex-wrap items-end justify-between gap-3"><div><p className="text-xs font-semibold uppercase tracking-wide text-primary">{LABELS[active] ?? active}</p><h2 className="mt-1 text-xl font-semibold text-foreground">Report library</h2><p className="mt-1 text-sm text-muted-foreground">Choose a report; generated data follows the active date, department, designation and status filters.</p></div><span className="text-sm text-muted-foreground">{currentLibrary.length} available</span></div>
-        {currentLibrary.length ? <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">{currentLibrary.filter((report) => `${report.title} ${report.description}`.toLowerCase().includes(reportSearch.toLowerCase())).map((report) => <article key={report.id} className={`rounded-xl border p-4 transition ${selectedReport === report.id ? 'border-primary bg-primary/5 ring-1 ring-primary/30' : 'border-border bg-background'}`}><h3 className="font-semibold text-foreground">{report.title}</h3><p className="mt-1 min-h-10 text-sm text-muted-foreground">{report.description}</p><button type="button" onClick={() => { setSelectedReport(report.id); setReportStatus(report.id === 'late-arrivals' ? 'LATE' : report.id === 'absenteeism' ? 'ABSENT' : ''); setTablePage(1); setTableSearch(''); }} className="mt-4 rounded-lg bg-primary px-3 py-2 text-sm font-semibold text-primary-foreground hover:brightness-95">{selectedReport === report.id ? 'Report selected' : 'Generate report'}</button></article>)}</div> : <p className="rounded-xl border border-dashed border-border p-6 text-center text-sm text-muted-foreground">No supported report matches your search.</p>}
-        {REPORTS_UNAVAILABLE.filter((report) => report.section === active).map((report) => <p key={report.title} className="text-xs text-muted-foreground">{report.title}: {report.description}</p>)}
+        <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">{CATEGORIES.filter((category) => sections.includes(category.key) && (role === 'org_admin' || permissions.includes(category.permission)) && (planModules === null || planModules.includes(category.module)) && `${LABELS[category.key]} ${category.description}`.toLowerCase().includes(reportSearch.toLowerCase())).map((category) => { const reportData = ((payload.sections as Row | undefined)?.[category.key] as Row | undefined) ?? {}; const Icon = CATEGORY_ICONS[category.key] ?? BarChart; const reportCount = (REPORT_LIBRARY[category.key] ?? []).length; return <button key={category.key} type="button" onClick={() => selectSection(category.key)} className={`border p-4 text-left shadow-sm transition hover:-translate-y-0.5 hover:shadow-md ${category.key === 'attendance' ? 'rounded-2xl border-l-4' : category.key === 'payroll' ? 'rounded-2xl border-t-4' : category.key === 'projects' ? 'rounded-3xl' : 'rounded-2xl'} ${category.color}`}><div className="flex items-start justify-between gap-3"><span className="inline-flex h-10 w-10 items-center justify-center rounded-xl bg-white/70"><Icon aria-hidden="true" className="h-5 w-5" /></span><span className="rounded-full bg-white/70 px-2.5 py-1 text-xs font-semibold">{reportCount} reports</span></div><span className="mt-3 block text-xs font-semibold uppercase tracking-wide">{LABELS[category.key]}</span><p className="mt-1 text-2xl font-semibold">{category.metric(reportData)}</p><p className="mt-1 text-sm opacity-80">{category.description}</p><span className="mt-4 inline-flex text-sm font-semibold">View reports</span></button>; })}</div>
       </section>}
       {(active === 'attendance' || active === 'leave') && role !== 'employee' ? <section className="grid gap-4 xl:grid-cols-2">
         <div className="grid grid-cols-2 gap-3">{kpis.map(([label, value], index) => {
@@ -474,6 +491,11 @@ export default function ReportsDashboard({ initialSection = 'overview' }: { init
       })}</div>}
       {chartRows.length > 0 && active !== 'attendance' && active !== 'leave' && <section className="rounded-2xl border border-border bg-card p-5 shadow-sm"><div className="mb-4 flex items-center gap-2"><BarChart className="h-5 w-5 text-primary"/><h2 className="font-semibold text-foreground">Report distribution</h2></div><div className="space-y-3">{chartRows.map((row, index) => { const label = text(row.name ?? row.month ?? row.date ?? row.status ?? row.type ?? row.category ?? `Item ${index + 1}`); const value = number(row.count); const colors = ['var(--chart-orange)', 'var(--chart-blue)', 'var(--chart-green)', 'var(--chart-purple)', 'var(--chart-yellow)', 'var(--chart-red)']; return <div key={`${label}-${index}`} className="grid grid-cols-[minmax(6rem,12rem)_1fr_3rem] items-center gap-3 text-sm"><span className="truncate text-muted-foreground">{label}</span><div className="h-2 overflow-hidden rounded-full bg-muted"><div className="h-full rounded-full" style={{ width: `${Math.max(value ? 3 : 0, (value / chartMaximum) * 100)}%`, background: colors[index % colors.length] }} /></div><span className="text-right font-medium text-foreground">{value}</span></div>; })}</div></section>}
       {temporalRows.length > 1 && <section className="rounded-xl border border-border bg-card p-5 shadow-sm"><h2 className="mb-4 font-semibold text-foreground">Trend over time</h2><svg role="img" aria-label="Report trend over time" viewBox="0 0 100 100" preserveAspectRatio="none" className="h-48 w-full overflow-visible"><polyline points={temporalPoints} fill="none" stroke="#D97706" strokeWidth="1.5" vectorEffect="non-scaling-stroke"/><line x1="0" y1="94" x2="100" y2="94" stroke="#cbd5e1" strokeWidth="0.5" vectorEffect="non-scaling-stroke"/></svg><div className="flex justify-between text-xs text-muted-foreground"><span>{text(temporalRows[0]?.date ?? temporalRows[0]?.month)}</span><span>{text(temporalRows[temporalRows.length - 1]?.date ?? temporalRows[temporalRows.length - 1]?.month)}</span></div></section>}
+      {active !== 'overview' && active !== 'personal' && active !== 'platform' && role !== 'employee' && <section className="space-y-4 rounded-2xl border border-border bg-card p-5 shadow-sm">
+        <div className="flex flex-wrap items-end justify-between gap-3"><div><p className="text-xs font-semibold uppercase tracking-wide text-primary">{LABELS[active] ?? active}</p><h2 className="mt-1 text-xl font-semibold text-foreground">Report library</h2><p className="mt-1 text-sm text-muted-foreground">Choose a report; generated data follows the active date, department, designation and status filters.</p></div><span className="text-sm text-muted-foreground">{currentLibrary.length} available</span></div>
+        {currentLibrary.length ? <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">{currentLibrary.filter((report) => `${report.title} ${report.description}`.toLowerCase().includes(reportSearch.toLowerCase())).map((report) => <article key={report.id} className={`rounded-xl border p-4 transition ${selectedReport === report.id ? 'border-primary bg-primary/5 ring-1 ring-primary/30' : 'border-border bg-background'}`}><h3 className="font-semibold text-foreground">{report.title}</h3><p className="mt-1 min-h-10 text-sm text-muted-foreground">{report.description}</p><button type="button" onClick={() => { setSelectedReport(report.id); setReportStatus(report.id === 'late-arrivals' ? 'LATE' : report.id === 'absenteeism' ? 'ABSENT' : ''); setTablePage(1); setTableSearch(''); }} className="mt-4 rounded-lg bg-primary px-3 py-2 text-sm font-semibold text-primary-foreground hover:brightness-95">{selectedReport === report.id ? 'Report selected' : 'Generate report'}</button></article>)}</div> : <p className="rounded-xl border border-dashed border-border p-6 text-center text-sm text-muted-foreground">No supported report matches your search.</p>}
+        {REPORTS_UNAVAILABLE.filter((report) => report.section === active).map((report) => <p key={report.title} className="text-xs text-muted-foreground">{report.title}: {report.description}</p>)}
+      </section>}
       {active !== 'overview' && reportTables.map(([key, rows]) => { const searchable = rows.filter((row) => !tableSearch || Object.values(row).map(text).join(' ').toLowerCase().includes(tableSearch.toLowerCase())); const reportTotal = selectedReport ? paginatedReportTotal(active, selectedReport, payload) : undefined; const pages = reportTotal === undefined ? Math.max(1, Math.ceil(searchable.length / 10)) : Math.max(1, Math.ceil(reportTotal / 25)); const shownRows = reportTotal === undefined ? searchable.slice((Math.min(tablePage, pages) - 1) * 10, Math.min(tablePage, pages) * 10) : searchable; const displayRows = shownRows; const columns = [...new Set(searchable.flatMap((row) => Object.keys(row)))].slice(0, 8); return <section key={key} className="overflow-hidden rounded-xl border border-border bg-card shadow-sm"><div className="flex flex-wrap items-center justify-between gap-3 border-b border-border px-5 py-4"><div><h2 className="font-semibold capitalize text-foreground">{key}</h2><p className="mt-1 text-xs text-muted-foreground">Generated {new Date().toLocaleString()}</p></div><input aria-label="Search report rows" value={tableSearch} onChange={(e) => { setTableSearch(e.target.value); setTablePage(1); }} placeholder="Search loaded rows" className="rounded-lg border border-input bg-background px-3 py-2 text-sm" /></div>{searchable.length ? <><div className="overflow-x-auto"><table className="min-w-full text-left text-sm"><thead className="bg-muted text-xs uppercase text-muted-foreground"><tr>{columns.map((column) => <th key={column} className="px-5 py-3">{column.replace(/([A-Z])/g, ' $1')}</th>)}</tr></thead><tbody className="divide-y divide-border">{displayRows.map((row, i) => <tr key={i}>{columns.map((column) => <td key={column} className="max-w-xs truncate px-5 py-3 text-foreground">{text(row[column])}</td>)}</tr>)}</tbody></table></div><div className="flex items-center justify-between border-t border-border px-5 py-3 text-sm text-muted-foreground"><span>{searchable.length} loaded records · page {Math.min(tablePage, pages)} of {pages}</span><div className="flex gap-2"><button type="button" disabled={tablePage <= 1} onClick={() => setTablePage((n) => Math.max(1, n - 1))} className="rounded border border-border px-3 py-1 disabled:opacity-40">Previous</button><button type="button" disabled={tablePage >= pages} onClick={() => setTablePage((n) => Math.min(pages, n + 1))} className="rounded border border-border px-3 py-1 disabled:opacity-40">Next</button></div></div></> : <p className="px-5 py-8 text-center text-sm text-muted-foreground">No records match these filters.</p>}</section>; })}
       {selectedReportDefinition && reportTables.length === 0 && <div className="rounded-xl border border-dashed border-border bg-muted/30 px-6 py-12 text-center text-muted-foreground"><Calendar className="mx-auto mb-3 h-8 w-8"/><p className="font-medium text-foreground">No records match this report and period</p><p className="mt-1 text-sm">Change the selected filters and generate the report again.</p></div>}
       {detailArrays.length === 0 && chartRows.length === 0 && !selectedReportDefinition && <div className="rounded-xl border border-dashed border-border bg-muted/30 px-6 py-12 text-center text-muted-foreground"><Calendar className="mx-auto mb-3 h-8 w-8"/><p className="font-medium text-foreground">No report data for this period</p><p className="mt-1 text-sm">Try another date range or check back when this module has records.</p></div>}

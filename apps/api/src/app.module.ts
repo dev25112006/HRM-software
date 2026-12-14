@@ -31,12 +31,15 @@ import { EngagementModule } from './engagement/engagement.module';
 import { HolidaysModule } from './holidays/holidays.module';
 import { EmailModule } from './email/email.module';
 import { ProjectsModule } from './projects/projects.module';
+import { PoliciesModule } from './policies/policies.module';
 import { GlobalSearchModule } from './global-search/global-search.module';
+import { StorageModule } from './storage/storage.module';
 
 @Module({
   imports: [
     ConfigModule.forRoot({ isGlobal: true, cache: true, envFilePath: resolve(process.cwd(), '..', '..', '.env') }),
     PrismaModule,
+    StorageModule,
     HealthModule,
     AuthModule,
     EmployeesModule,
@@ -60,6 +63,7 @@ import { GlobalSearchModule } from './global-search/global-search.module';
     HolidaysModule,
     EmailModule,
     ProjectsModule,
+    PoliciesModule,
     GlobalSearchModule,
   ],
   controllers: [],

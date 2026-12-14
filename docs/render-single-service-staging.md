@@ -27,9 +27,9 @@ Next rewrites proxy the original HTTP method, query, body, headers, cookies, and
 
 ## Persistent uploads
 
-The Blueprint configures the existing encrypted PostgreSQL `StoredFile` provider (`STORAGE_PROVIDER=postgres`). Uploaded documents, profile photos, branding assets, and attendance evidence are stored in the Render Postgres database, encrypted with `FILE_STORAGE_ENCRYPTION_KEY`; they do not depend on container disk. Keep this key stable and backed up. Changing it without re-encrypting the existing records makes those files unreadable. PostgreSQL backups therefore also protect uploaded files.
+The Blueprint currently configures encrypted PostgreSQL `StoredFile` storage (`STORAGE_PROVIDER=postgres`). The API also supports Cloudinary authenticated media. To switch staging, first add the Cloudinary schema migration, verify the Cloudinary account supports authenticated uploads and expiring private downloads, enter the API-only credentials below, set `STORAGE_PROVIDER=cloudinary`, and run the documented dry-run before explicitly migrating records. Existing PostgreSQL bytes remain encrypted and are retained as rollback copies. Do not clean them up automatically.
 
-The API already supports private Cloudflare R2 storage if a bucket is provisioned. To use it instead, set `STORAGE_PROVIDER=r2` and configure all five R2 variables documented below. Keep the bucket private; do not set a public base URL for employee files. Existing files remain associated with the provider recorded in their database metadata.
+Private Cloudflare R2 remains supported for existing objects. Keep its settings available until all required R2 records have been migrated and verified. The Cloudinary integration does not change existing module authorization or tenant-scoped routes; API file reads remain authenticated and Cloudinary assets use the `authenticated` delivery type.
 
 ## Render Blueprint
 
@@ -47,10 +47,14 @@ The Blueprint wires `DATABASE_URL` to the private database connection and sets t
 | --- | --- |
 | `JWT_SECRET` | Unique random value, at least 32 characters. Never reuse development or production credentials. |
 | `FILE_STORAGE_ENCRYPTION_KEY` | Exactly 64 hexadecimal characters (32 random bytes). Back up securely and do not rotate without re-encrypting stored files. |
+| `CLOUDINARY_CLOUD_NAME` | Cloudinary cloud name; API-only secret setting. Required when `STORAGE_PROVIDER=cloudinary`. |
+| `CLOUDINARY_API_KEY` | Cloudinary API key; API-only secret setting. |
+| `CLOUDINARY_API_SECRET` | Cloudinary API secret; API-only secret setting. Never expose it to Next.js or a `NEXT_PUBLIC_*` variable. |
+| `CLOUDINARY_SECURE` | Keep `true` in staging and production. |
 | `EMAIL_PROVIDER_URL` and `EMAIL_PROVIDER_API_KEY` | Configure the existing production email relay as a complete pair; Nest's production environment validation requires email delivery to be configured. |
 | `RENDER_MIGRATION_REVIEWED_COMMIT` | Leave unset until migration review. Before a manual deploy, set to the exact Git commit SHA whose migration history and SQL were reviewed. |
 
-Configured by the Blueprint: `NODE_ENV=production`, `DEPLOYMENT_ENV=staging`, `PORT=10000`, `API_PORT=4000`, `API_HOST=127.0.0.1`, `API_INTERNAL_URL=http://127.0.0.1:4000`, `PAYMENT_PROVIDER_MODE=disabled`, `PAYU_ENV=test`, `AUTH_COOKIE_SAME_SITE=lax`, and `STORAGE_PROVIDER=postgres`. The app's `NEXT_PUBLIC_URL`, `PUBLIC_APP_URL`, `APP_URL`, and `CORS_ORIGIN` start at `https://people-pilot-hrm-staging.onrender.com`. Update all four if you attach a custom domain, then rebuild the app so the public URL embedded in the Next bundle matches.
+Configured by the Blueprint: `NODE_ENV=production`, `DEPLOYMENT_ENV=staging`, `PORT=10000`, `API_PORT=4000`, `API_HOST=127.0.0.1`, `API_INTERNAL_URL=http://127.0.0.1:4000`, `PAYMENT_PROVIDER_MODE=disabled`, `PAYU_ENV=test`, `AUTH_COOKIE_SAME_SITE=lax`, and initially `STORAGE_PROVIDER=postgres`. Set `STORAGE_PROVIDER=cloudinary` only after Cloudinary credentials and the reviewed migration are ready. The app's `NEXT_PUBLIC_URL`, `PUBLIC_APP_URL`, `APP_URL`, and `CORS_ORIGIN` start at `https://people-pilot-hrm-staging.onrender.com`. Update all four if you attach a custom domain, then rebuild the app so the public URL embedded in the Next bundle matches.
 
 Optional existing variables include `DOCUMENT_MAX_FILE_SIZE_MB`, `FILE_UPLOAD_LIMITS_JSON`, `SMTP_*` (use instead of the email relay pair), and `AI_PROVIDER_URL`, `AI_PROVIDER_API_KEY`, and `AI_PROVIDER_MODEL` (set all or none). Do not put private credentials in a `NEXT_PUBLIC_*` variable.
 
