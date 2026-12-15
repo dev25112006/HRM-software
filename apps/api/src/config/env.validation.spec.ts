@@ -74,6 +74,10 @@ describe('production environment security configuration', () => {
     expect(() => validateEnv({ ...productionEnv, PAYMENT_PROVIDER_MODE: 'sandbox' })).toThrow('sandbox mode is not allowed');
   });
 
+  it('rejects loopback API binding in production', () => {
+    expect(() => validateEnv({ ...productionEnv, API_HOST: '127.0.0.1' })).toThrow('API_HOST: must be 0.0.0.0 in production so Render can reach the API');
+  });
+
   it('requires live PayU in production and test PayU in staging', () => {
     const livePayu = { ...productionEnv, PAYMENT_PROVIDER_MODE: 'payu', PAYU_ENV: 'test', PAYU_MERCHANT_KEY: 'key', PAYU_MERCHANT_SALT: 'salt', PAYU_SUCCESS_URL: 'https://api.example.invalid/return', PAYU_FAILURE_URL: 'https://api.example.invalid/return', PUBLIC_APP_URL: 'https://app.example.invalid' };
     expect(() => validateEnv(livePayu)).toThrow('PAYU_ENV: must be explicitly set to production for live PayU');

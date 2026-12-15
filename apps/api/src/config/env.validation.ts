@@ -84,6 +84,9 @@ const envSchema = z.object({
     context.addIssue({ code: z.ZodIssueCode.custom, path: ['DEPLOYMENT_ENV'], message: 'DEPLOYMENT_ENV can only be set when NODE_ENV=production' });
   }
   if (env.NODE_ENV === 'production') {
+    if (env.API_HOST !== '0.0.0.0') {
+      context.addIssue({ code: z.ZodIssueCode.custom, path: ['API_HOST'], message: 'must be 0.0.0.0 in production so Render can reach the API' });
+    }
     if (!env.DEPLOYMENT_ENV) {
       context.addIssue({ code: z.ZodIssueCode.custom, path: ['DEPLOYMENT_ENV'], message: 'must explicitly identify staging or production when NODE_ENV=production' });
     }
