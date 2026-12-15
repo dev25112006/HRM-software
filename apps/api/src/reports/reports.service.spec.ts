@@ -22,7 +22,7 @@ describe('ReportsService access boundaries', () => {
     documentRequirement: { findMany: jest.fn() },
     payrollRecord: { findMany: jest.fn() },
     vendor: { count: jest.fn(), groupBy: jest.fn(), findMany: jest.fn() },
-    vendorPurchase: { count: jest.fn(), aggregate: jest.fn() },
+    vendorPurchase: { count: jest.fn(), aggregate: jest.fn(), groupBy: jest.fn().mockResolvedValue([]) },
   };
   let service: ReportsService;
   const branding = { resolve: jest.fn().mockResolvedValue({ organizationId: 'org-own', name: 'Example Org', addressLines: ['1 Example Road'], email: 'hr@example.test' }) };
@@ -126,7 +126,7 @@ describe('ReportsService access boundaries', () => {
     expect(prisma.employeeProfile.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({ organizationId: 'org-own' }), take: 8 }));
   });
 
-  it('returns only this organization’s valid vendor purchases for the selected dates', async () => {
+  it('returns only this organizationâ€™s valid vendor purchases for the selected dates', async () => {
     prisma.vendor.count.mockResolvedValue(0);
     prisma.vendor.groupBy.mockResolvedValue([]);
     prisma.vendor.findMany.mockResolvedValue([]);

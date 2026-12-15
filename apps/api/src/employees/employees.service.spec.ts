@@ -86,7 +86,7 @@ describe('EmployeesService', () => {
       role: { findFirst: jest.fn().mockResolvedValue({ id: 'role-employee' }) },
       organizationInvitation: { create: jest.fn().mockResolvedValue({ id: 'invite-1', expiresAt: new Date('2024-02-01T00:00:00Z') }) },
       organizationMembership: { count: jest.fn().mockResolvedValue(1), create: jest.fn().mockResolvedValue({}), findUnique: jest.fn().mockResolvedValue(null) },
-      organization: { findUnique: jest.fn().mockResolvedValue({ name: 'Acme Workspace' }) },
+      organization: { findUnique: jest.fn().mockResolvedValue({ name: 'Acme Workspace' }), findFirst: jest.fn().mockResolvedValue({ settings: {} }) },
       employmentRecord: { create: jest.fn(), findFirst: jest.fn(), update: jest.fn() },
       branch: { findFirst: jest.fn() },
       department: { findFirst: jest.fn() },
@@ -95,7 +95,7 @@ describe('EmployeesService', () => {
     };
 
     prisma.branch.findFirst.mockResolvedValue({ id: 'branch-1' });
-    prisma.department.findFirst.mockResolvedValue({ id: 'dept-1' });
+    prisma.department.findFirst.mockResolvedValue({ id: 'dept-1', name: 'Operations' });
     prisma.designation.findFirst.mockResolvedValue({ id: 'des-1' });
     prisma.employeeProfile.findFirst.mockImplementation(async ({ where }: any) => {
       if (where?.id === 'mgr-1') return { id: 'mgr-1' };
@@ -285,7 +285,7 @@ describe('EmployeesService', () => {
 
   it('records employment history for supported changes', async () => {
     prisma.employeeProfile.findFirst.mockResolvedValue(existingProfile);
-    prisma.department.findFirst.mockResolvedValue({ id: 'dept-2' });
+    prisma.department.findFirst.mockResolvedValue({ id: 'dept-2', name: 'Marketing' });
 
     await service.update(user, 'emp-1', { departmentId: 'dept-2' } as any);
 
@@ -321,7 +321,7 @@ describe('EmployeesService', () => {
 
   it('rolls back update when history creation fails', async () => {
     prisma.employeeProfile.findFirst.mockResolvedValue(existingProfile);
-    prisma.department.findFirst.mockResolvedValue({ id: 'dept-2' });
+    prisma.department.findFirst.mockResolvedValue({ id: 'dept-2', name: 'Marketing' });
     prisma.employmentRecord.create.mockRejectedValue(new Error('history fail'));
 
     await expect(service.update(user, 'emp-1', { departmentId: 'dept-2' } as any)).rejects.toThrow(
@@ -331,7 +331,7 @@ describe('EmployeesService', () => {
 
   it('closes the previous open employment record when creating history', async () => {
     prisma.employeeProfile.findFirst.mockResolvedValue(existingProfile);
-    prisma.department.findFirst.mockResolvedValue({ id: 'dept-2' });
+    prisma.department.findFirst.mockResolvedValue({ id: 'dept-2', name: 'Marketing' });
     prisma.employmentRecord.findFirst.mockResolvedValue({
       id: 'prev-record',
       effectiveFrom: new Date('2024-01-01T00:00:00.000Z'),
@@ -414,7 +414,7 @@ describe('EmployeesService', () => {
 
   it('rejects a future-dated open history record without updating profile or history', async () => {
     prisma.employeeProfile.findFirst.mockResolvedValue(existingProfile);
-    prisma.department.findFirst.mockResolvedValue({ id: 'dept-2' });
+    prisma.department.findFirst.mockResolvedValue({ id: 'dept-2', name: 'Marketing' });
     prisma.employmentRecord.findFirst.mockResolvedValue({
       id: 'future-record',
       effectiveFrom: new Date('2030-01-01T00:00:00.000Z'),
@@ -434,7 +434,7 @@ describe('EmployeesService', () => {
 
   it('only considers the latest open record for closure', async () => {
     prisma.employeeProfile.findFirst.mockResolvedValue(existingProfile);
-    prisma.department.findFirst.mockResolvedValue({ id: 'dept-2' });
+    prisma.department.findFirst.mockResolvedValue({ id: 'dept-2', name: 'Marketing' });
     prisma.employmentRecord.findFirst.mockResolvedValue({
       id: 'latest-open-record',
       effectiveFrom: new Date('2024-01-01T00:00:00.000Z'),

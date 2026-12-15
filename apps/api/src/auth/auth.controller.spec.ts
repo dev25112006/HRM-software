@@ -37,7 +37,8 @@ describe('AuthController (e2e)', () => {
       user: { findUnique: jest.fn() },
       organizationMembership: { findFirst: jest.fn() },
       tenantSubscription: { findUnique: jest.fn().mockResolvedValue(null) },
-      session: { create: jest.fn(), findFirst: jest.fn(), update: jest.fn(), updateMany: jest.fn() },
+      session: { create: jest.fn(), findFirst: jest.fn(), update: jest.fn(), updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
+      auditLog: { create: jest.fn().mockResolvedValue({}) },
     };
     prisma.user.findUnique.mockResolvedValue(baseUser);
     prisma.organizationMembership.findFirst.mockResolvedValue(membership);
