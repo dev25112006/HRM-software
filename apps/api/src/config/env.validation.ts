@@ -114,7 +114,7 @@ const envSchema = z.object({
     context.addIssue({ code: z.ZodIssueCode.custom, path: ['STORAGE_PROVIDER'], message: 'must be explicitly set to cloudinary when Cloudinary credentials are configured; refusing a silent PostgreSQL fallback' });
   }
   if (env.NODE_ENV === 'production') {
-    if (!env.FILE_STORAGE_ENCRYPTION_KEY) context.addIssue({ code: z.ZodIssueCode.custom, path: ['FILE_STORAGE_ENCRYPTION_KEY'], message: 'is required in production for encrypted file data in PostgreSQL' });
+    if (!env.FILE_STORAGE_ENCRYPTION_KEY) context.addIssue({ code: z.ZodIssueCode.custom, path: ['FILE_STORAGE_ENCRYPTION_KEY'], message: 'is required in production for encrypted application data' });
   } else if (env.NODE_ENV !== 'test' && env.STORAGE_PROVIDER === 'postgres' && !env.FILE_STORAGE_ENCRYPTION_KEY) {
     context.addIssue({ code: z.ZodIssueCode.custom, path: ['FILE_STORAGE_ENCRYPTION_KEY'], message: 'is required when STORAGE_PROVIDER=postgres for encrypted uploads' });
   }
@@ -129,20 +129,36 @@ const envSchema = z.object({
 
 export type Env = z.infer<typeof envSchema>;
 
+/** A safe-to-log validation failure: includes field names and messages, never values. */
+export class EnvValidationError extends Error {
+  readonly issues: Array<{ variable: string; message: string }>;
+
+  constructor(issues: Array<{ variable: string; message: string }>, safeMessage?: string) {
+    super(safeMessage ?? `Invalid environment configuration: ${issues.map(({ variable, message }) => `${variable}: ${message}`).join('; ')}`);
+    this.name = 'EnvValidationError';
+    this.issues = issues;
+  }
+}
+
 export function validateEnv(env: NodeJS.ProcessEnv): Env {
   const result = envSchema.safeParse(env);
   if (!result.success) {
-    const issues = result.error.issues
-      .map((i) => `${i.path.join('.')}: ${i.message}`)
-      .join('; ');
-    throw new Error(`Invalid environment configuration: ${issues}`);
+    const issues = result.error.issues.map((issue) => ({
+      variable: issue.path.join('.') || 'environment',
+      // Zod's enum errors may include the supplied value. Keep diagnostics
+      // actionable without ever echoing the configured value to logs.
+      message: issue.code === 'invalid_value'
+        ? `must be a valid value for ${issue.path.join('.')}`
+        : issue.message,
+    }));
+    throw new EnvValidationError(issues);
   }
   if (result.data.NODE_ENV === 'production') {
     if (!env.CORS_ORIGIN?.trim()) {
-      throw new Error('Invalid environment configuration: CORS_ORIGIN must explicitly list trusted production frontend origins');
+      throw new EnvValidationError([{ variable: 'CORS_ORIGIN', message: 'must explicitly list trusted production frontend origins' }], 'Invalid environment configuration: CORS_ORIGIN must explicitly list trusted production frontend origins');
     }
     if (!env.AUTH_COOKIE_SAME_SITE) {
-      throw new Error('Invalid environment configuration: AUTH_COOKIE_SAME_SITE must be explicitly set to lax, strict, or none in production');
+      throw new EnvValidationError([{ variable: 'AUTH_COOKIE_SAME_SITE', message: 'must be explicitly set to lax, strict, or none in production' }], 'Invalid environment configuration: AUTH_COOKIE_SAME_SITE must be explicitly set to lax, strict, or none in production');
     }
     const origins = result.data.CORS_ORIGIN.split(',').map((origin) => origin.trim());
     if (origins.some((origin) => {
@@ -153,7 +169,7 @@ export function validateEnv(env: NodeJS.ProcessEnv): Env {
         return true;
       }
     })) {
-      throw new Error('Invalid environment configuration: production CORS_ORIGIN values must be exact HTTPS origins without paths or wildcards');
+      throw new EnvValidationError([{ variable: 'CORS_ORIGIN', message: 'production CORS_ORIGIN values must be exact HTTPS origins without paths or wildcards' }], 'Invalid environment configuration: production CORS_ORIGIN values must be exact HTTPS origins without paths or wildcards');
     }
     for (const field of ['PUBLIC_APP_URL', 'APP_URL', 'EMAIL_PROVIDER_URL', 'PAYU_SUCCESS_URL', 'PAYU_FAILURE_URL'] as const) {
       const value = result.data[field];
@@ -162,7 +178,7 @@ export function validateEnv(env: NodeJS.ProcessEnv): Env {
         const parsed = new URL(value);
         if (parsed.protocol !== 'https:' || parsed.username !== '' || parsed.password !== '') throw new Error();
       } catch {
-        throw new Error(`Invalid environment configuration: ${field} must use HTTPS and must not contain embedded credentials in production`);
+        throw new EnvValidationError([{ variable: field, message: `${field} must use HTTPS and must not contain embedded credentials in production` }], `Invalid environment configuration: ${field} must use HTTPS and must not contain embedded credentials in production`);
       }
     }
   }

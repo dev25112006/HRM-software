@@ -4,7 +4,7 @@ import { type INestApplication } from '@nestjs/common';
 import { config as loadEnv } from 'dotenv';
 import compression from 'compression';
 import { resolve } from 'node:path';
-import { validateEnv } from './config/env.validation';
+import { EnvValidationError, validateEnv } from './config/env.validation';
 
 loadEnv({ path: resolve(process.cwd(), '..', '..', '.env') });
 
@@ -17,12 +17,22 @@ function logStage(event: string, details: Record<string, unknown> = {}) {
 function safeErrorDetails(error: unknown) {
   if (!error || typeof error !== 'object') return { errorType: typeof error };
   const value = error as { name?: unknown; code?: unknown; errorCode?: unknown };
-  return {
+  const details = {
     errorType: typeof value.name === 'string' ? value.name : 'Error',
     ...(typeof value.errorCode === 'string'
       ? { errorCode: value.errorCode }
       : typeof value.code === 'string' ? { errorCode: value.code } : {}),
   };
+  if (error instanceof EnvValidationError) {
+    return {
+      ...details,
+      validationIssues: error.issues,
+      // Stack frames are useful when locating the validator but omit the first
+      // line, which contains arbitrary error text. Never log raw env values.
+      stack: error.stack?.split('\n').slice(1),
+    };
+  }
+  return details;
 }
 
 process.on('SIGTERM', () => logStage('api.process.signal_received', { signal: 'SIGTERM' }));

@@ -1,4 +1,4 @@
-import { validateEnv } from './env.validation';
+import { EnvValidationError, validateEnv } from './env.validation';
 
 const productionEnv = {
   NODE_ENV: 'production',
@@ -14,6 +14,25 @@ const productionEnv = {
 };
 
 describe('production environment security configuration', () => {
+  it('reports invalid variable names without echoing configured values', () => {
+    const secretValue = 'do-not-log-this-value';
+    try {
+      validateEnv({
+        ...productionEnv,
+        PAYMENT_PROVIDER_MODE: secretValue,
+      });
+      throw new Error('Expected environment validation to fail');
+    } catch (error) {
+      expect(error).toBeInstanceOf(EnvValidationError);
+      expect((error as EnvValidationError).issues).toContainEqual({
+        variable: 'PAYMENT_PROVIDER_MODE',
+        message: 'must be a valid value for PAYMENT_PROVIDER_MODE',
+      });
+      expect((error as Error).message).toContain('PAYMENT_PROVIDER_MODE');
+      expect((error as Error).message).not.toContain(secretValue);
+    }
+  });
+
   it('requires secure Cloudinary configuration in production but keeps missing development setup optional', () => {
     const development = { NODE_ENV: 'development', DATABASE_URL: productionEnv.DATABASE_URL, JWT_SECRET: productionEnv.JWT_SECRET, STORAGE_PROVIDER: 'cloudinary' };
     expect(() => validateEnv(development)).not.toThrow();
@@ -137,6 +156,14 @@ describe('production environment security configuration', () => {
 
   it('requires a shared encryption key for file data in production', () => {
     expect(() => validateEnv({ ...productionEnv, FILE_STORAGE_ENCRYPTION_KEY: '' })).toThrow('FILE_STORAGE_ENCRYPTION_KEY');
+  });
+
+  it('requires the shared encryption key in production when Cloudinary is selected', () => {
+    expect(() => validateEnv({
+      ...productionEnv,
+      STORAGE_PROVIDER: 'cloudinary',
+      FILE_STORAGE_ENCRYPTION_KEY: '',
+    })).toThrow('FILE_STORAGE_ENCRYPTION_KEY: is required in production for encrypted application data');
   });
 
   it('fails fast in development when PostgreSQL file storage has no encryption key', () => {
