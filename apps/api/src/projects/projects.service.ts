@@ -2,7 +2,10 @@ import {
   BadRequestException,
   ForbiddenException,
   Injectable,
+  Logger,
   NotFoundException,
+  OnModuleDestroy,
+  OnModuleInit,
 } from '@nestjs/common';
 import { ProjectPriority, ProjectStatus, ProjectTaskPriority, ProjectTaskStatus, Prisma } from '@prisma/client';
 import { AuthenticatedRequest } from '../auth/auth.types';
@@ -21,13 +24,30 @@ const TASK_ATTACHMENT_MIMES = new Set([
 ]);
 
 @Injectable()
-export class ProjectsService {
+export class ProjectsService implements OnModuleInit, OnModuleDestroy {
+  private readonly logger = new Logger(ProjectsService.name);
+  private cleanupTimer?: NodeJS.Timeout;
+  private processingCleanup = false;
+  private cleanupFailures = 0;
+  private lastCleanupFailureLogAt = 0;
+
   constructor(private readonly prisma: PrismaService, private readonly storage: DocumentStorage) {}
+
+  onModuleInit() {
+    if (process.env.NODE_ENV === 'test') return;
+    void this.processAttachmentCleanup();
+    this.cleanupTimer = setInterval(() => void this.processAttachmentCleanup(), 30_000);
+    this.cleanupTimer.unref?.();
+  }
+
+  onModuleDestroy() {
+    if (this.cleanupTimer) clearInterval(this.cleanupTimer);
+  }
 
   private async access(actor: Actor): Promise<Access> {
     if (!actor.orgId) throw new ForbiddenException('Organization context is required');
     const membership = await this.prisma.organizationMembership.findFirst({
-      where: { organizationId: actor.orgId, userId: actor.sub, isActive: true, organization: { deletedAt: null } },
+      where: { organizationId: actor.orgId, userId: actor.sub, isActive: true, accountAccessStatus: 'ACTIVE', user: { isActive: true, deletedAt: null }, organization: { deletedAt: null } },
       include: { role: { select: { key: true } } },
     });
     if (!membership) throw new ForbiddenException('Active organization membership required');
@@ -36,11 +56,15 @@ export class ProjectsService {
     return { organizationId: actor.orgId, manageAll };
   }
 
-  private async validateUsers(organizationId: string, ids: string[]) {
+  private async validateUsers(
+    organizationId: string,
+    ids: string[],
+    client: Pick<Prisma.TransactionClient, 'organizationMembership'> | Pick<PrismaService, 'organizationMembership'> = this.prisma,
+  ) {
     const uniqueIds = [...new Set(ids.filter(Boolean))];
     if (!uniqueIds.length) return;
-    const memberships = await this.prisma.organizationMembership.findMany({
-      where: { organizationId, userId: { in: uniqueIds }, isActive: true, user: { isActive: true, deletedAt: null } },
+    const memberships = await client.organizationMembership.findMany({
+      where: { organizationId, userId: { in: uniqueIds }, isActive: true, accountAccessStatus: 'ACTIVE', user: { isActive: true, deletedAt: null } },
       select: { userId: true },
     });
     if (memberships.length !== uniqueIds.length) {
@@ -205,15 +229,16 @@ export class ProjectsService {
   }
 
   async create(actor: Actor, dto: ProjectInput) {
-    const { organizationId } = await this.access(actor);
-    if (!actor.permissions?.includes('projects.manage') && actor.role !== 'org_admin') throw new ForbiddenException('Project management permission required');
+    const access = await this.access(actor);
+    const { organizationId } = access;
+    if (!access.manageAll) throw new ForbiddenException('Project management permission required');
     const code = (dto.code || dto.name.replace(/[^a-z0-9]/gi, '').slice(0, 8)).toUpperCase();
     if (!code) throw new BadRequestException('Project code is required');
     this.validateDateOrder(dto.startDate, dto.deadline, 'Project start date must be on or before its deadline');
     const members = [...new Set([...(dto.memberIds ?? []), ...(dto.managerId ? [dto.managerId] : [])])];
-    await this.validateUsers(organizationId, members);
     try {
       return await this.prisma.$transaction(async (tx) => {
+        await this.validateUsers(organizationId, members, tx);
         const project = await tx.project.create({
           data: {
             organizationId, code, name: dto.name.trim(), description: dto.description?.trim() || null,
@@ -241,9 +266,11 @@ export class ProjectsService {
     const managerId = dto.managerId === undefined ? current.managerId : dto.managerId;
     const members = dto.memberIds === undefined ? current.members.map((member) => member.userId) : dto.memberIds;
     const nextMembers = [...new Set([...members, ...(managerId ? [managerId] : [])])];
-    if (dto.memberIds !== undefined || dto.managerId !== undefined) await this.validateUsers(access.organizationId, nextMembers);
     try {
       return await this.prisma.$transaction(async (tx) => {
+        if (dto.memberIds !== undefined || dto.managerId !== undefined) {
+          await this.validateUsers(access.organizationId, nextMembers, tx);
+        }
         const updated = await tx.project.update({
           where: { id },
           data: {
@@ -311,11 +338,11 @@ export class ProjectsService {
     const access = await this.projectFor(actor, dto.projectId, true);
     this.validateDateOrder(dto.startDate, dto.dueDate, 'Task start date must be on or before its due date');
     const ids = [...new Set(dto.assigneeIds ?? [])];
-    await this.validateUsers(access.organizationId, ids);
     if (ids.some((userId) => !access.project.members.some((member) => member.userId === userId) && userId !== access.project.managerId)) {
       throw new BadRequestException('Task assignees must belong to the project team');
     }
     return this.prisma.$transaction(async (tx) => {
+      await this.validateUsers(access.organizationId, ids, tx);
       const task = await tx.projectTask.create({
         data: {
           organizationId: access.organizationId, projectId: dto.projectId, title: dto.title.trim(), description: dto.description?.trim() || null,
@@ -344,10 +371,10 @@ export class ProjectsService {
     this.validateDateOrder(dto.startDate === undefined ? task.startDate?.toISOString() : dto.startDate ?? undefined, dto.dueDate === undefined ? task.dueDate?.toISOString() : dto.dueDate ?? undefined, 'Task start date must be on or before its due date');
     const ids = dto.assigneeIds === undefined ? undefined : [...new Set(dto.assigneeIds)];
     if (ids) {
-      await this.validateUsers(access.organizationId, ids);
       if (ids.some((userId) => !task.project.members.some((member) => member.userId === userId) && userId !== task.project.managerId)) throw new BadRequestException('Task assignees must belong to the project team');
     }
     return this.prisma.$transaction(async (tx) => {
+      if (ids) await this.validateUsers(access.organizationId, ids, tx);
       const updated = await tx.projectTask.update({
         where: { id },
         data: {
@@ -410,6 +437,15 @@ export class ProjectsService {
     const stored = await this.storage.save(file, { organizationId: access.organizationId, ownerId: actor.sub, category: 'project-task-attachments' });
     try {
       return await this.prisma.$transaction(async (tx) => {
+        const currentTask = await tx.projectTask.findFirst({
+          where: { id: taskId, organizationId: access.organizationId, archivedAt: null, project: { archivedAt: null } },
+          include: { assignees: { select: { userId: true } }, project: { select: { managerId: true, members: { select: { userId: true } } } } },
+        });
+        if (!currentTask) throw new NotFoundException('Task not found');
+        const stillAuthorized = access.manageAll || currentTask.project.managerId === actor.sub || currentTask.assignees.some((item) => item.userId === actor.sub) || currentTask.project.members.some((item) => item.userId === actor.sub);
+        if (!stillAuthorized) throw new NotFoundException('Task not found');
+        const activeMembership = await tx.organizationMembership.findFirst({ where: { organizationId: access.organizationId, userId: actor.sub, isActive: true, accountAccessStatus: 'ACTIVE' }, select: { id: true } });
+        if (!activeMembership) throw new ForbiddenException('Active organization membership required');
         const attachment = await tx.projectTaskAttachment.create({
           data: { organizationId: access.organizationId, taskId, storageKey: stored.storageKey, fileName: stored.originalFilename, mimeType: stored.mimeType, fileSize: stored.fileSize, uploadedById: actor.sub },
         });
@@ -417,7 +453,16 @@ export class ProjectsService {
         return attachment;
       });
     } catch (error) {
-      await this.storage.remove(stored.storageKey);
+      try {
+        await this.prisma.projectTaskAttachmentCleanup.upsert({
+          where: { storageKey: stored.storageKey },
+          create: { storageKey: stored.storageKey },
+          update: {},
+        });
+        await this.processAttachmentCleanup();
+      } catch {
+        this.logger.warn(JSON.stringify({ event: 'project.attachment.cleanup_enqueue_failed', storageKey: stored.storageKey }));
+      }
       throw error;
     }
   }
@@ -425,7 +470,7 @@ export class ProjectsService {
   async attachment(actor: Actor, taskId: string, attachmentId: string) {
     const access = await this.access(actor);
     const attachment = await this.prisma.projectTaskAttachment.findFirst({
-      where: { id: attachmentId, taskId, organizationId: access.organizationId },
+      where: { id: attachmentId, taskId, organizationId: access.organizationId, task: { archivedAt: null, project: { archivedAt: null } } },
       include: { task: { include: { assignees: { select: { userId: true } }, project: { select: { managerId: true, members: { select: { userId: true } } } } } } },
     });
     if (!attachment) throw new NotFoundException('Task attachment not found');
@@ -436,16 +481,80 @@ export class ProjectsService {
 
   async removeAttachment(actor: Actor, taskId: string, attachmentId: string) {
     const access = await this.access(actor);
-    const attachment = await this.prisma.projectTaskAttachment.findFirst({ where: { id: attachmentId, taskId, organizationId: access.organizationId }, select: { id: true, storageKey: true, uploadedById: true, task: { select: { project: { select: { managerId: true } } } } } });
+    const attachment = await this.prisma.projectTaskAttachment.findFirst({
+      where: { id: attachmentId, taskId, organizationId: access.organizationId },
+      select: {
+        id: true, storageKey: true, uploadedById: true,
+        task: { select: { assignees: { select: { userId: true } }, project: { select: { managerId: true, members: { select: { userId: true } } } } } },
+      },
+    });
     if (!attachment) throw new NotFoundException('Task attachment not found');
+    const canAccess = access.manageAll || attachment.task.project.managerId === actor.sub || attachment.task.assignees.some((item) => item.userId === actor.sub) || attachment.task.project.members.some((item) => item.userId === actor.sub);
+    if (!canAccess) throw new NotFoundException('Task attachment not found');
     if (!access.manageAll && attachment.task.project.managerId !== actor.sub && attachment.uploadedById !== actor.sub) throw new ForbiddenException('You cannot remove this attachment');
     await this.prisma.$transaction(async (tx) => {
       await tx.projectTaskAttachment.delete({ where: { id: attachment.id } });
       await tx.auditLog.create({ data: { organizationId: access.organizationId, userId: actor.sub, action: 'project.task.attachment.remove', entityType: 'ProjectTask', entityId: taskId, newValues: { attachmentId } } });
     });
-    await this.storage.remove(attachment.storageKey);
+    await this.processAttachmentCleanup();
     return { removed: true };
   }
+
+  private async processAttachmentCleanup() {
+    if (this.processingCleanup || this.stopped()) return;
+    this.processingCleanup = true;
+    try {
+      // A failed upload transaction cannot fire the attachment delete trigger.
+      // Queue old, unreferenced files as a fallback after allowing the upload
+      // transaction time to finish.
+      await this.prisma.$executeRaw`
+        INSERT INTO "ProjectTaskAttachmentCleanup" ("storageKey")
+        SELECT file."storageKey" FROM "StoredFile" file
+        WHERE file."category" = 'project-task-attachments'
+          AND file."createdAt" < CURRENT_TIMESTAMP - INTERVAL '5 minutes'
+          AND NOT EXISTS (SELECT 1 FROM "ProjectTaskAttachment" attachment WHERE attachment."storageKey" = file."storageKey")
+        ON CONFLICT ("storageKey") DO NOTHING`;
+
+      for (let count = 0; count < 20; count += 1) {
+        const [job] = await this.prisma.$queryRaw<Array<{ storageKey: string; attempts: number }>>`
+          UPDATE "ProjectTaskAttachmentCleanup" cleanup
+          SET "lockedAt" = CURRENT_TIMESTAMP, "attempts" = cleanup."attempts" + 1
+          WHERE cleanup."storageKey" = (
+            SELECT candidate."storageKey" FROM "ProjectTaskAttachmentCleanup" candidate
+            WHERE candidate."nextAttemptAt" <= CURRENT_TIMESTAMP
+              AND (candidate."lockedAt" IS NULL OR candidate."lockedAt" < CURRENT_TIMESTAMP - INTERVAL '5 minutes')
+            ORDER BY candidate."nextAttemptAt", candidate."createdAt"
+            FOR UPDATE SKIP LOCKED LIMIT 1
+          )
+          RETURNING cleanup."storageKey", cleanup."attempts"`;
+        if (!job) break;
+        try {
+          await this.storage.remove(job.storageKey);
+          await this.prisma.projectTaskAttachmentCleanup.deleteMany({ where: { storageKey: job.storageKey } });
+        } catch {
+          const delaySeconds = Math.min(21_600, 30 * (2 ** Math.min(job.attempts - 1, 10)));
+          await this.prisma.projectTaskAttachmentCleanup.updateMany({
+            where: { storageKey: job.storageKey },
+            data: { lockedAt: null, nextAttemptAt: new Date(Date.now() + delaySeconds * 1000), lastErrorCode: 'STORAGE_CLEANUP_FAILED' },
+          });
+          this.logger.warn(JSON.stringify({ event: 'project.attachment.cleanup_retry_scheduled', attempts: job.attempts, delaySeconds }));
+        }
+      }
+      this.cleanupFailures = 0;
+    } catch (error) {
+      const errorType = error instanceof Error ? error.name : 'UnknownError';
+      this.cleanupFailures += 1;
+      const now = Date.now();
+      if (this.cleanupFailures === 1 || now - this.lastCleanupFailureLogAt >= 5 * 60_000) {
+        this.logger.warn(JSON.stringify({ event: 'project.attachment.cleanup_worker_failed', errorType, failures: this.cleanupFailures }));
+        this.lastCleanupFailureLogAt = now;
+      }
+    } finally {
+      this.processingCleanup = false;
+    }
+  }
+
+  private stopped() { return process.env.NODE_ENV === 'test'; }
 
   private validateDateOrder(start?: string, end?: string, message = 'Start date must be on or before end date') {
     if (start && end && new Date(start).getTime() > new Date(end).getTime()) throw new BadRequestException(message);

@@ -4,6 +4,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
+const { childEnvironment } = require('../../deployment/child-env.cjs');
 
 const apiRoot = path.resolve(__dirname, '..');
 const distRoot = path.join(apiRoot, 'dist');
@@ -57,7 +58,7 @@ try {
 process.stdout.write(`[api-start] Starting ${path.relative(apiRoot, entryPoint)}\n`);
 const child = spawn(process.execPath, [entryPoint], {
   cwd: apiRoot,
-  env: process.env,
+  env: childEnvironment(process.env),
   stdio: 'inherit',
 });
 

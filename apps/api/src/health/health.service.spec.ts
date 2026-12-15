@@ -6,6 +6,7 @@ describe('HealthService readiness', () => {
       $queryRaw: jest.fn()
         .mockResolvedValueOnce([{ connected: 1 }])
         .mockResolvedValueOnce([{ ready: true }])
+        .mockResolvedValueOnce([{ ready: true }])
         .mockResolvedValueOnce([{ ready: false }]),
     };
     const service = new HealthService(prisma as never);
@@ -13,8 +14,26 @@ describe('HealthService readiness', () => {
     await expect(service.getReadiness()).resolves.toMatchObject({
       ready: false,
       databaseConnected: true,
+      authenticationSchemaReady: true,
       commerceSchemaReady: true,
       subscriptionPriceSchemaReady: false,
+    });
+  });
+
+  it('reports not ready when the auth schema required by login/logout is incomplete', async () => {
+    const prisma = {
+      $queryRaw: jest.fn()
+        .mockResolvedValueOnce([{ connected: 1 }])
+        .mockResolvedValueOnce([{ ready: false }])
+        .mockResolvedValueOnce([{ ready: true }])
+        .mockResolvedValueOnce([{ ready: true }]),
+    };
+    const service = new HealthService(prisma as never);
+
+    await expect(service.getReadiness()).resolves.toMatchObject({
+      ready: false,
+      databaseConnected: true,
+      authenticationSchemaReady: false,
     });
   });
 
@@ -25,6 +44,7 @@ describe('HealthService readiness', () => {
     await expect(service.getReadiness()).resolves.toMatchObject({
       ready: false,
       databaseConnected: false,
+      authenticationSchemaReady: false,
       commerceSchemaReady: false,
       subscriptionPriceSchemaReady: false,
     });

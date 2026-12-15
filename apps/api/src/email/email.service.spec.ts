@@ -61,6 +61,26 @@ describe('EmailService', () => {
     expect(prisma.auditLog.create).toHaveBeenCalled();
   });
 
+  it('configures Google SMTP from the sender email and App Password without exposing transport fields', async () => {
+    const configuration = { id: 'config-google', notificationSettings: {} };
+    prisma.emailConfiguration.upsert.mockResolvedValue(configuration);
+    prisma.emailConfiguration.findUnique.mockResolvedValueOnce(null).mockResolvedValueOnce({
+      ...configuration, host: 'smtp.gmail.com', port: 587, secure: false, username: 'team@example.test',
+      encryptedPassword: 'encrypted', senderEmail: 'team@example.test', senderName: 'People Team',
+    });
+
+    const result = await service.saveConfiguration(admin, {
+      senderEmail: 'TEAM@example.test', appPassword: 'abcd efgh ijkl mnop', senderName: 'People Team',
+    });
+
+    const saved = prisma.emailConfiguration.upsert.mock.calls[0][0].create;
+    expect(saved).toMatchObject({ host: 'smtp.gmail.com', port: 587, secure: false, username: 'team@example.test', senderEmail: 'team@example.test' });
+    expect((service as any).decryptSecret(saved.encryptedPassword)).toBe('abcdefghijklmnop');
+    expect(result.smtp).toEqual({ fromEmail: 'team@example.test', fromName: 'People Team', passwordConfigured: true });
+    expect(JSON.stringify(result)).not.toContain('smtp.gmail.com');
+    expect(JSON.stringify(result)).not.toContain('username');
+  });
+
   it('rejects email administration for employee users', async () => {
     await expect(service.getConfiguration({ sub: 'employee', orgId: 'org-1', role: 'employee' } as any)).rejects.toThrow(ForbiddenException);
   });
@@ -77,7 +97,7 @@ describe('EmailService', () => {
     expect(prisma.auditLog.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ organizationId: 'org-1', entityId: 'mail-1' }) }));
   });
 
-  it('returns safe SQLSTATE diagnostics without logging recipient, message, or database credentials', () => {
+  it('returns generic SQLSTATE diagnostics without logging recipient, message, or database credentials', () => {
     const error = new Prisma.PrismaClientKnownRequestError('Raw query failed', {
       code: 'P2010', clientVersion: '6.19.3',
       meta: { code: '42P01', message: 'relation "EmailNotification" does not exist; user@example.test https://db.example.test/?password=secret' },
@@ -85,9 +105,22 @@ describe('EmailService', () => {
     const details = (service as any).queueErrorDetails(error);
 
     expect(details).toMatchObject({ code: 'P2010', sqlState: '42P01' });
-    expect(details.message).toContain('relation "EmailNotification" does not exist');
+    expect(details.message).toBe('A required database table is unavailable.');
     expect(details.message).not.toContain('user@example.test');
     expect(details.message).not.toContain('password=secret');
+  });
+
+  it('keeps notification enqueue available when the optional email configuration table is not migrated', async () => {
+    const client: any = {
+      organization: { findFirst: jest.fn().mockResolvedValue(null) },
+      emailConfiguration: { findUnique: jest.fn().mockRejectedValue(new Prisma.PrismaClientKnownRequestError('sensitive SQL details', { code: 'P2021', clientVersion: '6.19.3', meta: { modelName: 'EmailConfiguration' } })) },
+      emailNotification: { upsert: jest.fn().mockResolvedValue({ id: 'mail-1' }) },
+    };
+    const warning = jest.spyOn((service as any).logger, 'warn').mockImplementation(() => undefined);
+
+    await expect(service.enqueue(client, { organizationId: 'org-1', recipient: 'person@example.test', category: 'EMPLOYEE_WELCOME', templateKey: 'employee_welcome', idempotencyKey: 'schema-fallback:1', data: { employeeName: 'Alex' } })).resolves.toEqual({ id: 'mail-1' });
+
+    expect(warning).toHaveBeenCalledWith(expect.stringContaining('20261212170000_email_configuration'));
   });
 
   it('checks queue schema before polling and backs off with an actionable migration warning when tables are absent', async () => {

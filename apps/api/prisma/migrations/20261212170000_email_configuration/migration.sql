@@ -1,3 +1,5 @@
+BEGIN;
+
 CREATE TABLE "EmailConfiguration" (
   "id" TEXT NOT NULL,
   "organizationId" TEXT NOT NULL,
@@ -18,3 +20,5 @@ CREATE UNIQUE INDEX "EmailConfiguration_organizationId_key" ON "EmailConfigurati
 CREATE INDEX "EmailConfiguration_organizationId_idx" ON "EmailConfiguration"("organizationId");
 ALTER TABLE "EmailConfiguration" ADD CONSTRAINT "EmailConfiguration_organizationId_fkey"
   FOREIGN KEY ("organizationId") REFERENCES "Organization"("id") ON DELETE CASCADE ON UPDATE CASCADE;
+
+COMMIT;

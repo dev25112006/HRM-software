@@ -70,4 +70,12 @@ describe('CloudinaryStorageProvider', () => {
     (cloudinary.api.resource as jest.Mock).mockRejectedValue({ error: { http_code: 404, message: 'Resource not found' } });
     await expect(provider.exists('missing/private-file', 'raw')).resolves.toBe(false);
   });
+
+  it('verifies migrated object bytes against the source content', async () => {
+    const source = Buffer.from('verified document bytes');
+    jest.spyOn(provider, 'read').mockResolvedValueOnce(Buffer.from(source)).mockResolvedValueOnce(Buffer.from('different bytes'));
+
+    await expect(provider.verifyContent('private/file', 'raw', 'pdf', source)).resolves.toBe(true);
+    await expect(provider.verifyContent('private/file', 'raw', 'pdf', source)).resolves.toBe(false);
+  });
 });

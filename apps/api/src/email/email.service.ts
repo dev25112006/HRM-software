@@ -31,6 +31,7 @@ export class EmailService implements OnModuleInit, OnModuleDestroy {
   private queueSchemaReady = false;
   private consecutiveQueueFailures = 0;
   private lastQueueErrorAt = 0;
+  private lastEmailConfigSchemaWarnAt = 0;
 
   constructor(private readonly prisma: PrismaService) {}
 
@@ -139,10 +140,29 @@ export class EmailService implements OnModuleInit, OnModuleDestroy {
     return new URL(path, parsed).toString();
   }
 
+  private async organizationEmailConfiguration(client: QueueClient, organizationId: string) {
+    try {
+      return await client.emailConfiguration.findUnique({ where: { organizationId } });
+    } catch (error) {
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2021') {
+        const meta = error.meta as Record<string, unknown> | undefined;
+        if (meta?.modelName === 'EmailConfiguration') {
+          const now = Date.now();
+          if (!this.lastEmailConfigSchemaWarnAt || now - this.lastEmailConfigSchemaWarnAt >= 5 * 60_000) {
+            this.logger.warn(JSON.stringify({ event: 'email.configuration.schema_unavailable', requiredMigration: '20261212170000_email_configuration' }));
+            this.lastEmailConfigSchemaWarnAt = now;
+          }
+          return null;
+        }
+      }
+      throw error;
+    }
+  }
+
   async enqueue(client: QueueClient, input: QueuedEmail) {
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(input.recipient)) throw new BadRequestException('Email recipient is invalid');
     if (input.organizationId && input.templateKey !== 'password_reset' && input.templateKey !== 'password_reset_confirmation') {
-      const config = await client.emailConfiguration.findUnique({ where: { organizationId: input.organizationId }, select: { notificationSettings: true } });
+      const config = await this.organizationEmailConfiguration(client, input.organizationId);
       const prefs = config?.notificationSettings && typeof config.notificationSettings === 'object' && !Array.isArray(config.notificationSettings) ? config.notificationSettings as Record<string, boolean> : {};
       const prefKey = input.templateKey === 'employee_welcome' ? 'employeeWelcome' : input.templateKey === 'account_access' ? 'accountAccess' : input.templateKey.startsWith('interview_') ? 'interviewNotifications' : input.templateKey === 'payslip_available' ? 'payslipNotifications' : undefined;
       if (prefKey && prefs[prefKey] === false) return null;
@@ -157,18 +177,30 @@ export class EmailService implements OnModuleInit, OnModuleDestroy {
 
   private async organizationConfig(organizationId?: string | null) {
     if (organizationId) {
-      const stored = await this.prisma.emailConfiguration.findUnique({ where: { organizationId } });
+      const stored = await this.organizationEmailConfiguration(this.prisma, organizationId);
       if (stored) return { host: stored.host, port: stored.port, secure: stored.secure, auth: stored.username ? { user: stored.username, pass: stored.encryptedPassword ? this.decryptSecret(stored.encryptedPassword) : '' } : undefined, from: stored.senderName ? `"${stored.senderName.replace(/["\\r\\n]/g, '')}" <${stored.senderEmail}>` : stored.senderEmail };
     }
     return this.smtpConfig();
   }
 
-  async saveConfiguration(actor: JwtPayload, input: { host: string; port: number; secure: boolean; username?: string; password?: string; senderEmail: string; senderName?: string; notificationSettings?: Record<string, boolean> }) {
+  async saveConfiguration(actor: JwtPayload, input: { host?: string; port?: number; secure?: boolean; username?: string; password?: string; appPassword?: string; senderEmail: string; senderName?: string; notificationSettings?: Record<string, boolean> }) {
     this.assertAdmin(actor);
     const previous = await this.prisma.emailConfiguration.findUnique({ where: { organizationId: actor.orgId! } });
-    const username = input.username?.trim() || null;
-    if (username && !input.password?.trim() && !previous?.encryptedPassword) throw new BadRequestException('SMTP password is required when authentication is enabled');
-    const data = { host: input.host.trim(), port: input.port, secure: input.secure, username, encryptedPassword: input.password?.trim() ? this.encryptSecret(input.password.trim()) : previous?.encryptedPassword ?? null, senderEmail: input.senderEmail.trim().toLowerCase(), senderName: input.senderName?.trim() || null, ...(input.notificationSettings ? { notificationSettings: input.notificationSettings } : {}) };
+    const senderEmail = input.senderEmail.trim().toLowerCase();
+    const usesLegacySmtp = Boolean(input.host && input.port !== undefined && input.secure !== undefined);
+    const host = usesLegacySmtp ? input.host!.trim() : 'smtp.gmail.com';
+    const port = usesLegacySmtp ? input.port! : 587;
+    const secure = usesLegacySmtp ? input.secure! : false;
+    const username = usesLegacySmtp ? input.username?.trim() || null : senderEmail;
+    const appPassword = (input.appPassword ?? input.password)?.replace(/\s/g, '').trim();
+    const previousCredentialMatches = previous?.encryptedPassword
+      && previous.host === host
+      && previous.username === username
+      && previous.senderEmail.toLowerCase() === senderEmail;
+    if (username && !appPassword && !previousCredentialMatches) {
+      throw new BadRequestException(usesLegacySmtp ? 'SMTP password is required for this account.' : 'Enter the Google App Password for this email address.');
+    }
+    const data = { host, port, secure, username, encryptedPassword: appPassword ? this.encryptSecret(appPassword) : previous?.encryptedPassword ?? null, senderEmail, senderName: input.senderName?.trim() || null, ...(input.notificationSettings ? { notificationSettings: input.notificationSettings } : {}) };
     const saved = await this.prisma.$transaction(async (tx) => {
       const value = await tx.emailConfiguration.upsert({ where: { organizationId: actor.orgId! }, create: { organizationId: actor.orgId!, ...data }, update: data });
       await tx.auditLog.create({ data: { userId: actor.sub, organizationId: actor.orgId, action: 'email.configuration.updated', entityType: 'EmailConfiguration', entityId: value.id } });
@@ -199,11 +231,11 @@ export class EmailService implements OnModuleInit, OnModuleDestroy {
 
   async getConfiguration(actor: JwtPayload) {
     this.assertAdmin(actor);
-    const organization = await this.prisma.emailConfiguration.findUnique({ where: { organizationId: actor.orgId! } });
+    const organization = await this.organizationEmailConfiguration(this.prisma, actor.orgId!);
     const smtp = this.smtpConfig();
     const provider = Boolean(process.env.EMAIL_PROVIDER_URL && process.env.EMAIL_PROVIDER_API_KEY);
     const settings = organization?.notificationSettings && typeof organization.notificationSettings === 'object' && !Array.isArray(organization.notificationSettings) ? organization.notificationSettings as Record<string, boolean> : {};
-    return { source: organization ? 'ORGANIZATION' : smtp ? 'SMTP_ENV' : provider ? 'HTTP_PROVIDER_ENV' : 'UNCONFIGURED', configured: Boolean(organization || smtp || provider), smtp: organization ? { host: organization.host, port: organization.port, secure: organization.secure, username: organization.username, fromEmail: organization.senderEmail, fromName: organization.senderName, passwordConfigured: Boolean(organization.encryptedPassword) } : smtp ? { host: smtp.host, port: smtp.port, secure: smtp.secure, username: smtp.auth?.user ?? null, fromEmail: process.env.SMTP_FROM_EMAIL, fromName: process.env.SMTP_FROM_NAME ?? null, passwordConfigured: Boolean(process.env.SMTP_PASSWORD) } : null, notificationSettings: { employeeWelcome: true, accountAccess: true, interviewNotifications: true, payslipNotifications: true, ...settings }, delivery: 'SMTP accepted; inbox delivery/bounce requires provider feedback' };
+    return { source: organization ? 'ORGANIZATION' : smtp ? 'SMTP_ENV' : provider ? 'HTTP_PROVIDER_ENV' : 'UNCONFIGURED', configured: Boolean(organization || smtp || provider), smtp: organization ? { fromEmail: organization.senderEmail, fromName: organization.senderName, passwordConfigured: Boolean(organization.encryptedPassword) } : smtp ? { fromEmail: process.env.SMTP_FROM_EMAIL, fromName: process.env.SMTP_FROM_NAME ?? null, passwordConfigured: Boolean(process.env.SMTP_PASSWORD) } : null, notificationSettings: { employeeWelcome: true, accountAccess: true, interviewNotifications: true, payslipNotifications: true, ...settings }, delivery: 'SMTP accepted; inbox delivery/bounce requires provider feedback' };
   }
 
   private assertAdmin(actor: JwtPayload) {
@@ -214,8 +246,8 @@ export class EmailService implements OnModuleInit, OnModuleDestroy {
     this.assertAdmin(actor);
     const config = await this.organizationConfig(actor.orgId); if (!config) throw new ServiceUnavailableException('SMTP is not configured on the API server or organization');
     const transport = nodemailer.createTransport({ host: config.host, port: config.port, secure: config.secure, auth: config.auth, connectionTimeout: 10000, greetingTimeout: 10000, socketTimeout: 15000 });
-    try { await transport.verify(); return { verified: true, host: config.host, port: config.port }; }
-    catch { return { verified: false, host: config.host, port: config.port, message: 'SMTP connection verification failed. Check server configuration and network access.' }; }
+    try { await transport.verify(); return { verified: true }; }
+    catch { return { verified: false, message: 'Email connection verification failed. Check the email address, Google App Password, and Google account security settings.' }; }
     finally { transport.close(); }
   }
 
@@ -378,12 +410,16 @@ export class EmailService implements OnModuleInit, OnModuleDestroy {
   private queueErrorDetails(error: unknown) {
     const known = error instanceof Prisma.PrismaClientKnownRequestError ? error : null;
     const meta = known?.meta as Record<string, unknown> | undefined;
-    const rawMessage = typeof meta?.message === 'string' ? meta.message : error instanceof Error ? error.message : 'Unknown queue error';
-    const message = rawMessage
-      .replace(/postgres(?:ql)?:\/\/[^\s"']+/gi, '[redacted database URL]')
-      .replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi, '[redacted email]')
-      .replace(/https?:\/\/[^\s"']+/gi, '[redacted URL]')
-      .slice(0, 500);
+    const sqlState = typeof meta?.code === 'string' ? meta.code : undefined;
+    const message = sqlState === '42P01'
+      ? 'A required database table is unavailable.'
+      : sqlState === '42703'
+        ? 'A required database column is unavailable.'
+        : known?.code === 'P2021'
+          ? 'A required database table is unavailable.'
+          : known?.code === 'P2022'
+            ? 'A required database column is unavailable.'
+            : 'The email queue database operation failed.';
     return { code: known?.code ?? 'QUEUE_ERROR', sqlState: typeof meta?.code === 'string' ? meta.code : undefined, message };
   }
 

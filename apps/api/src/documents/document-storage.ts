@@ -152,13 +152,21 @@ export class DocumentStorage {
 
   async remove(storageKey: string): Promise<void> {
     if (!/^[0-9a-f-]{36}\.enc$/i.test(storageKey)) return;
-    try {
-      const file = await this.findStoredFile(storageKey, false);
-      if (file?.provider === 'r2' && file.objectKey) await this.r2?.remove(file.objectKey);
-      if (file?.provider === 'cloudinary' && file.objectKey) await this.cloudinary?.remove(file.objectKey, cloudinaryResourceType(file.resourceType));
-      if (file?.provider === 'cloudinary' && file.migrationSourceProvider === 'r2' && file.migrationSourceObjectKey) await this.r2?.remove(file.migrationSourceObjectKey);
-      await this.prisma.$executeRaw`DELETE FROM "StoredFile" WHERE "storageKey" = ${storageKey}`;
-    } catch { /* cleanup is best effort */ }
+    const file = await this.findStoredFile(storageKey, false);
+    if (!file) return;
+    if (file.provider === 'r2' && file.objectKey) {
+      if (!this.r2) throw new ServiceUnavailableException('R2 storage is unavailable for cleanup.');
+      await this.r2.remove(file.objectKey);
+    }
+    if (file.provider === 'cloudinary' && file.objectKey) {
+      if (!this.cloudinary) throw new ServiceUnavailableException('Cloudinary storage is unavailable for cleanup.');
+      await this.cloudinary.remove(file.objectKey, cloudinaryResourceType(file.resourceType));
+    }
+    if (file.provider === 'cloudinary' && file.migrationSourceProvider === 'r2' && file.migrationSourceObjectKey) {
+      if (!this.r2) throw new ServiceUnavailableException('R2 storage is unavailable for cleanup.');
+      await this.r2.remove(file.migrationSourceObjectKey);
+    }
+    await this.prisma.$executeRaw`DELETE FROM "StoredFile" WHERE "storageKey" = ${storageKey}`;
   }
 
   async fileExists(storageKey: string): Promise<boolean> {
@@ -201,7 +209,7 @@ export class DocumentStorage {
     const extension = extensionForMime(existing.mimeType);
     const publicId = cloudinaryPublicId(storageKey, existing.organizationId ?? null, existing.ownerId ?? null, existing.category ?? 'documents', extension, resourceType);
     const uploaded = await this.cloudinary.upload({ publicId, resourceType, data, organizationId: existing.organizationId ?? null, category: existing.category ?? 'documents', storageKey });
-    if (!await this.cloudinary.verify(uploaded.publicId, uploaded.resourceType, data.length)) {
+    if (!await this.cloudinary.verifyContent(uploaded.publicId, uploaded.resourceType, uploaded.format, data)) {
       await this.cloudinary.remove(uploaded.publicId, uploaded.resourceType).catch(() => undefined);
       throw new ServiceUnavailableException('Cloudinary did not verify the migrated asset.');
     }

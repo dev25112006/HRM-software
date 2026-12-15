@@ -5,6 +5,8 @@ import { config as loadEnv } from 'dotenv';
 import compression from 'compression';
 import { resolve } from 'node:path';
 import { EnvValidationError, validateEnv } from './config/env.validation';
+import { resolveHttpBinding } from './config/http-binding';
+import { PrismaRequestExceptionFilter } from './common/prisma-request-exception.filter';
 
 loadEnv({ path: resolve(process.cwd(), '..', '..', '.env') });
 
@@ -128,13 +130,10 @@ async function bootstrap() {
         transform: true,
       }),
     );
+    app.useGlobalFilters(new PrismaRequestExceptionFilter());
     logStage('api.bootstrap.stage_completed', { stage });
 
-    const port = Number(process.env.PORT ?? process.env.API_PORT ?? 4000);
-    const host = process.env.API_HOST ?? '0.0.0.0';
-    if (!Number.isInteger(port) || port < 1 || port > 65535) {
-      throw new Error('PORT must be a valid TCP port.');
-    }
+    const { port, host } = resolveHttpBinding(process.env);
     stage = 'http_listen';
     logStage('api.bootstrap.listen_started', { port, host });
     await app.listen(port, host);

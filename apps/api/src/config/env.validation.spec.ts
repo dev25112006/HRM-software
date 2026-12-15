@@ -14,6 +14,16 @@ const productionEnv = {
 };
 
 describe('production environment security configuration', () => {
+  it('requires a valid PostgreSQL DATABASE_URL and bounds startup retry settings', () => {
+    expect(() => validateEnv({ NODE_ENV: 'test', JWT_SECRET: productionEnv.JWT_SECRET })).toThrow('DATABASE_URL:');
+    expect(() => validateEnv({ NODE_ENV: 'test', JWT_SECRET: productionEnv.JWT_SECRET, DATABASE_URL: 'https://db.example.invalid/app' })).toThrow('must be a valid PostgreSQL connection URL');
+    expect(validateEnv({ NODE_ENV: 'test', JWT_SECRET: productionEnv.JWT_SECRET, DATABASE_URL: productionEnv.DATABASE_URL })).toMatchObject({
+      DATABASE_CONNECT_MAX_ATTEMPTS: 5,
+      DATABASE_CONNECT_RETRY_BASE_MS: 1000,
+    });
+    expect(() => validateEnv({ NODE_ENV: 'test', JWT_SECRET: productionEnv.JWT_SECRET, DATABASE_URL: productionEnv.DATABASE_URL, DATABASE_CONNECT_MAX_ATTEMPTS: '11' })).toThrow('DATABASE_CONNECT_MAX_ATTEMPTS');
+  });
+
   it('reports invalid variable names without echoing configured values', () => {
     const secretValue = 'do-not-log-this-value';
     try {
@@ -86,11 +96,10 @@ describe('production environment security configuration', () => {
     expect(() => validateEnv({ ...livePayu, DEPLOYMENT_ENV: 'staging' })).not.toThrow();
   });
 
-  it('requires a complete email provider configuration in production', () => {
-    expect(() => validateEnv({ ...productionEnv, EMAIL_PROVIDER_URL: undefined })).toThrow('Configure a complete SMTP connection or EMAIL_PROVIDER_URL and EMAIL_PROVIDER_API_KEY in production');
-    expect(() => validateEnv({ ...productionEnv, EMAIL_PROVIDER_API_KEY: undefined })).toThrow('Configure a complete SMTP connection or EMAIL_PROVIDER_URL and EMAIL_PROVIDER_API_KEY in production');
+  it('allows tenant Google App Password configuration without global SMTP credentials in production', () => {
+    const { EMAIL_PROVIDER_URL: _url, EMAIL_PROVIDER_API_KEY: _key, ...tenantEmailEnv } = productionEnv;
+    expect(() => validateEnv(tenantEmailEnv)).not.toThrow();
   });
-
   it('rejects a production PayU environment outside production', () => {
     expect(() => validateEnv({
       NODE_ENV: 'development',

@@ -1,5 +1,25 @@
 BEGIN;
 
+DO $$
+DECLARE enterprise_plans INTEGER;
+BEGIN
+  SELECT COUNT(*) INTO enterprise_plans
+  FROM "SubscriptionPlan" plan
+  JOIN "Product" product ON product."id" = plan."productId"
+  WHERE product."slug" = 'hrm' AND plan."key" = 'enterprise';
+  IF enterprise_plans <> 1 THEN
+    RAISE EXCEPTION 'Expected exactly one HRM Enterprise plan; found %.', enterprise_plans;
+  END IF;
+  IF EXISTS (
+    SELECT 1 FROM "SubscriptionPlan" plan
+    JOIN "Product" product ON product."id" = plan."productId"
+    WHERE product."slug" = 'hrm' AND plan."key" = 'enterprise'
+      AND jsonb_typeof(plan."entitlements"->'modules') IS DISTINCT FROM 'array'
+  ) THEN
+    RAISE EXCEPTION 'The HRM Enterprise module catalog is not a JSON array; refusing to overwrite it.';
+  END IF;
+END $$;
+
 CREATE TYPE "PolicyStatus" AS ENUM ('DRAFT', 'PUBLISHED', 'ARCHIVED');
 CREATE TYPE "PolicyFieldType" AS ENUM ('SHORT_TEXT', 'LONG_TEXT', 'NUMBER', 'DATE', 'DROPDOWN', 'MULTI_SELECT', 'CHECKBOX', 'URL', 'ATTACHMENT');
 

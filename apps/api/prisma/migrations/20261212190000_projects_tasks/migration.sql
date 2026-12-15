@@ -1,3 +1,5 @@
+BEGIN;
+
 CREATE TYPE "ProjectPriority" AS ENUM ('LOW','MEDIUM','HIGH','CRITICAL');
 CREATE TYPE "ProjectStatus" AS ENUM ('PLANNING','ACTIVE','ON_HOLD','COMPLETED','CANCELLED');
 CREATE TYPE "ProjectTaskPriority" AS ENUM ('LOW','MEDIUM','HIGH','CRITICAL');
@@ -30,6 +32,15 @@ CREATE TABLE "ProjectTaskComment"("id" TEXT NOT NULL,"organizationId" TEXT NOT N
 ALTER TABLE "ProjectTaskComment" ADD CONSTRAINT "ProjectTaskComment_organizationId_fkey" FOREIGN KEY("organizationId") REFERENCES "Organization"("id") ON DELETE CASCADE ON UPDATE CASCADE;
 CREATE INDEX "ProjectTaskComment_organizationId_taskId_createdAt_idx" ON "ProjectTaskComment"("organizationId","taskId","createdAt");
 
+-- Tenant participation must refer to a user who has a membership in the same
+-- organization. User.id alone is global and cannot enforce tenant boundaries.
+ALTER TABLE "Project" ADD CONSTRAINT "Project_managerId_organizationId_membership_fkey"
+  FOREIGN KEY ("managerId", "organizationId") REFERENCES "OrganizationMembership"("userId", "organizationId") ON DELETE RESTRICT ON UPDATE CASCADE;
+ALTER TABLE "ProjectMember" ADD CONSTRAINT "ProjectMember_userId_organizationId_membership_fkey"
+  FOREIGN KEY ("userId", "organizationId") REFERENCES "OrganizationMembership"("userId", "organizationId") ON DELETE CASCADE ON UPDATE CASCADE;
+ALTER TABLE "ProjectTaskAssignee" ADD CONSTRAINT "ProjectTaskAssignee_userId_organizationId_membership_fkey"
+  FOREIGN KEY ("userId", "organizationId") REFERENCES "OrganizationMembership"("userId", "organizationId") ON DELETE CASCADE ON UPDATE CASCADE;
+
 -- Permission.id has no database-side default in existing deployments; Prisma
 -- generates UUIDs in the application. Supply IDs explicitly for this SQL seed.
 INSERT INTO "Permission"("id","key","name","description","module","action") VALUES
@@ -37,3 +48,5 @@ INSERT INTO "Permission"("id","key","name","description","module","action") VALU
 (gen_random_uuid()::text,'projects.manage','Manage projects and tasks','Create and manage organization projects and tasks','projects','manage') ON CONFLICT("key") DO NOTHING;
 INSERT INTO "RolePermission"("roleId","permissionId","createdAt") SELECT r."id",p."id",CURRENT_TIMESTAMP FROM "Role" r JOIN "Permission" p ON p."key" IN ('projects.view','projects.manage') WHERE r."scope"='ORGANIZATION' AND r."organizationId" IS NOT NULL AND r."key" IN ('org_admin','hr_manager') ON CONFLICT("roleId","permissionId") DO NOTHING;
 INSERT INTO "RolePermission"("roleId","permissionId","createdAt") SELECT r."id",p."id",CURRENT_TIMESTAMP FROM "Role" r JOIN "Permission" p ON p."key"='projects.view' WHERE r."scope"='ORGANIZATION' AND r."organizationId" IS NOT NULL AND r."key"='employee' ON CONFLICT("roleId","permissionId") DO NOTHING;
+
+COMMIT;

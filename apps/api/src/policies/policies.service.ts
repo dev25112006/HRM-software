@@ -3,6 +3,7 @@ import {
   ConflictException,
   ForbiddenException,
   Injectable,
+  Logger,
   NotFoundException,
   OnModuleDestroy,
   OnModuleInit,
@@ -86,7 +87,10 @@ const DEFAULT_CATEGORIES = [
 
 @Injectable()
 export class PoliciesService implements OnModuleInit, OnModuleDestroy {
+  private readonly logger = new Logger(PoliciesService.name);
   private reminderTimer?: NodeJS.Timeout;
+  private reminderFailures = 0;
+  private lastReminderFailureLogAt = 0;
   constructor(
     private readonly prisma: PrismaService,
     private readonly storage: DocumentStorage,
@@ -126,7 +130,24 @@ export class PoliciesService implements OnModuleInit, OnModuleDestroy {
         try { await this.email.enqueue(this.prisma, { organizationId: ack.version.policy.organizationId, recipient: ack.employeeProfile.user.email, category: "POLICY_COMPLIANCE", templateKey: "policy_assignment", data: { employeeName: `${ack.employeeProfile.user.firstName} ${ack.employeeProfile.user.lastName}`, policyTitle: `${overdue ? "Overdue acknowledgement: " : "Due soon: "}${ack.version.title}`, version: String(ack.version.version) }, relatedEntityType: "Policy", relatedEntityId: ack.version.policy.id, idempotencyKey: `policy:${ack.version.id}:${ack.employeeProfile.userId}:${overdue ? "overdue" : "deadline-soon"}:email` }); }
         catch (error) { console.error("Policy reminder email could not be queued", { organizationId: ack.version.policy.organizationId, versionId: ack.version.id, errorName: error instanceof Error ? error.name : "UnknownError" }); }
       }));
-    } catch (error) { console.error("Policy acknowledgement reminders failed", { errorName: error instanceof Error ? error.name : "UnknownError" }); }
+      this.reminderFailures = 0;
+    } catch (error) {
+      this.reminderFailures += 1;
+      const now = Date.now();
+      if (this.reminderFailures === 1 || now - this.lastReminderFailureLogAt >= 5 * 60_000) {
+        const known = error instanceof Prisma.PrismaClientKnownRequestError ? error : null;
+        const meta = known?.meta as Record<string, unknown> | undefined;
+        this.logger.error(JSON.stringify({
+          event: 'policy.reminder.failed',
+          errorType: error instanceof Error ? error.name : 'UnknownError',
+          ...(known?.code ? { prismaCode: known.code } : {}),
+          ...(typeof meta?.code === 'string' ? { sqlState: meta.code } : {}),
+          ...(typeof meta?.modelName === 'string' ? { modelName: meta.modelName } : {}),
+          failures: this.reminderFailures,
+        }));
+        this.lastReminderFailureLogAt = now;
+      }
+    }
   }
 
   private async access(user: JwtPayload): Promise<Access> {

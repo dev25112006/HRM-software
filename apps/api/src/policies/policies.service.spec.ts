@@ -64,6 +64,7 @@ function setup() {
     designation: { count: jest.fn().mockResolvedValue(0) },
     role: { count: jest.fn().mockResolvedValue(0) },
     policyCustomField: { findMany: jest.fn().mockResolvedValue([]) },
+    policyAcknowledgement: { findMany: jest.fn() },
     policy: { findFirst: jest.fn() },
     policyVersion: { findFirst: jest.fn(), findMany: jest.fn() },
     $transaction: jest.fn(async (run: (client: typeof tx) => Promise<unknown>) => run(tx)),
@@ -80,6 +81,34 @@ function setup() {
 }
 
 describe("PoliciesService policy workflows", () => {
+  it("runs policy reminders successfully when the acknowledgement schema is available", async () => {
+    const { service, prisma, notifications } = setup();
+    prisma.policyAcknowledgement.findMany.mockResolvedValue([]);
+
+    await expect((service as any).sendDeadlineReminders()).resolves.toBeUndefined();
+
+    expect(prisma.policyAcknowledgement.findMany).toHaveBeenCalledWith(expect.objectContaining({ take: 5000 }));
+    expect(notifications.createForRecipients).toHaveBeenCalledWith([]);
+  });
+
+  it("contains a missing policy table error in the background reminder", async () => {
+    const { service, prisma } = setup();
+    prisma.policyAcknowledgement.findMany.mockRejectedValue(
+      new Prisma.PrismaClientKnownRequestError("missing table", {
+        code: "P2021",
+        clientVersion: "6.19.3",
+        meta: { modelName: "PolicyAcknowledgement" },
+      }),
+    );
+    const error = jest.spyOn((service as any).logger, "error").mockImplementation(() => undefined);
+
+    await expect((service as any).sendDeadlineReminders()).resolves.toBeUndefined();
+
+    expect(error).toHaveBeenCalledWith(expect.stringContaining('"event":"policy.reminder.failed"'));
+    expect(error).toHaveBeenCalledWith(expect.stringContaining('P2021'));
+    expect(error).not.toHaveBeenCalledWith(expect.stringContaining('missing table'));
+  });
+
   it("creates a tenant-scoped draft and its first version transactionally", async () => {
     const { service, prisma, tx } = setup();
     tx.policy.create.mockResolvedValue({ id: "policy-1" });

@@ -13,7 +13,16 @@ const envSchema = z.object({
   API_HOST: z.string().default('0.0.0.0'),
   CORS_ORIGIN: z.string().default('http://localhost:3000'),
   AUTH_COOKIE_SAME_SITE: optional(z.enum(['lax', 'strict', 'none'])),
-  DATABASE_URL: z.string().min(1, 'DATABASE_URL is required'),
+  DATABASE_URL: z.string().min(1, 'DATABASE_URL is required').refine((value) => {
+    try {
+      const url = new URL(value);
+      return (url.protocol === 'postgres:' || url.protocol === 'postgresql:') && Boolean(url.hostname) && url.pathname.replace(/^\/+/, '').length > 0;
+    } catch {
+      return false;
+    }
+  }, 'must be a valid PostgreSQL connection URL'),
+  DATABASE_CONNECT_MAX_ATTEMPTS: z.coerce.number().int().min(1).max(10).default(5),
+  DATABASE_CONNECT_RETRY_BASE_MS: z.coerce.number().int().min(100).max(30_000).default(1_000),
   JWT_SECRET: z.string().min(32, 'JWT_SECRET must be at least 32 characters'),
   LOG_LEVEL: z.string().default('info'),
   PAYMENT_PROVIDER_MODE: z.enum(['sandbox', 'payu', 'disabled']).default('sandbox'),
@@ -73,9 +82,6 @@ const envSchema = z.object({
   if (hasEmailProviderUrl !== hasEmailProviderKey) {
     const missingField = hasEmailProviderUrl ? 'EMAIL_PROVIDER_API_KEY' : 'EMAIL_PROVIDER_URL';
     context.addIssue({ code: z.ZodIssueCode.custom, path: [missingField], message: 'must be configured together with the other email provider setting' });
-  }
-  if (env.NODE_ENV === 'production' && ((!hasEmailProviderUrl || !hasEmailProviderKey) && !hasSmtp)) {
-    context.addIssue({ code: z.ZodIssueCode.custom, path: ['EMAIL_PROVIDER_URL'], message: 'Configure a complete SMTP connection or EMAIL_PROVIDER_URL and EMAIL_PROVIDER_API_KEY in production for email delivery' });
   }
   if (env.PAYU_ENV === 'production' && env.NODE_ENV !== 'production') {
     context.addIssue({ code: z.ZodIssueCode.custom, path: ['PAYU_ENV'], message: 'production PayU endpoints can only be used when NODE_ENV=production' });

@@ -4,11 +4,13 @@
 
 generator client {
   provider = "prisma-client-js"
+  previewFeatures = ["postgresqlExtensions"]
 }
 
 datasource db {
   provider = "postgresql"
   url      = env("DATABASE_URL")
+  extensions = [pg_trgm]
 }
 
 enum OrganizationStatus {
@@ -429,6 +431,9 @@ model User {
   @@index([email])
   @@index([deletedAt])
   @@index([platformRoleId])
+  @@index([firstName(ops: raw("gin_trgm_ops"))], type: Gin, map: "User_global_search_first_name_trgm_idx")
+  @@index([lastName(ops: raw("gin_trgm_ops"))], type: Gin, map: "User_global_search_last_name_trgm_idx")
+  @@index([email(ops: raw("gin_trgm_ops"))], type: Gin, map: "User_global_search_email_trgm_idx")
 }
 
 model Role {
@@ -508,6 +513,10 @@ model OrganizationMembership {
   invitedById         String?
   invitedBy           User?               @relation("OrganizationInvites", fields: [invitedById], references: [id], onDelete: SetNull)
   invitedAt           DateTime?
+
+  projectManagerAssignments     Project[]             @relation("ProjectManagerMembership")
+  projectMemberAssignments      ProjectMember[]
+  projectTaskAssignments        ProjectTaskAssignee[] @relation("ProjectTaskAssigneeMembership")
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -631,6 +640,7 @@ model Department {
   @@index([branchId])
   @@index([parentId])
   @@index([deletedAt])
+  @@index([name(ops: raw("gin_trgm_ops"))], type: Gin, map: "Department_global_search_name_trgm_idx")
 }
 
 model Designation {
@@ -660,6 +670,7 @@ model Designation {
   @@index([organizationId])
   @@index([departmentId])
   @@index([deletedAt])
+  @@index([name(ops: raw("gin_trgm_ops"))], type: Gin, map: "Designation_global_search_name_trgm_idx")
 }
 
 model EmployeeProfile {
@@ -723,6 +734,7 @@ model EmployeeProfile {
   @@index([managerId])
   @@index([employmentStatus])
   @@index([deletedAt])
+  @@index([employeeId(ops: raw("gin_trgm_ops"))], type: Gin, map: "EmployeeProfile_global_search_id_trgm_idx")
 }
 
 model EmployeeProfileDetails {
@@ -1184,6 +1196,7 @@ model Project {
   description String? @db.Text
   managerId String?
   manager User? @relation("ProjectManager", fields: [managerId], references: [id], onDelete: SetNull)
+  managerMembership OrganizationMembership? @relation("ProjectManagerMembership", fields: [managerId, organizationId], references: [userId, organizationId], onDelete: Restrict, map: "Project_managerId_organizationId_membership_fkey")
   startDate DateTime? @db.Date
   deadline DateTime? @db.Date
   priority ProjectPriority @default(MEDIUM)
@@ -1200,6 +1213,8 @@ model Project {
   @@unique([id, organizationId])
   @@unique([organizationId, code])
   @@index([organizationId, status, deadline])
+  @@index([name(ops: raw("gin_trgm_ops"))], type: Gin, map: "Project_global_search_name_trgm_idx")
+  @@index([code(ops: raw("gin_trgm_ops"))], type: Gin, map: "Project_global_search_code_trgm_idx")
 }
 
 model ProjectMember {
@@ -1210,6 +1225,7 @@ model ProjectMember {
   project Project @relation(fields: [projectId, organizationId], references: [id, organizationId], onDelete: Cascade)
   userId String
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  membership OrganizationMembership @relation(fields: [userId, organizationId], references: [userId, organizationId], onDelete: Cascade, map: "ProjectMember_userId_organizationId_membership_fkey")
   createdAt DateTime @default(now())
   @@unique([projectId, userId])
   @@index([organizationId, userId])
@@ -1239,6 +1255,7 @@ model ProjectTask {
   @@unique([id, organizationId])
   @@index([organizationId, projectId, status, dueDate])
   @@index([organizationId, createdAt])
+  @@index([title(ops: raw("gin_trgm_ops"))], type: Gin, map: "ProjectTask_global_search_title_trgm_idx")
 }
 
 model ProjectTaskAttachment {
@@ -1255,6 +1272,17 @@ model ProjectTaskAttachment {
   uploadedBy User @relation(fields: [uploadedById], references: [id], onDelete: Restrict)
   createdAt DateTime @default(now())
   @@index([organizationId, taskId, createdAt])
+}
+
+model ProjectTaskAttachmentCleanup {
+  storageKey     String   @id
+  attempts       Int      @default(0)
+  nextAttemptAt  DateTime @default(now())
+  lockedAt       DateTime?
+  lastErrorCode  String?  @db.VarChar(120)
+  createdAt      DateTime @default(now())
+
+  @@index([nextAttemptAt, createdAt])
 }
 
 model PolicyCategory {
@@ -1418,6 +1446,7 @@ model ProjectTaskAssignee {
   task ProjectTask @relation(fields: [taskId, organizationId], references: [id, organizationId], onDelete: Cascade)
   userId String
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  membership OrganizationMembership @relation("ProjectTaskAssigneeMembership", fields: [userId, organizationId], references: [userId, organizationId], onDelete: Cascade, map: "ProjectTaskAssignee_userId_organizationId_membership_fkey")
   @@unique([taskId, userId])
   @@index([organizationId, userId])
 }
@@ -1473,6 +1502,8 @@ model Vendor {
   @@index([organizationId, vendorName])
   @@index([createdById])
   @@index([updatedById])
+  @@index([vendorName(ops: raw("gin_trgm_ops"))], type: Gin, map: "Vendor_global_search_name_trgm_idx")
+  @@index([vendorCode(ops: raw("gin_trgm_ops"))], type: Gin, map: "Vendor_global_search_code_trgm_idx")
 }
 
 model VendorPurchase {
@@ -1521,6 +1552,7 @@ model DocumentType {
   @@unique([organizationId, key])
   @@unique([id, organizationId])
   @@index([organizationId, category, isActive])
+  @@index([name(ops: raw("gin_trgm_ops"))], type: Gin, map: "DocumentType_global_search_name_trgm_idx")
 }
 
 model DocumentRequirement {
@@ -1614,6 +1646,7 @@ model StoredFile {
 
   @@index([provider, cloudinaryMigrationStatus, createdAt])
   @@index([organizationId, category, createdAt])
+  @@index([category, createdAt], map: "StoredFile_category_createdAt_idx")
 }
 
 model DocumentReview {
@@ -1655,6 +1688,7 @@ model TrainingProgram {
 
   @@unique([id, organizationId])
   @@index([organizationId, isPublished, archivedAt])
+  @@index([title(ops: raw("gin_trgm_ops"))], type: Gin, map: "TrainingProgram_global_search_title_trgm_idx")
 }
 
 model TrainingEnrollment {
@@ -1703,6 +1737,8 @@ model SupportTicket {
   @@index([organizationId, employeeProfileId, createdAt])
   @@index([organizationId, status, priority, updatedAt])
   @@index([organizationId, departmentId, status, updatedAt])
+  @@index([subject(ops: raw("gin_trgm_ops"))], type: Gin, map: "SupportTicket_global_search_subject_trgm_idx")
+  @@index([category(ops: raw("gin_trgm_ops"))], type: Gin, map: "SupportTicket_global_search_category_trgm_idx")
 }
 
 model SupportTicketComment {
@@ -1757,6 +1793,8 @@ model HrAsset {
   @@unique([organizationId, tagNumber])
   @@unique([id, organizationId])
   @@index([organizationId, status, category])
+  @@index([name(ops: raw("gin_trgm_ops"))], type: Gin, map: "HrAsset_global_search_name_trgm_idx")
+  @@index([tagNumber(ops: raw("gin_trgm_ops"))], type: Gin, map: "HrAsset_global_search_tag_trgm_idx")
 }
 
 model HrAssetAssignment {
@@ -2113,6 +2151,7 @@ model LeaveType {
   @@unique([id, organizationId])
   @@index([organizationId, isActive])
   @@index([deletedAt])
+  @@index([name(ops: raw("gin_trgm_ops"))], type: Gin, map: "LeaveType_global_search_name_trgm_idx")
 }
 
 model DepartmentLeavePolicy {
@@ -2445,6 +2484,7 @@ model JobOpening {
   @@index([status])
   @@index([isPublished])
   @@index([isArchived])
+  @@index([title(ops: raw("gin_trgm_ops"))], type: Gin, map: "JobOpening_global_search_title_trgm_idx")
 }
 
 model Candidate {
@@ -2491,6 +2531,9 @@ model Candidate {
   @@unique([id, organizationId])
   @@index([organizationId])
   @@index([isActive])
+  @@index([firstName(ops: raw("gin_trgm_ops"))], type: Gin, map: "Candidate_global_search_first_name_trgm_idx")
+  @@index([lastName(ops: raw("gin_trgm_ops"))], type: Gin, map: "Candidate_global_search_last_name_trgm_idx")
+  @@index([email(ops: raw("gin_trgm_ops"))], type: Gin, map: "Candidate_global_search_email_trgm_idx")
 }
 
 model JobApplication {
