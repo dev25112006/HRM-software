@@ -4,18 +4,29 @@ import path from 'node:path';
 
 const nextConfig = (phase: string): NextConfig => {
   const configuredApiHostPort = process.env.API_INTERNAL_HOSTPORT?.trim();
-  const configuredApiUrl = configuredApiHostPort
-    ? `http://${configuredApiHostPort}`
-    : process.env.API_INTERNAL_URL?.trim() || 'http://127.0.0.1:4000';
+  const configuredApiUrl =
+    process.env.API_PROXY_URL?.trim() ||
+    (configuredApiHostPort
+      ? `http://${configuredApiHostPort}`
+      : process.env.API_INTERNAL_URL?.trim() || 'http://127.0.0.1:4000');
+
   let apiInternalOrigin: string;
   try {
     const apiUrl = new URL(configuredApiUrl);
-    if (apiUrl.protocol !== 'http:' || apiUrl.username || apiUrl.password || apiUrl.pathname !== '/' || apiUrl.search || apiUrl.hash) throw new Error();
+    if (
+      !['http:', 'https:'].includes(apiUrl.protocol) ||
+      apiUrl.username ||
+      apiUrl.password ||
+      apiUrl.pathname !== '/' ||
+      apiUrl.search ||
+      apiUrl.hash
+    ) {
+      throw new Error();
+    }
     apiInternalOrigin = apiUrl.origin;
   } catch {
-    throw new Error('API_INTERNAL_URL must be an internal HTTP origin without credentials, path, query, or fragment.');
+    throw new Error('API_PROXY_URL must be a valid HTTP or HTTPS origin without credentials, path, query, or fragment.');
   }
-
   let publicOrigin: string | undefined;
   if (phase !== PHASE_DEVELOPMENT_SERVER) {
     const configuredAppUrl = process.env.NEXT_PUBLIC_URL?.trim() || process.env.RENDER_EXTERNAL_URL?.trim();
