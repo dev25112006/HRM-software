@@ -103,6 +103,7 @@ export function AppShell({
 
   const isPlatformRoute = pathname.startsWith('/platform');
   const isPublic = isPublicRoute(pathname);
+  const subscriptionPage = pathname.startsWith('/subscription');
   const requiredPermissions = (() => {
     if (pathname.startsWith('/lifecycle/templates')) return ['lifecycle.templates.manage'];
     if (pathname.startsWith('/lifecycle')) {
@@ -333,7 +334,7 @@ export function AppShell({
 
   // The API guard is authoritative; this redirect keeps restricted tenants in the accessible billing flow.
   useEffect(() => {
-    if (!user || !['org_admin', 'hr_manager'].includes(user.role ?? '') || pathname.startsWith('/subscription')) return;
+    if (!user || !['org_admin', 'hr_manager'].includes(user.role ?? '') || subscriptionPage) return;
     let cancelled = false;
     void (async () => {
       try {
@@ -344,7 +345,7 @@ export function AppShell({
       } catch { /* Subscription API failures remain visible through the normal guarded API behavior. */ }
     })();
     return () => { cancelled = true; };
-  }, [user, pathname, router]);
+  }, [user, subscriptionPage, router]);
 
   // Public and platform routes use their own page layouts.
   if (isPublic || isPlatformRoute) {

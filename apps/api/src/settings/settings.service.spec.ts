@@ -281,4 +281,25 @@ describe('SettingsService role boundaries', () => {
     expect(prisma.user.update).toHaveBeenCalledWith({ where: { id: 'signed-in-user' }, data: { avatarUrl: 'profile-photo:image/jpeg:generated-photo-key.enc' } });
     expect(prisma.auditLog.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ userId: 'signed-in-user', organizationId: 'org-1', action: 'profile.photo.upload' }) }));
   });
+
+  it('keeps the newly saved photo when cleanup of the previous photo fails', async () => {
+    prisma.user.findFirst.mockResolvedValue({ avatarUrl: 'profile-photo:image/png:old-photo.enc' });
+    prisma.user.update.mockResolvedValue({});
+    prisma.auditLog.create.mockResolvedValue({});
+    storage.save.mockResolvedValue({ storageKey: 'new-photo.enc' });
+    storage.remove.mockRejectedValueOnce(new Error('old object could not be removed'));
+
+    await expect(service.uploadOwnProfilePhoto('user-1', 'org-1', {
+      originalname: 'avatar.png',
+      mimetype: 'image/png',
+      buffer: Buffer.alloc(45),
+    })).resolves.toEqual({ profilePhoto: 'profile-photo:image/png:new-photo.enc' });
+
+    expect(prisma.user.update).toHaveBeenCalledWith({
+      where: { id: 'user-1' },
+      data: { avatarUrl: 'profile-photo:image/png:new-photo.enc' },
+    });
+    expect(storage.remove).toHaveBeenCalledTimes(1);
+    expect(storage.remove).toHaveBeenCalledWith('old-photo.enc');
+  });
 });

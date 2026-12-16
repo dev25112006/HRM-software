@@ -47,9 +47,16 @@ export class SettingsService {
         await tx.user.update({ where: { id: userId }, data: { avatarUrl: reference } });
         await tx.auditLog.create({ data: { userId, organizationId, action: 'profile.photo.upload', entityType: 'User', entityId: userId, newValues: { mimeType: file.mimetype, size: file.buffer.length } } });
       });
-      if (previousAvatarRef.value?.startsWith('profile-photo:')) await storage.remove(previousAvatarRef.value.split(':').at(-1)!);
-      return { profilePhoto: reference };
-    } catch (error) { await storage.remove(stored.storageKey); throw error; }
+    } catch (error) {
+      await storage.remove(stored.storageKey);
+      throw error;
+    }
+    // The new reference is committed at this point. A failure to remove the old
+    // object must not delete the object the database now points at.
+    if (previousAvatarRef.value?.startsWith('profile-photo:')) {
+      await storage.remove(previousAvatarRef.value.split(':').at(-1)!).catch(() => undefined);
+    }
+    return { profilePhoto: reference };
   }
 
   async removeOwnProfilePhoto(userId: string, organizationId: string | null) {

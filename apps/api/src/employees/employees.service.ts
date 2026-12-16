@@ -140,8 +140,10 @@ export class EmployeesService {
         await tx.user.update({ where: { id: employee.userId }, data: { avatarUrl: reference } });
         await tx.auditLog.create({ data: { organizationId, userId: user.sub, action: 'employee.profile_photo.upload', entityType: 'EmployeeProfile', entityId: employee.id, newValues: { mimeType: file.mimetype, size: file.buffer.length } } });
       });
-      if (employee.user.avatarUrl?.startsWith('profile-photo:')) await storage.remove(employee.user.avatarUrl.split(':').at(-1)!);
     } catch (error) { await storage.remove(stored.storageKey); throw error; }
+    if (employee.user.avatarUrl?.startsWith('profile-photo:')) {
+      await storage.remove(employee.user.avatarUrl.split(':').at(-1)!).catch(() => undefined);
+    }
     return { success: true, avatarUrl: reference };
   }
 

@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
 import {
   Briefcase,
@@ -33,7 +33,6 @@ type ShiftAssignment = { id: string; effectiveFrom: string; effectiveTo: string 
 type Documents = { completion: { pending: number; missing: number; rejected: number } };
 type Payroll = { totals: { processedRecords: number }; byStatus: Array<{ status: string; count: number }> };
 type ProjectRecord = { id: string; code: string; name: string; status: string; priority: string; manager: { firstName: string; lastName: string } | null; members: Array<{ user: { id: string; firstName: string; lastName: string } }>; estimatedHours: number; progress: number; taskCount: number; completedCount: number };
-type ProjectStats = { projects: number; activeProjects: number; completedProjects: number; totalTasks: number; completedTasks: number; inProgressTasks: number; overdueTasks: number; assignedTasks: number };
 type ProjectTask = { id: string; title: string; status: string; priority: string; dueDate: string | null; project: { id: string; name: string } };
 type VendorFinancials = { purchases: { count: number; totalAmount: number }; note: string };
 type LoadState<T> = { value: T | null; error: string; loading: boolean };
@@ -164,10 +163,14 @@ function TrendChart({ points, area = false }: { points: Point[]; area?: boolean 
   return <div><svg role="img" aria-label={`${area ? 'Area' : 'Line'} chart: ${data.map((p) => `${p.label} ${p.value}`).join(', ')}`} viewBox={`0 0 ${width} ${height}`} className="h-44 w-full overflow-visible"><line x1={pad} y1={height - pad} x2={width - pad} y2={height - pad} stroke="currentColor" opacity=".18" />{area && <polygon points={fill} fill="var(--primary)" opacity=".14" />}<polyline points={line} fill="none" stroke="var(--primary)" strokeWidth="2.5" strokeLinejoin="round" strokeLinecap="round" />{coords.map(([x, y], index) => <circle key={`${x}-${index}`} cx={x} cy={y} r="3.5" fill="var(--primary)"><title>{`${data[index]?.label}: ${data[index]?.value}`}</title></circle>)}</svg><div className="flex justify-between gap-2 text-[10px] text-muted-foreground"><span>{data[0]?.label}</span><span>{data[Math.floor(data.length / 2)]?.label}</span><span>{data[data.length - 1]?.label}</span></div></div>;
 }
 
-function useWidget<T>(path: string, query: string, enabled = true) {
-  const [state, setState] = useState<LoadState<T>>({ value: null, error: '', loading: enabled });
-  useEffect(() => { let active = true; if (!enabled) { setState({ value: null, error: '', loading: false }); return () => { active = false; }; } setState((old) => ({ ...old, loading: true, error: '' })); void fetchReport<T>(path, query).then((value) => { if (active) setState({ value, error: '', loading: false }); }).catch((cause) => { if (active) setState({ value: null, error: cause instanceof Error ? cause.message : 'Unable to load report', loading: false }); }); return () => { active = false; }; }, [path, query, enabled]);
+function useWidget<T>(path: string, query: string, enabled = true, waiting = false) {
+  const [state, setState] = useState<LoadState<T>>({ value: null, error: '', loading: enabled || waiting });
+  useEffect(() => { let active = true; if (!enabled) { setState({ value: null, error: '', loading: waiting }); return () => { active = false; }; } setState((old) => ({ ...old, loading: true, error: '' })); void fetchReport<T>(path, query).then((value) => { if (active) setState({ value, error: '', loading: false }); }).catch((cause) => { if (active) setState({ value: null, error: cause instanceof Error ? cause.message : 'Unable to load report', loading: false }); }); return () => { active = false; }; }, [path, query, enabled, waiting]);
   return state;
+}
+
+function useDeferredWidget<T>(path: string, query: string, eligible: boolean, ready: boolean) {
+  return useWidget<T>(path, query, eligible && ready, eligible && !ready);
 }
 
 function WidgetContent<T>({ state, children }: { state: LoadState<T>; children: (value: T) => React.ReactNode }) {
@@ -207,28 +210,45 @@ export function DashboardAnalytics({ user }: { user: AuthUser | null }) {
   const [attendanceStatus, setAttendanceStatus] = useState('');
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [calendarOpen, setCalendarOpen] = useState(false);
+  const [secondaryWidgetsReady, setSecondaryWidgetsReady] = useState(false);
+  const secondaryWidgetsSentinel = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const node = secondaryWidgetsSentinel.current;
+    if (!node) return;
+    if (!('IntersectionObserver' in window)) {
+      setSecondaryWidgetsReady(true);
+      return;
+    }
+    const observer = new IntersectionObserver(([entry]) => {
+      if (!entry?.isIntersecting) return;
+      setSecondaryWidgetsReady(true);
+      observer.disconnect();
+    }, { rootMargin: '200px 0px' });
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, []);
   const query = useMemo(() => new URLSearchParams({ from, to, ...(departmentId ? { departmentId } : {}) }).toString(), [from, to, departmentId]);
   const workforceQuery = useMemo(() => new URLSearchParams({ from, to, ...(departmentId ? { departmentId } : {}), ...(employmentType ? { employmentType } : {}) }).toString(), [from, to, departmentId, employmentType]);
   const attendanceQuery = useMemo(() => new URLSearchParams({ from, to, ...(departmentId ? { departmentId } : {}), ...(attendanceStatus ? { status: attendanceStatus } : {}) }).toString(), [from, to, departmentId, attendanceStatus]);
   const workforce = useWidget<Workforce>('/reports/workforce', workforceQuery, can('employees.view') && hasPlanModule('employees'));
-  const departmentList = useWidget<Array<{ id: string; name: string }>>('/employees/departments', '', can('employees.view') && hasPlanModule('employees'));
+  const departmentList = useWidget<Array<{ id: string; name: string }>>('/employees/departments', '', filtersOpen && can('employees.view') && hasPlanModule('employees'));
   const attendance = useWidget<Attendance>('/reports/attendance', attendanceQuery, can('attendance.view') && hasPlanModule('attendance'));
   const leave = useWidget<Leave>('/reports/leave', query, can('leave.view') && hasPlanModule('leave'));
   const recruitment = useWidget<Recruitment>('/reports/recruitment', query, can('recruitment.view.dashboard') && hasPlanModule('recruitment'));
-  const applications = useWidget<Application[]>('/recruitment/applications', '', can('recruitment.view.applications') && hasPlanModule('recruitment'));
-  const directory = useWidget<{ data: DirectoryEmployee[] }>('/employees?page=1&pageSize=5', '', can('employees.view') && hasPlanModule('employees'));
-  const birthdays = useWidget<Birthday[]>('/engagement/birthdays', `month=${now.getMonth() + 1}`, can('engagement.view') && hasPlanModule('employee-engagement'));
-  const notifications = useWidget<Notification[]>('/notifications', '');
-  const shiftAssignments = useWidget<ShiftAssignment[]>('/attendance/shift-assignments', '', can('attendance.view') && hasPlanModule('attendance'));
+  const applications = useDeferredWidget<Application[]>('/recruitment/applications', '', can('recruitment.view.applications') && hasPlanModule('recruitment'), secondaryWidgetsReady);
+  const directory = useDeferredWidget<{ data: DirectoryEmployee[] }>('/employees?page=1&pageSize=5', '', can('employees.view') && hasPlanModule('employees'), secondaryWidgetsReady);
+  const birthdays = useDeferredWidget<Birthday[]>('/engagement/birthdays', `month=${now.getMonth() + 1}`, can('engagement.view') && hasPlanModule('employee-engagement'), secondaryWidgetsReady);
+  const notifications = useDeferredWidget<Notification[]>('/notifications', '', true, secondaryWidgetsReady);
+  const shiftAssignments = useDeferredWidget<ShiftAssignment[]>('/attendance/shift-assignments', '', can('attendance.view') && hasPlanModule('attendance'), secondaryWidgetsReady);
   const documents = useWidget<Documents>('/reports/documents', query, can('documents.view') && hasPlanModule('documents'));
-  const payroll = useWidget<Payroll>('/reports/payroll', query, can('payroll.view') && hasPlanModule('payroll'));
-  const vendorFinancials = useWidget<VendorFinancials>('/reports/vendors', query, can('vendors.view') && hasPlanModule('vendors'));
+  const payroll = useDeferredWidget<Payroll>('/reports/payroll', query, can('payroll.view') && hasPlanModule('payroll'), secondaryWidgetsReady);
+  const vendorFinancials = useDeferredWidget<VendorFinancials>('/reports/vendors', query, can('vendors.view') && hasPlanModule('vendors'), secondaryWidgetsReady);
   const hasProjects = can('projects.view') && hasPlanModule('projects');
   const hideManagerTasks = ['org_admin', 'hr_manager'].includes(user?.role ?? '') && hasPlanModule('onboarding-offboarding');
-  const projectStats = useWidget<ProjectStats>('/projects/stats', '', hasProjects);
-  const projectList = useWidget<{ items: ProjectRecord[] }>('/projects?page=1&limit=5&sortBy=updatedAt&sortOrder=desc', '', hasProjects);
+  const projectStats = useWidget<{ projects: number }>('/projects/stats/summary', '', hasProjects);
+  const projectList = useDeferredWidget<{ items: ProjectRecord[] }>('/projects?page=1&limit=5&sortBy=updatedAt&sortOrder=desc', '', hasProjects, secondaryWidgetsReady);
   const myTasksQuery = useMemo(() => user?.id ? new URLSearchParams({ assigneeId: user.id }).toString() : '', [user?.id]);
-  const myAssignedTasks = useWidget<ProjectTask[]>('/projects/tasks', myTasksQuery, hasProjects && !hideManagerTasks && Boolean(user?.id));
+  const myAssignedTasks = useDeferredWidget<ProjectTask[]>('/projects/tasks', myTasksQuery, hasProjects && !hideManagerTasks && Boolean(user?.id), secondaryWidgetsReady);
   const weekDates = useMemo(() => {
     const start = new Date();
     start.setUTCHours(0, 0, 0, 0);
@@ -238,7 +258,7 @@ export function DashboardAnalytics({ user }: { user: AuthUser | null }) {
     return { from: start.toISOString().slice(0, 10), to: end.toISOString().slice(0, 10) };
   }, []);
   const weekTaskQuery = useMemo(() => new URLSearchParams({ dueFrom: weekDates.from, dueTo: weekDates.to, ...(isAdmin && user?.id ? { assigneeId: user.id } : {}) }).toString(), [weekDates, isAdmin, user?.id]);
-  const weekTasks = useWidget<ProjectTask[]>('/projects/tasks', weekTaskQuery, hasProjects);
+  const weekTasks = useDeferredWidget<ProjectTask[]>('/projects/tasks', weekTaskQuery, hasProjects, secondaryWidgetsReady);
   const todayAttendance = useWidget<AttendanceSummary>('/attendance/summary', '', can('attendance.view') && hasPlanModule('attendance'));
   const pendingDocs = documents.value?.completion.pending;
   const summary = todayAttendance.value;
@@ -298,6 +318,8 @@ export function DashboardAnalytics({ user }: { user: AuthUser | null }) {
     {filtersOpen && <div className="flex flex-wrap items-end gap-3 rounded-md border border-border bg-card p-3"><label><span className="sr-only">From</span><input aria-label="Start date" type="date" value={from} max={to} onChange={(event) => { setPeriod('custom'); setFrom(event.target.value); }} className="h-9 rounded-md border border-border bg-background px-2 text-xs"/></label><label><span className="sr-only">To</span><input aria-label="End date" type="date" value={to} min={from} max={now.toISOString().slice(0, 10)} onChange={(event) => { setPeriod('custom'); setTo(event.target.value); }} className="h-9 rounded-md border border-border bg-background px-2 text-xs"/></label>{hasEmployees && <label><span className="sr-only">Department filter</span><select aria-label="Department" value={departmentId} onChange={(event) => setDepartmentId(event.target.value)} className="h-9 rounded-md border border-border bg-background px-2 text-xs"><option value="">All Departments</option>{standardDepartments.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label>}{hasEmployees && <label><span className="sr-only">Employment category</span><select aria-label="Employment category" value={employmentType} onChange={(event) => setEmploymentType(event.target.value)} className="h-9 rounded-md border border-border bg-background px-2 text-xs"><option value="">All employment types</option><option value="FULL_TIME">Full time</option><option value="PART_TIME">Part time</option><option value="CONTRACT">Contract</option><option value="INTERN">Intern</option><option value="SEASONAL">Seasonal</option></select></label>}{hasAttendance && <label><span className="sr-only">Attendance status</span><select aria-label="Attendance status" value={attendanceStatus} onChange={(event) => setAttendanceStatus(event.target.value)} className="h-9 rounded-md border border-border bg-background px-2 text-xs"><option value="">All statuses</option>{['PRESENT','LATE','ABSENT','ON_LEAVE','HALF_DAY','EARLY_LEAVE'].map((status) => <option key={status} value={status}>{status.replaceAll('_',' ')}</option>)}</select></label>}<button type="button" onClick={() => { setPeriod('month'); const date = new Date(); const monthStart = new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), 1)); setFrom(monthStart.toISOString().slice(0, 10)); setTo(date.toISOString().slice(0, 10)); setDepartmentId(''); setEmploymentType(''); setAttendanceStatus(''); }} className="h-9 rounded-md border border-border px-3 text-xs hover:bg-muted">Reset</button></div>}
 
     <div className="grid gap-4 xl:grid-cols-12"><div className="grid gap-3 sm:grid-cols-2 xl:col-span-8 xl:grid-cols-4">{referenceKpis.map(({ label, value, note, icon: Icon, color, href, state }) => { const content = <><span className="grid h-10 w-10 place-items-center rounded-full text-white" style={{backgroundColor:color}}><Icon className="h-4 w-4" aria-hidden="true"/></span><p className="mt-2 truncate text-xs text-muted-foreground">{label}</p><p className="mt-1 text-xl font-semibold tabular-nums">{state.loading ? <span aria-label="Loading" className="inline-block h-6 w-16 animate-pulse rounded bg-muted"/> : state.error ? <span className="text-sm text-muted-foreground">Unavailable</span> : value ?? <span className="text-sm font-medium text-muted-foreground">Unavailable</span>}</p><p className="mt-3 text-xs text-muted-foreground">{state.error ? 'Data could not be loaded' : note}</p></>; return href ? <Link key={label} href={href} className="min-h-40 rounded-md border border-border bg-card p-4 shadow-[0_1px_2px_rgba(15,23,42,.12)] transition-shadow hover:shadow-md">{content}</Link> : <article key={label} className="min-h-40 rounded-md border border-border bg-card p-4 shadow-[0_1px_2px_rgba(15,23,42,.12)]">{content}</article>; })}</div><Card title="Employees By Department" action={<span className="rounded-md border border-border px-2.5 py-1.5 text-xs">This Week</span>} className="xl:col-span-4">{hasEmployees ? <WidgetContent state={workforce}>{(data) => <><DepartmentBars points={data.byDepartment.map((item) => ({ label: item.name, value: item.count }))}/><p className="mt-4 text-xs text-muted-foreground">{data.total} employees across {data.byDepartment.length} departments</p></>}</WidgetContent> : <ReferenceEmpty>Employee reporting is not available for this role.</ReferenceEmpty>}</Card></div>
+
+    <div ref={secondaryWidgetsSentinel} aria-hidden="true" className="h-px" />
 
     <div className="grid gap-4 xl:grid-cols-3">
       {hasEmployees ? <Card title="Employee Status" action={<span className="rounded-md border border-border px-2.5 py-1.5 text-xs">This Week</span>}><WidgetContent state={workforce}>{(data) => <EmployeeStatus workforce={data}/>}</WidgetContent></Card> : <Card title="Employee Status"><ReferenceEmpty>Employee reporting is not available.</ReferenceEmpty></Card>}

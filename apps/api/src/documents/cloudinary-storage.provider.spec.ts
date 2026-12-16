@@ -62,8 +62,21 @@ describe('CloudinaryStorageProvider', () => {
 
   it('reports a sanitized health result without credentials', async () => {
     (cloudinary.api.ping as jest.Mock).mockResolvedValue({ status: 'ok' });
-    await expect(provider.healthCheck()).resolves.toBe(true);
+    await expect(provider.healthCheck(1500)).resolves.toBe(true);
+    expect(cloudinary.api.ping).toHaveBeenCalledWith({ timeout: 1500 });
     expect(cloudinary.config).toHaveBeenCalledWith(expect.objectContaining({ cloud_name: 'test-cloud', api_key: 'test-key', api_secret: 'test-secret', secure: true }));
+  });
+
+  it('reports unhealthy when the SDK ping times out', async () => {
+    (cloudinary.api.ping as jest.Mock).mockRejectedValue(new Error('request timed out'));
+    await expect(provider.healthCheck(250)).resolves.toBe(false);
+    expect(cloudinary.api.ping).toHaveBeenCalledWith({ timeout: 250 });
+  });
+
+  it('reports unhealthy when Cloudinary configuration is unavailable', async () => {
+    delete process.env.CLOUDINARY_CLOUD_NAME;
+    await expect(provider.healthCheck(250)).resolves.toBe(false);
+    expect(cloudinary.api.ping).not.toHaveBeenCalled();
   });
 
   it('treats the SDK wrapped 404 response as an absent asset', async () => {

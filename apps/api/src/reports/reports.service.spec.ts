@@ -13,6 +13,8 @@ describe('ReportsService access boundaries', () => {
     organizationMembership: { findFirst: jest.fn() },
     employeeProfile: { findFirst: jest.fn(), findMany: jest.fn().mockResolvedValue([]), count: jest.fn(), groupBy: jest.fn(), aggregate: jest.fn().mockResolvedValue({ _min: { hireDate: null } }) },
     employmentRecord: { count: jest.fn() },
+    employeeLifecycleCase: { count: jest.fn(), groupBy: jest.fn(), findMany: jest.fn() },
+    employeeLifecycleTask: { count: jest.fn(), groupBy: jest.fn() },
     department: { findMany: jest.fn() },
     designation: { findMany: jest.fn() },
     attendanceRecord: { groupBy: jest.fn(), findMany: jest.fn() },
@@ -126,14 +128,31 @@ describe('ReportsService access boundaries', () => {
     expect(prisma.employeeProfile.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({ organizationId: 'org-own' }), take: 8 }));
   });
 
+  it('counts pending onboarding tasks through the scoped case relation without a preceding case-id query', async () => {
+    prisma.employeeLifecycleCase.count.mockResolvedValue(0);
+    prisma.employeeLifecycleCase.groupBy.mockResolvedValue([]);
+    prisma.employeeLifecycleCase.findMany.mockResolvedValue([]);
+    prisma.employeeLifecycleTask.count.mockResolvedValue(0);
+    prisma.employeeLifecycleTask.groupBy.mockResolvedValue([]);
+
+    await service.onboarding({ ...actor, role: 'org_admin' }, { page: 1, limit: 25 } as never);
+
+    expect(prisma.employeeLifecycleCase.findMany).toHaveBeenCalledTimes(1);
+    expect(prisma.employeeLifecycleTask.count).toHaveBeenNthCalledWith(1, expect.objectContaining({
+      where: expect.objectContaining({ organizationId: 'org-own', lifecycleCase: { is: expect.objectContaining({ organizationId: 'org-own' }) } }),
+    }));
+  });
+
   it('returns only this organizationâ€™s valid vendor purchases for the selected dates', async () => {
     prisma.vendor.count.mockResolvedValue(0);
     prisma.vendor.groupBy.mockResolvedValue([]);
     prisma.vendor.findMany.mockResolvedValue([]);
     prisma.vendorPurchase.count.mockResolvedValue(2);
     prisma.vendorPurchase.aggregate.mockResolvedValue({ _sum: { totalAmount: 125.5 } });
+    prisma.vendorPurchase.groupBy.mockResolvedValue([{ vendorId: 'vendor-own', _count: { _all: 2 }, _sum: { totalAmount: 125.5 } }]);
     const result = await service.vendors({ ...actor, role: 'org_admin' }, { page: 1, limit: 25, from: '2026-01-01', to: '2026-01-31' } as never);
-    expect(prisma.vendorPurchase.count).toHaveBeenCalledWith({ where: { organizationId: 'org-own', status: 'VALID', purchaseDate: { gte: new Date('2026-01-01T00:00:00.000Z'), lte: new Date('2026-01-31T23:59:59.999Z') } } });
+    expect(prisma.vendorPurchase.count).not.toHaveBeenCalled();
+    expect(prisma.vendorPurchase.aggregate).not.toHaveBeenCalled();
     expect(result.purchases).toEqual({ count: 2, totalAmount: 125.5 });
   });
 

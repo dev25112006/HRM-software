@@ -201,6 +201,13 @@ export class ProjectsService implements OnModuleInit, OnModuleDestroy {
     };
   }
 
+  async statsSummary(actor: Actor) {
+    const { organizationId, manageAll } = await this.access(actor);
+    const projectVisibility: Prisma.ProjectWhereInput = manageAll ? {} : { OR: [{ members: { some: { userId: actor.sub } } }, { managerId: actor.sub }] };
+    const projects = await this.prisma.project.count({ where: { organizationId, archivedAt: null, ...projectVisibility } });
+    return { projects };
+  }
+
   async get(actor: Actor, id: string) {
     const access = await this.projectFor(actor, id);
     const project = await this.prisma.project.findFirst({

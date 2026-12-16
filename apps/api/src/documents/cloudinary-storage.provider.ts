@@ -166,10 +166,14 @@ export class CloudinaryStorageProvider implements OnModuleInit {
     }
   }
 
-  async healthCheck(): Promise<boolean> {
+  async healthCheck(timeoutMs: number): Promise<boolean> {
     if (!this.isConfigured()) return false;
-    this.ensureConfigured();
-    try { await cloudinary.api.ping(); return true; }
+    if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return false;
+    try {
+      this.ensureConfigured();
+      await cloudinary.api.ping({ timeout: timeoutMs });
+      return true;
+    }
     catch { return false; }
   }
 }

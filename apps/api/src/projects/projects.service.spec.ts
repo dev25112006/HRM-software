@@ -14,6 +14,21 @@ describe('ProjectsService tenancy and access', () => {
     expect(prisma.project.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({ organizationId: 'org-a', OR: [{ members: { some: { userId: 'member-a' } } }, { managerId: 'member-a' }] }) }));
   });
 
+  it('returns only the scoped project count for the dashboard summary', async () => {
+    const prisma = {
+      organizationMembership: { findFirst: jest.fn().mockResolvedValue({ role: { key: 'employee' } }) },
+      project: { count: jest.fn().mockResolvedValue(3) },
+    };
+    const service = new ProjectsService(prisma as never);
+
+    await expect(service.statsSummary(actor)).resolves.toEqual({ projects: 3 });
+    expect(prisma.project.count).toHaveBeenCalledWith({ where: expect.objectContaining({
+      organizationId: 'org-a',
+      archivedAt: null,
+      OR: [{ members: { some: { userId: 'member-a' } } }, { managerId: 'member-a' }],
+    }) });
+  });
+
   it('rejects a user without an active organization membership', async () => {
     const prisma = { organizationMembership: { findFirst: jest.fn().mockResolvedValue(null) } };
     const service = new ProjectsService(prisma as never);
