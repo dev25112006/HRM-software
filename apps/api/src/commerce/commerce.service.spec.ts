@@ -225,8 +225,10 @@ describe('CommerceService payment webhook', () => {
   it('tracks a welcome email accepted by the configured provider without returning credentials', async () => {
     const oldUrl = process.env.EMAIL_PROVIDER_URL;
     const oldKey = process.env.EMAIL_PROVIDER_API_KEY;
+    const oldAppUrl = process.env.PUBLIC_APP_URL;
     process.env.EMAIL_PROVIDER_URL = 'https://mail.test/send';
     process.env.EMAIL_PROVIDER_API_KEY = 'test-key';
+    process.env.PUBLIC_APP_URL = 'https://app.example.test';
     prisma.commerceOrder.findUnique.mockResolvedValue({ id: 'order-1', status: CommerceOrderStatus.COMPLETED, payments: [{ status: 'SUCCEEDED', verifiedAt: new Date() }] });
     prisma.commerceEmailAttempt = { create: jest.fn() };
     prisma.auditLog = { create: jest.fn() };
@@ -245,14 +247,17 @@ describe('CommerceService payment webhook', () => {
       fetch.mockRestore();
       if (oldUrl === undefined) delete process.env.EMAIL_PROVIDER_URL; else process.env.EMAIL_PROVIDER_URL = oldUrl;
       if (oldKey === undefined) delete process.env.EMAIL_PROVIDER_API_KEY; else process.env.EMAIL_PROVIDER_API_KEY = oldKey;
+      if (oldAppUrl === undefined) delete process.env.PUBLIC_APP_URL; else process.env.PUBLIC_APP_URL = oldAppUrl;
     }
   });
 
   it('records a failed welcome email while retaining account provisioning', async () => {
     const oldUrl = process.env.EMAIL_PROVIDER_URL;
     const oldKey = process.env.EMAIL_PROVIDER_API_KEY;
+    const oldAppUrl = process.env.PUBLIC_APP_URL;
     process.env.EMAIL_PROVIDER_URL = 'https://mail.test/send';
     process.env.EMAIL_PROVIDER_API_KEY = 'test-key';
+    process.env.PUBLIC_APP_URL = 'https://app.example.test';
     prisma.commerceOrder.findUnique.mockResolvedValue({ id: 'order-1', status: CommerceOrderStatus.COMPLETED, payments: [{ status: 'SUCCEEDED', verifiedAt: new Date() }] });
     prisma.commerceEmailAttempt = { create: jest.fn() };
     prisma.auditLog = { create: jest.fn() };
@@ -266,6 +271,7 @@ describe('CommerceService payment webhook', () => {
       fetch.mockRestore();
       if (oldUrl === undefined) delete process.env.EMAIL_PROVIDER_URL; else process.env.EMAIL_PROVIDER_URL = oldUrl;
       if (oldKey === undefined) delete process.env.EMAIL_PROVIDER_API_KEY; else process.env.EMAIL_PROVIDER_API_KEY = oldKey;
+      if (oldAppUrl === undefined) delete process.env.PUBLIC_APP_URL; else process.env.PUBLIC_APP_URL = oldAppUrl;
     }
   });
 

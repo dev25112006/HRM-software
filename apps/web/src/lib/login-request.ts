@@ -7,8 +7,8 @@ export type LoginRequestPayload = {
 };
 
 export class LoginRequestValidationError extends Error {
-  constructor() {
-    super(`Password must be ${LOGIN_PASSWORD_MAX_LENGTH} characters or fewer.`);
+  constructor(message: string) {
+    super(message);
     this.name = 'LoginRequestValidationError';
   }
 }
@@ -18,8 +18,11 @@ export function createLoginRequestPayload(
   password: string,
   rememberMe = true,
 ): LoginRequestPayload {
+  if (typeof password !== 'string') {
+    throw new LoginRequestValidationError('Password must be provided as text.');
+  }
   if (password.length > LOGIN_PASSWORD_MAX_LENGTH) {
-    throw new LoginRequestValidationError();
+    throw new LoginRequestValidationError(`Password must be ${LOGIN_PASSWORD_MAX_LENGTH} characters or fewer.`);
   }
 
   return { email, password, rememberMe };

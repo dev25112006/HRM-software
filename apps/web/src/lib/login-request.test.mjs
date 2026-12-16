@@ -20,6 +20,15 @@ test('rejects a password longer than the backend limit before constructing a req
   );
 });
 
+test('rejects malformed non-string password values instead of serializing them', () => {
+  for (const password of [{ password: 'hidden' }, ['unexpected'], 123, null]) {
+    assert.throws(
+      () => createLoginRequestPayload('person@example.com', password),
+      LoginRequestValidationError,
+    );
+  }
+});
+
 test('accepts a password exactly at the backend limit', () => {
   assert.equal(createLoginRequestPayload('person@example.com', 'x'.repeat(LOGIN_PASSWORD_MAX_LENGTH)).password.length, LOGIN_PASSWORD_MAX_LENGTH);
 });

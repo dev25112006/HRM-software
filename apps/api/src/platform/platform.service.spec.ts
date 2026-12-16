@@ -10,10 +10,13 @@ import { PLAN_MODULES } from './plan-configuration';
 describe('PlatformService', () => {
   let service: PlatformService;
   let prisma: any;
+  let previousNodeEnv: string | undefined;
 
   const platformUser: any = { sub: 'platform-user', orgId: null, permissions: [] };
 
   beforeEach(async () => {
+    previousNodeEnv = process.env.NODE_ENV;
+    process.env.NODE_ENV = 'test';
     prisma = {
       $queryRaw: jest.fn(),
       $transaction: jest.fn(async (arg: any) => (typeof arg === 'function' ? arg(prisma) : Promise.all(arg))),
@@ -105,6 +108,11 @@ describe('PlatformService', () => {
     }).compile();
 
     service = module.get<PlatformService>(PlatformService);
+  });
+
+  afterEach(() => {
+    if (previousNodeEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = previousNodeEnv;
   });
 
   it('allows an authorized platform tenant manager to create a manual workspace without returning the invite token', async () => {

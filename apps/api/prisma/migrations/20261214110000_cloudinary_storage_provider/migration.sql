@@ -1,3 +1,6 @@
+-- Keep the column change in a single statement. Concurrent index builds are
+-- placed in the following one-statement migrations so PostgreSQL does not
+-- treat this file as a multi-statement implicit transaction.
 ALTER TABLE "StoredFile"
   ADD COLUMN IF NOT EXISTS "assetId" TEXT,
   ADD COLUMN IF NOT EXISTS "resourceType" TEXT,
@@ -8,15 +11,3 @@ ALTER TABLE "StoredFile"
   ADD COLUMN IF NOT EXISTS "cloudinaryMigrationError" TEXT,
   ADD COLUMN IF NOT EXISTS "migrationSourceProvider" TEXT,
   ADD COLUMN IF NOT EXISTS "migrationSourceObjectKey" TEXT;
-
--- Concurrent indexes keep existing file reads/writes available while metadata
--- indexes are built. They are outside a transaction by PostgreSQL requirement.
--- If a build fails, inspect pg_index.indisvalid; drop only an invalid index
--- with DROP INDEX CONCURRENTLY before resolving/retrying the failed migration.
-CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS "StoredFile_assetId_key" ON "StoredFile"("assetId");
-CREATE INDEX CONCURRENTLY IF NOT EXISTS "StoredFile_provider_cloudinaryMigrationStatus_createdAt_idx"
-  ON "StoredFile"("provider", "cloudinaryMigrationStatus", "createdAt");
-CREATE INDEX CONCURRENTLY IF NOT EXISTS "StoredFile_organizationId_category_createdAt_idx"
-  ON "StoredFile"("organizationId", "category", "createdAt");
-CREATE INDEX CONCURRENTLY IF NOT EXISTS "StoredFile_category_createdAt_idx"
-  ON "StoredFile"("category", "createdAt");

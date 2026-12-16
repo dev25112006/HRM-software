@@ -128,6 +128,15 @@ describe('AuthController (e2e)', () => {
         .expect(400);
     });
 
+    it('rejects a non-string password before calling authentication', async () => {
+      const login = jest.spyOn(app.get(AuthService), 'login');
+      await request(app.getHttpServer())
+        .post('/auth/login')
+        .send({ email: 'jane@example.com', password: { value: 'not-a-password' } })
+        .expect(400);
+      expect(login).not.toHaveBeenCalled();
+    });
+
     it('rejects oversized passwords before password hashing', async () => {
       const auth = app.get(AuthService);
       const login = jest.spyOn(auth, 'login');
@@ -280,6 +289,7 @@ describe('AuthController (e2e)', () => {
       });
       try {
         const response = await request(app.getHttpServer()).post('/auth/login').send({ email: 'jane@example.com', password: 'test-password' }).expect(201);
+        expect(auth.login).toHaveBeenCalledWith('jane@example.com', 'test-password', expect.objectContaining({ ipAddress: expect.any(String) }));
         const cookies = (response.headers['set-cookie'] ?? []) as string[];
         for (const name of ['access_token=', 'refresh_token=', 'remember_me=']) {
           const cookie = cookies.filter((value) => value.startsWith(name)).at(-1);
