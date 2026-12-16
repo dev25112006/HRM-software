@@ -1,4 +1,5 @@
 import { API_BASE_URL, apiFetch } from '@/lib/http';
+import { createLoginRequestPayload, LoginRequestValidationError } from '@/lib/login-request';
 
 export type OrganizationRef = { id: string; name: string; slug: string };
 export type AuthUser = {
@@ -105,6 +106,16 @@ function mapMe(body: unknown): AuthUser {
 }
 
 export async function login(email: string, password: string, rememberMe = true): Promise<AuthUser> {
+  let payload: ReturnType<typeof createLoginRequestPayload>;
+  try {
+    payload = createLoginRequestPayload(email, password, rememberMe);
+  } catch (error) {
+    if (error instanceof LoginRequestValidationError) {
+      throw new AuthError(error.message, 400);
+    }
+    throw error;
+  }
+
   // A prior account may be active in this browser. End it before asking the
   // server to issue the next role's session, so old cookies cannot win a race.
   try {
@@ -117,7 +128,7 @@ export async function login(email: string, password: string, rememberMe = true):
     method: 'POST',
     credentials: 'include',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ email, password, rememberMe }),
+    body: JSON.stringify(payload),
   });
   if (!res.ok) {
     let responseMessage: unknown;

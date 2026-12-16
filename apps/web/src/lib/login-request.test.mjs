@@ -1,0 +1,25 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { createLoginRequestPayload, LOGIN_PASSWORD_MAX_LENGTH, LoginRequestValidationError } from './login-request.ts';
+
+test('builds the login payload with the exact password and remember-me value', () => {
+  const payload = createLoginRequestPayload('person@example.com', 'correct horse battery staple', false);
+
+  assert.deepEqual(payload, {
+    email: 'person@example.com',
+    password: 'correct horse battery staple',
+    rememberMe: false,
+  });
+  assert.equal(JSON.parse(JSON.stringify(payload)).password, 'correct horse battery staple');
+});
+
+test('rejects a password longer than the backend limit before constructing a request payload', () => {
+  assert.throws(
+    () => createLoginRequestPayload('person@example.com', 'x'.repeat(LOGIN_PASSWORD_MAX_LENGTH + 1)),
+    LoginRequestValidationError,
+  );
+});
+
+test('accepts a password exactly at the backend limit', () => {
+  assert.equal(createLoginRequestPayload('person@example.com', 'x'.repeat(LOGIN_PASSWORD_MAX_LENGTH)).password.length, LOGIN_PASSWORD_MAX_LENGTH);
+});
