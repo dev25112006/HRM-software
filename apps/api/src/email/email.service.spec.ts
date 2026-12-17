@@ -48,6 +48,20 @@ describe('EmailService', () => {
     expect(rendered.html).not.toContain('<Alex>');
   });
 
+  it('reuses locked organization settings and selects only notification preferences during enqueue', async () => {
+    const client: any = {
+      organization: { findFirst: jest.fn() },
+      emailConfiguration: { findUnique: jest.fn().mockResolvedValue({ notificationSettings: {} }) },
+      emailNotification: { upsert: jest.fn().mockResolvedValue({ id: 'mail-locked-org' }) },
+    };
+
+    await service.enqueue(client, { organizationId: 'org-1', organizationSettings: { emailTemplates: { employee_welcome: { subject: 'Welcome {{employeeName}}', body: 'Hello {{employeeName}}', enabled: true } } }, recipient: 'alex@example.test', category: 'EMPLOYEE_WELCOME', templateKey: 'employee_welcome', idempotencyKey: 'locked-org:1', data: { employeeName: 'Alex' } });
+
+    expect(client.organization.findFirst).not.toHaveBeenCalled();
+    expect(client.emailConfiguration.findUnique).toHaveBeenCalledWith({ where: { organizationId: 'org-1' }, select: { notificationSettings: true } });
+    expect(client.emailNotification.upsert).toHaveBeenCalled();
+  });
+
   it('never returns the SMTP password and encrypts it when configuration is saved', async () => {
     const configuration = { id: 'config-1', notificationSettings: {} };
     prisma.emailConfiguration.upsert.mockResolvedValue(configuration);

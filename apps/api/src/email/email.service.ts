@@ -8,7 +8,7 @@ import { JwtPayload } from '../auth/crypto';
 export type EmailTemplate = 'employee_welcome' | 'account_access' | 'account_activated' | 'password_reset' | 'password_reset_confirmation' | 'interview_invitation' | 'interview_rescheduled' | 'interview_cancelled' | 'payslip_available' | 'policy_assignment';
 type TemplateData = Record<string, string>;
 type QueueClient = Prisma.TransactionClient | PrismaService;
-type QueuedEmail = { organizationId?: string | null; recipient: string; category: string; templateKey: EmailTemplate; data: TemplateData; relatedEntityType?: string; relatedEntityId?: string; idempotencyKey: string; };
+type QueuedEmail = { organizationId?: string | null; recipient: string; category: string; templateKey: EmailTemplate; data: TemplateData; relatedEntityType?: string; relatedEntityId?: string; idempotencyKey: string; organizationSettings?: Prisma.JsonValue; };
 type RenderedEmail = { subject: string; text: string; html: string };
 type OrganizationEmailTemplate = { templateKey: EmailTemplate; name: string; subject: string; body: string; enabled: boolean };
 const EDITABLE_TEMPLATES: Array<{ key: EmailTemplate; name: string; variables: string[] }> = [
@@ -140,9 +140,9 @@ export class EmailService implements OnModuleInit, OnModuleDestroy {
     return new URL(path, parsed).toString();
   }
 
-  private async organizationEmailConfiguration(client: QueueClient, organizationId: string) {
+  private async organizationEmailConfiguration(client: QueueClient, organizationId: string, select?: Prisma.EmailConfigurationSelect) {
     try {
-      return await client.emailConfiguration.findUnique({ where: { organizationId } });
+      return await client.emailConfiguration.findUnique({ where: { organizationId }, ...(select ? { select } : {}) });
     } catch (error) {
       if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2021') {
         const meta = error.meta as Record<string, unknown> | undefined;
@@ -162,12 +162,16 @@ export class EmailService implements OnModuleInit, OnModuleDestroy {
   async enqueue(client: QueueClient, input: QueuedEmail) {
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(input.recipient)) throw new BadRequestException('Email recipient is invalid');
     if (input.organizationId && input.templateKey !== 'password_reset' && input.templateKey !== 'password_reset_confirmation') {
-      const config = await this.organizationEmailConfiguration(client, input.organizationId);
+      const config = await this.organizationEmailConfiguration(client, input.organizationId, { notificationSettings: true });
       const prefs = config?.notificationSettings && typeof config.notificationSettings === 'object' && !Array.isArray(config.notificationSettings) ? config.notificationSettings as Record<string, boolean> : {};
       const prefKey = input.templateKey === 'employee_welcome' ? 'employeeWelcome' : input.templateKey === 'account_access' ? 'accountAccess' : input.templateKey.startsWith('interview_') ? 'interviewNotifications' : input.templateKey === 'payslip_available' ? 'payslipNotifications' : undefined;
       if (prefKey && prefs[prefKey] === false) return null;
     }
-    const organizationTemplate = input.organizationId ? await this.findOrganizationTemplate(client, input.organizationId, input.templateKey) : null;
+    const organizationTemplate = input.organizationId
+      ? input.organizationSettings !== undefined
+        ? this.organizationTemplateFromSettings(input.organizationSettings, input.templateKey)
+        : await this.findOrganizationTemplate(client, input.organizationId, input.templateKey)
+      : null;
     if (organizationTemplate?.enabled === false) return null;
     const rendered = organizationTemplate ? this.renderOrganizationTemplate(organizationTemplate, input.data) : this.render(input.templateKey, input.data);
     const appBase = process.env.APP_URL?.trim() || process.env.PUBLIC_APP_URL?.trim();
@@ -271,7 +275,11 @@ export class EmailService implements OnModuleInit, OnModuleDestroy {
 
   private async findOrganizationTemplate(client: QueueClient, organizationId: string, templateKey: EmailTemplate) {
     const organization = await client.organization.findFirst({ where: { id: organizationId, deletedAt: null }, select: { settings: true } });
-    const settings = organization?.settings && typeof organization.settings === 'object' && !Array.isArray(organization.settings) ? organization.settings as Record<string, unknown> : {};
+    return this.organizationTemplateFromSettings(organization?.settings, templateKey);
+  }
+
+  private organizationTemplateFromSettings(settingsValue: Prisma.JsonValue | undefined, templateKey: EmailTemplate) {
+    const settings = settingsValue && typeof settingsValue === 'object' && !Array.isArray(settingsValue) ? settingsValue as Record<string, unknown> : {};
     const templates = settings.emailTemplates && typeof settings.emailTemplates === 'object' && !Array.isArray(settings.emailTemplates) ? settings.emailTemplates as Record<string, unknown> : {};
     const value = templates[templateKey];
     if (!value || typeof value !== 'object' || Array.isArray(value)) return null;

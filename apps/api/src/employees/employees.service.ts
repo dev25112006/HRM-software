@@ -859,7 +859,7 @@ export class EmployeesService {
             let queued = false;
             if (invitation && rawActivationToken && this.email) {
               const activationUrl = `${process.env.APP_URL || process.env.PUBLIC_APP_URL || 'http://localhost:3000'}/activate#token=${encodeURIComponent(rawActivationToken)}`;
-              queued = Boolean(await this.email.enqueue(tx, { organizationId: orgId, recipient: email, category: 'EMPLOYEE_WELCOME', templateKey: 'employee_welcome', idempotencyKey: `employee-welcome:${invitation.id}`, relatedEntityType: 'OrganizationInvitation', relatedEntityId: invitation.id, data: { companyName: organizationContext?.name ?? 'your workspace', supportEmail: organizationContext?.email ?? '', employeeName: `${dto.firstName} ${dto.lastName}`, employeeId, loginEmail: email, activationUrl } }));
+              queued = Boolean(await this.email.enqueue(tx, { organizationId: orgId, organizationSettings: organizationContext?.deletedAt === null ? organizationContext.settings : undefined, recipient: email, category: 'EMPLOYEE_WELCOME', templateKey: 'employee_welcome', idempotencyKey: `employee-welcome:${invitation.id}`, relatedEntityType: 'OrganizationInvitation', relatedEntityId: invitation.id, data: { companyName: organizationContext?.name ?? 'your workspace', supportEmail: organizationContext?.email ?? '', employeeName: `${dto.firstName} ${dto.lastName}`, employeeId, loginEmail: email, activationUrl } }));
             }
             return { emailQueued: queued, organizationName: organizationContext?.name ?? 'your workspace' };
           });

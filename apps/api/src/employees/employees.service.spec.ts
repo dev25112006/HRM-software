@@ -505,6 +505,7 @@ describe('EmployeesService', () => {
     expect(prisma.employeeProfile.create).toHaveBeenCalled();
     expect(prisma.organizationInvitation.create).toHaveBeenCalled();
     expect(email.enqueue).toHaveBeenCalled();
+    expect(email.enqueue).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ organizationSettings: {} }));
   });
 
   it('rejects self-manager during update', async () => {
