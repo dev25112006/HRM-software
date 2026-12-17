@@ -7,6 +7,21 @@ export function resolveAvatarUrl(reference: string | null | undefined, userId?: 
   return reference;
 }
 
+/** Convert an absolute URL on the configured API origin to an apiFetch path. */
+export function resolveApiRequestPath(reference: string, apiBaseUrl = API_BASE_URL): string | null {
+  try {
+    const base = new URL(apiBaseUrl);
+    const parsed = new URL(reference, base.origin);
+    if (parsed.origin !== base.origin) return null;
+    const basePath = base.pathname.replace(/\/$/, '');
+    const hasBasePath = !!basePath && (parsed.pathname === basePath || parsed.pathname.startsWith(`${basePath}/`));
+    const pathname = hasBasePath ? parsed.pathname.slice(basePath.length) || '/' : parsed.pathname;
+    return `${pathname}${parsed.search}`;
+  } catch {
+    return null;
+  }
+}
+
 type RefreshOutcome = 'refreshed' | 'unauthorized' | 'unavailable' | 'superseded';
 const AUTH_REFRESH_TIMEOUT_MS = 10_000;
 
@@ -134,7 +149,8 @@ export async function apiFetch(path: string, init: RequestInit = {}, retry = tru
     if (init.method?.toUpperCase() === 'GET' || !init.method) return apiFetch(path, init, retry);
     throw new Error('The signed-in account changed while this request was waiting. Retry the action.');
   }
-  const url = `${API_BASE_URL}${path}`;
+  const normalizedPath = path.replace(/^(?:\/api-backend)+(\/|$)/, '$1');
+  const url = `${API_BASE_URL}${normalizedPath}`;
   const headers = new Headers(init.headers);
   const request: RequestInit = {
     ...init,

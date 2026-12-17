@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { registerHooks } from 'node:module';
 import test from 'node:test';
-import { apiFetch, invalidateAuthRequests, refreshSession } from './http.ts';
+import { apiFetch, invalidateAuthRequests, refreshSession, resolveApiRequestPath } from './http.ts';
 
 registerHooks({
   resolve(specifier, context, nextResolve) {
@@ -12,6 +12,13 @@ registerHooks({
 });
 
 const { login, logout } = await import('./auth.ts');
+
+test('private image API URLs strip the configured API base path exactly once', () => {
+  assert.equal(resolveApiRequestPath('https://web.example.test/api-backend/settings/profile-photos/user-1', 'https://web.example.test/api-backend'), '/settings/profile-photos/user-1');
+  assert.equal(resolveApiRequestPath('https://web.example.test/api-backend/settings/organization/logo?size=small', 'https://web.example.test/api-backend'), '/settings/organization/logo?size=small');
+  assert.equal(resolveApiRequestPath('/settings/organization/logo', 'https://web.example.test/api-backend'), '/settings/organization/logo');
+  assert.equal(resolveApiRequestPath('https://cdn.example.test/photo.jpg', 'https://web.example.test/api-backend'), null);
+});
 
 function deferred() {
   let resolve;
