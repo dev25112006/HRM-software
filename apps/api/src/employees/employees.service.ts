@@ -44,6 +44,9 @@ type EmployeeCreateDiagnostics = {
   provisioningOperationTimingsMs: Partial<Record<EmployeeCreateProvisioningOperation, number>>;
   currentProvisioningOperation: EmployeeCreateProvisioningOperation | null;
   currentProvisioningOperationDurationMs: number;
+  profileOperationTimingsMs: Partial<Record<EmployeeCreateProfileOperation, number>>;
+  currentProfileOperation: EmployeeCreateProfileOperation | null;
+  currentProfileOperationDurationMs: number;
   totalTransactionCallbackDurationMs: number | null;
   organizationLockAcquired: boolean;
 };
@@ -55,6 +58,8 @@ type EmployeeCreateProvisioningOperation =
   | 'membership_creation'
   | 'existing_membership_reuse'
   | 'invitation_creation';
+
+type EmployeeCreateProfileOperation = 'employee_profile_create_with_nested_details_and_initial_history';
 
 @Injectable()
 export class EmployeesService {
@@ -307,13 +312,17 @@ export class EmployeesService {
     },
     currentEmployeeId?: string,
   ) {
+    let branch: { id: string; name: string } | null = null;
+    let department: { id: string; name: string } | null = null;
+    let designation: { id: string; name: string } | null = null;
     if (data.branchId) {
-      const branch = await client.branch.findFirst({ where: { id: data.branchId, organizationId: orgId, deletedAt: null } });
+      branch = await client.branch.findFirst({ where: { id: data.branchId, organizationId: orgId, deletedAt: null }, select: { id: true, name: true } });
       if (!branch) throw new BadRequestException('Branch not found in organization');
     }
     if (data.departmentId) {
-      const dept = await client.department.findFirst({ where: { id: data.departmentId, organizationId: orgId, deletedAt: null } });
+      const dept = await client.department.findFirst({ where: { id: data.departmentId, organizationId: orgId, deletedAt: null }, select: { id: true, name: true } });
       if (!dept) throw new BadRequestException('Department not found in organization');
+      department = dept;
       if (!standardDepartmentLabel(dept.name)) {
         const current = currentEmployeeId
           ? await client.employeeProfile.findFirst({ where: { id: currentEmployeeId, organizationId: orgId, deletedAt: null }, select: { departmentId: true } })
@@ -324,16 +333,18 @@ export class EmployeesService {
       }
     }
     if (data.designationId) {
-      const des = await client.designation.findFirst({ where: { id: data.designationId, organizationId: orgId, deletedAt: null } });
+      const des = await client.designation.findFirst({ where: { id: data.designationId, organizationId: orgId, deletedAt: null }, select: { id: true, name: true } });
       if (!des) throw new BadRequestException('Designation not found in organization');
+      designation = des;
     }
     if (data.managerId) {
       if (currentEmployeeId && data.managerId === currentEmployeeId) {
         throw new BadRequestException('Employee cannot be their own manager');
       }
-      const mgr = await client.employeeProfile.findFirst({ where: { id: data.managerId, organizationId: orgId, deletedAt: null, employmentStatus: 'ACTIVE' } });
+      const mgr = await client.employeeProfile.findFirst({ where: { id: data.managerId, organizationId: orgId, deletedAt: null, employmentStatus: 'ACTIVE' }, select: { id: true } });
       if (!mgr) throw new BadRequestException('Active reporting manager not found in organization');
     }
+    return { branch, department, designation };
   }
 
   private async lockEmployeeForHistoryChange(
@@ -605,6 +616,9 @@ export class EmployeesService {
       provisioningOperationTimingsMs: {},
       currentProvisioningOperation: null,
       currentProvisioningOperationDurationMs: 0,
+      profileOperationTimingsMs: {},
+      currentProfileOperation: null,
+      currentProfileOperationDurationMs: 0,
       totalTransactionCallbackDurationMs: null,
       organizationLockAcquired: false,
     };
@@ -648,6 +662,23 @@ export class EmployeesService {
       diagnostics.currentProvisioningOperation = null;
       diagnostics.currentProvisioningOperationDurationMs = 0;
     };
+    const runProfileOperation = async <T>(
+      operationName: EmployeeCreateProfileOperation,
+      operation: () => Promise<T>,
+    ): Promise<T> => {
+      diagnostics.currentProfileOperation = operationName;
+      const startedAt = performance.now();
+      try {
+        const result = await operation();
+        diagnostics.profileOperationTimingsMs[operationName] = Math.round((performance.now() - startedAt) * 100) / 100;
+        diagnostics.currentProfileOperation = null;
+        diagnostics.currentProfileOperationDurationMs = 0;
+        return result;
+      } catch (error) {
+        diagnostics.currentProfileOperationDurationMs = Math.round((performance.now() - startedAt) * 100) / 100;
+        throw error;
+      }
+    };
     const emitDiagnostics = (status: 'succeeded' | 'failed') => {
       const totalTransactionDurationMs = Math.round((performance.now() - transactionInvocationStartedAt) * 100) / 100;
       const currentPhaseDurationMs = diagnostics.totalTransactionCallbackDurationMs === null && diagnostics.currentPhase === 'transaction_acquisition'
@@ -663,6 +694,9 @@ export class EmployeesService {
           currentProvisioningOperation: diagnostics.currentProvisioningOperation,
           currentProvisioningOperationDurationMs: diagnostics.currentProvisioningOperationDurationMs,
           provisioningOperationTimingsMs: diagnostics.provisioningOperationTimingsMs,
+          currentProfileOperation: diagnostics.currentProfileOperation,
+          currentProfileOperationDurationMs: diagnostics.currentProfileOperationDurationMs,
+          profileOperationTimingsMs: diagnostics.profileOperationTimingsMs,
           totalTransactionCallbackDurationMs: diagnostics.totalTransactionCallbackDurationMs,
           totalTransactionDurationMs,
           organizationLockAcquired: diagnostics.organizationLockAcquired,
@@ -694,7 +728,7 @@ export class EmployeesService {
           });
 
           const { existingUser, existingMembership } = await runPhase('identity_membership_checks', async () => {
-            const foundUser = await tx.user.findFirst({ where: { email: { equals: email, mode: 'insensitive' }, deletedAt: null }, select: { id: true, isActive: true, emailVerified: true, passwordHash: true } });
+            const foundUser = await tx.user.findFirst({ where: { email: { equals: email, mode: 'insensitive' }, deletedAt: null }, select: { id: true, isActive: true, emailVerified: true, passwordHash: true, firstName: true, lastName: true, email: true, phone: true, avatarUrl: true } });
             if (foundUser) {
               const alreadyLinked = await tx.employeeProfile.findFirst({ where: { userId: foundUser.id, organizationId: orgId, deletedAt: null }, select: { id: true } });
               if (alreadyLinked) throw new ConflictException('An employee record is already linked to this account in this organization');
@@ -713,7 +747,7 @@ export class EmployeesService {
             await this.planEntitlements.enforceEmployeeCreationEntitlements(tx, orgId, Boolean(existingMembership));
           });
 
-          await runPhase('organization_relation_validation', () => this.validateRelations(tx, orgId, {
+          const validatedRelations = await runPhase('organization_relation_validation', () => this.validateRelations(tx, orgId, {
             branchId: dto.branchId,
             departmentId: dto.departmentId,
             designationId: dto.designationId,
@@ -739,13 +773,21 @@ export class EmployeesService {
             diagnostics.currentProvisioningOperation = null;
             const employeeRole = await runProvisioningOperation('employee_role_lookup', () => tx.role.findFirst({ where: { organizationId: orgId, key: 'employee', scope: 'ORGANIZATION' }, select: { id: true } }));
             if (!employeeRole) throw new ConflictException('The employee role is not configured for this organization');
-            let provisionedUser: { id: string };
+            let provisionedUser: {
+              id: string;
+              firstName: string;
+              lastName: string;
+              email: string;
+              phone: string | null;
+              avatarUrl: string | null;
+            };
             if (existingUser) {
               recordProvisioningReuse('existing_user_reuse');
               provisionedUser = existingUser;
             } else {
               provisionedUser = await runProvisioningOperation('user_creation', () => tx.user.create({
                 data: { email, firstName: dto.firstName, lastName: dto.lastName, phone: dto.phone, isActive: false, emailVerified: false },
+                select: { id: true, firstName: true, lastName: true, email: true, phone: true, avatarUrl: true },
               }));
             }
             if (!existingMembership) await runProvisioningOperation('membership_creation', () => tx.organizationMembership.create({
@@ -763,7 +805,7 @@ export class EmployeesService {
           });
 
           const profile = await runPhase('employee_profile_and_related_records', async () => {
-            const createdProfile = await tx.employeeProfile.create({
+            const createdProfile = await runProfileOperation('employee_profile_create_with_nested_details_and_initial_history', () => tx.employeeProfile.create({
               data: {
                 userId: createdUser.id,
                 organizationId: orgId,
@@ -794,14 +836,21 @@ export class EmployeesService {
                   },
                 },
               },
-              include: {
-                user: { select: { id: true, firstName: true, lastName: true, email: true, phone: true, avatarUrl: true } },
-                department: { select: { id: true, name: true } },
-                designation: { select: { id: true, name: true } },
-                branch: { select: { id: true, name: true } },
+            }));
+            return {
+              ...createdProfile,
+              user: {
+                id: createdUser.id,
+                firstName: createdUser.firstName,
+                lastName: createdUser.lastName,
+                email: createdUser.email,
+                phone: createdUser.phone,
+                avatarUrl: createdUser.avatarUrl,
               },
-            });
-            return createdProfile;
+              department: validatedRelations.department,
+              designation: validatedRelations.designation,
+              branch: validatedRelations.branch,
+            };
           });
 
           await runPhase('audit_log_creation', () => tx.auditLog.create({ data: { userId: user.sub, organizationId: orgId, action: 'employee.create', entityType: 'EmployeeProfile', entityId: profile.id, newValues: { employeeId, email, status: invitation ? 'invitation_pending' : 'existing_account_linked' } } }).then(() => undefined));
