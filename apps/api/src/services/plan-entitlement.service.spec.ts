@@ -49,6 +49,76 @@ describe('PlanEntitlementService', () => {
     await expect(service.enforceRegisteredUserLimit(prisma, 'org-1', 10)).resolves.toBeUndefined();
   });
 
+  it('enforces both employee-creation quotas using one subscription read', async () => {
+    const subscription = {
+      status: 'ACTIVE', endsAt: null, trialEndsAt: null,
+      entitlements: { maxUsers: 10, maxEmployees: 5 },
+      plan: { isActive: true, entitlements: { maxUsers: 10, maxEmployees: 5 } },
+    };
+    const prisma: any = {
+      organizationMembership: { count: jest.fn().mockResolvedValueOnce(9).mockResolvedValueOnce(4) },
+      tenantSubscription: { findUnique: jest.fn().mockResolvedValue(subscription) },
+    };
+    const service = new PlanEntitlementService(prisma);
+
+    await expect(service.enforceEmployeeCreationEntitlements(prisma, 'org-1', false)).resolves.toBeUndefined();
+
+    expect(prisma.organizationMembership.count).toHaveBeenCalledTimes(2);
+    expect(prisma.tenantSubscription.findUnique).toHaveBeenCalledTimes(1);
+  });
+
+  it('skips registered-user limit enforcement for an existing membership but enforces the employee limit', async () => {
+    const subscription = {
+      status: 'ACTIVE', endsAt: null, trialEndsAt: null,
+      entitlements: { maxUsers: 1, maxEmployees: 5 },
+      plan: { isActive: true, entitlements: { maxUsers: 1, maxEmployees: 5 } },
+    };
+    const prisma: any = {
+      organizationMembership: { count: jest.fn().mockResolvedValueOnce(8).mockResolvedValueOnce(4) },
+      tenantSubscription: { findUnique: jest.fn().mockResolvedValue(subscription) },
+    };
+    const service = new PlanEntitlementService(prisma);
+
+    await expect(service.enforceEmployeeCreationEntitlements(prisma, 'org-1', true)).resolves.toBeUndefined();
+
+    expect(prisma.organizationMembership.count).toHaveBeenCalledTimes(2);
+    expect(prisma.tenantSubscription.findUnique).toHaveBeenCalledTimes(1);
+  });
+
+  it('still rejects employee creation when either applicable seat limit is exceeded', async () => {
+    const subscription = {
+      status: 'ACTIVE', endsAt: null, trialEndsAt: null,
+      entitlements: { maxUsers: 2, maxEmployees: 1 },
+      plan: { isActive: true, entitlements: { maxUsers: 2, maxEmployees: 1 } },
+    };
+    const prisma: any = {
+      organizationMembership: { count: jest.fn().mockResolvedValueOnce(2).mockResolvedValueOnce(1) },
+      tenantSubscription: { findUnique: jest.fn().mockResolvedValue(subscription) },
+    };
+    const service = new PlanEntitlementService(prisma);
+
+    await expect(service.enforceEmployeeCreationEntitlements(prisma, 'org-1', false)).rejects.toThrow('Registered user limit reached');
+    expect(prisma.tenantSubscription.findUnique).toHaveBeenCalledTimes(1);
+    expect(prisma.organizationMembership.count).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects an employee-seat overflow after the registered-user limit passes', async () => {
+    const subscription = {
+      status: 'ACTIVE', endsAt: null, trialEndsAt: null,
+      entitlements: { maxUsers: 10, maxEmployees: 1 },
+      plan: { isActive: true, entitlements: { maxUsers: 10, maxEmployees: 1 } },
+    };
+    const prisma: any = {
+      organizationMembership: { count: jest.fn().mockResolvedValueOnce(1).mockResolvedValueOnce(1) },
+      tenantSubscription: { findUnique: jest.fn().mockResolvedValue(subscription) },
+    };
+    const service = new PlanEntitlementService(prisma);
+
+    await expect(service.enforceEmployeeCreationEntitlements(prisma, 'org-1', false)).rejects.toThrow('Employee limit exceeded');
+    expect(prisma.tenantSubscription.findUnique).toHaveBeenCalledTimes(1);
+    expect(prisma.organizationMembership.count).toHaveBeenCalledTimes(2);
+  });
+
   it('returns the saved employee, storage, and module entitlements for an organization', async () => {
     const prisma: any = {
       tenantSubscription: { findUnique: jest.fn().mockResolvedValue({ status: 'ACTIVE', endsAt: null, trialEndsAt: null, entitlements: configured, plan: { key: 'starter', isActive: true, entitlements: configured } }) },

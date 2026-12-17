@@ -17,6 +17,8 @@ export type PlanEntitlement = {
   modules: string[];
 };
 
+type OrganizationSubscription = Prisma.TenantSubscriptionGetPayload<{ include: { plan: true } }>;
+
 @Injectable()
 export class PlanEntitlementService {
   constructor(private readonly prisma: PrismaService) {}
@@ -51,7 +53,32 @@ export class PlanEntitlementService {
   }
 
   async enforceRegisteredUserLimit(client: PrismaService | Prisma.TransactionClient, organizationId: string, projectedTotal: number): Promise<void> {
-    const subscription = await client.tenantSubscription.findUnique({ where: { organizationId }, include: { plan: true } });
+    const subscription = await this.findOrganizationSubscription(client, organizationId);
+    this.assertRegisteredUserLimit(subscription, projectedTotal);
+  }
+
+  async enforceEmployeeCreationEntitlements(
+    client: PrismaService | Prisma.TransactionClient,
+    organizationId: string,
+    alreadyMember: boolean,
+  ): Promise<void> {
+    const currentRegisteredUsers = await this.countBillableUsers(client, organizationId);
+    let subscription: OrganizationSubscription | null | undefined;
+    if (!alreadyMember) {
+      subscription = await this.findOrganizationSubscription(client, organizationId);
+      this.assertRegisteredUserLimit(subscription, currentRegisteredUsers + 1);
+    }
+
+    const currentEmployees = await this.countBillableEmployees(client, organizationId);
+    if (subscription === undefined) subscription = await this.findOrganizationSubscription(client, organizationId);
+    this.assertEmployeeLimit(subscription, currentEmployees + 1);
+  }
+
+  private findOrganizationSubscription(client: PrismaService | Prisma.TransactionClient, organizationId: string) {
+    return client.tenantSubscription.findUnique({ where: { organizationId }, include: { plan: true } });
+  }
+
+  private assertRegisteredUserLimit(subscription: OrganizationSubscription | null, projectedTotal: number): void {
     if (!subscription) throw new BadRequestException('An active Professional or Enterprise subscription is required before adding workspace users');
     const now = new Date();
     const expiresAt = subscription.status === 'TRIAL' ? subscription.trialEndsAt : subscription.endsAt;
@@ -132,10 +159,11 @@ export class PlanEntitlementService {
     organizationId: string,
     projectedTotal: number,
   ): Promise<void> {
-    const subscription = await client.tenantSubscription.findUnique({
-      where: { organizationId },
-      include: { plan: true },
-    });
+    const subscription = await this.findOrganizationSubscription(client, organizationId);
+    this.assertEmployeeLimit(subscription, projectedTotal);
+  }
+
+  private assertEmployeeLimit(subscription: OrganizationSubscription | null, projectedTotal: number): void {
     // Existing organizations without subscriptions retain their legacy access.
     if (!subscription) return;
     const now = new Date();

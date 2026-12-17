@@ -639,10 +639,17 @@ export class EmployeesService {
       const provisioned = await this.prisma.$transaction(async (tx) => {
         const callbackStartedAt = performance.now();
         try {
+          let organizationContext: { id: string; settings: Prisma.JsonValue; name: string; email: string | null; deletedAt: Date | null } | null = null;
           // Serialize employee creation per organization so concurrent requests
           // cannot both pass a quota check at the same time.
           await runPhase('organization_lock_acquisition', async () => {
-            await tx.$queryRaw`SELECT "id" FROM "Organization" WHERE "id" = ${orgId} FOR UPDATE`;
+            const organizations = await tx.$queryRaw<{ id: string; settings: Prisma.JsonValue; name: string; email: string | null; deletedAt: Date | null }[]>`
+              SELECT "id", "settings", "name", "email", "deletedAt"
+              FROM "Organization"
+              WHERE "id" = ${orgId}
+              FOR UPDATE
+            `;
+            organizationContext = organizations[0] ?? null;
             diagnostics.organizationLockAcquired = true;
           });
 
@@ -663,10 +670,7 @@ export class EmployeesService {
           });
 
           await runPhase('billable_user_and_employee_entitlement_checks', async () => {
-            const currentRegisteredUsers = await this.planEntitlements.countBillableUsers(tx, orgId);
-            if (!existingMembership) await this.planEntitlements.enforceRegisteredUserLimit(tx, orgId, currentRegisteredUsers + 1);
-            const currentEmployees = await this.planEntitlements.countBillableEmployees(tx, orgId);
-            await this.planEntitlements.enforceEmployeeLimit(tx, orgId, currentEmployees + 1);
+            await this.planEntitlements.enforceEmployeeCreationEntitlements(tx, orgId, Boolean(existingMembership));
           });
 
           await runPhase('organization_relation_validation', () => this.validateRelations(tx, orgId, {
@@ -679,9 +683,15 @@ export class EmployeesService {
           const employeeId = await runPhase('employee_id_generation', async () => {
             // Preserve explicitly supplied employee IDs (for imports and admin entry).
             // The organization row lock keeps the uniqueness check and insert atomic.
-            const id = dto.employeeId?.trim() || await this.generateEmployeeId(orgId, tx);
-            const existing = await tx.employeeProfile.findFirst({ where: { organizationId: orgId, employeeId: id } });
-            if (existing) throw new BadRequestException('Employee ID already exists');
+            const suppliedId = dto.employeeId?.trim();
+            const settings = organizationContext?.deletedAt === null ? organizationContext.settings : {};
+            const id = suppliedId || await this.generateEmployeeId(orgId, tx, settings);
+            // The generator already checks its candidate while the organization
+            // lock is held. Keep the explicit duplicate check for caller-supplied IDs.
+            if (suppliedId) {
+              const existing = await tx.employeeProfile.findFirst({ where: { organizationId: orgId, employeeId: id } });
+              if (existing) throw new BadRequestException('Employee ID already exists');
+            }
             return id;
           });
 
@@ -689,8 +699,26 @@ export class EmployeesService {
             const employeeRole = await tx.role.findFirst({ where: { organizationId: orgId, key: 'employee', scope: 'ORGANIZATION' } });
             if (!employeeRole) throw new ConflictException('The employee role is not configured for this organization');
             const provisionedUser = existingUser
-              ?? await tx.user.create({ data: { email, firstName: dto.firstName, lastName: dto.lastName, phone: dto.phone, isActive: false, emailVerified: false } });
-            if (!existingMembership) await tx.organizationMembership.create({
+              ?? await tx.user.create({
+                data: {
+                  email,
+                  firstName: dto.firstName,
+                  lastName: dto.lastName,
+                  phone: dto.phone,
+                  isActive: false,
+                  emailVerified: false,
+                  memberships: {
+                    create: {
+                      organization: { connect: { id: orgId } },
+                      role: { connect: { id_organizationId: { id: employeeRole.id, organizationId: orgId } } },
+                      invitedBy: { connect: { id: user.sub } },
+                      isActive: true,
+                      invitedAt: new Date(),
+                    },
+                  },
+                },
+              });
+            if (existingUser && !existingMembership) await tx.organizationMembership.create({
               data: { userId: provisionedUser.id, organizationId: orgId, roleId: employeeRole.id, isActive: true, invitedById: user.sub, invitedAt: new Date() },
             });
             const activationToken = existingUser ? null : randomToken();
@@ -717,6 +745,21 @@ export class EmployeesService {
                 dateOfBirth: dto.dateOfBirth ? new Date(dto.dateOfBirth) : null,
                 gender: dto.gender,
                 nationality: dto.nationality,
+                profileDetails: {
+                  create: this.profileDetailsData(dto.profileDetails, dto.personalEmail),
+                },
+                employmentRecords: {
+                  create: {
+                    effectiveFrom: new Date(dto.hireDate),
+                    departmentId: dto.departmentId,
+                    branchId: dto.branchId,
+                    designationId: dto.designationId,
+                    employmentType: dto.employmentType,
+                    employmentStatus: dto.employmentStatus ?? 'ACTIVE',
+                    changedById: user.sub,
+                    reason: 'Initial hire',
+                  },
+                },
               },
               include: {
                 user: { select: { id: true, firstName: true, lastName: true, email: true, phone: true, avatarUrl: true } },
@@ -725,36 +768,18 @@ export class EmployeesService {
                 branch: { select: { id: true, name: true } },
               },
             });
-            await tx.employeeProfileDetails.create({
-              data: { ...this.profileDetailsData(dto.profileDetails, dto.personalEmail), organizationId: orgId, employeeProfileId: createdProfile.id },
-            });
-            await tx.employmentRecord.create({
-              data: {
-                employeeProfileId: createdProfile.id,
-                organizationId: orgId,
-                effectiveFrom: new Date(dto.hireDate),
-                departmentId: dto.departmentId,
-                branchId: dto.branchId,
-                designationId: dto.designationId,
-                employmentType: dto.employmentType,
-                employmentStatus: dto.employmentStatus ?? 'ACTIVE',
-                changedById: user.sub,
-                reason: 'Initial hire',
-              },
-            });
             return createdProfile;
           });
 
           await runPhase('audit_log_creation', () => tx.auditLog.create({ data: { userId: user.sub, organizationId: orgId, action: 'employee.create', entityType: 'EmployeeProfile', entityId: profile.id, newValues: { employeeId, email, status: invitation ? 'invitation_pending' : 'existing_account_linked' } } }).then(() => undefined));
 
           const { emailQueued, organizationName } = await runPhase('organization_details_and_email_outbox_enqueue', async () => {
-            const organization = await tx.organization.findUnique({ where: { id: orgId }, select: { name: true, email: true } });
             let queued = false;
             if (invitation && rawActivationToken && this.email) {
               const activationUrl = `${process.env.APP_URL || process.env.PUBLIC_APP_URL || 'http://localhost:3000'}/activate#token=${encodeURIComponent(rawActivationToken)}`;
-              queued = Boolean(await this.email.enqueue(tx, { organizationId: orgId, recipient: email, category: 'EMPLOYEE_WELCOME', templateKey: 'employee_welcome', idempotencyKey: `employee-welcome:${invitation.id}`, relatedEntityType: 'OrganizationInvitation', relatedEntityId: invitation.id, data: { companyName: organization?.name ?? 'your workspace', supportEmail: organization?.email ?? '', employeeName: `${dto.firstName} ${dto.lastName}`, employeeId, loginEmail: email, activationUrl } }));
+              queued = Boolean(await this.email.enqueue(tx, { organizationId: orgId, recipient: email, category: 'EMPLOYEE_WELCOME', templateKey: 'employee_welcome', idempotencyKey: `employee-welcome:${invitation.id}`, relatedEntityType: 'OrganizationInvitation', relatedEntityId: invitation.id, data: { companyName: organizationContext?.name ?? 'your workspace', supportEmail: organizationContext?.email ?? '', employeeName: `${dto.firstName} ${dto.lastName}`, employeeId, loginEmail: email, activationUrl } }));
             }
-            return { emailQueued: queued, organizationName: organization?.name ?? 'your workspace' };
+            return { emailQueued: queued, organizationName: organizationContext?.name ?? 'your workspace' };
           });
           return { profile, invitation, emailQueued, organizationName };
         } finally {
@@ -778,10 +803,9 @@ export class EmployeesService {
     }
   }
 
-  private async generateEmployeeId(orgId: string, client: PrismaService | Prisma.TransactionClient = this.prisma): Promise<string> {
-    const organization = await client.organization.findFirst({ where: { id: orgId, deletedAt: null }, select: { settings: true } });
-    const settings = organization?.settings && typeof organization.settings === 'object' && !Array.isArray(organization.settings)
-      ? organization.settings as Record<string, unknown> : {};
+  private async generateEmployeeId(orgId: string, client: PrismaService | Prisma.TransactionClient, organizationSettings: Prisma.JsonValue): Promise<string> {
+    const settings = organizationSettings && typeof organizationSettings === 'object' && !Array.isArray(organizationSettings)
+      ? organizationSettings as Record<string, unknown> : {};
     const prefixes = settings.recordPrefixes && typeof settings.recordPrefixes === 'object' && !Array.isArray(settings.recordPrefixes)
       ? settings.recordPrefixes as Record<string, unknown> : {};
     const configuredPrefix = typeof prefixes.employee === 'string' ? prefixes.employee : 'EMP-';
