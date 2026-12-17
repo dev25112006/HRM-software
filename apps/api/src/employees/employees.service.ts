@@ -1,6 +1,7 @@
-import { Injectable, NotFoundException, BadRequestException, ConflictException, ForbiddenException, Optional } from '@nestjs/common';
+import { Injectable, NotFoundException, BadRequestException, ConflictException, ForbiddenException, Optional, Logger } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { Prisma } from '@prisma/client';
+import { performance } from 'node:perf_hooks';
 import { CreateEmployeeDto } from './dto/create-employee.dto';
 import { UpdateEmployeeDto } from './dto/update-employee.dto';
 import { UpdateStatusDto } from './dto/update-status.dto';
@@ -25,8 +26,29 @@ type EmployeeProfileDetailsData = Omit<
   'id' | 'organizationId' | 'employeeProfileId' | 'createdAt' | 'updatedAt'
 >;
 
+type EmployeeCreatePhase =
+  | 'organization_lock_acquisition'
+  | 'identity_membership_checks'
+  | 'billable_user_and_employee_entitlement_checks'
+  | 'organization_relation_validation'
+  | 'employee_id_generation'
+  | 'user_membership_invitation_provisioning'
+  | 'employee_profile_and_related_records'
+  | 'audit_log_creation'
+  | 'organization_details_and_email_outbox_enqueue';
+
+type EmployeeCreateDiagnostics = {
+  currentPhase: EmployeeCreatePhase | 'transaction_acquisition';
+  currentPhaseDurationMs: number;
+  completedPhaseTimingsMs: Partial<Record<EmployeeCreatePhase, number>>;
+  totalTransactionCallbackDurationMs: number | null;
+  organizationLockAcquired: boolean;
+};
+
 @Injectable()
 export class EmployeesService {
+  private readonly logger = new Logger(EmployeesService.name);
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly planEntitlements: PlanEntitlementService,
@@ -561,121 +583,191 @@ export class EmployeesService {
     return { total, active, onLeave, newJoiners };
   }
 
-  async create(user: JwtPayload, dto: CreateEmployeeDto) {
+  async create(user: JwtPayload, dto: CreateEmployeeDto, requestId?: string) {
     const orgId = this.getOrgId(user);
     const email = dto.workEmail.trim().toLowerCase();
+    const transactionInvocationStartedAt = performance.now();
+    const diagnostics: EmployeeCreateDiagnostics = {
+      currentPhase: 'transaction_acquisition',
+      currentPhaseDurationMs: 0,
+      completedPhaseTimingsMs: {},
+      totalTransactionCallbackDurationMs: null,
+      organizationLockAcquired: false,
+    };
+    const safeRequestId = typeof requestId === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(requestId)
+      ? requestId
+      : undefined;
+    const runPhase = async <T>(phase: EmployeeCreatePhase, operation: () => Promise<T>): Promise<T> => {
+      diagnostics.currentPhase = phase;
+      const startedAt = performance.now();
+      try {
+        const result = await operation();
+        const durationMs = Math.round((performance.now() - startedAt) * 100) / 100;
+        diagnostics.completedPhaseTimingsMs[phase] = durationMs;
+        diagnostics.currentPhaseDurationMs = durationMs;
+        return result;
+      } catch (error) {
+        diagnostics.currentPhaseDurationMs = Math.round((performance.now() - startedAt) * 100) / 100;
+        throw error;
+      }
+    };
+    const emitDiagnostics = (status: 'succeeded' | 'failed') => {
+      const totalTransactionDurationMs = Math.round((performance.now() - transactionInvocationStartedAt) * 100) / 100;
+      const currentPhaseDurationMs = diagnostics.totalTransactionCallbackDurationMs === null && diagnostics.currentPhase === 'transaction_acquisition'
+        ? totalTransactionDurationMs
+        : diagnostics.currentPhaseDurationMs;
+      try {
+        const event = JSON.stringify({
+          event: 'employee.create.transaction_diagnostics',
+          ...(safeRequestId ? { requestId: safeRequestId } : {}),
+          status,
+          currentPhase: diagnostics.currentPhase,
+          currentPhaseDurationMs,
+          totalTransactionCallbackDurationMs: diagnostics.totalTransactionCallbackDurationMs,
+          totalTransactionDurationMs,
+          organizationLockAcquired: diagnostics.organizationLockAcquired,
+          completedPhaseTimingsMs: diagnostics.completedPhaseTimingsMs,
+        });
+        if (status === 'failed') this.logger.error(event);
+        else this.logger.log(event);
+      } catch {
+        // Diagnostics must never change employee creation or replace its error.
+      }
+    };
 
     try {
       const provisioned = await this.prisma.$transaction(async (tx) => {
-      // Serialize employee creation per organization so concurrent requests
-      // cannot both pass a quota check at the same time.
-      await tx.$queryRaw`SELECT "id" FROM "Organization" WHERE "id" = ${orgId} FOR UPDATE`;
-      const existingUser = await tx.user.findFirst({ where: { email: { equals: email, mode: 'insensitive' }, deletedAt: null }, select: { id: true, isActive: true, emailVerified: true, passwordHash: true } });
-      if (existingUser) {
-        const alreadyLinked = await tx.employeeProfile.findFirst({ where: { userId: existingUser.id, organizationId: orgId, deletedAt: null }, select: { id: true } });
-        if (alreadyLinked) throw new ConflictException('An employee record is already linked to this account in this organization');
-      }
-      if (existingUser && (!existingUser.isActive || !existingUser.emailVerified || !existingUser.passwordHash)) {
-        throw new ConflictException('An account with this email is pending activation or inactive. Resolve its existing account invitation before creating another employee record.');
-      }
-      const existingMembership = existingUser ? await tx.organizationMembership.findUnique({ where: { userId_organizationId: { userId: existingUser.id, organizationId: orgId } }, select: { id: true, role: { select: { key: true } } } }) : null;
-      if (existingMembership && existingMembership.role?.key !== 'employee') {
-        throw new ConflictException('This account already has a different organization role and cannot be linked as an employee.');
-      }
-      const currentRegisteredUsers = await this.planEntitlements.countBillableUsers(tx, orgId);
-      if (!existingMembership) await this.planEntitlements.enforceRegisteredUserLimit(tx, orgId, currentRegisteredUsers + 1);
-      const currentEmployees = await this.planEntitlements.countBillableEmployees(tx, orgId);
-      await this.planEntitlements.enforceEmployeeLimit(tx, orgId, currentEmployees + 1);
-      await this.validateRelations(tx, orgId, {
-        branchId: dto.branchId,
-        departmentId: dto.departmentId,
-        designationId: dto.designationId,
-        managerId: dto.managerId,
-      });
+        const callbackStartedAt = performance.now();
+        try {
+          // Serialize employee creation per organization so concurrent requests
+          // cannot both pass a quota check at the same time.
+          await runPhase('organization_lock_acquisition', async () => {
+            await tx.$queryRaw`SELECT "id" FROM "Organization" WHERE "id" = ${orgId} FOR UPDATE`;
+            diagnostics.organizationLockAcquired = true;
+          });
 
-      // Preserve explicitly supplied employee IDs (for imports and admin entry).
-      // The organization row lock keeps the uniqueness check and insert atomic.
-      const employeeId = dto.employeeId?.trim() || await this.generateEmployeeId(orgId, tx);
+          const { existingUser, existingMembership } = await runPhase('identity_membership_checks', async () => {
+            const foundUser = await tx.user.findFirst({ where: { email: { equals: email, mode: 'insensitive' }, deletedAt: null }, select: { id: true, isActive: true, emailVerified: true, passwordHash: true } });
+            if (foundUser) {
+              const alreadyLinked = await tx.employeeProfile.findFirst({ where: { userId: foundUser.id, organizationId: orgId, deletedAt: null }, select: { id: true } });
+              if (alreadyLinked) throw new ConflictException('An employee record is already linked to this account in this organization');
+            }
+            if (foundUser && (!foundUser.isActive || !foundUser.emailVerified || !foundUser.passwordHash)) {
+              throw new ConflictException('An account with this email is pending activation or inactive. Resolve its existing account invitation before creating another employee record.');
+            }
+            const membership = foundUser ? await tx.organizationMembership.findUnique({ where: { userId_organizationId: { userId: foundUser.id, organizationId: orgId } }, select: { id: true, role: { select: { key: true } } } }) : null;
+            if (membership && membership.role?.key !== 'employee') {
+              throw new ConflictException('This account already has a different organization role and cannot be linked as an employee.');
+            }
+            return { existingUser: foundUser, existingMembership: membership };
+          });
 
-      const existing = await tx.employeeProfile.findFirst({
-        where: { organizationId: orgId, employeeId },
-      });
-      if (existing) throw new BadRequestException('Employee ID already exists');
+          await runPhase('billable_user_and_employee_entitlement_checks', async () => {
+            const currentRegisteredUsers = await this.planEntitlements.countBillableUsers(tx, orgId);
+            if (!existingMembership) await this.planEntitlements.enforceRegisteredUserLimit(tx, orgId, currentRegisteredUsers + 1);
+            const currentEmployees = await this.planEntitlements.countBillableEmployees(tx, orgId);
+            await this.planEntitlements.enforceEmployeeLimit(tx, orgId, currentEmployees + 1);
+          });
 
-      const employeeRole = await tx.role.findFirst({ where: { organizationId: orgId, key: 'employee', scope: 'ORGANIZATION' } });
-      if (!employeeRole) throw new ConflictException('The employee role is not configured for this organization');
-      const createdUser = existingUser
-        ?? await tx.user.create({ data: { email, firstName: dto.firstName, lastName: dto.lastName, phone: dto.phone, isActive: false, emailVerified: false } });
+          await runPhase('organization_relation_validation', () => this.validateRelations(tx, orgId, {
+            branchId: dto.branchId,
+            departmentId: dto.departmentId,
+            designationId: dto.designationId,
+            managerId: dto.managerId,
+          }));
 
-      if (!existingMembership) await tx.organizationMembership.create({
-        data: { userId: createdUser.id, organizationId: orgId, roleId: employeeRole.id, isActive: true, invitedById: user.sub, invitedAt: new Date() },
-      });
-      const rawActivationToken = existingUser ? null : randomToken();
-      const invitation = rawActivationToken ? await tx.organizationInvitation.create({
-        data: { organizationId: orgId, email, roleId: employeeRole.id, tokenHash: sha256(rawActivationToken), expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000), invitedById: user.sub, status: 'PENDING' },
-        select: { id: true, expiresAt: true },
-      }) : null;
+          const employeeId = await runPhase('employee_id_generation', async () => {
+            // Preserve explicitly supplied employee IDs (for imports and admin entry).
+            // The organization row lock keeps the uniqueness check and insert atomic.
+            const id = dto.employeeId?.trim() || await this.generateEmployeeId(orgId, tx);
+            const existing = await tx.employeeProfile.findFirst({ where: { organizationId: orgId, employeeId: id } });
+            if (existing) throw new BadRequestException('Employee ID already exists');
+            return id;
+          });
 
-      const profile = await tx.employeeProfile.create({
-        data: {
-          userId: createdUser.id,
-          organizationId: orgId,
-          employeeId,
-          branchId: dto.branchId,
-          departmentId: dto.departmentId,
-          designationId: dto.designationId,
-          hireDate: new Date(dto.hireDate),
-          employmentType: dto.employmentType,
-          employmentStatus: dto.employmentStatus ?? 'ACTIVE',
-          managerId: dto.managerId,
-          dateOfBirth: dto.dateOfBirth ? new Date(dto.dateOfBirth) : null,
-          gender: dto.gender,
-          nationality: dto.nationality,
-        },
-        include: {
-          user: { select: { id: true, firstName: true, lastName: true, email: true, phone: true, avatarUrl: true } },
-          department: { select: { id: true, name: true } },
-          designation: { select: { id: true, name: true } },
-          branch: { select: { id: true, name: true } },
-        },
-      });
+          const { createdUser, invitation, rawActivationToken } = await runPhase('user_membership_invitation_provisioning', async () => {
+            const employeeRole = await tx.role.findFirst({ where: { organizationId: orgId, key: 'employee', scope: 'ORGANIZATION' } });
+            if (!employeeRole) throw new ConflictException('The employee role is not configured for this organization');
+            const provisionedUser = existingUser
+              ?? await tx.user.create({ data: { email, firstName: dto.firstName, lastName: dto.lastName, phone: dto.phone, isActive: false, emailVerified: false } });
+            if (!existingMembership) await tx.organizationMembership.create({
+              data: { userId: provisionedUser.id, organizationId: orgId, roleId: employeeRole.id, isActive: true, invitedById: user.sub, invitedAt: new Date() },
+            });
+            const activationToken = existingUser ? null : randomToken();
+            const createdInvitation = activationToken ? await tx.organizationInvitation.create({
+              data: { organizationId: orgId, email, roleId: employeeRole.id, tokenHash: sha256(activationToken), expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000), invitedById: user.sub, status: 'PENDING' },
+              select: { id: true, expiresAt: true },
+            }) : null;
+            return { createdUser: provisionedUser, invitation: createdInvitation, rawActivationToken: activationToken };
+          });
 
-      await tx.employeeProfileDetails.create({
-        data: {
-          ...this.profileDetailsData(dto.profileDetails, dto.personalEmail),
-          organizationId: orgId,
-          employeeProfileId: profile.id,
-        },
-      });
+          const profile = await runPhase('employee_profile_and_related_records', async () => {
+            const createdProfile = await tx.employeeProfile.create({
+              data: {
+                userId: createdUser.id,
+                organizationId: orgId,
+                employeeId,
+                branchId: dto.branchId,
+                departmentId: dto.departmentId,
+                designationId: dto.designationId,
+                hireDate: new Date(dto.hireDate),
+                employmentType: dto.employmentType,
+                employmentStatus: dto.employmentStatus ?? 'ACTIVE',
+                managerId: dto.managerId,
+                dateOfBirth: dto.dateOfBirth ? new Date(dto.dateOfBirth) : null,
+                gender: dto.gender,
+                nationality: dto.nationality,
+              },
+              include: {
+                user: { select: { id: true, firstName: true, lastName: true, email: true, phone: true, avatarUrl: true } },
+                department: { select: { id: true, name: true } },
+                designation: { select: { id: true, name: true } },
+                branch: { select: { id: true, name: true } },
+              },
+            });
+            await tx.employeeProfileDetails.create({
+              data: { ...this.profileDetailsData(dto.profileDetails, dto.personalEmail), organizationId: orgId, employeeProfileId: createdProfile.id },
+            });
+            await tx.employmentRecord.create({
+              data: {
+                employeeProfileId: createdProfile.id,
+                organizationId: orgId,
+                effectiveFrom: new Date(dto.hireDate),
+                departmentId: dto.departmentId,
+                branchId: dto.branchId,
+                designationId: dto.designationId,
+                employmentType: dto.employmentType,
+                employmentStatus: dto.employmentStatus ?? 'ACTIVE',
+                changedById: user.sub,
+                reason: 'Initial hire',
+              },
+            });
+            return createdProfile;
+          });
 
-      await tx.employmentRecord.create({
-        data: {
-          employeeProfileId: profile.id,
-          organizationId: orgId,
-          effectiveFrom: new Date(dto.hireDate),
-          departmentId: dto.departmentId,
-          branchId: dto.branchId,
-          designationId: dto.designationId,
-          employmentType: dto.employmentType,
-          employmentStatus: dto.employmentStatus ?? 'ACTIVE',
-          changedById: user.sub,
-          reason: 'Initial hire',
-        },
-      });
+          await runPhase('audit_log_creation', () => tx.auditLog.create({ data: { userId: user.sub, organizationId: orgId, action: 'employee.create', entityType: 'EmployeeProfile', entityId: profile.id, newValues: { employeeId, email, status: invitation ? 'invitation_pending' : 'existing_account_linked' } } }).then(() => undefined));
 
-      await tx.auditLog.create({ data: { userId: user.sub, organizationId: orgId, action: 'employee.create', entityType: 'EmployeeProfile', entityId: profile.id, newValues: { employeeId, email, status: invitation ? 'invitation_pending' : 'existing_account_linked' } } });
-
-        const organization = await tx.organization.findUnique({ where: { id: orgId }, select: { name: true, email: true } });
-        let emailQueued = false;
-        if (invitation && rawActivationToken && this.email) {
-          const activationUrl = `${process.env.APP_URL || process.env.PUBLIC_APP_URL || 'http://localhost:3000'}/activate#token=${encodeURIComponent(rawActivationToken)}`;
-          emailQueued = Boolean(await this.email.enqueue(tx, { organizationId: orgId, recipient: email, category: 'EMPLOYEE_WELCOME', templateKey: 'employee_welcome', idempotencyKey: `employee-welcome:${invitation.id}`, relatedEntityType: 'OrganizationInvitation', relatedEntityId: invitation.id, data: { companyName: organization?.name ?? 'your workspace', supportEmail: organization?.email ?? '', employeeName: `${dto.firstName} ${dto.lastName}`, employeeId, loginEmail: email, activationUrl } }));
+          const { emailQueued, organizationName } = await runPhase('organization_details_and_email_outbox_enqueue', async () => {
+            const organization = await tx.organization.findUnique({ where: { id: orgId }, select: { name: true, email: true } });
+            let queued = false;
+            if (invitation && rawActivationToken && this.email) {
+              const activationUrl = `${process.env.APP_URL || process.env.PUBLIC_APP_URL || 'http://localhost:3000'}/activate#token=${encodeURIComponent(rawActivationToken)}`;
+              queued = Boolean(await this.email.enqueue(tx, { organizationId: orgId, recipient: email, category: 'EMPLOYEE_WELCOME', templateKey: 'employee_welcome', idempotencyKey: `employee-welcome:${invitation.id}`, relatedEntityType: 'OrganizationInvitation', relatedEntityId: invitation.id, data: { companyName: organization?.name ?? 'your workspace', supportEmail: organization?.email ?? '', employeeName: `${dto.firstName} ${dto.lastName}`, employeeId, loginEmail: email, activationUrl } }));
+            }
+            return { emailQueued: queued, organizationName: organization?.name ?? 'your workspace' };
+          });
+          return { profile, invitation, emailQueued, organizationName };
+        } finally {
+          diagnostics.totalTransactionCallbackDurationMs = Math.round((performance.now() - callbackStartedAt) * 100) / 100;
         }
-        return { profile, invitation, emailQueued, organizationName: organization?.name ?? 'your workspace' };
       });
-      if (!provisioned.invitation) return { ...provisioned.profile, accountProvisioning: 'LINKED_EXISTING', invitation: { status: 'NOT_REQUIRED', delivery: 'EXISTING_ACCOUNT_LINKED' } };
-      return { ...provisioned.profile, accountProvisioning: 'CREATED', invitation: { id: provisioned.invitation.id, status: 'PENDING', expiresAt: provisioned.invitation.expiresAt, delivery: provisioned.emailQueued ? 'QUEUED' : this.email ? 'DISABLED' : 'FAILED' } };
+      const result = !provisioned.invitation
+        ? { ...provisioned.profile, accountProvisioning: 'LINKED_EXISTING', invitation: { status: 'NOT_REQUIRED', delivery: 'EXISTING_ACCOUNT_LINKED' } }
+        : { ...provisioned.profile, accountProvisioning: 'CREATED', invitation: { id: provisioned.invitation.id, status: 'PENDING', expiresAt: provisioned.invitation.expiresAt, delivery: provisioned.emailQueued ? 'QUEUED' : this.email ? 'DISABLED' : 'FAILED' } };
+      emitDiagnostics('succeeded');
+      return result;
     } catch (error) {
+      emitDiagnostics('failed');
       if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
         const target = Array.isArray(error.meta?.target) ? error.meta.target.join(',') : String(error.meta?.target ?? '');
         if (/email/i.test(target)) throw new ConflictException('Email already in use');

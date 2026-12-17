@@ -124,7 +124,7 @@ export class EmployeesController {
   @Post()
   @Permissions('employees.create')
   create(@Req() req: AuthenticatedRequest, @Body() dto: CreateEmployeeDto) {
-    return this.service.create(req.user as JwtPayload, dto);
+    return this.service.create(req.user as JwtPayload, dto, (req as AuthenticatedRequest & { requestId?: string }).requestId);
   }
 
   @Post('import-csv')

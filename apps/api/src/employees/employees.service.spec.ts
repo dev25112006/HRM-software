@@ -1,5 +1,6 @@
 import { Test, TestingModule } from '@nestjs/testing';
 import { BadRequestException, ConflictException } from '@nestjs/common';
+import { Logger } from '@nestjs/common';
 import { EmployeesService } from './employees.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { PlanEntitlementService } from '../services/plan-entitlement.service';
@@ -11,6 +12,8 @@ describe('EmployeesService', () => {
   let prisma: any;
   let commerce: { sendEmployeeWelcomeInvitation: jest.Mock };
   let email: { enqueue: jest.Mock };
+  let diagnosticLog: jest.SpyInstance;
+  let diagnosticError: jest.SpyInstance;
 
   const user: any = {
     sub: 'user-1',
@@ -122,10 +125,14 @@ describe('EmployeesService', () => {
     }).compile();
 
     service = module.get<EmployeesService>(EmployeesService);
+    diagnosticLog = jest.spyOn(Logger.prototype, 'log').mockImplementation(() => undefined);
+    diagnosticError = jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
   });
 
+  afterEach(() => jest.restoreAllMocks());
+
   it('creates an employee and initial employment record', async () => {
-    const result = await service.create(user, createDto);
+    const result = await service.create(user, createDto, '123e4567-e89b-42d3-a456-426614174000');
 
     expect(prisma.user.create).toHaveBeenCalled();
     expect(prisma.employeeProfile.create).toHaveBeenCalled();
@@ -141,6 +148,71 @@ describe('EmployeesService', () => {
     expect(result.invitation.delivery).toBe('QUEUED');
     expect(result).not.toHaveProperty('invitation.activationPath');
     expect(email.enqueue).toHaveBeenCalledWith(prisma, expect.objectContaining({ organizationId: 'org-1', recipient: 'john@example.com', templateKey: 'employee_welcome', data: expect.objectContaining({ companyName: 'Acme Workspace', employeeName: 'John Doe', activationUrl: expect.stringContaining('#token=') }) }));
+    const successEvent = JSON.parse(diagnosticLog.mock.calls.at(-1)![0] as string);
+    expect(successEvent).toMatchObject({
+      event: 'employee.create.transaction_diagnostics',
+      requestId: '123e4567-e89b-42d3-a456-426614174000',
+      status: 'succeeded',
+      organizationLockAcquired: true,
+    });
+    expect(successEvent.totalTransactionCallbackDurationMs).toEqual(expect.any(Number));
+    expect(successEvent.currentPhaseDurationMs).toEqual(expect.any(Number));
+    expect(Object.values(successEvent.completedPhaseTimingsMs)).toHaveLength(9);
+    expect(Object.values(successEvent.completedPhaseTimingsMs).every((value: any) => typeof value === 'number')).toBe(true);
+    expect(JSON.stringify(successEvent)).not.toContain('John');
+    expect(JSON.stringify(successEvent)).not.toContain('john@example.com');
+  });
+
+  it('logs the failing phase and completed timings, then rethrows the original error for transaction rollback', async () => {
+    const originalError = new Error('employee data private@example.com Bearer very-secret-token');
+    let transactionRolledBack = false;
+    prisma.employeeProfile.create.mockRejectedValue(originalError);
+    prisma.$transaction.mockImplementation(async (callback: any) => {
+      try {
+        return await callback(prisma);
+      } catch (error) {
+        transactionRolledBack = true;
+        throw error;
+      }
+    });
+
+    await expect(service.create(user, createDto, '123e4567-e89b-42d3-a456-426614174000')).rejects.toBe(originalError);
+
+    expect(transactionRolledBack).toBe(true);
+    expect(prisma.employmentRecord.create).not.toHaveBeenCalled();
+    expect(diagnosticError).toHaveBeenCalledTimes(1);
+    const failureLog = diagnosticError.mock.calls[0]![0] as string;
+    const failureEvent = JSON.parse(failureLog);
+    expect(failureEvent).toMatchObject({
+      event: 'employee.create.transaction_diagnostics',
+      requestId: '123e4567-e89b-42d3-a456-426614174000',
+      status: 'failed',
+      currentPhase: 'employee_profile_and_related_records',
+      organizationLockAcquired: true,
+    });
+    expect(failureEvent.currentPhaseDurationMs).toEqual(expect.any(Number));
+    expect(failureEvent.totalTransactionCallbackDurationMs).toEqual(expect.any(Number));
+    expect(failureEvent.completedPhaseTimingsMs).toMatchObject({
+      organization_lock_acquisition: expect.any(Number),
+      identity_membership_checks: expect.any(Number),
+      billable_user_and_employee_entitlement_checks: expect.any(Number),
+      organization_relation_validation: expect.any(Number),
+      employee_id_generation: expect.any(Number),
+      user_membership_invitation_provisioning: expect.any(Number),
+    });
+    expect(failureEvent.completedPhaseTimingsMs).not.toHaveProperty('employee_profile_and_related_records');
+    expect(failureLog).not.toContain('private@example.com');
+    expect(failureLog).not.toContain('very-secret-token');
+    expect(failureLog).not.toContain('John');
+    expect(failureLog).not.toContain('org-1');
+  });
+
+  it('does not let a diagnostic logger failure replace the original transaction error', async () => {
+    const originalError = new Error('database failure');
+    prisma.employeeProfile.create.mockRejectedValue(originalError);
+    diagnosticError.mockImplementation(() => { throw new Error('logger unavailable'); });
+
+    await expect(service.create(user, createDto)).rejects.toBe(originalError);
   });
 
   it('persists personal contact and emergency details with the employee record', async () => {
