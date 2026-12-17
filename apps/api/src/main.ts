@@ -4,6 +4,7 @@ import { type INestApplication } from '@nestjs/common';
 import { config as loadEnv } from 'dotenv';
 import compression from 'compression';
 import { resolve } from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { EnvValidationError, validateEnv } from './config/env.validation';
 import { resolveHttpBinding } from './config/http-binding';
 import { PrismaRequestExceptionFilter } from './common/prisma-request-exception.filter';
@@ -74,7 +75,9 @@ async function bootstrap() {
     logStage('api.bootstrap.stage_started', { stage });
     const expressApp = app.getHttpAdapter().getInstance();
     expressApp.disable('x-powered-by');
-    app.use((_request: unknown, response: { setHeader(name: string, value: string): void }, next: () => void) => {
+    app.use((request: { requestId?: string }, response: { setHeader(name: string, value: string): void }, next: () => void) => {
+      request.requestId = randomUUID();
+      response.setHeader('X-Request-Id', request.requestId);
       response.setHeader('X-Content-Type-Options', 'nosniff');
       response.setHeader('X-Frame-Options', 'DENY');
       response.setHeader('Referrer-Policy', 'no-referrer');
@@ -118,7 +121,7 @@ async function bootstrap() {
         }
       },
       credentials: true,
-      exposedHeaders: ['X-Payslip-Success', 'X-Payslip-Failed'],
+      exposedHeaders: ['X-Payslip-Success', 'X-Payslip-Failed', 'X-Request-Id'],
       methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
       allowedHeaders: ['Content-Type', 'Authorization', 'Idempotency-Key', 'X-Payment-Timestamp', 'X-Payment-Signature'],
     });

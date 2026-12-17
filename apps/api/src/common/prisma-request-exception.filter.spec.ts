@@ -9,7 +9,7 @@ describe('PrismaRequestExceptionFilter', () => {
       status: jest.fn().mockReturnThis(),
       json: jest.fn((value: Record<string, unknown>) => Object.assign(body, value)),
     };
-    const request = { method: 'POST', route: { path: '/auth/login' } };
+    const request = { requestId: 'request-123', method: 'POST', route: { path: '/auth/login' } };
     const host = {
       switchToHttp: () => ({ getResponse: () => response, getRequest: () => request }),
     } as unknown as ArgumentsHost;
@@ -30,6 +30,7 @@ describe('PrismaRequestExceptionFilter', () => {
 
     expect(response.status).toHaveBeenCalledWith(503);
     expect(body).toMatchObject({ code: 'DATABASE_SCHEMA_UNAVAILABLE' });
+    expect(body.requestId).toBe('request-123');
     expect(JSON.stringify(body)).not.toContain('secret connection detail');
     expect(logger).toHaveBeenCalledWith(expect.stringContaining('DATABASE_SCHEMA_UNAVAILABLE'));
     expect(logger).not.toHaveBeenCalledWith(expect.stringContaining('secret connection detail'));
@@ -48,6 +49,50 @@ describe('PrismaRequestExceptionFilter', () => {
     expect(response.status).toHaveBeenCalledWith(503);
     expect(body).toMatchObject({ code: 'DATABASE_UNAVAILABLE' });
     expect(JSON.stringify(body)).not.toContain('secret connection detail');
+  });
+
+  it('classifies P2028 acquisition failures without logging raw transaction metadata', () => {
+    const { filter, host, logger } = setup();
+    const failure = new Prisma.PrismaClientKnownRequestError(
+      'Transaction API error: Unable to start a transaction in the given time.',
+      { code: 'P2028', clientVersion: '6.19.3', meta: { error: 'Unable to start a transaction in the given time.', secret: 'private' } },
+    );
+
+    filter.catch(failure, host);
+
+    expect(logger).toHaveBeenCalledWith(expect.stringContaining('"transactionFailure":"acquisition_timeout"'));
+    expect(logger).toHaveBeenCalledWith(expect.stringContaining('"prismaCode":"P2028"'));
+    expect(logger).not.toHaveBeenCalledWith(expect.stringContaining('private'));
+    expect(logger).not.toHaveBeenCalledWith(expect.stringContaining('maxWait exceeded'));
+  });
+
+  it('classifies canonical expired-transaction P2028 messages without logging raw details', () => {
+    const { filter, host, logger, response, body } = setup();
+    const failure = new Prisma.PrismaClientKnownRequestError(
+      'Transaction API error: Transaction already closed: A query cannot be executed on an expired transaction. The timeout for this transaction was 5000 ms, however 5001 ms passed since the start of the transaction. Consider increasing the interactive transaction timeout or doing less work in the transaction.',
+      { code: 'P2028', clientVersion: '6.19.3', meta: { cause: 'A query cannot be executed on an expired transaction for employee@example.com; token=private' } },
+    );
+
+    filter.catch(failure, host);
+
+    expect(logger).toHaveBeenCalledWith(expect.stringContaining('"transactionFailure":"transaction_expired"'));
+    expect(logger).not.toHaveBeenCalledWith(expect.stringContaining('employee@example.com'));
+    expect(logger).not.toHaveBeenCalledWith(expect.stringContaining('token=private'));
+    expect(response.status).toHaveBeenCalledWith(500);
+    expect(body).toMatchObject({ code: 'DATABASE_OPERATION_FAILED', requestId: 'request-123' });
+    expect(JSON.stringify(body)).not.toContain('expired transaction');
+  });
+
+  it('classifies P2028 closed transactions from safe lifecycle text', () => {
+    const { filter, host, logger } = setup();
+    const failure = new Prisma.PrismaClientKnownRequestError(
+      'Transaction API error: Transaction already closed: A query cannot be executed on a committed transaction.',
+      { code: 'P2028', clientVersion: '6.19.3', meta: { cause: 'Transaction already closed' } },
+    );
+
+    filter.catch(failure, host);
+
+    expect(logger).toHaveBeenCalledWith(expect.stringContaining('"transactionFailure":"transaction_closed"'));
   });
 
   it('preserves intentional HTTP exceptions without logging them as unexpected failures', () => {
@@ -70,6 +115,7 @@ describe('PrismaRequestExceptionFilter', () => {
     expect(JSON.stringify(body)).not.toContain('very-secret');
     expect(logger).toHaveBeenCalledWith(expect.stringContaining('POST'));
     expect(logger).toHaveBeenCalledWith(expect.stringContaining('/auth/login'));
+    expect(logger).toHaveBeenCalledWith(expect.stringContaining('request-123'));
     expect(logger).not.toHaveBeenCalledWith(expect.stringContaining('very-secret'));
   });
 });
