@@ -41,9 +41,20 @@ type EmployeeCreateDiagnostics = {
   currentPhase: EmployeeCreatePhase | 'transaction_acquisition';
   currentPhaseDurationMs: number;
   completedPhaseTimingsMs: Partial<Record<EmployeeCreatePhase, number>>;
+  provisioningOperationTimingsMs: Partial<Record<EmployeeCreateProvisioningOperation, number>>;
+  currentProvisioningOperation: EmployeeCreateProvisioningOperation | null;
+  currentProvisioningOperationDurationMs: number;
   totalTransactionCallbackDurationMs: number | null;
   organizationLockAcquired: boolean;
 };
+
+type EmployeeCreateProvisioningOperation =
+  | 'employee_role_lookup'
+  | 'user_creation'
+  | 'existing_user_reuse'
+  | 'membership_creation'
+  | 'existing_membership_reuse'
+  | 'invitation_creation';
 
 @Injectable()
 export class EmployeesService {
@@ -591,6 +602,9 @@ export class EmployeesService {
       currentPhase: 'transaction_acquisition',
       currentPhaseDurationMs: 0,
       completedPhaseTimingsMs: {},
+      provisioningOperationTimingsMs: {},
+      currentProvisioningOperation: null,
+      currentProvisioningOperationDurationMs: 0,
       totalTransactionCallbackDurationMs: null,
       organizationLockAcquired: false,
     };
@@ -611,6 +625,29 @@ export class EmployeesService {
         throw error;
       }
     };
+    const runProvisioningOperation = async <T>(
+      operationName: EmployeeCreateProvisioningOperation,
+      operation: () => Promise<T>,
+    ): Promise<T> => {
+      diagnostics.currentProvisioningOperation = operationName;
+      const startedAt = performance.now();
+      try {
+        const result = await operation();
+        const durationMs = Math.round((performance.now() - startedAt) * 100) / 100;
+        diagnostics.provisioningOperationTimingsMs[operationName] = durationMs;
+        diagnostics.currentProvisioningOperation = null;
+        diagnostics.currentProvisioningOperationDurationMs = 0;
+        return result;
+      } catch (error) {
+        diagnostics.currentProvisioningOperationDurationMs = Math.round((performance.now() - startedAt) * 100) / 100;
+        throw error;
+      }
+    };
+    const recordProvisioningReuse = (operationName: 'existing_user_reuse' | 'existing_membership_reuse') => {
+      diagnostics.provisioningOperationTimingsMs[operationName] = 0;
+      diagnostics.currentProvisioningOperation = null;
+      diagnostics.currentProvisioningOperationDurationMs = 0;
+    };
     const emitDiagnostics = (status: 'succeeded' | 'failed') => {
       const totalTransactionDurationMs = Math.round((performance.now() - transactionInvocationStartedAt) * 100) / 100;
       const currentPhaseDurationMs = diagnostics.totalTransactionCallbackDurationMs === null && diagnostics.currentPhase === 'transaction_acquisition'
@@ -623,6 +660,9 @@ export class EmployeesService {
           status,
           currentPhase: diagnostics.currentPhase,
           currentPhaseDurationMs,
+          currentProvisioningOperation: diagnostics.currentProvisioningOperation,
+          currentProvisioningOperationDurationMs: diagnostics.currentProvisioningOperationDurationMs,
+          provisioningOperationTimingsMs: diagnostics.provisioningOperationTimingsMs,
           totalTransactionCallbackDurationMs: diagnostics.totalTransactionCallbackDurationMs,
           totalTransactionDurationMs,
           organizationLockAcquired: diagnostics.organizationLockAcquired,
@@ -696,36 +736,29 @@ export class EmployeesService {
           });
 
           const { createdUser, invitation, rawActivationToken } = await runPhase('user_membership_invitation_provisioning', async () => {
-            const employeeRole = await tx.role.findFirst({ where: { organizationId: orgId, key: 'employee', scope: 'ORGANIZATION' } });
+            diagnostics.currentProvisioningOperation = null;
+            const employeeRole = await runProvisioningOperation('employee_role_lookup', () => tx.role.findFirst({ where: { organizationId: orgId, key: 'employee', scope: 'ORGANIZATION' }, select: { id: true } }));
             if (!employeeRole) throw new ConflictException('The employee role is not configured for this organization');
-            const provisionedUser = existingUser
-              ?? await tx.user.create({
-                data: {
-                  email,
-                  firstName: dto.firstName,
-                  lastName: dto.lastName,
-                  phone: dto.phone,
-                  isActive: false,
-                  emailVerified: false,
-                  memberships: {
-                    create: {
-                      organization: { connect: { id: orgId } },
-                      role: { connect: { id_organizationId: { id: employeeRole.id, organizationId: orgId } } },
-                      invitedBy: { connect: { id: user.sub } },
-                      isActive: true,
-                      invitedAt: new Date(),
-                    },
-                  },
-                },
-              });
-            if (existingUser && !existingMembership) await tx.organizationMembership.create({
+            let provisionedUser: { id: string };
+            if (existingUser) {
+              recordProvisioningReuse('existing_user_reuse');
+              provisionedUser = existingUser;
+            } else {
+              provisionedUser = await runProvisioningOperation('user_creation', () => tx.user.create({
+                data: { email, firstName: dto.firstName, lastName: dto.lastName, phone: dto.phone, isActive: false, emailVerified: false },
+              }));
+            }
+            if (!existingMembership) await runProvisioningOperation('membership_creation', () => tx.organizationMembership.create({
               data: { userId: provisionedUser.id, organizationId: orgId, roleId: employeeRole.id, isActive: true, invitedById: user.sub, invitedAt: new Date() },
-            });
+            }));
+            else recordProvisioningReuse('existing_membership_reuse');
             const activationToken = existingUser ? null : randomToken();
-            const createdInvitation = activationToken ? await tx.organizationInvitation.create({
+            const createdInvitation = activationToken ? await runProvisioningOperation('invitation_creation', () => tx.organizationInvitation.create({
               data: { organizationId: orgId, email, roleId: employeeRole.id, tokenHash: sha256(activationToken), expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000), invitedById: user.sub, status: 'PENDING' },
               select: { id: true, expiresAt: true },
-            }) : null;
+            })) : null;
+            if (!activationToken) diagnostics.provisioningOperationTimingsMs.invitation_creation = 0;
+            diagnostics.currentProvisioningOperation = null;
             return { createdUser: provisionedUser, invitation: createdInvitation, rawActivationToken: activationToken };
           });
 

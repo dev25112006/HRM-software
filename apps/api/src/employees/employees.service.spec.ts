@@ -139,12 +139,12 @@ describe('EmployeesService', () => {
     expect(prisma.$queryRaw.mock.calls[0]![0].join(' ')).toContain('FOR UPDATE');
     expect(prisma.employeeProfile.create).toHaveBeenCalled();
     expect(prisma.employeeProfile.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ organizationId: 'org-1', employeeId: 'EMP-0002' }) }));
-    expect(prisma.user.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ memberships: { create: expect.objectContaining({
-      organization: { connect: { id: 'org-1' } },
-      role: { connect: { id_organizationId: { id: 'role-employee', organizationId: 'org-1' } } },
-      invitedBy: { connect: { id: 'user-1' } },
-      isActive: true,
-    }) } }) }));
+    expect(prisma.user.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({
+      email: 'john@example.com', isActive: false, emailVerified: false,
+    }) }));
+    expect(prisma.organizationMembership.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({
+      userId: 'new-user', organizationId: 'org-1', roleId: 'role-employee', invitedById: 'user-1', isActive: true,
+    }) }));
     expect(prisma.organizationInvitation.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ organizationId: 'org-1', email: 'john@example.com', roleId: 'role-employee', status: 'PENDING' }) }));
     expect(prisma.employeeProfile.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({
       profileDetails: { create: expect.any(Object) },
@@ -165,6 +165,13 @@ describe('EmployeesService', () => {
     expect(successEvent.currentPhaseDurationMs).toEqual(expect.any(Number));
     expect(Object.values(successEvent.completedPhaseTimingsMs)).toHaveLength(9);
     expect(Object.values(successEvent.completedPhaseTimingsMs).every((value: any) => typeof value === 'number')).toBe(true);
+    expect(successEvent.provisioningOperationTimingsMs).toMatchObject({
+      employee_role_lookup: expect.any(Number),
+      user_creation: expect.any(Number),
+      membership_creation: expect.any(Number),
+      invitation_creation: expect.any(Number),
+    });
+    expect(successEvent.currentProvisioningOperation).toBeNull();
     expect(JSON.stringify(successEvent)).not.toContain('John');
     expect(JSON.stringify(successEvent)).not.toContain('john@example.com');
   });
@@ -336,6 +343,92 @@ describe('EmployeesService', () => {
     expect(prisma.user.create).not.toHaveBeenCalled();
     expect(prisma.organizationMembership.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ userId: 'existing-user', organizationId: 'org-1', roleId: 'role-employee' }) }));
     expect(prisma.organizationInvitation.create).not.toHaveBeenCalled();
+  });
+
+  it('reuses an existing employee membership without creating a duplicate', async () => {
+    prisma.user.findFirst.mockResolvedValue({ id: 'existing-user', isActive: true, emailVerified: true, passwordHash: 'secure-hash' });
+    prisma.organizationMembership.findUnique.mockResolvedValue({ id: 'membership-1', role: { key: 'employee' } });
+
+    const result = await service.create(user, createDto);
+
+    expect(prisma.user.create).not.toHaveBeenCalled();
+    expect(prisma.organizationMembership.create).not.toHaveBeenCalled();
+    expect(prisma.organizationInvitation.create).not.toHaveBeenCalled();
+    expect(result.accountProvisioning).toBe('LINKED_EXISTING');
+    const event = JSON.parse(diagnosticLog.mock.calls.at(-1)![0] as string);
+    expect(event.provisioningOperationTimingsMs).toMatchObject({
+      employee_role_lookup: expect.any(Number),
+      existing_user_reuse: 0,
+      existing_membership_reuse: 0,
+      invitation_creation: 0,
+    });
+  });
+
+  it('rolls back provisioning when membership creation fails and reports that operation', async () => {
+    const originalError = new Error('membership failure with private@example.com');
+    let transactionRolledBack = false;
+    prisma.organizationMembership.create.mockRejectedValue(originalError);
+    prisma.$transaction.mockImplementation(async (callback: any) => {
+      try {
+        return await callback(prisma);
+      } catch (error) {
+        transactionRolledBack = true;
+        throw error;
+      }
+    });
+
+    await expect(service.create(user, createDto)).rejects.toBe(originalError);
+
+    expect(transactionRolledBack).toBe(true);
+    expect(prisma.organizationInvitation.create).not.toHaveBeenCalled();
+    expect(prisma.employeeProfile.create).not.toHaveBeenCalled();
+    const failureEvent = JSON.parse(diagnosticError.mock.calls.at(-1)![0] as string);
+    expect(failureEvent).toMatchObject({ status: 'failed', currentPhase: 'user_membership_invitation_provisioning', currentProvisioningOperation: 'membership_creation' });
+    expect(failureEvent.currentProvisioningOperationDurationMs).toEqual(expect.any(Number));
+    expect(failureEvent.provisioningOperationTimingsMs).toMatchObject({ employee_role_lookup: expect.any(Number), user_creation: expect.any(Number) });
+    expect(JSON.stringify(failureEvent)).not.toContain('private@example.com');
+  });
+
+  it('serializes concurrent employee creation under the organization lock and generates distinct IDs', async () => {
+    let lockTail = Promise.resolve();
+    const createdIds: string[] = [];
+    prisma.employeeProfile.count.mockImplementation(async () => createdIds.length);
+    prisma.employeeProfile.findFirst.mockImplementation(async ({ where }: any) => {
+      if (where?.id === 'mgr-1') return { id: 'mgr-1' };
+      return createdIds.includes(where?.employeeId) ? { id: where.employeeId } : null;
+    });
+    prisma.employeeProfile.create.mockImplementation(async ({ data }: any) => {
+      createdIds.push(data.employeeId);
+      return { id: `profile-${createdIds.length}`, employeeId: data.employeeId };
+    });
+    prisma.$transaction.mockImplementation(async (callback: any) => {
+      let release: (() => void) | undefined;
+      const tx = {
+        ...prisma,
+        $queryRaw: async (query: TemplateStringsArray, orgId?: string) => {
+          if (query.join('').includes('FOR UPDATE')) {
+            const previous = lockTail;
+            lockTail = new Promise<void>((resolve) => { release = resolve; });
+            await previous;
+            return [{ id: orgId, settings: {}, name: 'Acme Workspace', email: null, deletedAt: null }];
+          }
+          return [];
+        },
+      };
+      try {
+        return await callback(tx);
+      } finally {
+        release?.();
+      }
+    });
+
+    const [first, second] = await Promise.all([
+      service.create(user, { ...createDto, employeeId: undefined, managerId: undefined, workEmail: 'one@example.com' }),
+      service.create(user, { ...createDto, employeeId: undefined, managerId: undefined, workEmail: 'two@example.com' }),
+    ]);
+
+    expect([first.employeeId, second.employeeId].sort()).toEqual(['EMP-0001', 'EMP-0002']);
+    expect(new Set(createdIds).size).toBe(2);
   });
 
   it('preserves configured employee ID prefix and the count-based next available sequence', async () => {
