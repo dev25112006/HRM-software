@@ -17,6 +17,13 @@ import { DocumentStorage } from '../documents/document-storage';
 import { UploadedFile } from '../common/uploaded-file';
 
 export const PROFILE_PHOTO_MAX_BYTES = 5 * 1024 * 1024;
+const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+function matchesImageSignature(file: UploadedFile): boolean {
+  if (file.mimetype === 'image/png') return file.buffer.length >= PNG_SIGNATURE.length && file.buffer.subarray(0, PNG_SIGNATURE.length).equals(PNG_SIGNATURE);
+  if (file.mimetype === 'image/jpeg') return file.buffer.length >= 4 && file.buffer[0] === 0xff && file.buffer[1] === 0xd8 && file.buffer[2] === 0xff && file.buffer.at(-2) === 0xff && file.buffer.at(-1) === 0xd9;
+  return false;
+}
 
 @Injectable()
 export class SettingsService {
@@ -36,6 +43,7 @@ export class SettingsService {
     if (file.buffer.length > this.getProfilePhotoLimitBytes()) throw new BadRequestException(`Profile images must be ${(this.getProfilePhotoLimitBytes() / (1024 * 1024)).toFixed(0)} MB or smaller`);
     const extension = /\.([a-z0-9]+)$/i.exec(file.originalname)?.[1]?.toLowerCase();
     if (!['image/png', 'image/jpeg'].includes(file.mimetype) || !['png', 'jpg', 'jpeg'].includes(extension ?? '') || (file.mimetype === 'image/png' && extension !== 'png') || (file.mimetype === 'image/jpeg' && !['jpg', 'jpeg'].includes(extension ?? ''))) throw new BadRequestException('Profile images must be PNG or JPG/JPEG files with a matching extension');
+    if (!matchesImageSignature(file)) throw new BadRequestException('The selected file content does not match a PNG or JPG image');
     const stored = await storage.save(file, { organizationId, ownerId: userId, category: 'profile-photos' });
     const reference = `profile-photo:${file.mimetype}:${stored.storageKey}`;
     const previousAvatarRef: { value: string | null } = { value: null };
@@ -93,6 +101,7 @@ export class SettingsService {
     if (!file?.buffer?.length) throw new BadRequestException('Select a PNG or JPG company logo');
     const extension = /\.([a-z0-9]+)$/i.exec(file.originalname)?.[1]?.toLowerCase();
     if (!['image/png', 'image/jpeg'].includes(file.mimetype) || !['png', 'jpg', 'jpeg'].includes(extension ?? '') || (file.mimetype === 'image/png' && extension !== 'png') || (file.mimetype === 'image/jpeg' && !['jpg', 'jpeg'].includes(extension ?? ''))) throw new BadRequestException('Company logos must be PNG or JPG/JPEG files with a matching extension');
+    if (!matchesImageSignature(file)) throw new BadRequestException('The selected file content does not match a PNG or JPG image');
     const stored = await storage.save(file, { organizationId, ownerId: userId, category: 'company-branding' });
     const reference = `company-logo:${file.mimetype}:${stored.storageKey}`;
     const current = this.getSettingsObject(membership.organization.settings);

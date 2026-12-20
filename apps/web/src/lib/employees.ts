@@ -122,6 +122,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     try {
       const body = await res.json();
       message = body?.message ?? body?.error ?? message;
+      if (typeof body?.requestId === 'string') message = `${message} (reference: ${body.requestId})`;
     } catch {
       // ignore
     }

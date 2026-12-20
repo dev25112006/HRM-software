@@ -1,4 +1,4 @@
-import { BadRequestException, ConflictException, ForbiddenException } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { SettingsService } from './settings.service';
 import { hashPassword } from '../auth/crypto';
@@ -246,15 +246,57 @@ describe('SettingsService role boundaries', () => {
     prisma.organization.update.mockResolvedValue({});
     prisma.auditLog.create.mockResolvedValue({});
     storage.save.mockResolvedValue({ storageKey: 'new-logo.enc' });
-    const result = await service.uploadOrganizationLogo('org-1', 'admin-1', { originalname: 'brand.png', mimetype: 'image/png', buffer: Buffer.from('png') });
+    const result = await service.uploadOrganizationLogo('org-1', 'admin-1', { originalname: 'brand.png', mimetype: 'image/png', buffer: Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]) });
     expect(result.companyLogoRef).toBe('company-logo:image/png:new-logo.enc');
     expect(prisma.organizationMembership.findFirst).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({ organizationId: 'org-1', userId: 'admin-1' }) }));
     expect(prisma.organization.update).toHaveBeenCalledWith(expect.objectContaining({ where: { id: 'org-1' }, data: { settings: expect.objectContaining({ previous: true, companyLogoRef: 'company-logo:image/png:new-logo.enc' }) } }));
     expect(storage.remove).toHaveBeenCalledWith('old.enc');
   });
 
+  it('retrieves a logo only through an active membership in the requested organization', async () => {
+    prisma.organizationMembership.findFirst.mockResolvedValue({ organization: { settings: { companyLogoRef: 'company-logo:image/png:11111111-1111-4111-8111-111111111111.enc' } } });
+    storage.read.mockResolvedValue(Buffer.from('png'));
+    await expect(service.readOrganizationLogo('org-a', 'member-a')).resolves.toEqual({ buffer: Buffer.from('png'), mimeType: 'image/png' });
+    expect(prisma.organizationMembership.findFirst).toHaveBeenCalledWith(expect.objectContaining({ where: { organizationId: 'org-a', userId: 'member-a', isActive: true, organization: { deletedAt: null } } }));
+    expect(storage.read).toHaveBeenCalledWith('11111111-1111-4111-8111-111111111111.enc');
+  });
+
+  it('rejects logo retrieval without an active organization membership', async () => {
+    prisma.organizationMembership.findFirst.mockResolvedValue(null);
+    await expect(service.readOrganizationLogo('org-a', 'member-b')).rejects.toBeInstanceOf(ForbiddenException);
+    expect(storage.read).not.toHaveBeenCalled();
+  });
+
+  it('retrieves a profile photo only when both users belong to the authenticated organization', async () => {
+    prisma.organizationMembership.findFirst.mockResolvedValue({ id: 'membership-a' });
+    prisma.user.findFirst.mockResolvedValue({ avatarUrl: 'profile-photo:image/jpeg:22222222-2222-4222-8222-222222222222.enc' });
+    storage.read.mockResolvedValue(Buffer.from('jpeg'));
+    await expect(service.readProfilePhoto({ sub: 'actor-a', orgId: 'org-a', permissions: ['employees.view'] }, 'employee-a')).resolves.toEqual({ buffer: Buffer.from('jpeg'), mimeType: 'image/jpeg' });
+    expect(prisma.organizationMembership.findFirst).toHaveBeenCalledWith(expect.objectContaining({ where: { organizationId: 'org-a', userId: 'actor-a', isActive: true } }));
+    expect(prisma.user.findFirst).toHaveBeenCalledWith(expect.objectContaining({ where: { id: 'employee-a', isActive: true, memberships: { some: { organizationId: 'org-a', isActive: true } } } }));
+    expect(storage.read).toHaveBeenCalledWith('22222222-2222-4222-8222-222222222222.enc');
+  });
+
+  it('rejects cross-organization profile photo reads before accessing storage', async () => {
+    prisma.organizationMembership.findFirst.mockResolvedValue(null);
+    prisma.user.findFirst.mockResolvedValue(null);
+    await expect(service.readProfilePhoto({ sub: 'actor-a', orgId: 'org-a', role: 'org_admin' }, 'employee-b')).rejects.toBeInstanceOf(NotFoundException);
+    expect(storage.read).not.toHaveBeenCalled();
+  });
+
   it('rejects unsupported profile image types before storing any file', async () => {
     await expect(service.uploadOwnProfilePhoto('user-1', 'org-1', { originalname: 'avatar.svg', mimetype: 'image/svg+xml', buffer: Buffer.from('<svg/>') })).rejects.toThrow('Profile images must be PNG or JPG/JPEG files with a matching extension');
+    expect(storage.save).not.toHaveBeenCalled();
+  });
+
+  it('rejects image data whose bytes do not match its declared image type', async () => {
+    await expect(service.uploadOwnProfilePhoto('user-1', 'org-1', { originalname: 'avatar.png', mimetype: 'image/png', buffer: Buffer.from('not actually png') })).rejects.toThrow('file content does not match');
+    expect(storage.save).not.toHaveBeenCalled();
+  });
+
+  it('rejects a company logo with invalid image bytes before storing it', async () => {
+    prisma.organizationMembership.findFirst.mockResolvedValue({ role: { key: 'org_admin', permissions: [] }, organization: { id: 'org-1', settings: {} } });
+    await expect(service.uploadOrganizationLogo('org-1', 'admin-1', { originalname: 'brand.png', mimetype: 'image/png', buffer: Buffer.from('not actually png') })).rejects.toThrow('file content does not match');
     expect(storage.save).not.toHaveBeenCalled();
   });
 
@@ -265,7 +307,7 @@ describe('SettingsService role boundaries', () => {
     prisma.user.update.mockResolvedValue({});
     prisma.auditLog.create.mockResolvedValue({});
     storage.save.mockResolvedValue({ storageKey: 'five-mb-photo.enc' });
-    await expect(service.uploadOwnProfilePhoto('user-1', 'org-1', { originalname: 'avatar.png', mimetype: 'image/png', buffer: Buffer.alloc(5 * 1024 * 1024) })).resolves.toEqual({ profilePhoto: 'profile-photo:image/png:five-mb-photo.enc' });
+    await expect(service.uploadOwnProfilePhoto('user-1', 'org-1', { originalname: 'avatar.png', mimetype: 'image/png', buffer: Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(5 * 1024 * 1024 - 8)]) })).resolves.toEqual({ profilePhoto: 'profile-photo:image/png:five-mb-photo.enc' });
     jest.clearAllMocks();
     await expect(service.uploadOwnProfilePhoto('user-1', 'org-1', { originalname: 'avatar.png', mimetype: 'image/png', buffer: Buffer.alloc(5 * 1024 * 1024 + 1) })).rejects.toBeInstanceOf(BadRequestException);
     expect(storage.save).not.toHaveBeenCalled();
@@ -292,7 +334,7 @@ describe('SettingsService role boundaries', () => {
     await expect(service.uploadOwnProfilePhoto('user-1', 'org-1', {
       originalname: 'avatar.png',
       mimetype: 'image/png',
-      buffer: Buffer.alloc(45),
+      buffer: Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
     })).resolves.toEqual({ profilePhoto: 'profile-photo:image/png:new-photo.enc' });
 
     expect(prisma.user.update).toHaveBeenCalledWith({
