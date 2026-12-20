@@ -145,6 +145,26 @@ describe('EmailService', () => {
     expect(client.emailNotification.upsert).toHaveBeenCalled();
   });
 
+  it('queues SYSTEM_TEST messages even when account-access invitations are disabled', async () => {
+    prisma.organization.findUnique = jest.fn().mockResolvedValue({ name: 'Acme' });
+    prisma.emailConfiguration.findUnique.mockResolvedValue({ notificationSettings: { accountAccess: false } });
+    prisma.emailNotification.upsert.mockResolvedValue({ id: 'test-mail-1' });
+
+    await expect(service.sendTest(admin, 'controlled@example.test')).resolves.toMatchObject({ queued: true });
+
+    expect(prisma.emailNotification.upsert).toHaveBeenCalledWith(expect.objectContaining({
+      create: expect.objectContaining({ category: 'SYSTEM_TEST', recipient: 'controlled@example.test' }),
+    }));
+  });
+
+  it('does not report a suppressed test message as queued', async () => {
+    prisma.organization.findUnique = jest.fn().mockResolvedValue({ name: 'Acme' });
+    jest.spyOn(service, 'enqueue').mockResolvedValueOnce(null);
+
+    await expect(service.sendTest(admin, 'controlled@example.test')).rejects.toThrow('not added to the email queue');
+    expect(prisma.auditLog.create).not.toHaveBeenCalled();
+  });
+
   it('never returns the SMTP password and encrypts it when configuration is saved', async () => {
     const configuration = { id: 'config-1', notificationSettings: {} };
     prisma.emailConfiguration.upsert.mockResolvedValue(configuration);

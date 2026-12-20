@@ -175,7 +175,17 @@ export class EmailService implements OnModuleInit, OnModuleDestroy {
     if (input.organizationId && input.templateKey !== 'password_reset' && input.templateKey !== 'password_reset_confirmation') {
       const config = await this.organizationEmailConfiguration(client, input.organizationId, { notificationSettings: true });
       const prefs = config?.notificationSettings && typeof config.notificationSettings === 'object' && !Array.isArray(config.notificationSettings) ? config.notificationSettings as Record<string, boolean> : {};
-      const prefKey = input.templateKey === 'employee_welcome' ? 'employeeWelcome' : input.templateKey === 'account_access' ? 'accountAccess' : input.templateKey.startsWith('interview_') ? 'interviewNotifications' : input.templateKey === 'payslip_available' ? 'payslipNotifications' : undefined;
+      const prefKey = input.category === 'SYSTEM_TEST'
+        ? undefined
+        : input.templateKey === 'employee_welcome'
+          ? 'employeeWelcome'
+          : input.templateKey === 'account_access'
+            ? 'accountAccess'
+            : input.templateKey.startsWith('interview_')
+              ? 'interviewNotifications'
+              : input.templateKey === 'payslip_available'
+                ? 'payslipNotifications'
+                : undefined;
       if (prefKey && prefs[prefKey] === false) return null;
     }
     const organizationTemplate = input.organizationId
@@ -349,7 +359,8 @@ export class EmailService implements OnModuleInit, OnModuleDestroy {
     const org = await this.prisma.organization.findUnique({ where: { id: actor.orgId! }, select: { name: true } });
     const id = randomUUID();
     await this.prisma.$transaction(async (tx) => {
-      await this.enqueue(tx, { organizationId: actor.orgId!, recipient, category: 'SYSTEM_TEST', templateKey: 'account_access', idempotencyKey: `email-test:${id}`, data: { companyName: org?.name || 'People Pilot', employeeName: 'Administrator', loginEmail: recipient, activationUrl: this.appUrl('/login'), loginUrl: this.appUrl('/login') }, relatedEntityType: 'EmailTest', relatedEntityId: id });
+      const queued = await this.enqueue(tx, { organizationId: actor.orgId!, recipient, category: 'SYSTEM_TEST', templateKey: 'account_access', idempotencyKey: `email-test:${id}`, data: { companyName: org?.name || 'People Pilot', employeeName: 'Administrator', loginEmail: recipient, activationUrl: this.appUrl('/login'), loginUrl: this.appUrl('/login') }, relatedEntityType: 'EmailTest', relatedEntityId: id });
+      if (!queued) throw new ServiceUnavailableException('The test message was not added to the email queue');
       await tx.auditLog.create({ data: { userId: actor.sub, organizationId: actor.orgId, action: 'email.test.queued', entityType: 'EmailTest', entityId: id } });
     });
     return { queued: true, id };
