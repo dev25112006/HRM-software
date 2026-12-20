@@ -241,6 +241,33 @@ describe('EmployeesService', () => {
     expect(failureLog).not.toContain('org-1');
   });
 
+  it('rolls back employee creation when the audit log fails', async () => {
+    const originalError = new Error('audit log unavailable');
+    let transactionRolledBack = false;
+    prisma.auditLog.create.mockRejectedValue(originalError);
+    prisma.$transaction.mockImplementation(async (callback: any, _options?: any) => {
+      try {
+        return await callback(prisma);
+      } catch (error) {
+        transactionRolledBack = true;
+        throw error;
+      }
+    });
+
+    await expect(service.create(user, createDto)).rejects.toBe(originalError);
+
+    expect(transactionRolledBack).toBe(true);
+    expect(prisma.employeeProfile.create).toHaveBeenCalledTimes(1);
+    expect(email.enqueue).not.toHaveBeenCalled();
+    const failureEvent = JSON.parse(diagnosticError.mock.calls.at(-1)![0] as string);
+    expect(failureEvent).toMatchObject({
+      event: 'employee.create.transaction_diagnostics',
+      status: 'failed',
+      currentPhase: 'audit_log_creation',
+      organizationLockAcquired: true,
+    });
+  });
+
   it('does not let a diagnostic logger failure replace the original transaction error', async () => {
     const originalError = new Error('database failure');
     prisma.employeeProfile.create.mockRejectedValue(originalError);
