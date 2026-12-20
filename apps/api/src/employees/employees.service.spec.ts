@@ -10,6 +10,7 @@ import { EmailService } from '../email/email.service';
 describe('EmployeesService', () => {
   let service: EmployeesService;
   let prisma: any;
+  let planEntitlements: { enforceEmployeeCreationEntitlements: jest.Mock };
   let commerce: { sendEmployeeWelcomeInvitation: jest.Mock };
   let email: { enqueue: jest.Mock };
   let diagnosticLog: jest.SpyInstance;
@@ -55,6 +56,7 @@ describe('EmployeesService', () => {
   beforeEach(async () => {
     commerce = { sendEmployeeWelcomeInvitation: jest.fn().mockResolvedValue({ status: 'SENT', sent: true }) };
     email = { enqueue: jest.fn().mockResolvedValue({ id: 'email-1', status: 'PENDING' }) };
+    planEntitlements = { enforceEmployeeCreationEntitlements: jest.fn().mockResolvedValue(undefined) };
     prisma = {
       $transaction: jest.fn(async (cb: any, _options?: any) => cb(prisma)),
       $queryRaw: jest.fn((query: TemplateStringsArray, employeeId?: string) => {
@@ -118,7 +120,7 @@ describe('EmployeesService', () => {
       providers: [
         EmployeesService,
         { provide: PrismaService, useValue: prisma },
-        { provide: PlanEntitlementService, useValue: { enforceEmployeeCreationEntitlements: jest.fn().mockResolvedValue(undefined) } },
+        { provide: PlanEntitlementService, useValue: planEntitlements },
         { provide: CommerceService, useValue: commerce },
         { provide: EmailService, useValue: email },
       ],
@@ -266,6 +268,19 @@ describe('EmployeesService', () => {
       currentPhase: 'audit_log_creation',
       organizationLockAcquired: true,
     });
+  });
+
+  it('stops employee provisioning when the entitlement service rejects the quota', async () => {
+    const quotaError = new BadRequestException('Employee limit exceeded for the assigned plan');
+    planEntitlements.enforceEmployeeCreationEntitlements.mockRejectedValue(quotaError);
+
+    await expect(service.create(user, createDto)).rejects.toBe(quotaError);
+
+    expect(planEntitlements.enforceEmployeeCreationEntitlements).toHaveBeenCalledWith(prisma, 'org-1', false);
+    expect(prisma.user.create).not.toHaveBeenCalled();
+    expect(prisma.organizationMembership.create).not.toHaveBeenCalled();
+    expect(prisma.employeeProfile.create).not.toHaveBeenCalled();
+    expect(prisma.auditLog.create).not.toHaveBeenCalled();
   });
 
   it('does not let a diagnostic logger failure replace the original transaction error', async () => {
