@@ -295,10 +295,10 @@ export function renderPayslipDocumentPdf(input: BrandedPayslipInput): Buffer {
   const border = '0.77 0.81 0.88';
   const left = 43; const right = PAGE_WIDTH - left; const width = right - left;
   const cleanAmount = (amount: string) => `${input.currency} ${amount}`;
-  const cell = (x: number, top: number, cellWidth: number, height: number, value: string, fill?: string, strong = false, alignRight = false) => {
+  const cell = (x: number, top: number, cellWidth: number, height: number, value: string, fill?: string, strong = false, alignRight = false, wrapFactor = 4.5) => {
     if (fill) rect(commands, x, top - height, cellWidth, height, fill);
     commands.push(`q ${border} RG 0.45 w ${x} ${top - height} ${cellWidth} ${height} re S Q`);
-    const max = Math.max(8, Math.floor((cellWidth - 12) / 4.5));
+    const max = Math.max(8, Math.floor((cellWidth - 12) / wrapFactor));
     const valueLines = wrap(value, max);
     valueLines.forEach((valueLine, index) => {
       const xText = alignRight ? x + cellWidth - 7 - valueLine.length * 4.4 : x + 7;
@@ -307,8 +307,9 @@ export function renderPayslipDocumentPdf(input: BrandedPayslipInput): Buffer {
   };
   const rightText = (value: string, y: number, size: number, color = navy, bold = true) => {
     const availableWidth = width - 8;
-    const fittedSize = Math.min(size, availableWidth / Math.max(1, value.length * 0.52));
-    text(commands, value, right - value.length * fittedSize * 0.52, y, fittedSize, color, bold);
+    const averageCharWidth = bold ? 0.56 : 0.54;
+    const fittedSize = Math.min(size, availableWidth / Math.max(1, value.length * averageCharWidth));
+    text(commands, value, right - 4 - value.length * fittedSize * averageCharWidth, y, fittedSize, color, bold);
   };
 
   line(commands, 0, PAGE_HEIGHT - 4, PAGE_WIDTH, PAGE_HEIGHT - 4, navy, 3);
@@ -332,7 +333,7 @@ export function renderPayslipDocumentPdf(input: BrandedPayslipInput): Buffer {
   text(commands, title, left + 8, 719 - headerShift, 11, '1 1 1', true);
   text(commands, `Payroll status: ${input.status.replaceAll('_', ' ')}`, right - 142, 719 - headerShift, 8, '1 1 1', true);
 
-  const detailTop = 699 - headerShift; const rowHeight = 19; const widths = [125, 190, 125, width - 440];
+  const detailTop = 699 - headerShift; const rowHeight = 19; const widths = [120, 165, 105, width - 390];
   const detailRows = [
     ['EMPLOYEE NAME', input.employee, 'EMPLOYEE ID', input.employeeId],
     ['PAYROLL PERIOD', input.period, 'TOTAL WORKING DAYS', input.workingDays],
@@ -343,18 +344,18 @@ export function renderPayslipDocumentPdf(input: BrandedPayslipInput): Buffer {
   detailRows.forEach((row) => {
     const cells = [row[0]!, row[1]!, row[2]!, row[3]!];
     const cellWidths = widths;
-    const lineCount = Math.max(...cells.map((value, index) => wrap(value, Math.max(8, Math.floor((cellWidths[index]! - 12) / 4.5))).length));
+    const lineCount = Math.max(...cells.map((value, index) => wrap(value, Math.max(8, Math.floor((cellWidths[index]! - 12) / 6))).length));
     const height = Math.max(rowHeight, lineCount * 10 + 5);
     const top = detailTop - detailHeight;
-    cell(left, top, widths[0]!, height, row[0]!, pale);
-    cell(left + widths[0]!, top, widths[1]!, height, row[1]!, undefined, true);
-    cell(left + widths[0]! + widths[1]!, top, widths[2]!, height, row[2]!, pale);
-    cell(left + widths[0]! + widths[1]! + widths[2]!, top, widths[3]!, height, row[3]!, undefined, true);
+    cell(left, top, widths[0]!, height, row[0]!, pale, false, false, 6);
+    cell(left + widths[0]!, top, widths[1]!, height, row[1]!, undefined, true, false, 6);
+    cell(left + widths[0]! + widths[1]!, top, widths[2]!, height, row[2]!, pale, false, false, 6);
+    cell(left + widths[0]! + widths[1]! + widths[2]!, top, widths[3]!, height, row[3]!, undefined, true, false, 6);
     detailHeight += height;
   });
 
   let tableTop = detailTop - detailHeight - 14;
-  const gutter = 8; const tableWidth = (width - gutter) / 2; const amountWidth = 73; const labelWidth = tableWidth - amountWidth;
+  const gutter = 8; const tableWidth = (width - gutter) / 2; const amountWidth = 90; const labelWidth = tableWidth - amountWidth;
   const tableHeader = (x: number, label: string) => {
     rect(commands, x, tableTop - 20, tableWidth, 20, navy);
     text(commands, label, x + 7, tableTop - 13, 8.5, '1 1 1', true);

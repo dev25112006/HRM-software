@@ -181,6 +181,24 @@ enum PayrollPeriodStatus {
   FINALIZED
 }
 
+enum PayrollPaymentStatus {
+  RECORDED
+  REVERSED
+}
+
+enum PayrollAdjustmentStatus {
+  PENDING
+  APPROVED
+  REJECTED
+}
+
+enum PayrollStatutoryScheme {
+  PF
+  ESI
+  PT
+  TDS
+}
+
 enum EmailNotificationStatus {
   PENDING
   PROCESSING
@@ -300,6 +318,10 @@ model Organization {
   employeeSalaryAssignments  EmployeeSalaryAssignment[]
   payrollPeriods             PayrollPeriod[]
   payrollRecords             PayrollRecord[]
+  payrollPayments            PayrollPayment[]
+  payrollAdjustments         PayrollAdjustment[]
+  payrollStatutoryProfile    OrganizationPayrollStatutoryProfile?
+  payrollStatutoryRuleVersions PayrollStatutoryRuleVersion[]
   vendors                    Vendor[]
   vendorPurchases             VendorPurchase[]
   documentTypes              DocumentType[]
@@ -393,6 +415,11 @@ model User {
   payrollPeriodsReviewed           PayrollPeriod[]              @relation("PayrollPeriodReviewedBy")
   payrollPeriodsApproved           PayrollPeriod[]              @relation("PayrollPeriodApprovedBy")
   payrollPeriodsFinalized          PayrollPeriod[]              @relation("PayrollPeriodFinalizedBy")
+  payrollPaymentsRecorded          PayrollPayment[]              @relation("PayrollPaymentActor")
+  payrollPaymentsReversed          PayrollPayment[]              @relation("PayrollPaymentReverser")
+  payrollAdjustmentsRequested      PayrollAdjustment[]           @relation("PayrollAdjustmentRequester")
+  payrollAdjustmentsReviewed       PayrollAdjustment[]           @relation("PayrollAdjustmentReviewer")
+  payrollStatutoryRulesVerified    PayrollStatutoryRuleVersion[] @relation("PayrollStatutoryRuleVerifier")
   vendorsCreated                   Vendor[]                     @relation("VendorCreatedBy")
   vendorsUpdated                   Vendor[]                     @relation("VendorUpdatedBy")
   documentVersionsUploaded         DocumentVersion[]            @relation("DocumentVersionUploader")
@@ -2835,9 +2862,103 @@ model PayrollRecord {
   createdAt          DateTime        @default(now())
   updatedAt          DateTime        @updatedAt
 
+  payments PayrollPayment[]
+  adjustments PayrollAdjustment[]
+
   @@unique([payrollPeriodId, employeeProfileId])
+  @@unique([id, organizationId])
   @@index([organizationId, employeeProfileId])
   @@index([organizationId, payrollPeriodId])
+}
+
+model PayrollPayment {
+  id                String               @id @default(uuid())
+  organizationId    String
+  organization      Organization         @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  payrollRecordId   String
+  payrollRecord     PayrollRecord        @relation(fields: [payrollRecordId, organizationId], references: [id, organizationId], onDelete: Restrict)
+  amount            Decimal              @db.Decimal(14, 2)
+  currency          String               @db.VarChar(3)
+  paymentDate       DateTime             @db.Date
+  method            String               @db.VarChar(30)
+  referenceNumber   String?              @db.VarChar(120)
+  idempotencyKey    String               @db.VarChar(100)
+  status            PayrollPaymentStatus @default(RECORDED)
+  createdById       String
+  createdBy         User                 @relation("PayrollPaymentActor", fields: [createdById], references: [id], onDelete: Restrict)
+  reversedById      String?
+  reversedBy        User?                @relation("PayrollPaymentReverser", fields: [reversedById], references: [id], onDelete: SetNull)
+  reversedAt        DateTime?
+  reversalReason    String?              @db.VarChar(500)
+  createdAt         DateTime             @default(now())
+
+  @@unique([organizationId, idempotencyKey])
+  @@unique([id, organizationId])
+  @@index([organizationId, payrollRecordId, paymentDate])
+  @@index([organizationId, status])
+}
+
+model PayrollAdjustment {
+  id                String                  @id @default(uuid())
+  organizationId    String
+  organization      Organization            @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  payrollRecordId   String
+  payrollRecord     PayrollRecord           @relation(fields: [payrollRecordId, organizationId], references: [id, organizationId], onDelete: Restrict)
+  amount            Decimal                 @db.Decimal(14, 2)
+  currency          String                  @db.VarChar(3)
+  reason            String                  @db.VarChar(500)
+  supportingDetails String                  @db.Text
+  status            PayrollAdjustmentStatus @default(PENDING)
+  requestedById     String
+  requestedBy       User                    @relation("PayrollAdjustmentRequester", fields: [requestedById], references: [id], onDelete: Restrict)
+  reviewedById      String?
+  reviewedBy        User?                   @relation("PayrollAdjustmentReviewer", fields: [reviewedById], references: [id], onDelete: SetNull)
+  reviewReason      String?                 @db.VarChar(500)
+  reviewedAt        DateTime?
+  createdAt         DateTime                @default(now())
+  updatedAt         DateTime                @updatedAt
+
+  @@unique([id, organizationId])
+  @@index([organizationId, payrollRecordId, status])
+  @@index([organizationId, status, createdAt])
+}
+
+model OrganizationPayrollStatutoryProfile {
+  id                       String       @id @default(uuid())
+  organizationId           String       @unique
+  organization             Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  state                    String       @db.VarChar(100)
+  taxYear                  String       @db.VarChar(12)
+  pfApplicable             Boolean
+  esiApplicable            Boolean
+  professionTaxApplicable  Boolean
+  tdsApplicable            Boolean
+  encryptedIdentifiers     String       @db.Text
+  updatedById              String
+  updatedAt                DateTime     @updatedAt
+
+  @@index([organizationId])
+}
+
+model PayrollStatutoryRuleVersion {
+  id             String                 @id @default(uuid())
+  organizationId String
+  organization   Organization           @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  scheme         PayrollStatutoryScheme
+  jurisdiction   String                 @db.VarChar(80)
+  taxYear        String                 @db.VarChar(12)
+  effectiveFrom  DateTime               @db.Date
+  effectiveTo    DateTime?              @db.Date
+  sourceUrl      String                 @db.VarChar(500)
+  rules          Json
+  verifiedAt     DateTime?
+  verifiedById   String?
+  verifiedBy     User?                  @relation("PayrollStatutoryRuleVerifier", fields: [verifiedById], references: [id], onDelete: SetNull)
+  createdAt      DateTime               @default(now())
+  createdById    String
+
+  @@unique([id, organizationId])
+  @@index([organizationId, scheme, jurisdiction, taxYear, effectiveFrom])
 }
 
 enum CommerceOrderStatus {

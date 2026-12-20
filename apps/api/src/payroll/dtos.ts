@@ -118,3 +118,52 @@ export class SalaryAssignmentQueryDto {
   @IsUUID()
   employeeProfileId?: string;
 }
+
+export class RecordPayrollPaymentDto {
+  @IsString()
+  @Matches(/^(?:0|[1-9]\d{0,11})(?:\.\d{1,2})?$/)
+  amount!: string;
+
+  @IsDateString()
+  paymentDate!: string;
+
+  @IsIn(['BANK_TRANSFER', 'CASH', 'CHEQUE', 'OTHER'])
+  method!: 'BANK_TRANSFER' | 'CASH' | 'CHEQUE' | 'OTHER';
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(120)
+  referenceNumber?: string;
+
+  @IsUUID('4')
+  idempotencyKey!: string;
+}
+
+export class ReversePayrollPaymentDto {
+  @IsString()
+  @Length(3, 500)
+  reason!: string;
+}
+
+export class CreatePayrollAdjustmentDto {
+  @IsUUID('4')
+  payrollRecordId!: string;
+
+  @IsString()
+  @Matches(/^-?(?:0|[1-9]\d{0,11})(?:\.\d{1,2})?$/)
+  amount!: string;
+
+  @IsString()
+  @Length(3, 500)
+  reason!: string;
+
+  @IsString()
+  @Length(1, 5000)
+  supportingDetails!: string;
+}
+
+export class ReviewPayrollAdjustmentDto {
+  @IsString()
+  @Length(3, 500)
+  reason!: string;
+}

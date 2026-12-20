@@ -30,6 +30,12 @@ function createConcurrencyHarness(
     employmentRecords?: Array<{ effectiveFrom: Date; employmentStatus: string | null }>;
     employmentStatus?: string;
     salaryAssignments?: Array<Record<string, unknown>>;
+    salaryAssignmentsByEmployee?: Record<string, Array<Record<string, unknown>>>;
+    employees?: Array<Record<string, unknown>>;
+    periodMissing?: boolean;
+    failSalaryAssignmentQuery?: boolean;
+    completeAttendance?: boolean;
+    statutoryProfile?: Record<string, unknown> | null;
   } = {},
 ) {
   let status = initialStatus;
@@ -42,7 +48,8 @@ function createConcurrencyHarness(
   let lastPayrollDeleteWhere: unknown;
   let lastTransaction: {
     payrollRecord: { deleteMany: jest.Mock; createMany: jest.Mock };
-    payrollPeriod: { update: jest.Mock };
+    payrollPeriod: { update: jest.Mock; findFirst: jest.Mock };
+    $executeRaw: jest.Mock;
     $queryRaw: jest.Mock;
   } | undefined;
 
@@ -51,27 +58,32 @@ function createConcurrencyHarness(
       lastEmployeeWhere = where;
       employeeQueryCount++;
       await options.beforeEmployees?.();
-      return [{ id: 'employee-1', employeeId: 'EMP-1', hireDate: options.employeeHireDate, employmentStatus: options.employmentStatus ?? 'ACTIVE', employmentRecords: options.employmentRecords ?? [] }];
+      const allEmployees = options.employees ?? [{ id: 'employee-1', employeeId: 'EMP-1', user: { firstName: 'Ada', lastName: 'Lovelace' }, hireDate: options.employeeHireDate, employmentStatus: options.employmentStatus ?? 'ACTIVE', employmentRecords: options.employmentRecords ?? [] }];
+      const ids = (where as { id?: { in?: string[] } }).id?.in;
+      return ids ? allEmployees.filter((employee) => ids.includes(String(employee.id))) : allEmployees;
     }),
   };
   const organization = { findUnique: jest.fn().mockResolvedValue({ settings: {} }) };
   const organizationHoliday = { findMany: jest.fn().mockResolvedValue([]) };
   const employeeSalaryAssignment = {
-    findMany: jest.fn().mockResolvedValue(options.salaryAssignments ?? [{
-      id: 'assignment-1',
-      effectiveFrom: new Date('2024-02-01T00:00:00.000Z'),
-      effectiveTo: null,
-      monthlyBaseSalaryOverride: null,
-      salaryStructure: {
-        id: 'structure-1',
-        name: 'Monthly',
-        currency: 'USD',
-        monthlyBaseSalary: new Prisma.Decimal('1000.00'),
-        components: [],
-      },
-    }]),
+    findMany: jest.fn().mockImplementation(async ({ where }: { where: { employeeProfileId: string } }) => {
+      if (options.failSalaryAssignmentQuery) throw new Error('database unavailable');
+      return options.salaryAssignmentsByEmployee?.[where.employeeProfileId] ?? options.salaryAssignments ?? [{
+        id: 'assignment-1',
+        effectiveFrom: new Date('2024-02-01T00:00:00.000Z'),
+        effectiveTo: null,
+        monthlyBaseSalaryOverride: null,
+        salaryStructure: {
+          id: 'structure-1',
+          name: 'Monthly',
+          currency: 'USD',
+          monthlyBaseSalary: new Prisma.Decimal('1000.00'),
+          components: [],
+        },
+      }];
+    }),
   };
-  const attendanceRecord = { findMany: jest.fn().mockResolvedValue([]) };
+  const attendanceRecord = { findMany: jest.fn().mockImplementation(async ({ where }: { where: { employeeProfileId: string } }) => options.completeAttendance ? Array.from({ length: 29 }, (_, index) => new Date(Date.UTC(2024, 1, index + 1))).filter((date) => ![0, 6].includes(date.getUTCDay())).map((date) => ({ date, employeeProfileId: where.employeeProfileId, status: 'PRESENT' })) : []) };
   const leaveApplication = { findMany: jest.fn().mockResolvedValue([]) };
   const auditLog = { create: jest.fn().mockResolvedValue(undefined) };
 
@@ -81,6 +93,7 @@ function createConcurrencyHarness(
       const originalRecords = records;
       let releaseLock: (() => void) | undefined;
       const tx = {
+        $executeRaw: jest.fn().mockResolvedValue(0),
         $queryRaw: jest.fn(async (query: TemplateStringsArray) => {
           if (!query.join(' ').includes('FOR UPDATE')) {
             throw new Error('Payroll period transactions must take a row-level lock');
@@ -99,7 +112,7 @@ function createConcurrencyHarness(
           return [{ id: 'period-1' }];
         }),
         payrollPeriod: {
-          findFirst: jest.fn().mockImplementation(async () => ({
+          findFirst: jest.fn().mockImplementation(async () => options.periodMissing ? null : ({
             id: 'period-1',
             status,
             startDate: new Date('2024-02-01T00:00:00.000Z'),
@@ -112,6 +125,8 @@ function createConcurrencyHarness(
         },
         employeeProfile,
         organization,
+        organizationPayrollStatutoryProfile: { findUnique: jest.fn().mockResolvedValue(options.statutoryProfile === undefined ? { state: 'Test State', taxYear: '2026-27', pfApplicable: false, esiApplicable: false, professionTaxApplicable: false, tdsApplicable: false } : options.statutoryProfile) },
+        employeePayrollPrivateDetails: { findUnique: jest.fn().mockResolvedValue(null) },
         organizationHoliday,
         employeeShiftAssignment: { findMany: jest.fn().mockResolvedValue([]) },
         employeeSalaryAssignment,
@@ -204,6 +219,7 @@ describe('PayrollService', () => {
     const tx = {
       $queryRaw: jest.fn().mockResolvedValue([{ id: 'period-1' }]),
       organization: { findUnique: jest.fn().mockResolvedValue({ settings: {} }) },
+      organizationPayrollStatutoryProfile: { findUnique: jest.fn().mockResolvedValue({ state: 'Test State', taxYear: '2023-24', pfApplicable: false, esiApplicable: false, professionTaxApplicable: false, tdsApplicable: false }) },
       organizationHoliday: { findMany: jest.fn().mockResolvedValue([{ date: new Date('2024-02-04T00:00:00.000Z'), paid: true, branchId: null, departmentId: null }, { date: new Date('2024-02-05T00:00:00.000Z'), paid: false, branchId: null, departmentId: null }]) },
       employeeShiftAssignment: { findMany: jest.fn().mockResolvedValue([]) },
       payrollPeriod: {
@@ -363,6 +379,101 @@ describe('PayrollService', () => {
     const harness = createConcurrencyHarness(PayrollPeriodStatus.DRAFT, { employeeHireDate: new Date('2024-02-15T00:00:00.000Z') });
     await harness.service.calculatePayrollPeriod(user, 'period-1');
     expect(harness.getRecords()[0]).toEqual(expect.objectContaining({ basePay: new Prisma.Decimal('517.24') }));
+  });
+
+  it('previews with the shared calculator in a read-only transaction and leaves payroll state untouched', async () => {
+    const harness = createConcurrencyHarness(PayrollPeriodStatus.DRAFT);
+    const result = await harness.service.previewPayrollPeriod(user, 'period-1', ['employee-1']);
+    const tx = harness.getLastTransaction();
+
+    expect(result).toMatchObject({
+      mutating: false,
+      summary: { selectedEmployees: 1, estimatedGross: '1000.00', estimatedDeductions: '0.00', estimatedNet: '1000.00' },
+      employees: [{ employeeProfileId: 'employee-1', status: 'READY', netPay: '1000.00' }],
+    });
+    expect(tx?.$executeRaw).toHaveBeenCalledTimes(1);
+    expect(tx?.$executeRaw.mock.invocationCallOrder[0]).toBeLessThan(tx?.payrollPeriod.findFirst.mock.invocationCallOrder[0]);
+    expect(tx?.payrollRecord.deleteMany).not.toHaveBeenCalled();
+    expect(tx?.payrollRecord.createMany).not.toHaveBeenCalled();
+    expect(tx?.payrollPeriod.update).not.toHaveBeenCalled();
+    expect(harness.getStatus()).toBe(PayrollPeriodStatus.DRAFT);
+    expect(harness.getRecords()).toEqual([{ id: 'existing-record' }]);
+
+    const generationHarness = createConcurrencyHarness(PayrollPeriodStatus.DRAFT);
+    await generationHarness.service.calculatePayrollPeriod(user, 'period-1', ['employee-1']);
+    const generated = generationHarness.getRecords()[0];
+    expect(result.employees[0]).toMatchObject({
+      employeeName: 'Ada Lovelace',
+      grossEarnings: (generated?.grossEarnings as Prisma.Decimal).toFixed(2),
+      deductions: (generated?.totalDeductions as Prisma.Decimal).toFixed(2),
+      netPay: (generated?.netPay as Prisma.Decimal).toFixed(2),
+      calculationDetails: generated?.calculationDetails,
+    });
+  });
+
+  it('returns one preview entry for each selected employee and separates ready amounts from blocked employees', async () => {
+    const employees = [
+      { id: 'employee-1', employeeId: 'EMP-1', user: { firstName: 'Ada', lastName: 'Lovelace' }, hireDate: new Date('2024-02-01T00:00:00.000Z'), employmentStatus: 'ACTIVE', employmentRecords: [] },
+      { id: 'employee-2', employeeId: 'EMP-2', user: { firstName: 'Grace', lastName: 'Hopper' }, hireDate: new Date('2024-02-01T00:00:00.000Z'), employmentStatus: 'ACTIVE', employmentRecords: [] },
+    ];
+    const harness = createConcurrencyHarness(PayrollPeriodStatus.DRAFT, {
+      employees,
+      salaryAssignmentsByEmployee: { 'employee-2': [] },
+      completeAttendance: true,
+    });
+    const result = await harness.service.previewPayrollPeriod(user, 'period-1', ['employee-1', 'employee-2']);
+
+    expect(result.employees).toHaveLength(2);
+    expect(result.employees).toEqual(expect.arrayContaining([
+      expect.objectContaining({ employeeId: 'EMP-1', employeeName: 'Ada Lovelace', status: 'READY' }),
+      expect.objectContaining({ employeeId: 'EMP-2', employeeName: 'Grace Hopper', status: 'BLOCKED', blockingIssues: [expect.objectContaining({ code: 'MISSING_SALARY_ASSIGNMENT' })] }),
+    ]));
+    expect(result.summary).toMatchObject({ selectedEmployees: 2, readyEmployees: 1, blockedEmployees: 1, estimatedNet: '1000.00', totalsIncludeReadyEmployeesOnly: true });
+  });
+
+  it('reports salary coverage gaps and overlaps as employee-specific blockers', async () => {
+    const assignment = (id: string, from: string, to: string | null) => ({
+      id,
+      effectiveFrom: new Date(`${from}T00:00:00.000Z`),
+      effectiveTo: to ? new Date(`${to}T00:00:00.000Z`) : null,
+      monthlyBaseSalaryOverride: null,
+      salaryStructure: { id: `structure-${id}`, name: id, currency: 'USD', monthlyBaseSalary: new Prisma.Decimal('1000'), components: [] },
+    });
+    const gap = createConcurrencyHarness(PayrollPeriodStatus.DRAFT, { salaryAssignments: [assignment('gap', '2024-02-10', null)] });
+    await expect(gap.service.previewPayrollPeriod(user, 'period-1', ['employee-1'])).resolves.toMatchObject({ employees: [{ status: 'BLOCKED', blockingIssues: [expect.objectContaining({ code: 'SALARY_ASSIGNMENT_COVERAGE_GAP' })] }] });
+
+    const overlap = createConcurrencyHarness(PayrollPeriodStatus.DRAFT, { salaryAssignments: [assignment('first', '2024-02-01', '2024-02-20'), assignment('second', '2024-02-15', null)] });
+    await expect(overlap.service.previewPayrollPeriod(user, 'period-1', ['employee-1'])).resolves.toMatchObject({ employees: [{ status: 'BLOCKED', blockingIssues: [expect.objectContaining({ code: 'SALARY_ASSIGNMENT_OVERLAP' })] }] });
+  });
+
+  it('does not silently skip an employee with no eligible employment days', async () => {
+    const harness = createConcurrencyHarness(PayrollPeriodStatus.DRAFT, { employmentStatus: 'TERMINATED' });
+    const result = await harness.service.previewPayrollPeriod(user, 'period-1', ['employee-1']);
+    expect(result.employees).toMatchObject([{ status: 'BLOCKED', blockingIssues: [expect.objectContaining({ code: 'NO_ELIGIBLE_EMPLOYMENT_DAYS' })] }]);
+  });
+
+  it('rejects selected employee IDs outside the tenant and invalid payroll period IDs', async () => {
+    const foreignEmployee = createConcurrencyHarness(PayrollPeriodStatus.DRAFT);
+    await expect(foreignEmployee.service.previewPayrollPeriod(user, 'period-1', ['foreign-tenant-id'])).rejects.toThrow('not found in this organization');
+    const invalidPeriod = createConcurrencyHarness(PayrollPeriodStatus.DRAFT, { periodMissing: true });
+    await expect(invalidPeriod.service.previewPayrollPeriod(user, 'period-1', ['employee-1'])).rejects.toThrow('Payroll period not found');
+  });
+
+  it('propagates database failures instead of reporting employee blockers', async () => {
+    const harness = createConcurrencyHarness(PayrollPeriodStatus.DRAFT, { failSalaryAssignmentQuery: true });
+    await expect(harness.service.previewPayrollPeriod(user, 'period-1', ['employee-1'])).rejects.toThrow('database unavailable');
+  });
+
+  it('blocks statutory calculations when organization applicability is not configured and when enabled schemes lack verified rules', async () => {
+    const missing = createConcurrencyHarness(PayrollPeriodStatus.DRAFT, { statutoryProfile: null });
+    const missingResult = await missing.service.previewPayrollPeriod(user, 'period-1', ['employee-1']);
+    expect(missingResult.employees[0]?.blockingIssues).toContainEqual(expect.objectContaining({ code: 'ORGANIZATION_STATUTORY_CONFIGURATION_MISSING' }));
+    await expect(missing.service.calculatePayrollPeriod(user, 'period-1', ['employee-1'])).rejects.toThrow('Payroll generation is blocked');
+
+    const enabled = createConcurrencyHarness(PayrollPeriodStatus.DRAFT, { statutoryProfile: { state: 'Unspecified state', taxYear: '2026-27', pfApplicable: true, esiApplicable: true, professionTaxApplicable: true, tdsApplicable: true } });
+    const enabledResult = await enabled.service.previewPayrollPeriod(user, 'period-1', ['employee-1']);
+    expect(enabledResult.employees[0]?.blockingIssues.map((issue: { code: string }) => issue.code)).toEqual(expect.arrayContaining(['PF_VERIFIED_RULES_UNAVAILABLE', 'ESI_VERIFIED_RULES_UNAVAILABLE', 'PT_VERIFIED_RULES_UNAVAILABLE', 'TDS_VERIFIED_RULES_UNAVAILABLE', 'EMPLOYEE_TAX_REGIME_MISSING']));
+    await expect(enabled.service.calculatePayrollPeriod(user, 'period-1', ['employee-1'])).rejects.toThrow('Payroll generation is blocked');
   });
 
   it('includes the effective exit date as the final payable calendar day', async () => {

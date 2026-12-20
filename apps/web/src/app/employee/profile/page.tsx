@@ -55,6 +55,8 @@ type Profile = {
   user: { id: string; firstName: string; lastName: string; email: string; phone: string | null; avatarUrl: string | null };
 };
 type Draft = { firstName: string; lastName: string; phone: string; dateOfBirth: string; gender: string; nationality: string };
+type TaxDeclaration = { taxRegime: 'OLD' | 'NEW' | ''; previousEmployerTaxableSalary: string; previousEmployerTds: string; declared80C: string; declared80D: string; annualRentPaid: string; housingLoanInterest: string };
+const emptyTaxDeclaration: TaxDeclaration = { taxRegime: '', previousEmployerTaxableSalary: '', previousEmployerTds: '', declared80C: '', declared80D: '', annualRentPaid: '', housingLoanInterest: '' };
 const emptyDraft: Draft = { firstName: '', lastName: '', phone: '', dateOfBirth: '', gender: '', nationality: '' };
 const inputClass = 'h-10 w-full rounded-lg border border-border bg-background px-3 text-sm outline-none focus:ring-2 focus:ring-amber-500 disabled:opacity-60';
 
@@ -95,6 +97,10 @@ export default function EmployeeProfilePage() {
   const [employeeRole, setEmployeeRole] = useState('Employee');
   const [payroll, setPayroll] = useState<EmployeePayrollProfile | null>(null);
   const [payrollError, setPayrollError] = useState('');
+  const [taxDeclaration, setTaxDeclaration] = useState<TaxDeclaration>(emptyTaxDeclaration);
+  const [taxDeclarationError, setTaxDeclarationError] = useState('');
+  const [taxDeclarationNotice, setTaxDeclarationNotice] = useState('');
+  const [savingTaxDeclaration, setSavingTaxDeclaration] = useState(false);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -108,6 +114,15 @@ export default function EmployeeProfilePage() {
       setDraft(toDraft(result));
       setPermissions(currentUser.permissions);
       setEmployeeRole(currentUser.role ?? 'Employee');
+      try {
+        const declarationResponse = await apiFetch('/payroll/me/tax-declaration');
+        const declaration = await declarationResponse.json().catch(() => ({}));
+        if (!declarationResponse.ok) throw new Error(typeof declaration.message === 'string' ? declaration.message : 'Unable to load tax declaration.');
+        setTaxDeclaration({ ...emptyTaxDeclaration, ...declaration, taxRegime: declaration.taxRegime ?? '' });
+        setTaxDeclarationError('');
+      } catch (cause) {
+        setTaxDeclarationError(cause instanceof Error ? cause.message : 'Unable to load tax declaration.');
+      }
       if (currentUser.permissions.includes('payroll.view')) {
         try {
           setPayroll(await fetchEmployeePayrollProfile(result.id));
@@ -124,6 +139,28 @@ export default function EmployeeProfilePage() {
       setLoading(false);
     }
   }, []);
+
+  const saveTaxDeclaration = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    setSavingTaxDeclaration(true);
+    setTaxDeclarationError('');
+    setTaxDeclarationNotice('');
+    try {
+      const response = await apiFetch('/payroll/me/tax-declaration', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...taxDeclaration, taxRegime: taxDeclaration.taxRegime || null }),
+      });
+      const body = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(typeof body.message === 'string' ? body.message : `Request failed (${response.status})`);
+      setTaxDeclaration({ ...emptyTaxDeclaration, ...body, taxRegime: body.taxRegime ?? '' });
+      setTaxDeclarationNotice('Tax declaration saved securely.');
+    } catch (cause) {
+      setTaxDeclarationError(cause instanceof Error ? cause.message : 'Unable to save tax declaration.');
+    } finally {
+      setSavingTaxDeclaration(false);
+    }
+  };
 
   useEffect(() => { void load(); }, [load]);
 
@@ -256,6 +293,16 @@ export default function EmployeeProfilePage() {
           <Detail label="Cost center" value={details?.costCenter ?? 'â€”'} />
           <Detail label="Employee category" value={details?.employeeCategory ?? 'â€”'} />
         </dl>
+      </section>
+
+      <section className="rounded-2xl border border-border bg-card p-6 shadow-sm">
+        <h2 className="font-semibold">Tax declaration</h2>
+        <p className="mt-2 text-sm text-muted-foreground">Submit your tax regime and declaration amounts for HR review. These details are encrypted. Submitting them does not calculate or change payroll deductions.</p>
+        <form onSubmit={saveTaxDeclaration} className="mt-4 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+          <label className="text-sm">Tax regime<select className={inputClass} value={taxDeclaration.taxRegime} onChange={(event) => setTaxDeclaration({ ...taxDeclaration, taxRegime: event.target.value as TaxDeclaration['taxRegime'] })}><option value="">Select</option><option value="OLD">Old</option><option value="NEW">New</option></select></label>
+          {([['previousEmployerTaxableSalary', 'Previous employer taxable salary'], ['previousEmployerTds', 'Previous employer TDS'], ['declared80C', 'Section 80C declaration'], ['declared80D', 'Section 80D declaration'], ['annualRentPaid', 'Annual rent paid'], ['housingLoanInterest', 'Housing loan interest']] as const).map(([key, label]) => <label key={key} className="text-sm">{label}<input className={inputClass} inputMode="decimal" pattern="[0-9]{1,9}(\\.[0-9]{1,2})?" value={taxDeclaration[key]} onChange={(event) => setTaxDeclaration({ ...taxDeclaration, [key]: event.target.value })} /></label>)}
+          <div className="sm:col-span-2 lg:col-span-3">{taxDeclarationError && <p role="alert" className="mb-2 text-sm text-danger">{taxDeclarationError}</p>}{taxDeclarationNotice && <p role="status" className="mb-2 text-sm text-emerald-700">{taxDeclarationNotice}</p>}<button disabled={savingTaxDeclaration} className="rounded-lg bg-primary px-4 py-2 text-sm font-semibold text-primary-foreground disabled:opacity-60">{savingTaxDeclaration ? 'Saving…' : 'Save tax declaration'}</button></div>
+        </form>
       </section>
 
       <section className="rounded-2xl border border-border bg-card p-6 shadow-sm">

@@ -19,14 +19,20 @@ import {
   AddSalaryStructureComponentDto,
   AssignSalaryStructureDto,
   CalculatePayrollDto,
+  CreatePayrollAdjustmentDto,
   CreatePayrollPeriodDto,
   CreateSalaryComponentDto,
   CreateSalaryStructureDto,
   EndSalaryAssignmentDto,
   PayrollPeriodQueryDto,
+  RecordPayrollPaymentDto,
+  ReversePayrollPaymentDto,
+  ReviewPayrollAdjustmentDto,
   SalaryAssignmentQueryDto,
 } from './dtos';
 import { EmployeePayrollPrivateDetailsDto } from './dto/employee-payroll-private-details.dto';
+import { EmployeeTaxDeclarationDto } from './dto/employee-tax-declaration.dto';
+import { PayrollStatutoryConfigurationDto } from './dto/payroll-statutory-configuration.dto';
 import { PayrollService } from './payroll.service';
 
 @Controller('payroll')
@@ -37,6 +43,18 @@ export class PayrollController {
   @Permissions('payroll.view')
   dashboard(@Req() req: AuthenticatedRequest) {
     return this.service.dashboard(req.user as JwtPayload);
+  }
+
+  @Get('statutory-configuration')
+  @Permissions('payroll.view')
+  getStatutoryConfiguration(@Req() req: AuthenticatedRequest) {
+    return this.service.getStatutoryConfiguration(req.user as JwtPayload);
+  }
+
+  @Patch('statutory-configuration')
+  @Permissions('payroll.manage.salary')
+  updateStatutoryConfiguration(@Req() req: AuthenticatedRequest, @Body() dto: PayrollStatutoryConfigurationDto) {
+    return this.service.updateStatutoryConfiguration(req.user as JwtPayload, dto);
   }
 
   @Post('salary-structures')
@@ -126,6 +144,16 @@ export class PayrollController {
     return this.service.updateEmployeePayrollPrivateDetails(req.user as JwtPayload, id, dto);
   }
 
+  @Get('me/tax-declaration')
+  getMyTaxDeclaration(@Req() req: AuthenticatedRequest) {
+    return this.service.getMyTaxDeclaration(req.user as JwtPayload);
+  }
+
+  @Patch('me/tax-declaration')
+  updateMyTaxDeclaration(@Req() req: AuthenticatedRequest, @Body() dto: EmployeeTaxDeclarationDto) {
+    return this.service.updateMyTaxDeclaration(req.user as JwtPayload, dto);
+  }
+
   @Post('periods')
   @Permissions('payroll.manage.periods')
   createPayrollPeriod(@Req() req: AuthenticatedRequest, @Body() dto: CreatePayrollPeriodDto) {
@@ -142,6 +170,12 @@ export class PayrollController {
   @Permissions('payroll.calculate')
   calculatePayrollPeriod(@Req() req: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string, @Body() dto: CalculatePayrollDto) {
     return this.service.calculatePayrollPeriod(req.user as JwtPayload, id, dto.employeeProfileIds);
+  }
+
+  @Post('periods/:id/preview')
+  @Permissions('payroll.view')
+  previewPayrollPeriod(@Req() req: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string, @Body() dto: CalculatePayrollDto) {
+    return this.service.previewPayrollPeriod(req.user as JwtPayload, id, dto.employeeProfileIds);
   }
 
   @Post('periods/:id/review')
@@ -166,6 +200,54 @@ export class PayrollController {
   @Permissions('payroll.view')
   findPeriodRecords(@Req() req: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string) {
     return this.service.findPeriodRecords(req.user as JwtPayload, id);
+  }
+
+  @Get('periods/:id/payment-summary')
+  @Permissions('payroll.view')
+  getPeriodPaymentSummary(@Req() req: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string) {
+    return this.service.getPeriodPaymentSummary(req.user as JwtPayload, id);
+  }
+
+  @Post('records/:id/payments')
+  @Permissions('payroll.finalize')
+  recordPayrollPayment(@Req() req: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string, @Body() dto: RecordPayrollPaymentDto) {
+    return this.service.recordPayrollPayment(req.user as JwtPayload, id, dto);
+  }
+
+  @Get('records/:id/payments')
+  @Permissions('payroll.view')
+  findPayrollPayments(@Req() req: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string) {
+    return this.service.findPayrollPayments(req.user as JwtPayload, id);
+  }
+
+  @Post('payments/:id/reverse')
+  @Permissions('payroll.finalize')
+  reversePayrollPayment(@Req() req: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string, @Body() dto: ReversePayrollPaymentDto) {
+    return this.service.reversePayrollPayment(req.user as JwtPayload, id, dto);
+  }
+
+  @Post('adjustments')
+  @Permissions('payroll.calculate')
+  createPayrollAdjustment(@Req() req: AuthenticatedRequest, @Body() dto: CreatePayrollAdjustmentDto) {
+    return this.service.createPayrollAdjustment(req.user as JwtPayload, dto);
+  }
+
+  @Get('records/:id/adjustments')
+  @Permissions('payroll.view')
+  findPayrollAdjustments(@Req() req: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string) {
+    return this.service.findPayrollAdjustments(req.user as JwtPayload, id);
+  }
+
+  @Post('adjustments/:id/approve')
+  @Permissions('payroll.approve')
+  approvePayrollAdjustment(@Req() req: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string, @Body() dto: ReviewPayrollAdjustmentDto) {
+    return this.service.reviewPayrollAdjustment(req.user as JwtPayload, id, true, dto);
+  }
+
+  @Post('adjustments/:id/reject')
+  @Permissions('payroll.approve')
+  rejectPayrollAdjustment(@Req() req: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string, @Body() dto: ReviewPayrollAdjustmentDto) {
+    return this.service.reviewPayrollAdjustment(req.user as JwtPayload, id, false, dto);
   }
 
   @Get('periods/:id/payslips.zip')
