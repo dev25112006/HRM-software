@@ -348,4 +348,38 @@ describe('EmailService', () => {
     expect(prisma.emailDeliveryAttempt.create).toHaveBeenCalledWith({ data: { emailNotificationId: 'mail-1', status: 'FAILED', errorCode: 'EMAIL_TRANSPORT_NOT_CONFIGURED' } });
     expect(prisma.emailNotification.update.mock.calls[0][0].data.encryptedPayload).toBeUndefined();
   });
+
+  it('logs tenant and related-record correlation for a sanitized delivery failure', async () => {
+    const payload = (service as any).encrypt({ subject: 'Invitation', text: 'test body', html: '' });
+    const item = { id: 'notification-1', organizationId: 'org-1', category: 'ACCOUNT_ACCESS', relatedEntityType: 'OrganizationInvitation', relatedEntityId: 'invitation-1', recipient: 'private@example.test', encryptedPayload: payload, attempts: 1, maxAttempts: 8 };
+    (service as any).claimNext = jest.fn().mockResolvedValueOnce(item).mockResolvedValueOnce(null);
+    (service as any).deliver = jest.fn().mockRejectedValue(Object.assign(new Error('535 Authentication failed for private@example.test token=private-token'), { code: 'EAUTH', responseCode: 535, command: 'AUTH' }));
+    prisma.emailDeliveryAttempt.create.mockResolvedValue({ id: 'attempt-1' });
+    prisma.emailNotification.update.mockResolvedValue({});
+    const warning = jest.spyOn((service as any).logger, 'warn').mockImplementation(() => undefined);
+
+    await service.processQueue();
+
+    const event = JSON.parse(warning.mock.calls[0]![0] as string);
+    expect(event).toMatchObject({ event: 'email.delivery.failed', notificationId: 'notification-1', organizationId: 'org-1', category: 'ACCOUNT_ACCESS', relatedEntityType: 'OrganizationInvitation', relatedEntityId: 'invitation-1', attempts: 1, status: 'FAILED', errorCode: 'SMTP_EAUTH_535', smtpResponseCode: 535, command: 'AUTH' });
+    expect(JSON.stringify(event)).not.toContain('private@example.test');
+    expect(JSON.stringify(event)).not.toContain('private-token');
+  });
+
+  it('logs accepted delivery with tenant correlation but no recipient data', async () => {
+    const payload = (service as any).encrypt({ subject: 'Test', text: 'test body', html: '' });
+    const item = { id: 'notification-test', organizationId: 'org-1', category: 'SYSTEM_TEST', relatedEntityType: 'EmailTest', relatedEntityId: 'test-1', recipient: 'private@example.test', encryptedPayload: payload, attempts: 1, maxAttempts: 8 };
+    (service as any).claimNext = jest.fn().mockResolvedValueOnce(item).mockResolvedValueOnce(null);
+    (service as any).deliver = jest.fn().mockResolvedValue(undefined);
+    prisma.emailDeliveryAttempt.create.mockResolvedValue({ id: 'attempt-1' });
+    prisma.emailNotification.update.mockResolvedValue({});
+    const log = jest.spyOn((service as any).logger, 'log').mockImplementation(() => undefined);
+
+    await service.processQueue();
+
+    const event = JSON.parse(log.mock.calls[0]![0] as string);
+    expect(event).toMatchObject({ event: 'email.delivery.accepted', notificationId: 'notification-test', organizationId: 'org-1', category: 'SYSTEM_TEST', relatedEntityType: 'EmailTest', relatedEntityId: 'test-1', attempts: 1, providerAccepted: true });
+    expect(JSON.stringify(event)).not.toContain('private@example.test');
+    expect(prisma.emailNotification.update).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ status: 'SENT' }) }));
+  });
 });

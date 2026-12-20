@@ -180,7 +180,7 @@ describe('EmployeesService', () => {
       requestId: '123e4567-e89b-42d3-a456-426614174000',
       status: 'succeeded',
       organizationLockAcquired: true,
-      emailQueue: { employeeId: 'EMP-0002', accountAccess: 'QUEUED', welcome: 'QUEUED' },
+      emailQueue: { organizationId: 'org-1', employeeId: 'EMP-0002', accountAccess: 'QUEUED', accountAccessNotificationId: 'email-1', welcome: 'QUEUED', welcomeNotificationId: 'email-1' },
     });
     expect(successEvent.totalTransactionCallbackDurationMs).toEqual(expect.any(Number));
     expect(successEvent.currentPhaseDurationMs).toEqual(expect.any(Number));

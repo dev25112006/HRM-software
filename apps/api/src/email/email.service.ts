@@ -585,13 +585,16 @@ export class EmailService implements OnModuleInit, OnModuleDestroy {
           const diagnostic = this.deliveryFailure(error);
           errorCode = diagnostic.errorCode;
           status = diagnostic.permanent || item.attempts >= item.maxAttempts ? EmailNotificationStatus.FAILED : EmailNotificationStatus.RETRYING;
-          this.logger.warn(JSON.stringify({ event: 'email.delivery.failed', notificationId: item.id, category: item.category, attempts: item.attempts, status, ...diagnostic }));
+          this.logger.warn(JSON.stringify({ event: 'email.delivery.failed', notificationId: item.id, organizationId: item.organizationId, category: item.category, relatedEntityType: item.relatedEntityType, relatedEntityId: item.relatedEntityId, attempts: item.attempts, status, ...diagnostic }));
         }
         const backoffSeconds = Math.min(21600, 30 * (2 ** Math.min(item.attempts - 1, 10)));
         await this.prisma.$transaction([
           this.prisma.emailDeliveryAttempt.create({ data: { emailNotificationId: item.id, status, errorCode } }),
           this.prisma.emailNotification.update({ where: { id: item.id }, data: { status, sentAt: status === EmailNotificationStatus.SENT ? new Date() : undefined, encryptedPayload: status === EmailNotificationStatus.SENT ? '' : undefined, failureReason: errorCode, nextAttemptAt: status === EmailNotificationStatus.RETRYING ? new Date(Date.now() + backoffSeconds * 1000) : undefined, lockedAt: null } }),
         ]);
+        if (status === EmailNotificationStatus.SENT) {
+          this.logger.log(JSON.stringify({ event: 'email.delivery.accepted', notificationId: item.id, organizationId: item.organizationId, category: item.category, relatedEntityType: item.relatedEntityType, relatedEntityId: item.relatedEntityId, attempts: item.attempts, providerAccepted: true }));
+        }
       }
       this.consecutiveQueueFailures = 0;
     } catch (error) {
