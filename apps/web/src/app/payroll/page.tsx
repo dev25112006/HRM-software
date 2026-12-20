@@ -10,7 +10,7 @@ import { resolveAvatarUrl } from '@/lib/http';
 import { fetchEmployeePayrollProfile, type EmployeePayrollProfile } from '@/lib/payroll';
 import { standardDepartmentOptions } from '@/lib/employees';
 
-interface Employee { id: string; employeeId: string; hireDate: string; department: { id: string; name: string } | null; designation: { id: string; name: string } | null; user: { id: string; firstName: string; lastName: string; email: string; phone: string | null; avatarUrl: string | null }; }
+interface Employee { id: string; employeeId: string; hireDate: string; employmentStatus?: string; department: { id: string; name: string } | null; designation: { id: string; name: string } | null; user: { id: string; firstName: string; lastName: string; email: string; phone: string | null; avatarUrl: string | null }; }
 interface Component { id: string; code: string; name: string; type: string; calculation: string; }
 interface Structure { id: string; name: string; currency: string; monthlyBaseSalary: string; components: Array<{ salaryComponent: Component; amount: string }>; }
 interface Assignment {
@@ -122,6 +122,8 @@ export default function PayrollPage() {
   const [assignmentStructureId, setAssignmentStructureId] = useState('');
   const [assignmentStart, setAssignmentStart] = useState(localDateInputValue());
   const [periodMonth, setPeriodMonth] = useState(localMonthInputValue());
+  const [payrollSelection, setPayrollSelection] = useState<string[] | null>(null);
+  const [payrollEmployeeSearch, setPayrollEmployeeSearch] = useState('');
   const [attachStructureId, setAttachStructureId] = useState('');
   const [attachComponentId, setAttachComponentId] = useState('');
   const [attachAmount, setAttachAmount] = useState('');
@@ -159,7 +161,7 @@ export default function PayrollPage() {
         jsonRequest('/payroll/salary-structures'),
         jsonRequest('/payroll/salary-components'),
         jsonRequest('/payroll/salary-assignments'),
-        currentUser.permissions.includes('payroll.manage.salary')
+        currentUser.permissions.includes('employees.view')
           ? jsonRequest('/employees?page=1&pageSize=100')
           : Promise.resolve({ data: [] }),
       ]);
@@ -205,6 +207,25 @@ export default function PayrollPage() {
     const matchesSearch = !search || `${period.startDate} ${period.endDate} ${period.status}`.toLowerCase().includes(search);
     return matchesStatus && matchesSearch;
   }), [periods, periodSearch, periodStatusFilter]);
+  const payrollMonthStart = /^\d{4}-\d{2}$/.test(periodMonth) ? new Date(`${periodMonth}-01T00:00:00.000Z`) : new Date(Number.NaN);
+  const payrollMonthEnd = Number.isNaN(payrollMonthStart.getTime()) ? new Date(Number.NaN) : new Date(Date.UTC(payrollMonthStart.getUTCFullYear(), payrollMonthStart.getUTCMonth() + 1, 0));
+  const eligiblePayrollEmployees = useMemo(() => {
+    if (!/^\d{4}-\d{2}$/.test(periodMonth)) return [];
+    return employees.filter((employee) => {
+      if (employee.employmentStatus !== 'ACTIVE') return false;
+      return assignments.some((assignment) => assignment.employeeProfile.id === employee.id
+        && new Date(assignment.effectiveFrom) <= payrollMonthEnd
+        && (!assignment.effectiveTo || new Date(assignment.effectiveTo) >= payrollMonthStart));
+    });
+  }, [assignments, employees, periodMonth, payrollMonthEnd, payrollMonthStart]);
+  const selectedPayrollEmployeeIds = payrollSelection === null
+    ? eligiblePayrollEmployees.map((employee) => employee.id)
+    : payrollSelection.filter((id) => eligiblePayrollEmployees.some((employee) => employee.id === id));
+  const canSelectPayrollEmployees = permissions.includes('employees.view');
+  const filteredPayrollEmployees = useMemo(() => {
+    const query = payrollEmployeeSearch.trim().toLowerCase();
+    return employees.filter((employee) => !query || `${employee.employeeId} ${employee.user.firstName} ${employee.user.lastName} ${employee.department?.name ?? ''} ${employee.designation?.name ?? ''}`.toLowerCase().includes(query));
+  }, [employees, payrollEmployeeSearch]);
   const visiblePayrollRecords = useMemo(() => periodRecords.filter((record) => {
     const search = recordSearch.trim().toLowerCase();
     return !search || [
@@ -349,8 +370,7 @@ export default function PayrollPage() {
     }, () => setPeriodMonth(''));
   }
 
-  async function startPayrollForMonth(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
+  async function startPayrollForMonth() {
     if (!permissions.includes('payroll.calculate') || !permissions.includes('payroll.manage.periods')) return;
     const [yearText, monthText] = periodMonth.split('-');
     const year = Number(yearText);
@@ -378,7 +398,8 @@ export default function PayrollPage() {
       if (period.status !== 'DRAFT' && period.status !== 'CALCULATED') {
         throw new Error(`This period is already ${period.status.toLowerCase().replaceAll('_', ' ')}. Open Payroll Operations to continue its approval workflow.`);
       }
-      await jsonRequest(`/payroll/periods/${period.id}/calculate`, 'POST', {});
+      if (canSelectPayrollEmployees && !selectedPayrollEmployeeIds.length) throw new Error('Select at least one eligible employee before calculating payroll.');
+      await jsonRequest(`/payroll/periods/${period.id}/calculate`, 'POST', canSelectPayrollEmployees ? { employeeProfileIds: selectedPayrollEmployeeIds } : {});
       setSelectedPeriodId(period.id);
       setActivePanel('operations');
       await load();
@@ -511,9 +532,10 @@ export default function PayrollPage() {
           {activePanel === 'dashboard' && <div className="space-y-5">
           <section className="overflow-hidden rounded-2xl bg-[#202427] p-5 text-white shadow-sm md:p-6" aria-label="Start payroll">
             <div className="flex flex-wrap items-center justify-between gap-4"><div><p className="text-sm text-white/65">Payroll workspace</p><h2 className="mt-1 text-xl font-semibold">Run payroll with confidence</h2><p className="mt-1 text-sm text-white/70">Choose a period, then validate, retrieve attendance and calculate pay using your configured rules.</p></div>
-              {permissions.includes('payroll.manage.periods') && permissions.includes('payroll.calculate') && <form onSubmit={startPayrollForMonth} className="flex flex-wrap items-center gap-2"><label className="sr-only" htmlFor="payroll-month">Payroll month</label><input id="payroll-month" required type="month" value={periodMonth} onChange={(event) => setPeriodMonth(event.target.value)} className="h-10 rounded-lg border border-white/20 bg-white px-3 text-sm text-slate-900"/><button disabled={busy || !periodMonth} className="h-10 rounded-lg bg-primary px-4 text-sm font-semibold text-primary-foreground disabled:opacity-60">{busy ? 'Calculating…' : 'Start Payroll'}</button></form>}
+              {permissions.includes('payroll.manage.periods') && permissions.includes('payroll.calculate') && <div className="flex flex-wrap items-center gap-2"><label className="sr-only" htmlFor="payroll-month">Payroll month</label><input id="payroll-month" required type="month" value={periodMonth} onChange={(event) => setPeriodMonth(event.target.value)} className="h-10 rounded-lg border border-white/20 bg-white px-3 text-sm text-slate-900"/>{canSelectPayrollEmployees && <><button type="button" onClick={() => setPayrollSelection(null)} className="h-10 rounded-lg border border-white/30 px-3 text-sm text-white">Select all eligible</button><button type="button" onClick={() => setPayrollSelection([])} className="h-10 rounded-lg border border-white/30 px-3 text-sm text-white">Clear selection</button></>}<button type="button" disabled={busy || !periodMonth || (canSelectPayrollEmployees && !selectedPayrollEmployeeIds.length)} onClick={() => void startPayrollForMonth()} className="h-10 rounded-lg bg-primary px-4 text-sm font-semibold text-primary-foreground disabled:opacity-60">{busy ? 'Calculating…' : canSelectPayrollEmployees ? `Calculate ${selectedPayrollEmployeeIds.length} selected` : 'Calculate all eligible'}</button></div>}
             </div><p className="mt-4 border-t border-white/15 pt-3 text-xs text-white/60">Finalization creates payroll records and payslips. Bank transfer execution is not connected.</p>
           </section>
+          {permissions.includes('payroll.calculate') && canSelectPayrollEmployees && <section className="rounded-xl border border-border bg-card p-5 shadow-sm" aria-label="Select payroll employees"><div className="flex flex-wrap items-center justify-between gap-3"><div><h2 className="font-semibold">Employee selection</h2><p className="mt-1 text-sm text-muted-foreground">Choose employees with an active salary assignment covering the selected month. Other employees are excluded and shown with a reason.</p></div><label className="text-sm">Search <input value={payrollEmployeeSearch} onChange={(event) => setPayrollEmployeeSearch(event.target.value)} placeholder="Name, ID or department" className="ml-2 h-9 rounded-md border border-border px-3"/></label></div><div className="mt-3 flex flex-wrap gap-4 text-xs text-muted-foreground"><span>{selectedPayrollEmployeeIds.length} selected</span><span>{eligiblePayrollEmployees.length} eligible</span><span>{employees.length - eligiblePayrollEmployees.length} excluded</span></div><div className="mt-4 max-h-72 overflow-auto rounded-lg border border-border"><table className="w-full text-left text-sm"><thead className="sticky top-0 bg-muted/80"><tr><th className="p-2">Select</th><th className="p-2">Employee</th><th className="p-2">Department / designation</th><th className="p-2">Salary assignment</th></tr></thead><tbody className="divide-y divide-border">{filteredPayrollEmployees.map((employee) => { const eligible = eligiblePayrollEmployees.some((item) => item.id === employee.id); const selected = eligible && (payrollSelection === null || payrollSelection.includes(employee.id)); const assignment = assignments.filter((item) => item.employeeProfile.id === employee.id).find((item) => new Date(item.effectiveFrom) <= payrollMonthEnd && (!item.effectiveTo || new Date(item.effectiveTo) >= payrollMonthStart)); const reason = employee.employmentStatus !== 'ACTIVE' ? `Employment status: ${employee.employmentStatus ?? 'Unavailable'}` : 'No salary assignment covers this month'; return <tr key={employee.id}><td className="p-2"><input aria-label={`Select ${employee.employeeId}`} type="checkbox" disabled={!eligible} checked={selected} onChange={(event) => { const current = new Set(payrollSelection ?? eligiblePayrollEmployees.map((item) => item.id)); if (event.target.checked) current.add(employee.id); else current.delete(employee.id); setPayrollSelection([...current]); }}/></td><td className="p-2"><span className="font-medium">{employee.employeeId} · {employee.user.firstName} {employee.user.lastName}</span>{!eligible && <p className="text-xs text-warning">Excluded: {reason}</p>}</td><td className="p-2 text-muted-foreground">{employee.department?.name ?? 'No department'} · {employee.designation?.name ?? 'No designation'}</td><td className="p-2 text-muted-foreground">{assignment ? `${assignment.salaryStructure.name} · ${formatPayrollDate(assignment.effectiveFrom)} onward` : 'Not assigned'}</td></tr>; })}{filteredPayrollEmployees.length === 0 && <tr><td colSpan={4} className="p-4 text-center text-muted-foreground">No employees match this search.</td></tr>}</tbody></table></div></section>}
           <section aria-label="Payroll overview" className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
             {[
               { label: 'Active employees', value: String(dashboard?.totalActiveEmployees ?? '—'), note: 'Current organization headcount', tone: 'text-foreground' },

@@ -31,4 +31,35 @@ describe('renderPayslipPdf', () => {
     expect(pdf).not.toContain('undefined');
     expect(pdf).not.toContain('null');
   });
+
+  it('keeps long organization and payroll labels in the generated PDF without truncating wrapped rows', () => {
+    const companyName = 'MYR ADVANCE SOLUTION INTERNATIONAL HUMAN RESOURCES AND PAYROLL SERVICES PRIVATE LIMITED';
+    const longEarning = 'Special regional operations and employee wellness allowance';
+    const pdf = renderPayslipPdf({
+      branding: { organizationId: 'org-long', name: companyName, addressLines: ['A long address for the synthetic payroll layout test'], email: 'payroll@example.test' },
+      employee: 'Alexandria Employee With A Deliberately Long Synthetic Name', employeeId: 'SYNTHETIC-EMPLOYEE-00001',
+      period: 'November 2026', currency: 'INR', monthlyBaseSalary: '99999999.99',
+      earnings: [{ label: longEarning, amount: '99999999.99' }, { label: 'A second configured earning', amount: '25000000.00' }],
+      deductions: [{ label: 'A deliberately lengthy employee deduction label', amount: '15000000.00' }, { label: 'Professional tax configured by test fixture', amount: '200.00' }],
+      grossEarnings: '124999999.99', totalDeductions: '15000200.00', workingDays: '30', paidDays: '29', unpaidDays: '1.00', netPay: '109999799.99', status: 'FINALIZED',
+    }).toString('ascii');
+    const renderedText = [...pdf.matchAll(/\(([^()]*)\) Tj/g)].map((match) => match[1]).join(' ');
+
+    expect(renderedText).toContain(companyName);
+    expect(renderedText).toContain('Alexandria Employee With A Deliberately Long Synthetic Name');
+    expect(renderedText).toContain(longEarning);
+    expect(renderedText).toContain('A deliberately lengthy employee deduction label');
+    expect(pdf).toContain('INR 109999799.99');
+    expect(pdf).toContain('/Count 1');
+  });
+
+  it('creates continuation pages when synthetic earnings and deductions need more than one page', () => {
+    const earnings = Array.from({ length: 24 }, (_, index) => ({ label: `Synthetic earning component ${index + 1} with an extended descriptive label`, amount: '125000.00' }));
+    const deductions = Array.from({ length: 18 }, (_, index) => ({ label: `Synthetic employee deduction ${index + 1}`, amount: '25000.00' }));
+    const pdf = renderPayslipPdf({ branding, employee: 'Synthetic Employee', employeeId: 'SYNTH-24', period: 'November 2026', currency: 'INR', monthlyBaseSalary: '3000000.00', earnings, deductions, grossEarnings: '6000000.00', totalDeductions: '450000.00', workingDays: '30', paidDays: '30', unpaidDays: '0.00', netPay: '5550000.00', status: 'FINALIZED' }).toString('ascii');
+
+    expect(Number(/\/Count (\d+)/.exec(pdf)?.[1])).toBeGreaterThan(1);
+    expect(pdf).toContain('Synthetic earning component 24');
+    expect(pdf).toContain('Synthetic employee deduction 18');
+  });
 });

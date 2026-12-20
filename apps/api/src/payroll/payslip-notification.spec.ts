@@ -4,7 +4,7 @@ import { PayrollService } from './payroll.service';
 
 describe('payslip notifications', () => {
   it('notifies employees after their organization payroll period is finalized', async () => {
-    const tx = { $queryRaw: jest.fn().mockResolvedValue([{ id: 'period-1' }]), payrollPeriod: { findFirst: jest.fn().mockResolvedValue({ id: 'period-1', status: 'APPROVED' }), update: jest.fn().mockResolvedValue({ id: 'period-1', status: 'FINALIZED' }) }, auditLog: { create: jest.fn() } };
+    const tx = { $queryRaw: jest.fn().mockResolvedValue([{ id: 'period-1' }]), payrollPeriod: { findFirst: jest.fn().mockResolvedValue({ id: 'period-1', status: 'APPROVED' }), update: jest.fn().mockResolvedValue({ id: 'period-1', status: 'FINALIZED' }) }, payrollRecord: { findMany: jest.fn().mockResolvedValue([]) }, auditLog: { create: jest.fn() } };
     const prisma = { $transaction: jest.fn(async (callback: any) => callback(tx)), payrollRecord: { findMany: jest.fn().mockResolvedValue([{ id: 'record-1', employeeProfile: { userId: 'employee-1' } }]) } };
     const notifications = { createForRecipients: jest.fn() };
     const service = new PayrollService(prisma as unknown as PrismaService, undefined, notifications as unknown as NotificationsService);

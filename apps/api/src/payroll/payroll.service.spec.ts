@@ -38,6 +38,8 @@ function createConcurrencyHarness(
   let activeLocks = 0;
   let maximumActiveLocks = 0;
   let employeeQueryCount = 0;
+  let lastEmployeeWhere: unknown;
+  let lastPayrollDeleteWhere: unknown;
   let lastTransaction: {
     payrollRecord: { deleteMany: jest.Mock; createMany: jest.Mock };
     payrollPeriod: { update: jest.Mock };
@@ -45,7 +47,8 @@ function createConcurrencyHarness(
   } | undefined;
 
   const employeeProfile = {
-    findMany: jest.fn(async () => {
+    findMany: jest.fn(async ({ where }: { where: unknown }) => {
+      lastEmployeeWhere = where;
       employeeQueryCount++;
       await options.beforeEmployees?.();
       return [{ id: 'employee-1', employeeId: 'EMP-1', hireDate: options.employeeHireDate, employmentStatus: options.employmentStatus ?? 'ACTIVE', employmentRecords: options.employmentRecords ?? [] }];
@@ -116,7 +119,8 @@ function createConcurrencyHarness(
         leaveApplication,
         payrollRecord: {
           findMany: jest.fn().mockResolvedValue([]),
-          deleteMany: jest.fn().mockImplementation(async () => {
+          deleteMany: jest.fn().mockImplementation(async ({ where }: { where: unknown }) => {
+            lastPayrollDeleteWhere = where;
             records = [];
             return { count: 1 };
           }),
@@ -148,6 +152,8 @@ function createConcurrencyHarness(
     getRecords: () => records,
     getMaximumActiveLocks: () => maximumActiveLocks,
     getEmployeeQueryCount: () => employeeQueryCount,
+    getLastEmployeeWhere: () => lastEmployeeWhere,
+    getLastPayrollDeleteWhere: () => lastPayrollDeleteWhere,
     getLastTransaction: () => lastTransaction,
   };
 }
@@ -392,6 +398,13 @@ describe('PayrollService', () => {
       expect.objectContaining({ effectiveFrom: '2024-02-01', effectiveTo: '2024-02-14', monthlyBaseSalary: '1000.00' }),
       expect.objectContaining({ effectiveFrom: '2024-02-15', effectiveTo: '2024-02-29', monthlyBaseSalary: '2000.00' }),
     ]);
+  });
+
+  it('scopes calculation and record replacement to selected employees', async () => {
+    const harness = createConcurrencyHarness(PayrollPeriodStatus.DRAFT);
+    await harness.service.calculatePayrollPeriod(user, 'period-1', ['employee-1']);
+    expect(harness.getLastEmployeeWhere()).toEqual(expect.objectContaining({ id: { in: ['employee-1'] } }));
+    expect(harness.getLastPayrollDeleteWhere()).toEqual(expect.objectContaining({ employeeProfileId: { in: ['employee-1'] } }));
   });
 
   it('serializes a calculation attempted concurrently with approval of a reviewed period', async () => {

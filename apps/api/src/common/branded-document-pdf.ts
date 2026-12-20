@@ -299,13 +299,17 @@ export function renderPayslipDocumentPdf(input: BrandedPayslipInput): Buffer {
     if (fill) rect(commands, x, top - height, cellWidth, height, fill);
     commands.push(`q ${border} RG 0.45 w ${x} ${top - height} ${cellWidth} ${height} re S Q`);
     const max = Math.max(8, Math.floor((cellWidth - 12) / 4.5));
-    const valueLines = wrap(value, max).slice(0, 2);
+    const valueLines = wrap(value, max);
     valueLines.forEach((valueLine, index) => {
       const xText = alignRight ? x + cellWidth - 7 - valueLine.length * 4.4 : x + 7;
       text(commands, valueLine, xText, top - 12 - index * 10, 8.7, '0.12 0.13 0.17', strong);
     });
   };
-  const rightText = (value: string, y: number, size: number, color = navy, bold = true) => text(commands, value, Math.max(left + 285, right - value.length * size * 0.52), y, size, color, bold);
+  const rightText = (value: string, y: number, size: number, color = navy, bold = true) => {
+    const availableWidth = width - 8;
+    const fittedSize = Math.min(size, availableWidth / Math.max(1, value.length * 0.52));
+    text(commands, value, right - value.length * fittedSize * 0.52, y, fittedSize, color, bold);
+  };
 
   line(commands, 0, PAGE_HEIGHT - 4, PAGE_WIDTH, PAGE_HEIGHT - 4, navy, 3);
   if (image) {
@@ -313,34 +317,43 @@ export function renderPayslipDocumentPdf(input: BrandedPayslipInput): Buffer {
     commands.push(`q ${(image.width * scale).toFixed(2)} 0 0 ${(image.height * scale).toFixed(2)} ${left} 775 cm /OrgLogo Do Q`);
   }
   const companyName = input.branding.name || 'Company';
-  rightText(companyName.toUpperCase(), 787, 11.5);
+  const companyLines = wrap(companyName.toUpperCase(), 80);
+  const headerShift = Math.max(0, companyLines.length - 1) * 12;
+  companyLines.forEach((value, index) => rightText(value, 787 - index * 12, 11.5));
   const address = input.branding.addressLines.join(', ');
-  if (address) rightText(address, 774, 8, MUTED, false);
+  if (address) rightText(address, 774 - headerShift, 8, MUTED, false);
   const contacts = [input.branding.phone, input.branding.email].filter(Boolean).join(' · ');
-  if (contacts) rightText(contacts, 763, 8, MUTED, false);
-  line(commands, left, 748, right, 748, border, 0.6);
+  if (contacts) rightText(contacts, 763 - headerShift, 8, MUTED, false);
+  const headerDividerY = 748 - headerShift;
+  line(commands, left, headerDividerY, right, headerDividerY, border, 0.6);
 
   const title = `PAYSLIP - ${input.period}`.toUpperCase();
-  rect(commands, left, 711, width, 24, navy);
-  text(commands, title, left + 8, 719, 11, '1 1 1', true);
-  text(commands, `Payroll status: ${input.status.replaceAll('_', ' ')}`, right - 142, 719, 8, '1 1 1', true);
+  rect(commands, left, 711 - headerShift, width, 24, navy);
+  text(commands, title, left + 8, 719 - headerShift, 11, '1 1 1', true);
+  text(commands, `Payroll status: ${input.status.replaceAll('_', ' ')}`, right - 142, 719 - headerShift, 8, '1 1 1', true);
 
-  const detailTop = 699; const rowHeight = 19; const widths = [125, 190, 125, width - 440];
+  const detailTop = 699 - headerShift; const rowHeight = 19; const widths = [125, 190, 125, width - 440];
   const detailRows = [
     ['EMPLOYEE NAME', input.employee, 'EMPLOYEE ID', input.employeeId],
     ['PAYROLL PERIOD', input.period, 'TOTAL WORKING DAYS', input.workingDays],
     ['MONTHLY BASE SALARY', cleanAmount(input.monthlyBaseSalary), 'DESIGNATION', input.designation || '—'],
     ...(input.department ? [['DEPARTMENT', input.department, 'PAID / UNPAID DAYS', `${input.paidDays ?? '—'} / ${input.unpaidDays}`]] : [['PAID / UNPAID DAYS', `${input.paidDays ?? '—'} / ${input.unpaidDays}`, 'PAYMENT STATUS', 'Not tracked']]),
   ];
-  detailRows.forEach((row, rowIndex) => {
-    const top = detailTop - rowIndex * rowHeight;
-    cell(left, top, widths[0]!, rowHeight, row[0]!, pale);
-    cell(left + widths[0]!, top, widths[1]!, rowHeight, row[1]!, undefined, true);
-    cell(left + widths[0]! + widths[1]!, top, widths[2]!, rowHeight, row[2]!, pale);
-    cell(left + widths[0]! + widths[1]! + widths[2]!, top, widths[3]!, rowHeight, row[3]!, undefined, true);
+  let detailHeight = 0;
+  detailRows.forEach((row) => {
+    const cells = [row[0]!, row[1]!, row[2]!, row[3]!];
+    const cellWidths = widths;
+    const lineCount = Math.max(...cells.map((value, index) => wrap(value, Math.max(8, Math.floor((cellWidths[index]! - 12) / 4.5))).length));
+    const height = Math.max(rowHeight, lineCount * 10 + 5);
+    const top = detailTop - detailHeight;
+    cell(left, top, widths[0]!, height, row[0]!, pale);
+    cell(left + widths[0]!, top, widths[1]!, height, row[1]!, undefined, true);
+    cell(left + widths[0]! + widths[1]!, top, widths[2]!, height, row[2]!, pale);
+    cell(left + widths[0]! + widths[1]! + widths[2]!, top, widths[3]!, height, row[3]!, undefined, true);
+    detailHeight += height;
   });
 
-  let tableTop = detailTop - detailRows.length * rowHeight - 14;
+  let tableTop = detailTop - detailHeight - 14;
   const gutter = 8; const tableWidth = (width - gutter) / 2; const amountWidth = 73; const labelWidth = tableWidth - amountWidth;
   const tableHeader = (x: number, label: string) => {
     rect(commands, x, tableTop - 20, tableWidth, 20, navy);
@@ -360,8 +373,13 @@ export function renderPayslipDocumentPdf(input: BrandedPayslipInput): Buffer {
   };
   const drawLine = (x: number, top: number, label: string, amount: string, idx: number, strong = false) => {
     const fill = strong ? pale : idx % 2 ? '0.97 0.98 0.99' : undefined;
-    cell(x, top, labelWidth, 20, label, fill, strong);
-    cell(x + labelWidth, top, amountWidth, 20, amount ? cleanAmount(amount) : '', fill, strong, true);
+    const labelLines = wrap(label, Math.max(8, Math.floor((labelWidth - 12) / 4.5))).length;
+    const amountText = amount ? cleanAmount(amount) : '';
+    const amountLines = wrap(amountText, Math.max(8, Math.floor((amountWidth - 12) / 4.5))).length;
+    const height = Math.max(20, Math.max(labelLines, amountLines) * 10 + 5);
+    cell(x, top, labelWidth, height, label, fill, strong);
+    cell(x + labelWidth, top, amountWidth, height, amountText, fill, strong, true);
+    return height;
   };
   const leftX = left; const rightX = left + tableWidth + gutter;
   tableHeader(leftX, 'EARNINGS'); tableHeader(rightX, 'DEDUCTIONS');
@@ -371,14 +389,14 @@ export function renderPayslipDocumentPdf(input: BrandedPayslipInput): Buffer {
   const rowCount = Math.max(earnings.length, deductions.length, 1);
   for (let index = 0; index < rowCount; index++) {
     if (tableTop < 190) continuePage();
-    drawLine(leftX, tableTop, earnings[index]?.label ?? '', earnings[index]?.amount ?? '', index);
-    drawLine(rightX, tableTop, deductions[index]?.label ?? '', deductions[index]?.amount ?? '', index);
-    tableTop -= 20;
+    const leftHeight = drawLine(leftX, tableTop, earnings[index]?.label ?? '', earnings[index]?.amount ?? '', index);
+    const rightHeight = drawLine(rightX, tableTop, deductions[index]?.label ?? '', deductions[index]?.amount ?? '', index);
+    tableTop -= Math.max(leftHeight, rightHeight);
   }
   if (tableTop < 125) continuePage();
-  drawLine(leftX, tableTop, 'Total Earnings', input.grossEarnings, rowCount, true);
-  drawLine(rightX, tableTop, 'Total Deductions', input.totalDeductions, rowCount, true);
-  tableTop -= 20;
+  const earningsTotalHeight = drawLine(leftX, tableTop, 'Total Earnings', input.grossEarnings, rowCount, true);
+  const deductionsTotalHeight = drawLine(rightX, tableTop, 'Total Deductions', input.totalDeductions, rowCount, true);
+  tableTop -= Math.max(earningsTotalHeight, deductionsTotalHeight);
   if (tableTop < 100) continuePage();
   rect(commands, left, tableTop - 25, width, 25, navy);
   text(commands, 'NET PAYABLE', left + 8, tableTop - 17, 10.5, '1 1 1', true);
