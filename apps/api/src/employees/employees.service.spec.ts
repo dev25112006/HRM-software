@@ -56,7 +56,7 @@ describe('EmployeesService', () => {
     commerce = { sendEmployeeWelcomeInvitation: jest.fn().mockResolvedValue({ status: 'SENT', sent: true }) };
     email = { enqueue: jest.fn().mockResolvedValue({ id: 'email-1', status: 'PENDING' }) };
     prisma = {
-      $transaction: jest.fn(async (cb: any) => cb(prisma)),
+      $transaction: jest.fn(async (cb: any, _options?: any) => cb(prisma)),
       $queryRaw: jest.fn((query: TemplateStringsArray, employeeId?: string) => {
         const sql = query.join('');
         if (sql.includes('FOR UPDATE')) {
@@ -134,6 +134,10 @@ describe('EmployeesService', () => {
   it('creates an employee and initial employment record', async () => {
     const result = await service.create(user, createDto, '123e4567-e89b-42d3-a456-426614174000');
 
+    expect(prisma.$transaction).toHaveBeenCalledWith(expect.any(Function), {
+      maxWait: 10_000,
+      timeout: 15_000,
+    });
     expect(prisma.user.create).toHaveBeenCalled();
     expect(prisma.$queryRaw).toHaveBeenCalledWith(expect.anything(), 'org-1');
     expect(prisma.$queryRaw.mock.calls[0]![0].join(' ')).toContain('FOR UPDATE');
@@ -151,6 +155,9 @@ describe('EmployeesService', () => {
       employmentRecords: { create: expect.objectContaining({ reason: 'Initial hire', changedById: 'user-1' }) },
     }) }));
     expect(prisma.employeeProfile.create.mock.calls[0]![0]).not.toHaveProperty('include');
+    expect(prisma.auditLog.create).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ action: 'employee.create', entityId: 'emp-profile-1' }),
+    }));
     expect(result.id).toBe('emp-profile-1');
     expect(result).toMatchObject({
       user: { id: 'new-user', firstName: 'John', email: 'john@example.com' },
