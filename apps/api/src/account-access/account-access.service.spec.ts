@@ -106,9 +106,10 @@ describe('AccountAccessService', () => {
     const createdAt = new Date('2026-01-01T00:00:00Z');
     prisma.organizationMembership.findMany.mockResolvedValue([{ userId: 'emp-1', isActive: true, invitedAt: createdAt, accountAccessStatus: 'ACTIVE', blockedAt: null, blockingReason: null, blockedBy: null, role: { key: 'employee', name: 'Employee' }, user: { id: 'emp-1', firstName: 'Jamie', lastName: 'Lee', email: 'jamie@acme.test', isActive: false, emailVerified: false, lastLoginAt: null, createdAt, employeeProfiles: [{ id: 'profile-1', employeeId: 'EMP-01', department: { name: 'HR' }, employmentRecords: [{ employmentStatus: 'ACTIVE' }] }] } }]);
     prisma.organizationInvitation.findMany.mockResolvedValue([{ id: 'invite-1', email: 'jamie@acme.test', status: 'PENDING', expiresAt: new Date(Date.now() + 60_000), createdAt }]);
-    prisma.emailNotification.findMany.mockResolvedValue([{ relatedEntityId: 'invite-1', status: 'FAILED', createdAt }]);
+    prisma.emailNotification.findMany.mockResolvedValue([{ relatedEntityId: 'invite-1', category: 'ACCOUNT_ACCESS', status: 'FAILED', createdAt }, { relatedEntityId: 'invite-1', category: 'EMPLOYEE_WELCOME', status: 'SENT', createdAt }]);
     const result = await service.list(actor);
-    expect(result[0]).toMatchObject({ employeeId: 'EMP-01', department: 'HR', accountStatus: 'PENDING', invitationStatus: 'PENDING', invitationDeliveryStatus: 'FAILED' });
+    expect(result[0]).toMatchObject({ employeeId: 'EMP-01', department: 'HR', accountStatus: 'PENDING', invitationStatus: 'PENDING', invitationDeliveryStatus: 'FAILED', welcomeDeliveryStatus: 'SENT' });
+    expect(prisma.emailNotification.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({ category: { in: ['ACCOUNT_ACCESS', 'EMPLOYEE_WELCOME'] } }) }));
     expect(prisma.organizationInvitation.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({ organizationId: 'org-1' }), select: expect.not.objectContaining({ tokenHash: true }) }));
   });
 

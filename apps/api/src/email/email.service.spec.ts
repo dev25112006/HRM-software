@@ -9,6 +9,7 @@ describe('EmailService', () => {
     organization: { findFirst: jest.fn().mockResolvedValue(null), update: jest.fn() },
     emailConfiguration: { findUnique: jest.fn().mockResolvedValue(null), upsert: jest.fn(), update: jest.fn() },
     emailNotification: { upsert: jest.fn(), findMany: jest.fn(), findFirst: jest.fn(), updateMany: jest.fn(), update: jest.fn() },
+    organizationInvitation: { findFirst: jest.fn() },
     emailDeliveryAttempt: { create: jest.fn() },
     auditLog: { create: jest.fn() },
     $queryRaw: jest.fn().mockResolvedValue([{ ready: true }]),
@@ -55,6 +56,64 @@ describe('EmailService', () => {
     expect(invitation.text).toContain('https://app.example.test/login');
     expect(invitation.text).not.toContain('single-use link');
     expect(invitation.html).not.toContain('href=""');
+  });
+
+  it('reports email configuration presence without exposing host, username, or credentials', async () => {
+    const keys = ['SMTP_HOST', 'SMTP_PORT', 'SMTP_SECURE', 'SMTP_USER', 'SMTP_PASSWORD', 'SMTP_FROM_EMAIL', 'SMTP_FROM_NAME'] as const;
+    const previous = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
+    try {
+      process.env.SMTP_HOST = 'smtp.example.test';
+      process.env.SMTP_PORT = '587';
+      process.env.SMTP_SECURE = 'false';
+      process.env.SMTP_USER = 'smtp-user-secret';
+      process.env.SMTP_PASSWORD = 'smtp-password-secret';
+      process.env.SMTP_FROM_EMAIL = 'sender@example.test';
+      process.env.SMTP_FROM_NAME = 'Example sender';
+
+      const result = await service.getConfiguration(admin);
+      expect(result).toMatchObject({
+        source: 'SMTP_ENV',
+        diagnostics: {
+          smtpHostConfigured: true,
+          smtpPortConfigured: true,
+          usernameConfigured: true,
+          passwordConfigured: true,
+          senderConfigured: true,
+          tlsMode: 'starttls',
+        },
+      });
+      expect(JSON.stringify(result)).not.toContain('smtp-password-secret');
+      expect(JSON.stringify(result)).not.toContain('smtp-user-secret');
+      expect(JSON.stringify(result)).not.toContain('smtp.example.test');
+    } finally {
+      for (const key of keys) {
+        const value = previous[key];
+        if (value === undefined) delete process.env[key]; else process.env[key] = value;
+      }
+    }
+  });
+
+  it('does not claim an SMTP handshake for an HTTP provider and explains the required test', async () => {
+    const keys = ['SMTP_HOST', 'SMTP_PORT', 'SMTP_FROM_EMAIL', 'EMAIL_PROVIDER_URL', 'EMAIL_PROVIDER_API_KEY'] as const;
+    const previous = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
+    try {
+      for (const key of keys) delete process.env[key];
+      process.env.EMAIL_PROVIDER_URL = 'https://mailer.example.test/send';
+      process.env.EMAIL_PROVIDER_API_KEY = 'provider-secret';
+
+      await expect(service.verifyConnection(admin)).resolves.toMatchObject({
+        verified: false,
+        diagnostic: {
+          code: 'HTTP_PROVIDER_HANDSHAKE_UNSUPPORTED',
+          message: expect.stringContaining('controlled test message'),
+        },
+      });
+    } finally {
+      for (const key of keys) {
+        const value = previous[key];
+        if (value === undefined) delete process.env[key]; else process.env[key] = value;
+      }
+    }
   });
 
   it('uses tenant email-template overrides with escaped variables and preserves queued-message encryption', async () => {
@@ -116,7 +175,8 @@ describe('EmailService', () => {
     expect((service as any).decryptSecret(saved.encryptedPassword)).toBe('abcdefghijklmnop');
     expect(result.smtp).toEqual({ fromEmail: 'team@example.test', fromName: 'People Team', passwordConfigured: true });
     expect(JSON.stringify(result)).not.toContain('smtp.gmail.com');
-    expect(JSON.stringify(result)).not.toContain('username');
+    expect(result.diagnostics).toMatchObject({ usernameConfigured: true, passwordConfigured: true, senderConfigured: true });
+    expect(JSON.stringify(result)).not.toContain('abcdefghijklmnop');
   });
 
   it('rejects email administration for employee users', async () => {
@@ -124,15 +184,63 @@ describe('EmailService', () => {
   });
 
   it('retries failed email only inside the administrator organization and resets its bounded attempt window', async () => {
+    prisma.emailNotification.findFirst.mockResolvedValue({ templateKey: 'employee_welcome', relatedEntityType: 'EmployeeProfile', relatedEntityId: 'profile-1' });
     prisma.emailNotification.updateMany.mockResolvedValue({ count: 1 });
     prisma.auditLog.create.mockResolvedValue({});
 
     await expect(service.retry(admin, 'mail-1')).resolves.toEqual({ queued: true });
     expect(prisma.emailNotification.updateMany).toHaveBeenCalledWith({
       where: { id: 'mail-1', organizationId: 'org-1', status: 'FAILED' },
-      data: expect.objectContaining({ status: 'RETRYING', attempts: 0, failureReason: null, lockedAt: null }),
+      data: expect.objectContaining({ status: 'RETRYING', attempts: 0, lockedAt: null }),
     });
     expect(prisma.auditLog.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ organizationId: 'org-1', entityId: 'mail-1' }) }));
+  });
+
+  it('does not retry an expired invitation link', async () => {
+    prisma.emailNotification.findFirst.mockResolvedValue({ templateKey: 'account_access', relatedEntityType: 'OrganizationInvitation', relatedEntityId: 'invite-1' });
+    prisma.organizationInvitation.findFirst.mockResolvedValue({ status: 'PENDING', expiresAt: new Date(Date.now() - 1000) });
+    await expect(service.retry(admin, 'mail-invite')).rejects.toThrow('invitation is no longer valid');
+    expect(prisma.organizationInvitation.findFirst).toHaveBeenCalledWith({ where: { id: 'invite-1', organizationId: 'org-1' }, select: { status: true, expiresAt: true } });
+    expect(prisma.emailNotification.updateMany).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [{ code: 'EAUTH', responseCode: 535, command: 'AUTH', response: '535 Authentication failed for person@example.test' }, { errorCode: 'SMTP_EAUTH_535', permanent: true, smtpResponseCode: 535, command: 'AUTH' }],
+    [{ code: 'ESOCKET', responseCode: 421, command: 'CONN', response: '421 temporary connection failure' }, { errorCode: 'SMTP_ESOCKET_421', permanent: false, smtpResponseCode: 421, command: 'CONN' }],
+    [{ code: 'ESOCKET', response: 'TLS certificate verification failed for person@example.test' }, { errorCode: 'EMAIL_SMTP_TLS_FAILURE_ESOCKET', permanent: true }],
+    [{ name: 'TypeError', message: 'fetch failed', cause: { code: 'ENOTFOUND' } }, { errorCode: 'EMAIL_PROVIDER_NETWORK_ENOTFOUND', permanent: false }],
+    [{ code: 'EENVELOPE', responseCode: 550, command: 'RCPT', response: '550 rejected person@example.test' }, { errorCode: 'SMTP_EENVELOPE_550', permanent: true, smtpResponseCode: 550, command: 'RCPT' }],
+    [{ message: 'EMAIL_PROVIDER_HTTP_401', providerStatus: 401, providerCode: 'invalid_api_key', providerMessage: 'token=verysecret' }, { errorCode: 'EMAIL_PROVIDER_HTTP_401', permanent: true, providerStatus: 401 }],
+    [{ message: 'EMAIL_PROVIDER_HTTP_429', providerStatus: 429 }, { errorCode: 'EMAIL_PROVIDER_HTTP_429', permanent: false, providerStatus: 429 }],
+    [{ message: 'EMAIL_PROVIDER_HTTP_503', providerStatus: 503 }, { errorCode: 'EMAIL_PROVIDER_HTTP_503', permanent: false, providerStatus: 503 }],
+  ])('classifies provider failures without retaining addresses or credentials', (input, expected) => {
+    const failure = input as Record<string, unknown>;
+    const error = failure.name === 'TypeError'
+      ? new TypeError(String(failure.message ?? 'provider network failure'), { cause: failure.cause })
+      : Object.assign(new Error(String(failure.message ?? 'SMTP failure')), failure);
+    const details = (service as any).deliveryFailure(error);
+    expect(details).toMatchObject(expected);
+    expect(details.responseText).not.toContain('person@example.test');
+    expect(details.responseText).not.toContain('verysecret');
+  });
+
+  it('captures HTTP provider error code and sanitized message without logging the response body', async () => {
+    process.env.EMAIL_PROVIDER_URL = 'https://mailer.example.test/send';
+    process.env.EMAIL_PROVIDER_API_KEY = 'provider-secret';
+    prisma.emailConfiguration.findUnique.mockResolvedValue(null);
+    const fetchSpy = jest.spyOn(global, 'fetch').mockResolvedValue(new Response(JSON.stringify({ code: 'sender_rejected', message: 'sender sender@example.test was rejected; token=secret-value' }), { status: 401 }));
+    try {
+      await expect((service as any).deliver(null, 'recipient@example.test', { subject: 'test', text: 'test', html: '' })).rejects.toMatchObject({ providerStatus: 401, providerCode: 'sender_rejected' });
+      const details = (service as any).deliveryFailure(new Error('EMAIL_PROVIDER_HTTP_401'));
+      expect(details.errorCode).toBe('EMAIL_PROVIDER_HTTP_401');
+      const enriched = (service as any).deliveryFailure(Object.assign(new Error('EMAIL_PROVIDER_HTTP_401'), { providerStatus: 401, providerCode: 'sender_rejected', providerMessage: 'sender sender@example.test rejected; token=secret-value' }));
+      expect(enriched.responseText).not.toContain('sender@example.test');
+      expect(enriched.responseText).not.toContain('secret-value');
+    } finally {
+      fetchSpy.mockRestore();
+      delete process.env.EMAIL_PROVIDER_URL;
+      delete process.env.EMAIL_PROVIDER_API_KEY;
+    }
   });
 
   it('returns generic SQLSTATE diagnostics without logging recipient, message, or database credentials', () => {
