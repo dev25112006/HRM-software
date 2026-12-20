@@ -4,6 +4,7 @@ import {
   BadRequestException,
   ConflictException,
   ForbiddenException,
+  ServiceUnavailableException,
   Optional,
   Logger,
 } from "@nestjs/common";
@@ -1070,6 +1071,7 @@ export class EmployeesService {
       )
         ? requestId
         : undefined;
+    let emailQueueDiagnostics: { employeeId: string; accountAccess: "QUEUED" | "DISABLED"; welcome: "QUEUED" | "DISABLED" } | undefined;
     const runPhase = async <T>(
       phase: EmployeeCreatePhase,
       operation: () => Promise<T>,
@@ -1149,6 +1151,7 @@ export class EmployeesService {
           event: "employee.create.transaction_diagnostics",
           ...(safeRequestId ? { requestId: safeRequestId } : {}),
           status,
+          ...(emailQueueDiagnostics ? { emailQueue: emailQueueDiagnostics } : {}),
           currentPhase: diagnostics.currentPhase,
           currentPhaseDurationMs,
           currentProvisioningOperation:
@@ -1506,13 +1509,44 @@ export class EmployeesService {
                 .then(() => undefined),
             );
 
-            const { emailQueued, organizationName } = await runPhase(
+            const { invitationEmailQueued, welcomeEmailQueued, organizationName } = await runPhase(
               "organization_details_and_email_outbox_enqueue",
               async () => {
-                let queued = false;
-                if (invitation && rawActivationToken && this.email) {
-                  const activationUrl = `${process.env.APP_URL || process.env.PUBLIC_APP_URL || "http://localhost:3000"}/activate#token=${encodeURIComponent(rawActivationToken)}`;
-                  queued = Boolean(
+                let invitationEmailQueued = false;
+                let welcomeEmailQueued = false;
+                if (this.email) {
+                  const appUrl = process.env.APP_URL?.trim() || process.env.PUBLIC_APP_URL?.trim();
+                  if (!appUrl && process.env.NODE_ENV === 'production') {
+                    throw new ServiceUnavailableException('APP_URL or PUBLIC_APP_URL must be configured before employee invitations can be queued');
+                  }
+                  const activationUrl = rawActivationToken
+                    ? new URL(`/activate#token=${encodeURIComponent(rawActivationToken)}`, appUrl || 'http://localhost:3000').toString()
+                    : undefined;
+                  const emailData = {
+                    companyName: organizationContext?.name ?? "your workspace",
+                    supportEmail: organizationContext?.email ?? "",
+                    employeeName: `${dto.firstName} ${dto.lastName}`,
+                    employeeId,
+                    loginEmail: email,
+                    loginUrl: new URL('/login', appUrl || 'http://localhost:3000').toString(),
+                  };
+                  invitationEmailQueued = Boolean(
+                    await this.email.enqueue(tx, {
+                      organizationId: orgId,
+                      organizationSettings:
+                        organizationContext?.deletedAt === null
+                          ? organizationContext.settings
+                          : undefined,
+                      recipient: email,
+                      category: "ACCOUNT_ACCESS",
+                      templateKey: "account_access",
+                      idempotencyKey: `employee-invitation:${invitation?.id ?? profile.id}`,
+                      relatedEntityType: invitation ? "OrganizationInvitation" : "EmployeeProfile",
+                      relatedEntityId: invitation?.id ?? profile.id,
+                      data: { ...emailData, ...(activationUrl ? { activationUrl, expiry: '30 days' } : {}) },
+                    }),
+                  );
+                  welcomeEmailQueued = Boolean(
                     await this.email.enqueue(tx, {
                       organizationId: orgId,
                       organizationSettings:
@@ -1522,29 +1556,22 @@ export class EmployeesService {
                       recipient: email,
                       category: "EMPLOYEE_WELCOME",
                       templateKey: "employee_welcome",
-                      idempotencyKey: `employee-welcome:${invitation.id}`,
-                      relatedEntityType: "OrganizationInvitation",
-                      relatedEntityId: invitation.id,
-                      data: {
-                        companyName:
-                          organizationContext?.name ?? "your workspace",
-                        supportEmail: organizationContext?.email ?? "",
-                        employeeName: `${dto.firstName} ${dto.lastName}`,
-                        employeeId,
-                        loginEmail: email,
-                        activationUrl,
-                      },
+                      idempotencyKey: `employee-welcome:${invitation?.id ?? profile.id}`,
+                      relatedEntityType: invitation ? "OrganizationInvitation" : "EmployeeProfile",
+                      relatedEntityId: invitation?.id ?? profile.id,
+                      data: emailData,
                     }),
                   );
                 }
                 return {
-                  emailQueued: queued,
+                  invitationEmailQueued,
+                  welcomeEmailQueued,
                   organizationName:
                     organizationContext?.name ?? "your workspace",
                 };
               },
             );
-            return { profile, invitation, emailQueued, organizationName };
+            return { profile, invitation, invitationEmailQueued, welcomeEmailQueued, organizationName };
           } finally {
             diagnostics.totalTransactionCallbackDurationMs =
               Math.round((performance.now() - callbackStartedAt) * 100) / 100;
@@ -1555,6 +1582,15 @@ export class EmployeesService {
           timeout: 15_000,
         },
       );
+      emailQueueDiagnostics = {
+        employeeId: provisioned.profile.employeeId,
+        accountAccess: provisioned.invitationEmailQueued ? "QUEUED" : "DISABLED",
+        welcome: provisioned.welcomeEmailQueued ? "QUEUED" : "DISABLED",
+      };
+      const emailQueueStatus = {
+        accountAccess: provisioned.invitationEmailQueued ? "QUEUED" : "DISABLED",
+        welcome: provisioned.welcomeEmailQueued ? "QUEUED" : "DISABLED",
+      };
       const result = !provisioned.invitation
         ? {
             ...provisioned.profile,
@@ -1563,6 +1599,7 @@ export class EmployeesService {
               status: "NOT_REQUIRED",
               delivery: "EXISTING_ACCOUNT_LINKED",
             },
+            emailQueueStatus,
           }
         : {
             ...provisioned.profile,
@@ -1571,12 +1608,15 @@ export class EmployeesService {
               id: provisioned.invitation.id,
               status: "PENDING",
               expiresAt: provisioned.invitation.expiresAt,
-              delivery: provisioned.emailQueued
+              delivery: provisioned.invitationEmailQueued && provisioned.welcomeEmailQueued
                 ? "QUEUED"
-                : this.email
+                : provisioned.invitationEmailQueued || provisioned.welcomeEmailQueued
+                  ? "PARTIAL"
+                  : this.email
                   ? "DISABLED"
                   : "FAILED",
             },
+            emailQueueStatus,
           };
       emitDiagnostics("succeeded");
       return result;

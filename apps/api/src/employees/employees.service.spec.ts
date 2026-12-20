@@ -169,13 +169,18 @@ describe('EmployeesService', () => {
     });
     expect(result.invitation.delivery).toBe('QUEUED');
     expect(result).not.toHaveProperty('invitation.activationPath');
-    expect(email.enqueue).toHaveBeenCalledWith(prisma, expect.objectContaining({ organizationId: 'org-1', recipient: 'john@example.com', templateKey: 'employee_welcome', data: expect.objectContaining({ companyName: 'Acme Workspace', employeeName: 'John Doe', activationUrl: expect.stringContaining('#token=') }) }));
+    expect(email.enqueue).toHaveBeenCalledTimes(2);
+    expect(email.enqueue).toHaveBeenCalledWith(prisma, expect.objectContaining({ organizationId: 'org-1', recipient: 'john@example.com', category: 'ACCOUNT_ACCESS', templateKey: 'account_access', idempotencyKey: 'employee-invitation:invite-1', data: expect.objectContaining({ companyName: 'Acme Workspace', employeeName: 'John Doe', activationUrl: expect.stringContaining('#token='), expiry: '30 days' }) }));
+    expect(email.enqueue).toHaveBeenCalledWith(prisma, expect.objectContaining({ organizationId: 'org-1', recipient: 'john@example.com', category: 'EMPLOYEE_WELCOME', templateKey: 'employee_welcome', idempotencyKey: 'employee-welcome:invite-1', data: expect.objectContaining({ companyName: 'Acme Workspace', employeeName: 'John Doe', loginUrl: expect.stringContaining('/login') }) }));
+    expect(email.enqueue.mock.calls[0]![1].data).toHaveProperty('activationUrl');
+    expect(email.enqueue.mock.calls[1]![1].data).not.toHaveProperty('activationUrl');
     const successEvent = JSON.parse(diagnosticLog.mock.calls.at(-1)![0] as string);
     expect(successEvent).toMatchObject({
       event: 'employee.create.transaction_diagnostics',
       requestId: '123e4567-e89b-42d3-a456-426614174000',
       status: 'succeeded',
       organizationLockAcquired: true,
+      emailQueue: { employeeId: 'EMP-0002', accountAccess: 'QUEUED', welcome: 'QUEUED' },
     });
     expect(successEvent.totalTransactionCallbackDurationMs).toEqual(expect.any(Number));
     expect(successEvent.currentPhaseDurationMs).toEqual(expect.any(Number));
@@ -194,6 +199,9 @@ describe('EmployeesService', () => {
     expect(successEvent.currentProvisioningOperation).toBeNull();
     expect(JSON.stringify(successEvent)).not.toContain('John');
     expect(JSON.stringify(successEvent)).not.toContain('john@example.com');
+    const activationUrl = email.enqueue.mock.calls[0]![1].data.activationUrl as string;
+    const rawActivationToken = new URL(activationUrl).hash.slice('#token='.length);
+    expect(JSON.stringify(diagnosticLog.mock.calls)).not.toContain(decodeURIComponent(rawActivationToken));
   });
 
   it('logs the failing phase and completed timings, then rethrows the original error for transaction rollback', async () => {
@@ -212,6 +220,7 @@ describe('EmployeesService', () => {
     await expect(service.create(user, createDto, '123e4567-e89b-42d3-a456-426614174000')).rejects.toBe(originalError);
 
     expect(transactionRolledBack).toBe(true);
+    expect(email.enqueue).not.toHaveBeenCalled();
     expect(prisma.employmentRecord.create).not.toHaveBeenCalled();
     expect(diagnosticError).toHaveBeenCalledTimes(1);
     const failureLog = diagnosticError.mock.calls[0]![0] as string;
@@ -407,6 +416,9 @@ describe('EmployeesService', () => {
     expect(prisma.organizationMembership.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ userId: 'existing-user', organizationId: 'org-1', roleId: 'role-employee' }) }));
     expect(prisma.organizationInvitation.create).not.toHaveBeenCalled();
     expect(result.user).toMatchObject({ id: 'existing-user', firstName: 'John', email: 'john@example.com' });
+    expect(email.enqueue).toHaveBeenCalledTimes(2);
+    expect(email.enqueue).toHaveBeenCalledWith(prisma, expect.objectContaining({ templateKey: 'account_access', data: expect.not.objectContaining({ activationUrl: expect.anything() }) }));
+    expect(result.emailQueueStatus).toEqual({ accountAccess: 'QUEUED', welcome: 'QUEUED' });
   });
 
   it('reuses an existing employee membership without creating a duplicate', async () => {
@@ -546,15 +558,33 @@ describe('EmployeesService', () => {
     expect(prisma.organizationInvitation.create).not.toHaveBeenCalled();
   });
 
-  it('queues the welcome email in the employee transaction with the activation token protected in the outbox', async () => {
+  it('queues independent invitation and welcome emails in the employee transaction', async () => {
     const result = await service.create(user, createDto);
     expect(result.id).toBe('emp-profile-1');
     expect(result.invitation).toMatchObject({ status: 'PENDING', delivery: 'QUEUED' });
     expect(prisma.user.create).toHaveBeenCalled();
     expect(prisma.employeeProfile.create).toHaveBeenCalled();
     expect(prisma.organizationInvitation.create).toHaveBeenCalled();
-    expect(email.enqueue).toHaveBeenCalled();
-    expect(email.enqueue).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ organizationSettings: {} }));
+    expect(email.enqueue).toHaveBeenCalledTimes(2);
+    expect(email.enqueue).toHaveBeenNthCalledWith(1, expect.anything(), expect.objectContaining({ templateKey: 'account_access', category: 'ACCOUNT_ACCESS', organizationSettings: {} }));
+    expect(email.enqueue).toHaveBeenNthCalledWith(2, expect.anything(), expect.objectContaining({ templateKey: 'employee_welcome', category: 'EMPLOYEE_WELCOME', organizationSettings: {} }));
+    expect(result.emailQueueStatus).toEqual({ accountAccess: 'QUEUED', welcome: 'QUEUED' });
+  });
+
+  it('rolls back employee creation if either outbox message cannot be queued', async () => {
+    email.enqueue.mockResolvedValueOnce({ id: 'email-invitation', status: 'PENDING' }).mockRejectedValueOnce(new Error('welcome outbox unavailable'));
+
+    await expect(service.create(user, createDto)).rejects.toThrow('welcome outbox unavailable');
+    expect(email.enqueue).toHaveBeenCalledTimes(2);
+  });
+
+  it('tracks invitation and welcome queue outcomes independently', async () => {
+    email.enqueue.mockResolvedValueOnce(null).mockResolvedValueOnce({ id: 'welcome-1', status: 'PENDING' });
+
+    const result = await service.create(user, createDto);
+
+    expect(result.invitation.delivery).toBe('PARTIAL');
+    expect(result.emailQueueStatus).toEqual({ accountAccess: 'DISABLED', welcome: 'QUEUED' });
   });
 
   it('rejects self-manager during update', async () => {

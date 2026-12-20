@@ -33,6 +33,30 @@ describe('EmailService', () => {
     expect(saved.create.encryptedPayload).not.toContain('person@example.test');
   });
 
+  it('renders account invitation and welcome as separate branded messages', () => {
+    const data = { companyName: 'Acme', employeeName: 'Alex Morgan', employeeId: 'EMP-1', loginEmail: 'person@example.test', activationUrl: 'https://app.example.test/activate#token=secret-token', loginUrl: 'https://app.example.test/login', expiry: '30 days' };
+    const invitation = (service as any).render('account_access', data);
+    const welcome = (service as any).render('employee_welcome', data);
+
+    expect(invitation.subject).toBe('Your Acme HRM Account Invitation');
+    expect(invitation.text).toContain('single-use link');
+    expect(invitation.text).toContain(data.activationUrl);
+    expect(invitation.html).toContain('Activate account');
+    expect(welcome.subject).toBe('Welcome to Acme!');
+    expect(welcome.text).toContain('employee account has been created successfully');
+    expect(welcome.text).toContain(data.loginUrl);
+    expect(welcome.text).not.toContain(data.activationUrl);
+    expect(welcome.html).toContain('Open employee portal');
+  });
+
+  it('sends existing-account access instructions without inventing an activation token', () => {
+    const invitation = (service as any).render('account_access', { companyName: 'Acme', employeeName: 'Alex', employeeId: 'EMP-2', loginEmail: 'person@example.test', loginUrl: 'https://app.example.test/login' });
+    expect(invitation.text).toContain('Sign in with your existing password');
+    expect(invitation.text).toContain('https://app.example.test/login');
+    expect(invitation.text).not.toContain('single-use link');
+    expect(invitation.html).not.toContain('href=""');
+  });
+
   it('uses tenant email-template overrides with escaped variables and preserves queued-message encryption', async () => {
     const client: any = {
       organization: { findFirst: jest.fn().mockResolvedValue({ settings: { emailTemplates: { employee_welcome: { subject: 'Welcome {{employeeName}}', body: 'Hello {{employeeName}}\n{{activationUrl}}', enabled: true } } } }) },

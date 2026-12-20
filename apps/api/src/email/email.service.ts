@@ -12,7 +12,7 @@ type QueuedEmail = { organizationId?: string | null; recipient: string; category
 type RenderedEmail = { subject: string; text: string; html: string };
 type OrganizationEmailTemplate = { templateKey: EmailTemplate; name: string; subject: string; body: string; enabled: boolean };
 const EDITABLE_TEMPLATES: Array<{ key: EmailTemplate; name: string; variables: string[] }> = [
-  { key: 'employee_welcome', name: 'Welcome Email', variables: ['companyName', 'employeeName', 'employeeId', 'loginEmail', 'activationUrl', 'loginUrl', 'supportEmail', 'expiry'] },
+  { key: 'employee_welcome', name: 'Welcome Email', variables: ['companyName', 'employeeName', 'employeeId', 'loginEmail', 'loginUrl', 'supportEmail'] },
   { key: 'interview_invitation', name: 'Interview Invitation', variables: ['companyName', 'candidateName', 'jobTitle', 'interviewDate', 'interviewTime', 'timeZone', 'mode', 'meetingUrl', 'location', 'interviewer', 'instructions', 'loginUrl', 'supportEmail'] },
   { key: 'interview_rescheduled', name: 'Interview Rescheduled', variables: ['companyName', 'candidateName', 'jobTitle', 'interviewDate', 'interviewTime', 'timeZone', 'mode', 'meetingUrl', 'location', 'interviewer', 'instructions', 'loginUrl', 'supportEmail'] },
   { key: 'interview_cancelled', name: 'Interview Cancelled', variables: ['companyName', 'candidateName', 'jobTitle', 'interviewDate', 'interviewTime', 'timeZone', 'mode', 'meetingUrl', 'location', 'interviewer', 'instructions', 'loginUrl', 'supportEmail'] },
@@ -95,11 +95,18 @@ export class EmailService implements OnModuleInit, OnModuleDestroy {
     const plain = (subject: string, lines: string[]) => ({ subject, text: `${subject}\n\n${lines.join('\n')}\n\nSign in: ${login}\n${d.supportEmail ? `Support: ${d.supportEmail}` : ''}`, html: '' });
     let result: RenderedEmail;
     switch (template) {
-      case 'employee_welcome':
       case 'account_access': {
-        const subject = 'Welcome to People Pilot – Your Employee Account Is Ready';
-        const body = `<p>Hello ${escapeHtml(name)},</p><p>Your employee account for <strong>${escapeHtml(company)}</strong> is ready. Your employee ID is <strong>${escapeHtml(d.employeeId || 'Not provided')}</strong>.</p><p>Login ID: <strong>${escapeHtml(d.loginEmail || '')}</strong></p><p>Use the secure link below to create your password. This link is single-use and expires in ${escapeHtml(d.expiry || '30 days')}.</p>${link('Activate account', d.activationUrl || '')}<p><a href="${escapeHtml(login)}">Open People Pilot login</a></p>`;
-        result = plain(subject, [`Hello ${name},`, `Your ${company} employee account is ready.`, `Employee ID: ${d.employeeId || 'Not provided'}`, `Login ID: ${d.loginEmail || ''}`, `Create a password using this single-use link: ${d.activationUrl || ''}`]); result.html = shell('Welcome to People Pilot', body); return result;
+        const subject = `Your ${company} HRM Account Invitation`;
+        const activation = d.activationUrl
+          ? `<p>Use the secure link below to create your password. This link is single-use and expires in ${escapeHtml(d.expiry || '30 days')}.</p>${link('Activate account', d.activationUrl)}`
+          : '<p>Your existing account can now access this organization. Sign in with your current password.</p>';
+        const body = `<p>Hello ${escapeHtml(name)},</p><p>Your employee account for <strong>${escapeHtml(company)}</strong> is ready. Your employee ID is <strong>${escapeHtml(d.employeeId || 'Not provided')}</strong>.</p><p>Login ID: <strong>${escapeHtml(d.loginEmail || '')}</strong></p>${activation}<p><a href="${escapeHtml(login)}">Open People Pilot login</a></p>`;
+        result = plain(subject, [`Hello ${name},`, `You have been invited to access the ${company} HRM account.`, `Employee ID: ${d.employeeId || 'Not provided'}`, `Login ID: ${d.loginEmail || ''}`, ...(d.activationUrl ? [`Create your password using this single-use link (expires in ${d.expiry || '30 days'}): ${d.activationUrl}`] : ['Sign in with your existing password.']), `Sign in at ${login}`]); result.html = shell('Your employee account invitation', body); return result;
+      }
+      case 'employee_welcome': {
+        const subject = `Welcome to ${company}!`;
+        const body = `<p>Hello ${escapeHtml(name)},</p><p>Welcome to <strong>${escapeHtml(company)}</strong>. Your employee account has been created successfully.</p><p>Your employee ID is <strong>${escapeHtml(d.employeeId || 'Not provided')}</strong>, and your login email is <strong>${escapeHtml(d.loginEmail || '')}</strong>.</p><p>Next, use the separate account invitation email to set your password. Once your account is activated, sign in to the employee portal below.</p>${link('Open employee portal', login)}<p>If you did not expect this account, contact your organization administrator.</p>`;
+        result = plain(subject, [`Hello ${name},`, `Welcome to ${company}. Your employee account has been created successfully.`, `Employee ID: ${d.employeeId || 'Not provided'}`, `Login email: ${d.loginEmail || ''}`, `Next step: open the separate account invitation email to set your password.`, `Employee portal: ${login}`, `If you did not expect this account, contact your organization administrator.`]); result.html = shell(`Welcome to ${company}!`, body); return result;
       }
       case 'password_reset': {
         const subject = 'Reset your People Pilot password'; const body = `<p>Hello ${escapeHtml(name)},</p><p>A password reset was requested for ${escapeHtml(d.loginEmail || '')}. This link expires in 60 minutes and can only be used once.</p>${link('Set a new password', d.resetUrl || '')}<p>If you did not request this, you can ignore this email.</p>`;
