@@ -18,6 +18,7 @@ import { Permissions } from '../auth/decorators/permissions.decorator';
 import {
   AddSalaryStructureComponentDto,
   AssignSalaryStructureDto,
+  CalculatePayrollDto,
   CreatePayrollPeriodDto,
   CreateSalaryComponentDto,
   CreateSalaryStructureDto,
@@ -139,8 +140,8 @@ export class PayrollController {
 
   @Post('periods/:id/calculate')
   @Permissions('payroll.calculate')
-  calculatePayrollPeriod(@Req() req: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string) {
-    return this.service.calculatePayrollPeriod(req.user as JwtPayload, id);
+  calculatePayrollPeriod(@Req() req: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string, @Body() dto: CalculatePayrollDto) {
+    return this.service.calculatePayrollPeriod(req.user as JwtPayload, id, dto.employeeProfileIds);
   }
 
   @Post('periods/:id/review')

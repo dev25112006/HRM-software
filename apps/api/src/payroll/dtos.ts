@@ -1,4 +1,4 @@
-import { IsDateString, IsIn, IsOptional, IsString, IsUUID, Length, Matches, MaxLength } from 'class-validator';
+import { ArrayMaxSize, IsArray, IsDateString, IsIn, IsOptional, IsString, IsUUID, Length, Matches, MaxLength } from 'class-validator';
 
 const BASE_AMOUNT = /^(?:0|[1-9]\d{0,11})(?:\.\d{1,2})?$/;
 const COMPONENT_AMOUNT = /^(?:0|[1-9]\d{0,9})(?:\.\d{1,4})?$/;
@@ -103,6 +103,14 @@ export class PayrollPeriodQueryDto {
 export class PayrollRecordQueryDto {
   @IsUUID()
   periodId!: string;
+}
+
+export class CalculatePayrollDto {
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(1000)
+  @IsUUID('4', { each: true })
+  employeeProfileIds?: string[];
 }
 
 export class SalaryAssignmentQueryDto {

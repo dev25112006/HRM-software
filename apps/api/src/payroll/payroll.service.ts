@@ -607,7 +607,7 @@ export class PayrollService {
     });
   }
 
-  async calculatePayrollPeriod(user: JwtPayload, id: string) {
+  async calculatePayrollPeriod(user: JwtPayload, id: string, employeeProfileIds?: string[]) {
     const organizationId = this.getOrgId(user);
     return this.prisma.$transaction(async (tx) => {
       await tx.$queryRaw<{ id: string }[]>`
@@ -635,10 +635,17 @@ export class PayrollService {
         where: {
           organizationId,
           deletedAt: null,
-          employmentStatus: 'ACTIVE',
+          ...(employeeProfileIds?.length ? { id: { in: [...new Set(employeeProfileIds)] } } : {}),
         },
-        select: { id: true, employeeId: true, branchId: true, departmentId: true },
+        select: {
+          id: true, employeeId: true, branchId: true, departmentId: true, hireDate: true, employmentStatus: true,
+          employmentRecords: { select: { effectiveFrom: true, employmentStatus: true }, orderBy: { effectiveFrom: 'asc' } },
+        },
       });
+      if (employeeProfileIds?.length) {
+        const requested = new Set(employeeProfileIds);
+        if (employees.length !== requested.size) throw new NotFoundException('One or more selected employees were not found in this organization');
+      }
       const [holidays, shiftAssignments] = await Promise.all([
         tx.organizationHoliday.findMany({ where: { organizationId, status: 'ACTIVE', date: { gte: period.startDate, lte: period.endDate } }, select: { date: true, paid: true, branchId: true, departmentId: true } }),
         tx.employeeShiftAssignment.findMany({ where: { organizationId, effectiveFrom: { lte: period.endDate }, OR: [{ effectiveTo: null }, { effectiveTo: { gte: period.startDate } }] }, select: { employeeProfileId: true, effectiveFrom: true, effectiveTo: true, shift: { select: { workdays: true } } } }),
@@ -647,6 +654,20 @@ export class PayrollService {
 
       const records: Prisma.PayrollRecordCreateManyInput[] = [];
       for (const employee of employees) {
+        const terminalStatuses = new Set(['TERMINATED', 'RESIGNED', 'RETIRED', 'INACTIVE']);
+        const eligibleDateKeys = new Set<string>();
+        const employmentRecords = (employee as typeof employee & { employmentRecords?: Array<{ effectiveFrom: Date; employmentStatus: string | null }> }).employmentRecords ?? [];
+        if (!employmentRecords.length && terminalStatuses.has(employee.employmentStatus)) continue;
+        const hireDate = employee.hireDate instanceof Date ? employee.hireDate : period.startDate;
+        for (let day = new Date(Math.max(hireDate.getTime(), period.startDate.getTime())); day <= period.endDate; day = new Date(day.getTime() + 86_400_000)) {
+          const dayKey = day.toISOString().slice(0, 10);
+          const transition = employmentRecords.filter((item) => item.effectiveFrom <= day && item.employmentStatus).at(-1);
+          const status = transition?.employmentStatus ?? 'ACTIVE';
+          if (!terminalStatuses.has(status) || (terminalStatuses.has(status) && transition?.effectiveFrom.toISOString().slice(0, 10) === dayKey)) {
+            eligibleDateKeys.add(dayKey);
+          }
+        }
+        if (!eligibleDateKeys.size) continue;
         const employeeHolidays = holidays
           .filter((holiday) => (!holiday.branchId || holiday.branchId === employee.branchId) && (!holiday.departmentId || holiday.departmentId === employee.departmentId))
           .map((holiday) => ({ date: holiday.date.toISOString().slice(0, 10), paid: holiday.paid }));
@@ -675,10 +696,15 @@ export class PayrollService {
             },
           },
         });
-        if (assignments.length !== 1) {
-          throw new ConflictException(`Employee ${employee.employeeId} must have exactly one salary assignment for this period`);
+        if (!assignments.length) throw new ConflictException(`Employee ${employee.employeeId} has no salary assignment for this period`);
+        assignments.sort((left, right) => left.effectiveFrom.getTime() - right.effectiveFrom.getTime());
+        const assignmentForDate = (day: Date) => assignments.filter((item) => item.effectiveFrom <= day && (!item.effectiveTo || item.effectiveTo >= day));
+        const eligibleAssignments = new Map<string, typeof assignments[number]>();
+        for (const dayKey of eligibleDateKeys) {
+          const matches = assignmentForDate(dateOnly(dayKey));
+          if (matches.length !== 1) throw new ConflictException(`Employee ${employee.employeeId} must have exactly one salary assignment on ${dayKey}`);
+          eligibleAssignments.set(dayKey, matches[0]!);
         }
-        const assignment = assignments[0]!;
         const attendance = await tx.attendanceRecord.findMany({
           where: {
             organizationId,
@@ -719,57 +745,74 @@ export class PayrollService {
         };
         for (const dayKey of unpaidHolidayDates) {
           const date = dateOnly(dayKey);
-          if (isWorkday(date) && !paidHolidayDates.has(dayKey) && !paidLeaveDates.has(dayKey)) setDayDeduction(date, 1);
+          if (eligibleDateKeys.has(dayKey) && isWorkday(date) && !paidHolidayDates.has(dayKey) && !paidLeaveDates.has(dayKey)) setDayDeduction(date, 1);
         }
         for (const leave of unpaidLeaves) {
           const start = new Date(Math.max(leave.startDate.getTime(), period.startDate.getTime()));
           const end = new Date(Math.min(leave.endDate.getTime(), period.endDate.getTime()));
           if (leave.daysRequested.lessThanOrEqualTo(0)) continue;
           if (leave.daysRequested.equals(0.5)) {
-            if (paidHolidayDates.has(start.toISOString().slice(0, 10))) continue;
+            const key = start.toISOString().slice(0, 10);
+            if (!eligibleDateKeys.has(key) || !isWorkday(start) || paidHolidayDates.has(key) || unpaidHolidayDates.has(key)) continue;
             setLeaveDeduction(start, 0.5);
             continue;
           }
           for (let day = start; day <= end; day = new Date(day.getTime() + 86_400_000)) {
-            if (paidHolidayDates.has(day.toISOString().slice(0, 10))) continue;
+            const key = day.toISOString().slice(0, 10);
+            if (!eligibleDateKeys.has(key) || !isWorkday(day) || paidHolidayDates.has(key) || unpaidHolidayDates.has(key)) continue;
             setLeaveDeduction(day, 1);
           }
         }
         if (applyAttendanceDeductions) for (const record of attendance) {
           if (record.status === 'ABSENT' || record.status === 'HALF_DAY') {
             const key = record.date.toISOString().slice(0, 10);
-            if (!isWorkday(record.date) || paidHolidayDates.has(key) || unpaidHolidayDates.has(key) || paidLeaveDates.has(key)) continue;
+            if (!eligibleDateKeys.has(key) || !isWorkday(record.date) || paidHolidayDates.has(key) || unpaidHolidayDates.has(key) || paidLeaveDates.has(key)) continue;
             const amount = record.status === 'ABSENT' ? 1 : 0.5;
             attendanceDeductionByDate.set(key, Math.max(attendanceDeductionByDate.get(key) ?? 0, amount));
             setDayDeduction(record.date, amount);
           }
         }
+        const attendanceByDate = new Map(attendance.map((record) => [record.date.toISOString().slice(0, 10), record]));
+        const attendanceIssues: Array<{ date: string; reason: 'MISSING_ATTENDANCE' }> = [];
+        // EmployeeProfile.hireDate is required in the database. The guard keeps lightweight service mocks from inventing dates.
+        const employeeHireDate = (employee as typeof employee & { hireDate?: Date }).hireDate;
+        if (employeeHireDate instanceof Date) {
+          const firstEmploymentDay = new Date(Math.max(employeeHireDate.getTime(), period.startDate.getTime()));
+          for (let day = firstEmploymentDay; day <= period.endDate; day = new Date(day.getTime() + 86_400_000)) {
+            const key = day.toISOString().slice(0, 10);
+            if (!eligibleDateKeys.has(key) || !isWorkday(day) || paidHolidayDates.has(key) || unpaidHolidayDates.has(key) || paidLeaveDates.has(key) || unpaidLeaveDeductionByDate.has(key)) continue;
+            if (!attendanceByDate.has(key)) attendanceIssues.push({ date: key, reason: 'MISSING_ATTENDANCE' });
+          }
+        }
         const attendanceDeductionDays = [...attendanceDeductionByDate].reduce((sum, [date, amount]) => sum + Math.max(0, amount - (unpaidLeaveDeductionByDate.get(date) ?? 0)), 0);
-        const unpaidDaysNumber = Math.min(daysInPeriod, [...deductionByDate.values()].reduce((sum, days) => sum + days, 0));
-        const payableRatio = new Prisma.Decimal(daysInPeriod - unpaidDaysNumber).dividedBy(daysInPeriod);
-        const structure = assignment.salaryStructure;
-        const monthlyBase = new Prisma.Decimal(assignment.monthlyBaseSalaryOverride ?? structure.monthlyBaseSalary);
-        const basePay = roundMoney(monthlyBase.mul(payableRatio));
-        const attendanceBasePayReduction = roundMoney(monthlyBase.mul(attendanceDeductionDays).dividedBy(daysInPeriod));
+        const eligibleDays = eligibleDateKeys.size;
+        const unpaidDaysNumber = Math.min(eligibleDays, [...deductionByDate.values()].reduce((sum, days) => sum + days, 0));
+        const segments = assignments.map((assignment) => {
+          const dates = [...eligibleAssignments].filter(([, value]) => value.id === assignment.id).map(([date]) => date);
+          const deductions = dates.reduce((sum, date) => sum + (deductionByDate.get(date) ?? 0), 0);
+          const payableDays = Math.max(0, dates.length - deductions);
+          const monthlyBase = new Prisma.Decimal(assignment.monthlyBaseSalaryOverride ?? assignment.salaryStructure.monthlyBaseSalary);
+          const ratio = new Prisma.Decimal(payableDays).dividedBy(daysInPeriod);
+          return { assignment, dates, monthlyBase, payableDays, ratio };
+        }).filter((segment) => segment.dates.length > 0);
+        const basePay = roundMoney(segments.reduce((sum, segment) => sum.plus(segment.monthlyBase.mul(segment.ratio)), MONEY_ZERO));
+        const weightedMonthlyBase = eligibleDays ? segments.reduce((sum, segment) => sum.plus(segment.monthlyBase.mul(segment.dates.length)), MONEY_ZERO).dividedBy(eligibleDays).toDecimalPlaces(2, Prisma.Decimal.ROUND_HALF_UP) : MONEY_ZERO;
+        const attendanceBasePayReduction = roundMoney(segments.reduce((sum, segment) => {
+          const days = segment.dates.reduce((count, date) => count + Math.max(0, (attendanceDeductionByDate.get(date) ?? 0) - (unpaidLeaveDeductionByDate.get(date) ?? 0)), 0);
+          return sum.plus(segment.monthlyBase.mul(days).dividedBy(daysInPeriod));
+        }, MONEY_ZERO));
         let grossEarnings = basePay;
         let totalDeductions = MONEY_ZERO;
-        const lines: Array<{ code: string; type: string; calculation: string; amount: string }> = [];
-        for (const item of structure.components) {
+        const lines: Array<{ code: string; type: string; calculation: string; amount: string; effectiveFrom: string; effectiveTo: string; salaryStructure: string }> = [];
+        for (const segment of segments) for (const item of segment.assignment.salaryStructure.components) {
           const component = item.salaryComponent;
           const value = new Prisma.Decimal(item.amount);
-          const monthlyAmount = component.calculation === 'FIXED'
-            ? value
-            : monthlyBase.mul(value).dividedBy(100);
-          const amount = roundMoney(monthlyAmount.mul(payableRatio));
-          lines.push({
-            code: component.code,
-            type: component.type,
-            calculation: component.calculation,
-            amount: amount.toFixed(2),
-          });
-          if (component.type === 'EARNING') grossEarnings = grossEarnings.plus(amount);
-          else totalDeductions = totalDeductions.plus(amount);
+          const monthlyAmount = component.calculation === 'FIXED' ? value : segment.monthlyBase.mul(value).dividedBy(100);
+          const amount = roundMoney(monthlyAmount.mul(segment.ratio));
+          lines.push({ code: component.code, type: component.type, calculation: component.calculation, amount: amount.toFixed(2), effectiveFrom: segment.dates[0]!, effectiveTo: segment.dates.at(-1)!, salaryStructure: segment.assignment.salaryStructure.name });
+          if (component.type === 'EARNING') grossEarnings = grossEarnings.plus(amount); else totalDeductions = totalDeductions.plus(amount);
         }
+        const structure = segments[0]!.assignment.salaryStructure;
         grossEarnings = roundMoney(grossEarnings);
         totalDeductions = roundMoney(totalDeductions);
         const netPay = roundMoney(grossEarnings.minus(totalDeductions));
@@ -782,7 +825,7 @@ export class PayrollService {
           employeeProfileId: employee.id,
           salaryStructureId: structure.id,
           currency: structure.currency,
-          monthlyBaseSalary: monthlyBase,
+          monthlyBaseSalary: weightedMonthlyBase,
           basePay,
           grossEarnings,
           totalDeductions,
@@ -790,7 +833,10 @@ export class PayrollService {
           unpaidDays: new Prisma.Decimal(unpaidDaysNumber).toDecimalPlaces(2),
           calculationDetails: {
             calendarDays: daysInPeriod,
+            eligibleEmploymentDays: eligibleDays,
+            employmentDates: { first: [...eligibleDateKeys].sort()[0], last: [...eligibleDateKeys].sort().at(-1) },
             unpaidDays: unpaidDaysNumber,
+            attendanceIssues,
             basePay: basePay.toFixed(2),
             attendanceDeduction: {
               days: attendanceDeductionDays,
@@ -799,6 +845,7 @@ export class PayrollService {
               includedInBasePayProration: true,
             },
             components: lines,
+            salarySegments: segments.map((segment) => ({ salaryStructureId: segment.assignment.salaryStructure.id, salaryStructure: segment.assignment.salaryStructure.name, effectiveFrom: segment.dates[0], effectiveTo: segment.dates.at(-1), eligibleDays: segment.dates.length, payableDays: segment.payableDays, monthlyBaseSalary: segment.monthlyBase.toFixed(2), basePay: roundMoney(segment.monthlyBase.mul(segment.ratio)).toFixed(2) })),
             attendanceEvents: attendance.filter((record) => ['ABSENT', 'HALF_DAY', 'LATE'].includes(record.status)).map((record) => ({
               date: record.date.toISOString().slice(0, 10), status: record.status, lateMinutes: record.lateMinutes,
               shiftId: record.shiftId, checkInAt: record.checkInAt?.toISOString() ?? null, checkOutAt: record.checkOutAt?.toISOString() ?? null,
@@ -814,7 +861,7 @@ export class PayrollService {
           },
         });
       }
-      await tx.payrollRecord.deleteMany({ where: { organizationId, payrollPeriodId: id } });
+      await tx.payrollRecord.deleteMany({ where: { organizationId, payrollPeriodId: id, ...(employeeProfileIds?.length ? { employeeProfileId: { in: [...new Set(employeeProfileIds)] } } : {}) } });
       if (records.length) await tx.payrollRecord.createMany({ data: records });
       const updated = await tx.payrollPeriod.update({
         where: { id },
@@ -851,6 +898,22 @@ export class PayrollService {
       if (!existing) throw new NotFoundException('Payroll period not found');
       if (existing.status !== requiredPrevious[next]) {
         throw new ConflictException(`Payroll period must be ${requiredPrevious[next]} before it can be ${next}`);
+      }
+      if (next === 'FINALIZED') {
+        const records = await tx.payrollRecord.findMany({
+          where: { organizationId, payrollPeriodId: id },
+          select: { employeeProfileId: true, calculationDetails: true },
+        });
+        const unresolved = records.flatMap((record) => {
+          const details = record.calculationDetails && typeof record.calculationDetails === 'object' && !Array.isArray(record.calculationDetails)
+            ? record.calculationDetails as Record<string, unknown> : {};
+          const issues = Array.isArray(details.attendanceIssues) ? details.attendanceIssues : [];
+          return issues.length ? [{ employeeProfileId: record.employeeProfileId, count: issues.length }] : [];
+        });
+        if (unresolved.length) {
+          const issueCount = unresolved.reduce((sum, item) => sum + item.count, 0);
+          throw new ConflictException(`Payroll cannot be finalized: ${issueCount} missing workday attendance record(s) need resolution`);
+        }
       }
       const timestamp = new Date();
       const updated = await tx.payrollPeriod.update({
