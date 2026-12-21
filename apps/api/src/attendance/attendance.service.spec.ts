@@ -25,6 +25,7 @@ describe('AttendanceService', () => {
 
   beforeEach(async () => {
     prisma = {
+      $queryRaw: jest.fn().mockResolvedValue([{ id: 'emp-1' }]),
       $transaction: jest.fn(async (arg: any) => (Array.isArray(arg) ? Promise.all(arg) : arg(prisma))),
       attendanceRecord: { findUnique: jest.fn(), findFirst: jest.fn(), findMany: jest.fn(), groupBy: jest.fn(), count: jest.fn(), create: jest.fn(), update: jest.fn(), updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
       employeeProfile: { findFirst: jest.fn(), findMany: jest.fn(), count: jest.fn().mockResolvedValue(2) },
@@ -78,6 +79,9 @@ describe('AttendanceService', () => {
   it('allows an administrator to quick punch in without image or GPS and audits the actor separately', async () => {
     const result = await service.adminPunch(user, 'emp-2', 'PUNCH_IN');
     expect(result.id).toBe('att-1');
+    const lockQuery = prisma.$queryRaw.mock.calls[0][0] as Prisma.Sql;
+    expect(lockQuery.sql).toContain('FOR UPDATE');
+    expect(lockQuery.values).toEqual(expect.arrayContaining(['org-1', 'emp-2']));
     expect(prisma.attendanceRecord.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ organizationId: 'org-1', employeeProfileId: 'emp-2', source: AttendanceSource.MANUAL, checkInAt: expect.any(Date) }) }));
     expect(prisma.auditLog.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ organizationId: 'org-1', userId: 'user-1', action: 'attendance.admin.punch_in', newValues: expect.objectContaining({ employeeProfileId: 'emp-2', actedBy: 'user-1' }) }) }));
     expect(evidence.save).not.toHaveBeenCalled();
@@ -269,6 +273,14 @@ describe('AttendanceService', () => {
   it('rejects check-out when no open record exists', async () => {
     prisma.attendanceRecord.findFirst.mockResolvedValue(null);
     await expect(service.checkOut(user, { employeeId: 'emp-1' } as any)).rejects.toThrow('No open attendance record found');
+  });
+
+  it('turns a concurrent duplicate clock-out into a safe conflict and removes its unused evidence', async () => {
+    prisma.attendanceRecord.findFirst.mockResolvedValue({ id: 'att-open', checkInAt: new Date(Date.now() - 60_000), shiftId: 'shift-1', date: new Date(), status: 'PRESENT', notes: null });
+    prisma.attendanceRecord.update.mockRejectedValueOnce(new Prisma.PrismaClientKnownRequestError('Record was already updated', { code: 'P2025', clientVersion: 'test' }));
+    await expect(service.checkOut(user, { employeeId: 'emp-1' } as any)).rejects.toBeInstanceOf(ConflictException);
+    expect(evidence.remove).toHaveBeenCalledWith('proof.jpg');
+    expect(prisma.auditLog.create).not.toHaveBeenCalled();
   });
 
   it('stores the daily work duration after deducting multiple break sessions', async () => {
@@ -529,6 +541,26 @@ describe('AttendanceService', () => {
     prisma.attendanceRecord.findUnique.mockResolvedValue(existing);
     await expect(service.checkIn(user, { employeeId: 'emp-1' } as any)).resolves.toEqual(existing);
     expect(prisma.attendanceRecord.create).not.toHaveBeenCalled();
+  });
+
+  it('rechecks under an employee row lock and treats a concurrent same-day clock-in as idempotent', async () => {
+    const existing = { id: 'existing-att-1', checkInAt: new Date('2026-12-21T08:00:00Z'), checkOutAt: null, status: 'PRESENT' };
+    prisma.attendanceRecord.findUnique.mockResolvedValueOnce(null).mockResolvedValueOnce(existing);
+    await expect(service.checkIn(user, { employeeId: 'emp-1' } as any)).resolves.toEqual(existing);
+    const lockQuery = prisma.$queryRaw.mock.calls[0][0] as Prisma.Sql;
+    expect(lockQuery.sql).toContain('FOR UPDATE');
+    expect(lockQuery.values).toEqual(expect.arrayContaining(['org-1', 'emp-1']));
+    expect(prisma.attendanceRecord.create).not.toHaveBeenCalled();
+    expect(evidence.remove).toHaveBeenCalledWith('proof.jpg');
+  });
+
+  it('rejects a concurrent new-date clock-in when another request opened a session first', async () => {
+    const open = { id: 'open-attendance', checkInAt: new Date('2026-12-21T08:00:00Z'), checkOutAt: null };
+    prisma.attendanceRecord.findUnique.mockResolvedValue(null);
+    prisma.attendanceRecord.findFirst.mockResolvedValueOnce(null).mockResolvedValueOnce(open);
+    await expect(service.checkIn(user, { employeeId: 'emp-1', date: '2026-12-22' } as any)).rejects.toThrow('An earlier attendance session is still open');
+    expect(prisma.attendanceRecord.create).not.toHaveBeenCalled();
+    expect(evidence.remove).toHaveBeenCalledWith('proof.jpg');
   });
 
   it('rejects starting another workday while a prior one-row daily session is still open', async () => {
