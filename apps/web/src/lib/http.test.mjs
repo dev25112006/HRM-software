@@ -7,17 +7,50 @@ registerHooks({
   resolve(specifier, context, nextResolve) {
     if (specifier === '@/lib/http') return nextResolve(new URL('./http.ts', import.meta.url).href, context);
     if (specifier === '@/lib/login-request') return nextResolve(new URL('./login-request.ts', import.meta.url).href, context);
+    if (specifier === './session-cache' && context.parentURL?.endsWith('/auth.ts')) return nextResolve(new URL('./session-cache.ts', context.parentURL).href, context);
     return nextResolve(specifier, context);
   },
 });
 
-const { login, logout } = await import('./auth.ts');
+const { fetchMe, login, logout } = await import('./auth.ts');
 
 test('private image API URLs strip the configured API base path exactly once', () => {
   assert.equal(resolveApiRequestPath('https://web.example.test/api-backend/settings/profile-photos/user-1', 'https://web.example.test/api-backend'), '/settings/profile-photos/user-1');
   assert.equal(resolveApiRequestPath('https://web.example.test/api-backend/settings/organization/logo?size=small', 'https://web.example.test/api-backend'), '/settings/organization/logo?size=small');
   assert.equal(resolveApiRequestPath('/settings/organization/logo', 'https://web.example.test/api-backend'), '/settings/organization/logo');
   assert.equal(resolveApiRequestPath('https://cdn.example.test/photo.jpg', 'https://web.example.test/api-backend'), null);
+});
+
+test('concurrent session checks share one /auth/me request', async () => {
+  const originalFetch = globalThis.fetch;
+  const meResponse = deferred();
+  let meCalls = 0;
+  globalThis.fetch = async (url) => {
+    const path = endpoint(url);
+    if (path.endsWith('/auth/logout')) return new Response(null, { status: 204 });
+    if (path.endsWith('/auth/me')) {
+      meCalls += 1;
+      return meResponse.promise;
+    }
+    throw new Error(`Unexpected request ${path}`);
+  };
+  try {
+    await logout();
+    const first = fetchMe();
+    const second = fetchMe();
+    await waitFor(() => meCalls === 1);
+    meResponse.resolve(new Response(JSON.stringify({
+      user: { id: 'user-a', email: 'a@example.test', firstName: 'A', lastName: 'User' },
+      organization: { id: 'org-a', name: 'A Org', slug: 'a-org' },
+      role: 'org_admin', permissions: ['reports.view'],
+    }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+    const [firstUser, secondUser] = await Promise.all([first, second]);
+    assert.equal(firstUser, secondUser);
+    assert.equal(meCalls, 1);
+  } finally {
+    globalThis.fetch = originalFetch;
+    invalidateAuthRequests();
+  }
 });
 
 function deferred() {
@@ -51,7 +84,7 @@ test('a stale organization-admin 401 cannot clear the account that logs in befor
   const originalFetch = globalThis.fetch;
   const refreshResponse = deferred();
   const calls = [];
-  globalThis.fetch = async (url, init) => {
+  globalThis.fetch = async (url) => {
     const path = endpoint(url);
     calls.push(path);
     if (path.endsWith('/organization-admin/resource')) return new Response('{}', { status: 401 });

@@ -16,6 +16,7 @@ import { Breadcrumbs } from './Breadcrumbs';
 
 import {
   fetchMe,
+  getCachedAuthUser,
   logout as apiLogout,
   AuthError,
 } from '@/lib/auth';
@@ -84,13 +85,13 @@ export function AppShell({
 
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
-  const [user, setUser] = useState<AuthUser | null>(null);
+  const [user, setUser] = useState<AuthUser | null>(() => getCachedAuthUser());
   useEffect(() => {
     const updatePhoto = (event: Event) => { const photo = (event as CustomEvent<string | null>).detail; setUser((current) => current ? { ...current, avatarUrl: photo } : current); };
     window.addEventListener('profile-photo-updated', updatePhoto);
     return () => window.removeEventListener('profile-photo-updated', updatePhoto);
   }, []);
-  const [authLoading, setAuthLoading] = useState(true);
+  const [authLoading, setAuthLoading] = useState(() => getCachedAuthUser() === null);
   const [lifecycleEntitlement, setLifecycleEntitlement] = useState<'checking' | 'allowed' | 'denied'>('checking');
   const [lifecycleEntitlementError, setLifecycleEntitlementError] = useState('');
   const [engagementEntitlement, setEngagementEntitlement] = useState<'checking' | 'allowed' | 'denied'>('checking');
@@ -290,7 +291,13 @@ export function AppShell({
         return;
       }
 
-      setAuthLoading(true);
+      const cachedUser = getCachedAuthUser();
+      if (cachedUser) {
+        setUser(cachedUser);
+        setAuthLoading(false);
+      } else {
+        setAuthLoading(true);
+      }
 
       try {
         const me = await fetchMe();

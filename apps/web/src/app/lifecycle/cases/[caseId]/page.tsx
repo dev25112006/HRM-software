@@ -14,6 +14,7 @@ import {
   ShieldCheck,
 } from "lucide-react";
 import { useAuth } from "@/lib/use-auth";
+import { isActionBusy, updateActionBusyState } from "@/lib/action-busy-state";
 import { apiFetch } from "@/lib/http";
 import {
   LifecycleCase,
@@ -34,7 +35,8 @@ export default function EmployeeLifecycleCasePage() {
     null,
   );
   const [loading, setLoading] = useState(true);
-  const [busy, setBusy] = useState(false);
+  const [busyActions, setBusyActions] = useState<Set<string>>(() => new Set());
+  const isBusy = (key: string) => isActionBusy(busyActions, key);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [taskTitle, setTaskTitle] = useState("");
@@ -58,9 +60,9 @@ export default function EmployeeLifecycleCasePage() {
   const canViewSensitiveExit = canApproveHr;
   const isEmployee = Boolean(user?.permissions.includes("lifecycle.self"));
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (showLoading = true) => {
     if (!user || !caseId) return;
-    setLoading(true);
+    if (showLoading) setLoading(true);
     setError("");
     try {
       const result = await lifecycleApi<LifecycleCase>(
@@ -89,14 +91,14 @@ export default function EmployeeLifecycleCasePage() {
     void load();
   }, [load]);
 
-  const act = async (label: string, operation: () => Promise<unknown>) => {
-    setBusy(true);
+  const act = async (key: string, label: string, operation: () => Promise<unknown>) => {
+    setBusyActions((current) => updateActionBusyState(current, key, true));
     setError("");
     setNotice("");
     try {
       await operation();
       setNotice(label);
-      await load();
+      await load(false);
     } catch (caught) {
       setError(
         caught instanceof Error
@@ -104,14 +106,14 @@ export default function EmployeeLifecycleCasePage() {
           : "The requested action could not be completed.",
       );
     } finally {
-      setBusy(false);
+      setBusyActions((current) => updateActionBusyState(current, key, false));
     }
   };
 
   const addTask = async (event: FormEvent) => {
     event.preventDefault();
     if (!lifecycleCase) return;
-    await act("Task added to the workflow.", async () => {
+    await act("task:add", "Task added to the workflow.", async () => {
       await lifecycleApi(`/lifecycle/cases/${lifecycleCase.id}/tasks`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -131,7 +133,7 @@ export default function EmployeeLifecycleCasePage() {
     event.preventDefault();
     const body = comment.trim();
     if (!body) return;
-    await act("Comment added.", async () => {
+    await act(`task:comment:${task.id}`, "Comment added.", async () => {
       await lifecycleApi(`/lifecycle/tasks/${task.id}/comments`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -145,7 +147,7 @@ export default function EmployeeLifecycleCasePage() {
     if (!file) return;
     const formData = new FormData();
     formData.append("file", file);
-    await act("Private attachment uploaded.", async () => {
+    await act(`task:upload:${task.id}`, "Private attachment uploaded.", async () => {
       await lifecycleApi(`/lifecycle/tasks/${task.id}/attachments`, {
         method: "POST",
         body: formData,
@@ -154,7 +156,7 @@ export default function EmployeeLifecycleCasePage() {
   };
 
   const downloadAttachment = (attachmentId: string, filename: string) =>
-    act("Attachment downloaded.", async () => {
+    act(`attachment:download:${attachmentId}`, "Attachment downloaded.", async () => {
       const response = await apiFetch(`/lifecycle/attachments/${attachmentId}`);
       if (!response.ok) {
         const body: unknown = await response.json().catch(() => ({}));
@@ -177,7 +179,7 @@ export default function EmployeeLifecycleCasePage() {
     });
 
   const updateTask = (task: LifecycleTask, status: string) =>
-    act("Task status updated.", async () => {
+    act(`task:update:${task.id}`, "Task status updated.", async () => {
       await lifecycleApi(`/lifecycle/tasks/${task.id}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
@@ -187,7 +189,7 @@ export default function EmployeeLifecycleCasePage() {
 
   const saveCase = () => {
     if (!lifecycleCase) return;
-    void act("Lifecycle case details updated.", async () => {
+    void act("case:save", "Lifecycle case details updated.", async () => {
       await lifecycleApi(`/lifecycle/cases/${lifecycleCase.id}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
@@ -400,7 +402,7 @@ export default function EmployeeLifecycleCasePage() {
               <div className="mt-3 flex gap-2">
                 <button
                   type="button"
-                  disabled={busy}
+                  disabled={isBusy("case:save")}
                   onClick={saveCase}
                   className="rounded-lg bg-primary px-3 py-2 text-sm font-semibold text-primary-foreground"
                 >
@@ -430,7 +432,6 @@ export default function EmployeeLifecycleCasePage() {
           <div className="flex flex-wrap gap-2 md:flex-col">
             {canEdit && !editing && (
               <button
-                disabled={busy}
                 onClick={() => setEditing(true)}
                 className="rounded-lg border border-border px-3 py-2 text-sm hover:bg-muted"
               >
@@ -438,9 +439,9 @@ export default function EmployeeLifecycleCasePage() {
               </button>
             )}
             <button
-              disabled={busy}
+              disabled={isBusy("case:reminder")}
               onClick={() =>
-                void act("Reminder sent to workflow participants.", () =>
+                void act("case:reminder", "Reminder sent to workflow participants.", () =>
                   lifecycleApi(
                     `/lifecycle/cases/${lifecycleCase.id}/reminders`,
                     { method: "POST" },
@@ -452,9 +453,9 @@ export default function EmployeeLifecycleCasePage() {
               Send reminder
             </button>
             <button
-              disabled={busy || lifecycleCase.progress < 100}
+              disabled={isBusy("case:complete") || lifecycleCase.progress < 100}
               onClick={() =>
-                void act("Workflow completed.", () =>
+                void act("case:complete", "Workflow completed.", () =>
                   lifecycleApi(
                     `/lifecycle/cases/${lifecycleCase.id}/complete`,
                     { method: "POST" },
@@ -466,9 +467,9 @@ export default function EmployeeLifecycleCasePage() {
               Complete workflow
             </button>
             <button
-              disabled={busy}
+              disabled={isBusy("case:cancel")}
               onClick={() =>
-                void act("Workflow cancelled.", () =>
+                void act("case:cancel", "Workflow cancelled.", () =>
                   lifecycleApi(`/lifecycle/cases/${lifecycleCase.id}/cancel`, {
                     method: "POST",
                     headers: { "Content-Type": "application/json" },
@@ -524,9 +525,10 @@ export default function EmployeeLifecycleCasePage() {
                       lifecycleCase.status === "PENDING_APPROVAL" && (
                         <div className="mt-3 flex gap-2">
                           <button
-                            disabled={busy}
+                            disabled={isBusy(`approval:${approval.step}`)}
                             onClick={() =>
                               void act(
+                                `approval:${approval.step}`,
                                 `${approval.step} approval recorded.`,
                                 () =>
                                   lifecycleApi(
@@ -549,13 +551,13 @@ export default function EmployeeLifecycleCasePage() {
                             Approve
                           </button>
                           <button
-                            disabled={busy}
+                            disabled={isBusy(`approval:${approval.step}`)}
                             onClick={() => {
                               const comment = window.prompt(
                                 "Reason for rejection",
                               );
                               if (!comment?.trim()) return;
-                              void act("Offboarding request rejected.", () =>
+                              void act(`approval:${approval.step}`, "Offboarding request rejected.", () =>
                                 lifecycleApi(
                                   `/lifecycle/cases/${lifecycleCase.id}/approvals/${approval.step}`,
                                   {
@@ -777,7 +779,7 @@ export default function EmployeeLifecycleCasePage() {
                               <select
                                 aria-label={`Update status for ${task.title}`}
                                 disabled={
-                                  busy ||
+                                  isBusy(`task:update:${task.id}`) ||
                                   lifecycleCase.status === "PENDING_APPROVAL"
                                 }
                                 value={task.status}
@@ -812,7 +814,7 @@ export default function EmployeeLifecycleCasePage() {
                                 className={`${input} min-w-0 flex-1`}
                               />
                               <button
-                                disabled={busy || !comment.trim()}
+                                disabled={isBusy(`task:comment:${task.id}`) || !comment.trim()}
                                 aria-label="Add task comment"
                                 className="rounded-lg border border-border px-3 hover:bg-muted"
                               >
@@ -827,7 +829,7 @@ export default function EmployeeLifecycleCasePage() {
                               <input
                                 type="file"
                                 accept=".pdf,.jpg,.jpeg,.png"
-                                disabled={busy}
+                                disabled={isBusy(`task:upload:${task.id}`)}
                                 className="sr-only"
                                 onChange={(event) => {
                                   void uploadAttachment(
@@ -898,7 +900,7 @@ export default function EmployeeLifecycleCasePage() {
               />
             </label>
             <button
-              disabled={busy || !taskStageId}
+              disabled={isBusy("task:add") || !taskStageId}
               className="rounded-lg bg-primary px-4 py-2 text-sm font-semibold text-primary-foreground"
             >
               Add required task

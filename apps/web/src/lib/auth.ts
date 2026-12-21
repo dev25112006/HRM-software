@@ -1,5 +1,6 @@
 import { API_BASE_URL, apiFetch, clearAuthSession, invalidateAuthRequests, runAuthMutation } from '@/lib/http';
 import { createLoginRequestPayload, LoginRequestValidationError } from '@/lib/login-request';
+import { readFreshSessionCache, SESSION_CACHE_TTL_MS } from './session-cache';
 
 export type OrganizationRef = { id: string; name: string; slug: string };
 export type AuthUser = {
@@ -56,14 +57,18 @@ export class AuthError extends Error {
 
 // Keep session discovery fast while moving between protected client routes.
 // The API still revalidates session, membership, and permissions on every call.
-const ME_CACHE_TTL_MS = 15_000;
 let cachedMe: { user: AuthUser; expiresAt: number } | null = null;
 let meRequest: Promise<AuthUser> | null = null;
 let meCacheGeneration = 0;
 
 function cacheAuthUser(user: AuthUser, generation = meCacheGeneration): AuthUser {
-  if (generation === meCacheGeneration) cachedMe = { user, expiresAt: Date.now() + ME_CACHE_TTL_MS };
+  if (generation === meCacheGeneration) cachedMe = { user, expiresAt: Date.now() + SESSION_CACHE_TTL_MS };
   return user;
+}
+
+/** Returns the short-lived, generation-bound session result for warm route changes. */
+export function getCachedAuthUser(): AuthUser | null {
+  return readFreshSessionCache(cachedMe);
 }
 
 function clearMeCache() {
@@ -261,7 +266,8 @@ export async function logout(): Promise<void> {
 }
 
 export async function fetchMe(): Promise<AuthUser> {
-  if (cachedMe && cachedMe.expiresAt > Date.now()) return cachedMe.user;
+  const freshUser = getCachedAuthUser();
+  if (freshUser) return freshUser;
   if (!meRequest) {
     const generation = meCacheGeneration;
     const pending = (async () => {

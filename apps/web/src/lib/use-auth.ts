@@ -5,6 +5,7 @@ import { useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import {
   fetchMe,
+  getCachedAuthUser,
   login,
   demoLogin,
   logout,
@@ -12,8 +13,8 @@ import {
 } from '@/lib/auth';
 
 export function useAuth() {
-  const [user, setUser] = useState<AuthUser | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [user, setUser] = useState<AuthUser | null>(() => getCachedAuthUser());
+  const [loading, setLoading] = useState(() => getCachedAuthUser() === null);
   const router = useRouter();
 
   useEffect(() => {
