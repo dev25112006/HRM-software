@@ -177,6 +177,25 @@ export class AuthService {
     return result;
   }
 
+  async recordFailedLoginAttempt(meta: { ipAddress?: string; userAgent?: string }) {
+    try {
+      await this.prisma.auditLog.create({
+        data: {
+          action: 'auth.login.failed',
+          entityType: 'AuthenticationAttempt',
+          entityId: randomUUID(),
+          ipAddress: meta.ipAddress,
+          userAgent: meta.userAgent,
+          newValues: { reason: 'credentials_or_account_state' },
+        },
+      });
+    } catch {
+      // Keep the same generic authentication response when audit storage is
+      // unavailable; do not log the submitted identity or credential.
+      this.logger.error('Failed to persist authentication failure audit event');
+    }
+  }
+
   private async issueSession(
     user: {
       id: string;
@@ -417,19 +436,26 @@ export class AuthService {
     // Its signature still safely identifies the session to revoke; this token
     // is never accepted for authentication when expired.
     const payload = accessToken ? verifyJwt(accessToken, this.jwtSecret, { allowExpired: true }) : null;
-    if (payload?.sid) {
-      const revoked = await this.prisma.session.updateMany({
-        where: { id: payload.sid, userId: payload.sub, revokedAt: null },
-        data: { revokedAt: new Date() },
-      });
-      if (revoked.count > 0) await this.prisma.auditLog.create({ data: { userId: payload.sub, organizationId: payload.orgId, action: 'auth.logout', entityType: 'Session', entityId: payload.sid } });
-    }
-    if (refreshToken) {
-      await this.prisma.session.updateMany({
-        where: { refreshTokenHash: sha256(refreshToken), revokedAt: null },
-        data: { revokedAt: new Date() },
-      });
-    }
+    if (!payload?.sid && !refreshToken) return;
+    await this.prisma.$transaction(async (tx) => {
+      if (payload?.sid) {
+        const revoked = await tx.session.updateMany({
+          where: { id: payload.sid, userId: payload.sub, revokedAt: null },
+          data: { revokedAt: new Date() },
+        });
+        if (revoked.count > 0) await tx.auditLog.create({ data: { userId: payload.sub, organizationId: payload.orgId, action: 'auth.logout', entityType: 'Session', entityId: payload.sid } });
+      }
+      if (refreshToken) {
+        const tokenHash = sha256(refreshToken);
+        const session = await tx.session.findFirst({ where: { refreshTokenHash: tokenHash, revokedAt: null }, select: { id: true, userId: true, organizationId: true } });
+        if (!session) return;
+        const revoked = await tx.session.updateMany({
+          where: { id: session.id, userId: session.userId, refreshTokenHash: tokenHash, revokedAt: null },
+          data: { revokedAt: new Date() },
+        });
+        if (revoked.count > 0) await tx.auditLog.create({ data: { userId: session.userId, organizationId: session.organizationId, action: 'auth.logout', entityType: 'Session', entityId: session.id } });
+      }
+    });
   }
 
   async me(payload: JwtPayload) {

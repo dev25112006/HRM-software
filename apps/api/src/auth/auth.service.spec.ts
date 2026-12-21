@@ -126,7 +126,9 @@ describe('AuthService', () => {
         expect(result.organization.id).toBe(org.id);
         expect(result.permissions).toEqual(['employees.view']);
         const accessPayload = service.verifyAccessToken(result.accessToken);
-        expect(accessPayload?.exp! - accessPayload?.iat!).toBe(15 * 60);
+        expect(accessPayload).toBeTruthy();
+        if (!accessPayload) throw new Error('Expected a signed access-token payload');
+        expect(accessPayload.exp - accessPayload.iat).toBe(15 * 60);
 
         const sessionArg = prisma.session.create.mock.calls[0][0].data;
         expect(sessionArg.refreshTokenHash).toBe(sha256(result.refreshToken));
@@ -143,6 +145,7 @@ describe('AuthService', () => {
     it('strips platform permissions from a tenant role and revokes previous browser sessions', async () => {
       jest.spyOn(crypto, 'verifyPassword').mockReturnValue(true);
       const previousAccess = signJwt({ sub: 'old-platform-user', email: 'platform@example.com', orgId: null, role: 'platform_admin', permissions: ['platform.tenants.view'], sid: 'old-platform-session' }, JWT_SECRET, 60);
+      prisma.session.findFirst.mockResolvedValueOnce({ id: 'old-refresh-session', userId: 'old-refresh-user', organizationId: 'org-old' });
       prisma.organizationMembership.findFirst.mockResolvedValueOnce({ ...membership, role: { ...role, permissions: [{ permission: { key: 'employees.view' } }, { permission: { key: 'platform.tenants.view' } }] } });
       try {
         const result = await service.login(baseUser.email, 'pw', { previousAccessTokens: [previousAccess], previousRefreshTokens: ['old-refresh'] });
@@ -150,7 +153,7 @@ describe('AuthService', () => {
         expect(result.permissions).toEqual(['employees.view']);
         expect(service.verifyAccessToken(result.accessToken)?.permissions).toEqual(['employees.view']);
         expect(prisma.session.updateMany).toHaveBeenCalledWith(expect.objectContaining({ where: { id: 'old-platform-session', userId: 'old-platform-user', revokedAt: null } }));
-        expect(prisma.session.updateMany).toHaveBeenCalledWith(expect.objectContaining({ where: { refreshTokenHash: sha256('old-refresh'), revokedAt: null } }));
+        expect(prisma.session.updateMany).toHaveBeenCalledWith(expect.objectContaining({ where: { id: 'old-refresh-session', userId: 'old-refresh-user', refreshTokenHash: sha256('old-refresh'), revokedAt: null } }));
       } finally { jest.restoreAllMocks(); }
     });
 
@@ -334,6 +337,7 @@ describe('AuthService', () => {
 
   describe('logout', () => {
     it('revokes a provided refresh token', async () => {
+      prisma.session.findFirst.mockResolvedValueOnce({ id: 'sess-1', userId: 'user-1', organizationId: 'org-1' });
       const token = signJwt(
         { sub: 'user-1', email: 'a@b.c', orgId: 'org-1', role: null, permissions: [] },
         JWT_SECRET,
@@ -341,12 +345,15 @@ describe('AuthService', () => {
       );
       await service.logout(token);
       expect(prisma.session.updateMany).toHaveBeenCalledWith({
-        where: { refreshTokenHash: sha256(token), revokedAt: null },
+        where: { id: 'sess-1', userId: 'user-1', refreshTokenHash: sha256(token), revokedAt: null },
         data: { revokedAt: expect.any(Date) },
       });
+      expect(prisma.auditLog.create).toHaveBeenCalledWith({ data: expect.objectContaining({ userId: 'user-1', organizationId: 'org-1', action: 'auth.logout', entityId: 'sess-1' }) });
+      expect(prisma.$transaction).toHaveBeenCalledTimes(1);
     });
 
     it('revokes the session by access-token session id even if refresh rotation changed its token hash', async () => {
+      prisma.session.findFirst.mockResolvedValueOnce(null);
       const accessToken = signJwt(
         { sub: 'user-1', email: 'a@b.c', orgId: 'org-1', role: null, permissions: [], sid: 'sess-1' },
         JWT_SECRET,
@@ -359,10 +366,8 @@ describe('AuthService', () => {
         where: { id: 'sess-1', userId: 'user-1', revokedAt: null },
         data: { revokedAt: expect.any(Date) },
       });
-      expect(prisma.session.updateMany).toHaveBeenNthCalledWith(2, {
-        where: { refreshTokenHash: sha256('old-refresh-token'), revokedAt: null },
-        data: { revokedAt: expect.any(Date) },
-      });
+      expect(prisma.session.updateMany).toHaveBeenCalledTimes(1);
+      expect(prisma.auditLog.create).toHaveBeenCalledTimes(1);
     });
 
     it('uses an expired but signed access token only to revoke the session after concurrent refresh rotation', async () => {
@@ -385,6 +390,18 @@ describe('AuthService', () => {
       await expect(service.logout(undefined)).resolves.toBeUndefined();
       expect(prisma.session.updateMany).not.toHaveBeenCalled();
     });
+
+    it('fails the revocation transaction if its audit event cannot be persisted', async () => {
+      const accessToken = signJwt(
+        { sub: 'user-1', email: 'a@b.c', orgId: 'org-1', role: null, permissions: [], sid: 'sess-1' },
+        JWT_SECRET,
+        60,
+      );
+      prisma.auditLog.create.mockRejectedValueOnce(new Error('audit unavailable'));
+      await expect(service.logout(undefined, accessToken)).rejects.toThrow('audit unavailable');
+      expect(prisma.$transaction).toHaveBeenCalledTimes(1);
+      expect(prisma.session.updateMany).toHaveBeenCalledWith(expect.objectContaining({ where: { id: 'sess-1', userId: 'user-1', revokedAt: null } }));
+    });
   });
 
 describe('Auth Service - Registration', () => {
@@ -399,7 +416,7 @@ describe('Auth Service - Registration', () => {
         {
           provide: PrismaService,
           useValue: {
-            $transaction: async (fn: any) => fn(),
+            $transaction: async (fn: any) => fn(prisma),
             user: {
               findUnique: async () => null,
               create: async () => ({ id: 'user-1', email: 'test@test.com', passwordHash: 'hash', isActive: false }),
@@ -426,7 +443,8 @@ describe('Auth Service - Registration', () => {
             organizationInvitation: {
               create: async () => ({ id: 'inv-1', organizationId: 'org-1', email: 'test@test.com', roleId: 'role-1', tokenHash: 'hash', expiresAt: new Date(Date.now() + 86400000), status: 'PENDING', invitedById: 'user-1' }),
             },
-            session: { updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
+            session: { findFirst: async () => ({ id: 'sess-1', userId: 'user-1', organizationId: 'org-1' }), updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
+            auditLog: { create: jest.fn().mockResolvedValue({}) },
           },
         },
       ],
@@ -434,6 +452,7 @@ describe('Auth Service - Registration', () => {
 
     service = module.get<AuthService>(AuthService);
     prisma = module.get<PrismaService>(PrismaService);
+    (prisma as any).$transaction = async (fn: any) => fn(prisma);
   });
 
   it('blocks legacy organization registration so a paid checkout is required', async () => {
@@ -448,7 +467,7 @@ describe('Auth Service - Registration', () => {
     );
     await expect(service.logout(token)).resolves.toBeUndefined();
     expect((prisma as unknown as { session: { updateMany: jest.Mock } }).session.updateMany).toHaveBeenCalledWith({
-      where: { refreshTokenHash: sha256(token), revokedAt: null },
+      where: { id: 'sess-1', userId: 'user-1', refreshTokenHash: sha256(token), revokedAt: null },
       data: { revokedAt: expect.any(Date) },
     });
   });

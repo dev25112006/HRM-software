@@ -38,6 +38,7 @@ describe('AuthController (e2e)', () => {
       organizationMembership: { findFirst: jest.fn() },
       tenantSubscription: { findUnique: jest.fn().mockResolvedValue(null) },
       session: { create: jest.fn(), findFirst: jest.fn(), update: jest.fn(), updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
+      $transaction: jest.fn(async (callback: (tx: any) => unknown) => callback(prisma)),
       auditLog: { create: jest.fn().mockResolvedValue({}) },
     };
     prisma.user.findUnique.mockResolvedValue(baseUser);
@@ -281,6 +282,12 @@ describe('AuthController (e2e)', () => {
         .post('/auth/login')
         .send({ email: 'jane@example.com', password: 'wrong' })
         .expect(401);
+      expect(prisma.auditLog.create).toHaveBeenCalledWith({ data: expect.objectContaining({
+        action: 'auth.login.failed', entityType: 'AuthenticationAttempt',
+        newValues: { reason: 'credentials_or_account_state' },
+      }) });
+      expect(JSON.stringify(prisma.auditLog.create.mock.calls)).not.toContain('wrong');
+      expect(JSON.stringify(prisma.auditLog.create.mock.calls)).not.toContain('jane@example.com');
     } finally {
       jest.restoreAllMocks();
     }

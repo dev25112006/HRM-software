@@ -18,6 +18,10 @@ export class EmployeeExperienceService {
 
   private query<T>(db: Db, sql: Prisma.Sql) { return db.$queryRaw<T[]>(sql); }
   private execute(db: Db, sql: Prisma.Sql) { return db.$executeRaw(sql); }
+  private async audit(db: Db, user: JwtPayload, action: string, entityType: string, entityId: string, newValues: Record<string, unknown>) {
+    const organizationId = this.organization(user);
+    await this.execute(db, Prisma.sql`INSERT INTO "AuditLog" ("id", "userId", "organizationId", "action", "entityType", "entityId", "newValues", "createdAt") VALUES (${randomUUID()}, ${user.sub}, ${organizationId}, ${action}, ${entityType}, ${entityId}, ${JSON.stringify(newValues)}::jsonb, NOW())`);
+  }
   private organization(user: JwtPayload) {
     if (!user.orgId) throw new ForbiddenException('Organization context is required');
     return user.orgId;
@@ -95,15 +99,19 @@ export class EmployeeExperienceService {
     this.permission(user, 'training.manage'); const orgId = this.organization(user); const id = randomUUID();
     const objectives = input.learningObjectives.map((item) => Prisma.sql`${item.trim()}`);
     const objectivesSql = objectives.length ? Prisma.sql`ARRAY[${Prisma.join(objectives)}]::text[]` : Prisma.sql`ARRAY[]::text[]`;
-    const rows = await this.query(this.prisma, Prisma.sql`INSERT INTO "TrainingProgram" ("id", "organizationId", "title", "description", "category", "videoUrl", "learningObjectives", "provider", "instructor", "startsAt", "endsAt", "isPublished", "createdById", "createdAt", "updatedAt") VALUES (${id}, ${orgId}, ${input.title.trim()}, ${input.description.trim()}, ${input.category?.trim() || 'General'}, ${this.validateTrainingVideoUrl(input.videoUrl)}, ${objectivesSql}, ${input.provider?.trim() ?? null}, ${input.instructor?.trim() ?? null}, ${input.startsAt ? new Date(input.startsAt) : null}, ${input.endsAt ? new Date(input.endsAt) : null}, ${input.isPublished ?? false}, ${user.sub}, NOW(), NOW()) RETURNING "id", "title", "isPublished"`);
-    return rows[0];
+    return this.prisma.$transaction(async (tx) => {
+      const rows = await this.query(tx, Prisma.sql`INSERT INTO "TrainingProgram" ("id", "organizationId", "title", "description", "category", "videoUrl", "learningObjectives", "provider", "instructor", "startsAt", "endsAt", "isPublished", "createdById", "createdAt", "updatedAt") VALUES (${id}, ${orgId}, ${input.title.trim()}, ${input.description.trim()}, ${input.category?.trim() || 'General'}, ${this.validateTrainingVideoUrl(input.videoUrl)}, ${objectivesSql}, ${input.provider?.trim() ?? null}, ${input.instructor?.trim() ?? null}, ${input.startsAt ? new Date(input.startsAt) : null}, ${input.endsAt ? new Date(input.endsAt) : null}, ${input.isPublished ?? false}, ${user.sub}, NOW(), NOW()) RETURNING "id", "title", "isPublished"`);
+      await this.audit(tx, user, 'training.program.create', 'TrainingProgram', id, { category: input.category?.trim() || 'General', isPublished: input.isPublished ?? false });
+      return rows[0];
+    });
   }
 
   async updateTraining(user: JwtPayload, programId: string, input: UpdateTrainingProgramDto) {
     this.permission(user, 'training.manage'); const orgId = this.organization(user);
     const objectives = input.learningObjectives?.map((item) => Prisma.sql`${item.trim()}`);
     const objectivesSql = objectives ? (objectives.length ? Prisma.sql`ARRAY[${Prisma.join(objectives)}]::text[]` : Prisma.sql`ARRAY[]::text[]`) : null;
-    const rows = await this.query(this.prisma, Prisma.sql`UPDATE "TrainingProgram" SET
+    return this.prisma.$transaction(async (tx) => {
+    const rows = await this.query<{ id: string; title: string; isPublished: boolean; archivedAt: Date | null }>(tx, Prisma.sql`UPDATE "TrainingProgram" SET
       "title" = CASE WHEN ${input.title !== undefined} THEN ${input.title?.trim() ?? null} ELSE "title" END,
       "description" = CASE WHEN ${input.description !== undefined} THEN ${input.description?.trim() ?? null} ELSE "description" END,
       "category" = CASE WHEN ${input.category !== undefined} THEN ${input.category?.trim() || 'General'} ELSE "category" END,
@@ -116,7 +124,10 @@ export class EmployeeExperienceService {
       "isPublished" = CASE WHEN ${input.isPublished !== undefined} THEN ${input.isPublished ?? false} ELSE "isPublished" END,
       "archivedAt" = CASE WHEN ${input.archived === true} THEN NOW() WHEN ${input.archived === false} THEN NULL ELSE "archivedAt" END,
       "updatedAt" = NOW() WHERE "id" = ${programId} AND "organizationId" = ${orgId} RETURNING "id", "title", "isPublished", "archivedAt"`);
-    if (!rows[0]) throw new NotFoundException('Training program not found'); return rows[0];
+    if (!rows[0]) throw new NotFoundException('Training program not found');
+    await this.audit(tx, user, 'training.program.update', 'TrainingProgram', programId, { changedFields: Object.keys(input).sort(), isPublished: rows[0].isPublished, archived: Boolean(rows[0].archivedAt) });
+    return rows[0];
+    });
   }
 
   async assignTraining(user: JwtPayload, programId: string, input: TrainingAssignmentDto) {
@@ -128,30 +139,45 @@ export class EmployeeExperienceService {
     const departmentFilter = input.departmentId ? Prisma.sql`"departmentId" = ${input.departmentId}` : Prisma.sql`FALSE`;
     const employees = await this.query<{ id: string }>(this.prisma, Prisma.sql`SELECT "id" FROM "EmployeeProfile" WHERE "organizationId" = ${orgId} AND "deletedAt" IS NULL AND (${employeeFilter} OR ${departmentFilter})`);
     if (!employees.length) throw new NotFoundException('No active employees matched this assignment');
-    let created = 0;
-    for (const employee of employees) {
-      const result = await this.execute(this.prisma, Prisma.sql`INSERT INTO "TrainingEnrollment" ("id", "organizationId", "programId", "employeeProfileId", "status", "assignedById", "createdAt", "updatedAt") VALUES (${randomUUID()}, ${orgId}, ${programId}, ${employee.id}, 'ASSIGNED', ${user.sub}, NOW(), NOW()) ON CONFLICT ("organizationId", "programId", "employeeProfileId") DO NOTHING`);
-      created += result;
-    }
-    return { matchedEmployees: employees.length, newEnrollments: created };
+    return this.prisma.$transaction(async (tx) => {
+      let created = 0;
+      for (const employee of employees) {
+        const result = await this.execute(tx, Prisma.sql`INSERT INTO "TrainingEnrollment" ("id", "organizationId", "programId", "employeeProfileId", "status", "assignedById", "createdAt", "updatedAt") VALUES (${randomUUID()}, ${orgId}, ${programId}, ${employee.id}, 'ASSIGNED', ${user.sub}, NOW(), NOW()) ON CONFLICT ("organizationId", "programId", "employeeProfileId") DO NOTHING`);
+        created += result;
+      }
+      await this.audit(tx, user, 'training.program.assign', 'TrainingProgram', programId, { matchedEmployees: employees.length, newEnrollments: created, departmentId: input.departmentId ?? null });
+      return { matchedEmployees: employees.length, newEnrollments: created };
+    });
   }
 
   async startTraining(user: JwtPayload, enrollmentId: string) {
     this.permission(user, 'training.self'); const orgId = this.organization(user); const employeeId = await this.employeeProfile(user);
-    const rows = await this.query(this.prisma, Prisma.sql`UPDATE "TrainingEnrollment" SET "status" = CASE WHEN "status" = 'ASSIGNED' THEN 'ENROLLED' WHEN "status" = 'ENROLLED' THEN 'IN_PROGRESS' ELSE "status" END, "startedAt" = COALESCE("startedAt", NOW()), "updatedAt" = NOW() WHERE "id" = ${enrollmentId} AND "organizationId" = ${orgId} AND "employeeProfileId" = ${employeeId} AND "status" IN ('ASSIGNED','ENROLLED','IN_PROGRESS') RETURNING "id", "status", "startedAt"`);
-    if (!rows[0]) throw new NotFoundException('Assigned training enrollment not found'); return rows[0];
+    return this.prisma.$transaction(async (tx) => {
+      const rows = await this.query<{ id: string; status: string; startedAt: Date | null }>(tx, Prisma.sql`UPDATE "TrainingEnrollment" SET "status" = CASE WHEN "status" = 'ASSIGNED' THEN 'ENROLLED' WHEN "status" = 'ENROLLED' THEN 'IN_PROGRESS' ELSE "status" END, "startedAt" = COALESCE("startedAt", NOW()), "updatedAt" = NOW() WHERE "id" = ${enrollmentId} AND "organizationId" = ${orgId} AND "employeeProfileId" = ${employeeId} AND "status" IN ('ASSIGNED','ENROLLED','IN_PROGRESS') RETURNING "id", "status", "startedAt"`);
+      if (!rows[0]) throw new NotFoundException('Assigned training enrollment not found');
+      await this.audit(tx, user, 'training.enrollment.start', 'TrainingEnrollment', enrollmentId, { status: rows[0].status });
+      return rows[0];
+    });
   }
 
   async requestTrainingCompletion(user: JwtPayload, enrollmentId: string) {
     this.permission(user, 'training.self'); const orgId = this.organization(user); const employeeId = await this.employeeProfile(user);
-    const rows = await this.query(this.prisma, Prisma.sql`UPDATE "TrainingEnrollment" SET "status" = 'COMPLETION_PENDING', "updatedAt" = NOW() WHERE "id" = ${enrollmentId} AND "organizationId" = ${orgId} AND "employeeProfileId" = ${employeeId} AND "status" = 'IN_PROGRESS' RETURNING "id", "status"`);
-    if (!rows[0]) throw new ConflictException('Only in-progress training can be submitted for completion review'); return rows[0];
+    return this.prisma.$transaction(async (tx) => {
+      const rows = await this.query<{ id: string; status: string }>(tx, Prisma.sql`UPDATE "TrainingEnrollment" SET "status" = 'COMPLETION_PENDING', "updatedAt" = NOW() WHERE "id" = ${enrollmentId} AND "organizationId" = ${orgId} AND "employeeProfileId" = ${employeeId} AND "status" = 'IN_PROGRESS' RETURNING "id", "status"`);
+      if (!rows[0]) throw new ConflictException('Only in-progress training can be submitted for completion review');
+      await this.audit(tx, user, 'training.enrollment.completion_request', 'TrainingEnrollment', enrollmentId, { status: rows[0].status });
+      return rows[0];
+    });
   }
 
   async completeTraining(user: JwtPayload, enrollmentId: string) {
     this.permission(user, 'training.manage'); const orgId = this.organization(user);
-    const rows = await this.query(this.prisma, Prisma.sql`UPDATE "TrainingEnrollment" SET "status" = 'COMPLETED', "completedAt" = NOW(), "updatedAt" = NOW() WHERE "id" = ${enrollmentId} AND "organizationId" = ${orgId} AND "status" = 'COMPLETION_PENDING' RETURNING "id", "status", "completedAt"`);
-    if (!rows[0]) throw new NotFoundException('Completion request not found'); return rows[0];
+    return this.prisma.$transaction(async (tx) => {
+      const rows = await this.query<{ id: string; status: string; completedAt: Date | null }>(tx, Prisma.sql`UPDATE "TrainingEnrollment" SET "status" = 'COMPLETED', "completedAt" = NOW(), "updatedAt" = NOW() WHERE "id" = ${enrollmentId} AND "organizationId" = ${orgId} AND "status" = 'COMPLETION_PENDING' RETURNING "id", "status", "completedAt"`);
+      if (!rows[0]) throw new NotFoundException('Completion request not found');
+      await this.audit(tx, user, 'training.enrollment.complete', 'TrainingEnrollment', enrollmentId, { status: rows[0].status });
+      return rows[0];
+    });
   }
 
   async myTickets(user: JwtPayload) {
@@ -173,7 +199,11 @@ export class EmployeeExperienceService {
     this.ticketAccessPermission(user); const orgId = this.organization(user); const employeeId = await this.employeeProfile(user); const id = randomUUID();
     const department = await this.query<{ id: string }>(this.prisma, Prisma.sql`SELECT "id" FROM "Department" WHERE "id" = ${input.departmentId} AND "organizationId" = ${orgId} AND "deletedAt" IS NULL AND "isActive" = TRUE`);
     if (!department[0]) throw new NotFoundException('Department not found in this organization');
-    const rows = await this.query(this.prisma, Prisma.sql`INSERT INTO "SupportTicket" ("id", "organizationId", "employeeProfileId", "departmentId", "category", "subject", "description", "priority", "status", "createdAt", "updatedAt") VALUES (${id}, ${orgId}, ${employeeId}, ${input.departmentId}, ${input.category}, ${input.subject.trim()}, ${input.description.trim()}, ${input.priority ?? 'NORMAL'}, 'OPEN', NOW(), NOW()) RETURNING "id", "category", "subject", "departmentId", "priority", "status", "createdAt"`);
+    const created = await this.prisma.$transaction(async (tx) => {
+      const rows = await this.query<{ id: string; category: string; subject: string; departmentId: string; priority: string; status: string; createdAt: Date }>(tx, Prisma.sql`INSERT INTO "SupportTicket" ("id", "organizationId", "employeeProfileId", "departmentId", "category", "subject", "description", "priority", "status", "createdAt", "updatedAt") VALUES (${id}, ${orgId}, ${employeeId}, ${input.departmentId}, ${input.category}, ${input.subject.trim()}, ${input.description.trim()}, ${input.priority ?? 'NORMAL'}, 'OPEN', NOW(), NOW()) RETURNING "id", "category", "subject", "departmentId", "priority", "status", "createdAt"`);
+      await this.audit(tx, user, 'helpdesk.ticket.create', 'SupportTicket', id, { category: rows[0]?.category, priority: rows[0]?.priority, status: rows[0]?.status, departmentId: rows[0]?.departmentId });
+      return rows[0];
+    });
     if (this.notifications) {
       try {
         const managers = await this.query<{ userId: string }>(this.prisma, Prisma.sql`SELECT DISTINCT m."userId" FROM "OrganizationMembership" m JOIN "User" u ON u."id" = m."userId" AND u."isActive" = TRUE AND u."deletedAt" IS NULL JOIN "Role" r ON r."id" = m."roleId" AND r."organizationId" = m."organizationId" JOIN "RolePermission" rp ON rp."roleId" = r."id" JOIN "Permission" p ON p."id" = rp."permissionId" WHERE m."organizationId" = ${orgId} AND m."isActive" = TRUE AND m."accountAccessStatus" = 'ACTIVE' AND p."key" = 'helpdesk.manage' AND m."userId" <> ${user.sub}`);
@@ -182,7 +212,7 @@ export class EmployeeExperienceService {
         this.logger.warn(`Helpdesk ticket notification failed (organizationId=${orgId}, ticketId=${id}, error=${error instanceof Error ? error.name : 'unknown'})`);
       }
     }
-    return rows[0];
+    return created;
   }
 
   private async authorizedTicket(user: JwtPayload, ticketId: string) {
@@ -207,9 +237,12 @@ export class EmployeeExperienceService {
     const isInternal = input.isInternal === true;
     if (isInternal) this.permission(user, 'helpdesk.internal');
     const id = randomUUID();
-    const rows = await this.query(this.prisma, Prisma.sql`INSERT INTO "SupportTicketComment" ("id", "organizationId", "ticketId", "authorId", "body", "isInternal", "createdAt") VALUES (${id}, ${ticket.organizationId}, ${ticket.id}, ${user.sub}, ${input.body.trim()}, ${isInternal}, NOW()) RETURNING "id", "body", "isInternal", "createdAt"`);
-    await this.execute(this.prisma, Prisma.sql`UPDATE "SupportTicket" SET "updatedAt" = NOW() WHERE "id" = ${ticket.id} AND "organizationId" = ${ticket.organizationId}`);
-    return rows[0];
+    return this.prisma.$transaction(async (tx) => {
+      const rows = await this.query(tx, Prisma.sql`INSERT INTO "SupportTicketComment" ("id", "organizationId", "ticketId", "authorId", "body", "isInternal", "createdAt") VALUES (${id}, ${ticket.organizationId}, ${ticket.id}, ${user.sub}, ${input.body.trim()}, ${isInternal}, NOW()) RETURNING "id", "body", "isInternal", "createdAt"`);
+      await this.execute(tx, Prisma.sql`UPDATE "SupportTicket" SET "updatedAt" = NOW() WHERE "id" = ${ticket.id} AND "organizationId" = ${ticket.organizationId}`);
+      await this.audit(tx, user, 'helpdesk.ticket.comment', 'SupportTicket', ticketId, { commentId: id, internal: isInternal });
+      return rows[0];
+    });
   }
 
   async updateTicket(user: JwtPayload, ticketId: string, input: TicketManagementDto) {
@@ -222,8 +255,12 @@ export class EmployeeExperienceService {
       const member = await this.query(this.prisma, Prisma.sql`SELECT 1 FROM "OrganizationMembership" m JOIN "Role" r ON r."id" = m."roleId" WHERE m."userId" = ${assignee} AND m."organizationId" = ${ticket.organizationId} AND m."isActive" = TRUE AND r."key" IN ('org_admin','hr_manager')`);
       if (!member.length) throw new NotFoundException('Active HR assignee not found in this organization');
     }
-    const rows = await this.query(this.prisma, Prisma.sql`UPDATE "SupportTicket" SET "status" = COALESCE(${input.status ?? null}, "status"), "assigneeId" = CASE WHEN ${input.assigneeId !== undefined} THEN ${assignee} ELSE "assigneeId" END, "departmentId" = COALESCE(${input.departmentId ?? null}, "departmentId"), "resolvedAt" = CASE WHEN ${input.status === 'RESOLVED' || input.status === 'CLOSED'} THEN NOW() WHEN ${input.status ? true : false} THEN NULL ELSE "resolvedAt" END, "updatedAt" = NOW() WHERE "id" = ${ticket.id} AND "organizationId" = ${ticket.organizationId} RETURNING "id", "status", "assigneeId", "departmentId", "updatedAt"`);
-    return rows[0];
+    return this.prisma.$transaction(async (tx) => {
+      const rows = await this.query<{ id: string; status: string; assigneeId: string | null; departmentId: string; updatedAt: Date }>(tx, Prisma.sql`UPDATE "SupportTicket" SET "status" = COALESCE(${input.status ?? null}, "status"), "assigneeId" = CASE WHEN ${input.assigneeId !== undefined} THEN ${assignee} ELSE "assigneeId" END, "departmentId" = COALESCE(${input.departmentId ?? null}, "departmentId"), "resolvedAt" = CASE WHEN ${input.status === 'RESOLVED' || input.status === 'CLOSED'} THEN NOW() WHEN ${input.status ? true : false} THEN NULL ELSE "resolvedAt" END, "updatedAt" = NOW() WHERE "id" = ${ticket.id} AND "organizationId" = ${ticket.organizationId} RETURNING "id", "status", "assigneeId", "departmentId", "updatedAt"`);
+      if (!rows[0]) throw new NotFoundException('Support ticket not found');
+      await this.audit(tx, user, 'helpdesk.ticket.update', 'SupportTicket', ticketId, { changedFields: Object.keys(input).sort(), status: rows[0].status, assigneeId: rows[0].assigneeId, departmentId: rows[0].departmentId });
+      return rows[0];
+    });
   }
 
   async uploadTicketAttachment(user: JwtPayload, ticketId: string, file?: { buffer: Buffer; originalname: string; mimetype: string; size: number }) {
@@ -261,14 +298,21 @@ export class EmployeeExperienceService {
 
   async createAsset(user: JwtPayload, input: CreateAssetDto) {
     this.permission(user, 'assets.manage'); const orgId = this.organization(user); const id = randomUUID();
-    const rows = await this.query(this.prisma, Prisma.sql`INSERT INTO "HrAsset" ("id", "organizationId", "name", "category", "tagNumber", "serialNumber", "condition", "status", "createdById", "createdAt", "updatedAt") VALUES (${id}, ${orgId}, ${input.name.trim()}, ${input.category.trim()}, ${input.tagNumber.trim()}, ${input.serialNumber?.trim() ?? null}, ${input.condition ?? 'GOOD'}, 'AVAILABLE', ${user.sub}, NOW(), NOW()) RETURNING "id", "name", "category", "tagNumber", "condition", "status"`);
-    return rows[0];
+    return this.prisma.$transaction(async (tx) => {
+      const rows = await this.query<{ id: string; name: string; category: string; tagNumber: string; condition: string; status: string }>(tx, Prisma.sql`INSERT INTO "HrAsset" ("id", "organizationId", "name", "category", "tagNumber", "serialNumber", "condition", "status", "createdById", "createdAt", "updatedAt") VALUES (${id}, ${orgId}, ${input.name.trim()}, ${input.category.trim()}, ${input.tagNumber.trim()}, ${input.serialNumber?.trim() ?? null}, ${input.condition ?? 'GOOD'}, 'AVAILABLE', ${user.sub}, NOW(), NOW()) RETURNING "id", "name", "category", "tagNumber", "condition", "status"`);
+      await this.audit(tx, user, 'asset.create', 'HrAsset', id, { category: rows[0]?.category, condition: rows[0]?.condition, status: rows[0]?.status });
+      return rows[0];
+    });
   }
 
   async updateAsset(user: JwtPayload, assetId: string, input: UpdateAssetDto) {
     this.permission(user, 'assets.manage'); const orgId = this.organization(user);
-    const rows = await this.query(this.prisma, Prisma.sql`UPDATE "HrAsset" SET "condition" = COALESCE(${input.condition ?? null}, "condition"), "status" = CASE WHEN "status" = 'ASSIGNED' THEN 'ASSIGNED' ELSE COALESCE(${input.status ?? null}, "status") END, "updatedAt" = NOW() WHERE "id" = ${assetId} AND "organizationId" = ${orgId} RETURNING "id", "condition", "status"`);
-    if (!rows[0]) throw new NotFoundException('Asset not found'); return rows[0];
+    return this.prisma.$transaction(async (tx) => {
+      const rows = await this.query<{ id: string; condition: string; status: string }>(tx, Prisma.sql`UPDATE "HrAsset" SET "condition" = COALESCE(${input.condition ?? null}, "condition"), "status" = CASE WHEN "status" = 'ASSIGNED' THEN 'ASSIGNED' ELSE COALESCE(${input.status ?? null}, "status") END, "updatedAt" = NOW() WHERE "id" = ${assetId} AND "organizationId" = ${orgId} RETURNING "id", "condition", "status"`);
+      if (!rows[0]) throw new NotFoundException('Asset not found');
+      await this.audit(tx, user, 'asset.update', 'HrAsset', assetId, { changedFields: Object.keys(input).sort(), condition: rows[0].condition, status: rows[0].status });
+      return rows[0];
+    });
   }
 
   async assignAsset(user: JwtPayload, assetId: string, input: AssignAssetDto) {
@@ -279,6 +323,7 @@ export class EmployeeExperienceService {
       const asset = await this.query<{ id: string; condition: string }>(tx, Prisma.sql`UPDATE "HrAsset" SET "status" = 'ASSIGNED', "updatedAt" = NOW() WHERE "id" = ${assetId} AND "organizationId" = ${orgId} AND "status" = 'AVAILABLE' RETURNING "id", "condition"`);
       if (!asset[0]) throw new ConflictException('Asset is not available for assignment');
       const rows = await this.query(tx, Prisma.sql`INSERT INTO "HrAssetAssignment" ("id", "organizationId", "assetId", "employeeProfileId", "assignedById", "assignedAt", "conditionAtAssignment", "status") VALUES (${assignmentId}, ${orgId}, ${assetId}, ${input.employeeProfileId}, ${user.sub}, NOW(), ${asset[0].condition}, 'ASSIGNED') RETURNING "id", "assetId", "employeeProfileId", "assignedAt", "status"`);
+      await this.audit(tx, user, 'asset.assign', 'HrAssetAssignment', assignmentId, { assetId, employeeProfileId: input.employeeProfileId, status: 'ASSIGNED' });
       return rows[0];
     });
   }
@@ -295,13 +340,15 @@ export class EmployeeExperienceService {
       const employees = await this.query<{ id: string }>(tx, Prisma.sql`SELECT "id" FROM "EmployeeProfile" WHERE "organizationId" = ${orgId} AND "deletedAt" IS NULL AND "id" IN (${Prisma.join(employeeIds.map((id) => Prisma.sql`${id}`))})`);
       if (employees.length !== employeeIds.length) throw new NotFoundException('One or more employees were not found in this organization');
 
-      const assigned = [];
+      const assigned: Array<{ id: string; assetId: string; employeeProfileId: string; assignedAt: Date; status: string }> = [];
       for (const { assetId, employeeProfileId } of input.assignments) {
         const asset = await this.query<{ id: string; condition: string }>(tx, Prisma.sql`UPDATE "HrAsset" SET "status" = 'ASSIGNED', "updatedAt" = NOW() WHERE "id" = ${assetId} AND "organizationId" = ${orgId} AND "status" = 'AVAILABLE' RETURNING "id", "condition"`);
         if (!asset[0]) throw new ConflictException(`Asset ${assetId} is unavailable or outside this organization`);
-        const rows = await this.query(tx, Prisma.sql`INSERT INTO "HrAssetAssignment" ("id", "organizationId", "assetId", "employeeProfileId", "assignedById", "assignedAt", "conditionAtAssignment", "status") VALUES (${randomUUID()}, ${orgId}, ${assetId}, ${employeeProfileId}, ${user.sub}, NOW(), ${asset[0].condition}, 'ASSIGNED') RETURNING "id", "assetId", "employeeProfileId", "assignedAt", "status"`);
+        const rows = await this.query<{ id: string; assetId: string; employeeProfileId: string; assignedAt: Date; status: string }>(tx, Prisma.sql`INSERT INTO "HrAssetAssignment" ("id", "organizationId", "assetId", "employeeProfileId", "assignedById", "assignedAt", "conditionAtAssignment", "status") VALUES (${randomUUID()}, ${orgId}, ${assetId}, ${employeeProfileId}, ${user.sub}, NOW(), ${asset[0].condition}, 'ASSIGNED') RETURNING "id", "assetId", "employeeProfileId", "assignedAt", "status"`);
+        if (!rows[0]) throw new ConflictException('Asset assignment could not be created');
         assigned.push(rows[0]);
       }
+      await this.audit(tx, user, 'asset.bulk_assign', 'HrAssetAssignment', randomUUID(), { assignedCount: assigned.length, assetIds: assigned.map((item) => item.assetId) });
       return { assignedCount: assigned.length, assignments: assigned };
     });
   }
@@ -367,6 +414,7 @@ export class EmployeeExperienceService {
         }
         created.push(assetId);
       }
+      await this.audit(tx, user, 'asset.import', 'HrAsset', randomUUID(), { createdCount: created.length, assignedCount });
       return { createdCount: created.length, assignedCount };
     });
   }
@@ -377,6 +425,7 @@ export class EmployeeExperienceService {
       const rows = await this.query<{ assetId: string }>(tx, Prisma.sql`UPDATE "HrAssetAssignment" SET "status" = 'RETURNED', "returnedAt" = NOW(), "conditionAtReturn" = ${input.condition} WHERE "id" = ${assignmentId} AND "organizationId" = ${orgId} AND "status" = 'ASSIGNED' RETURNING "assetId"`);
       if (!rows[0]) throw new NotFoundException('Active assignment not found');
       await this.execute(tx, Prisma.sql`UPDATE "HrAsset" SET "status" = CASE WHEN ${input.condition} = 'DAMAGED' THEN 'MAINTENANCE' ELSE 'AVAILABLE' END, "condition" = ${input.condition}, "updatedAt" = NOW() WHERE "id" = ${rows[0].assetId} AND "organizationId" = ${orgId}`);
+      await this.audit(tx, user, 'asset.return', 'HrAssetAssignment', assignmentId, { condition: input.condition, status: 'RETURNED' });
       return { assignmentId, returned: true, condition: input.condition };
     });
   }
@@ -392,8 +441,12 @@ export class EmployeeExperienceService {
     this.permission(user, 'assets.self'); const orgId = this.organization(user); const employeeId = await this.employeeProfile(user);
     const assignment = await this.query(this.prisma, Prisma.sql`SELECT "id" FROM "HrAssetAssignment" WHERE "assetId" = ${assetId} AND "organizationId" = ${orgId} AND "employeeProfileId" = ${employeeId} AND "status" = 'ASSIGNED'`);
     if (!assignment[0]) throw new NotFoundException('Assigned asset not found');
-    const rows = await this.query(this.prisma, Prisma.sql`INSERT INTO "AssetRequest" ("id", "organizationId", "assetId", "employeeProfileId", "requestType", "description", "returnCondition", "status", "createdAt", "updatedAt") VALUES (${randomUUID()}, ${orgId}, ${assetId}, ${employeeId}, ${input.requestType}, ${input.description.trim()}, ${input.requestType === 'RETURN' ? input.returnCondition ?? null : null}, 'OPEN', NOW(), NOW()) RETURNING "id", "requestType", "status", "returnCondition", "createdAt"`);
-    return rows[0];
+    const requestId = randomUUID();
+    return this.prisma.$transaction(async (tx) => {
+      const rows = await this.query(tx, Prisma.sql`INSERT INTO "AssetRequest" ("id", "organizationId", "assetId", "employeeProfileId", "requestType", "description", "returnCondition", "status", "createdAt", "updatedAt") VALUES (${requestId}, ${orgId}, ${assetId}, ${employeeId}, ${input.requestType}, ${input.description.trim()}, ${input.requestType === 'RETURN' ? input.returnCondition ?? null : null}, 'OPEN', NOW(), NOW()) RETURNING "id", "requestType", "status", "returnCondition", "createdAt"`);
+      await this.audit(tx, user, 'asset.request.create', 'AssetRequest', requestId, { assetId, requestType: input.requestType, status: 'OPEN' });
+      return rows[0];
+    });
   }
 
   async assetRequests(user: JwtPayload, management = false) {
@@ -416,6 +469,7 @@ export class EmployeeExperienceService {
       } else if (input.condition) {
         await this.execute(tx, Prisma.sql`UPDATE "HrAsset" SET "condition" = ${input.condition}, "status" = CASE WHEN ${input.condition} = 'DAMAGED' THEN 'MAINTENANCE' ELSE "status" END, "updatedAt" = NOW() WHERE "id" = ${rows[0].assetId} AND "organizationId" = ${orgId}`);
       }
+      await this.audit(tx, user, 'asset.request.resolve', 'AssetRequest', requestId, { status: input.status, condition: input.condition ?? rows[0].returnCondition });
       return { requestId, status: input.status };
     });
   }

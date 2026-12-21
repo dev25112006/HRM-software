@@ -824,10 +824,14 @@ export class SettingsService {
   }
 
   async revokePersonalSession(userId: string, sessionId: string) {
-    const result = await this.prisma.session.updateMany({ where: { id: sessionId, userId, revokedAt: null }, data: { revokedAt: new Date() } });
-    if (result.count !== 1) throw new NotFoundException('Active session not found');
-    await this.prisma.auditLog.create({ data: { userId, action: 'session.revoke', entityType: 'Session', entityId: sessionId } });
-    return { revoked: true };
+    return this.prisma.$transaction(async (tx) => {
+      const session = await tx.session.findFirst({ where: { id: sessionId, userId, revokedAt: null }, select: { organizationId: true } });
+      if (!session) throw new NotFoundException('Active session not found');
+      const result = await tx.session.updateMany({ where: { id: sessionId, userId, revokedAt: null }, data: { revokedAt: new Date() } });
+      if (result.count !== 1) throw new NotFoundException('Active session not found');
+      await tx.auditLog.create({ data: { userId, organizationId: session.organizationId, action: 'session.revoke', entityType: 'Session', entityId: sessionId } });
+      return { revoked: true };
+    });
   }
 
   async listPersonalSecurityActivity(userId: string) {

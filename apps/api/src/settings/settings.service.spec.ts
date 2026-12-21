@@ -12,7 +12,7 @@ describe('SettingsService role boundaries', () => {
     permission: { findMany: jest.Mock };
     rolePermission: { findMany: jest.Mock; deleteMany: jest.Mock; createMany: jest.Mock };
     user: { findFirst: jest.Mock; findUnique: jest.Mock; update: jest.Mock };
-    session: { findMany: jest.Mock; updateMany: jest.Mock };
+    session: { findMany: jest.Mock; findFirst: jest.Mock; updateMany: jest.Mock };
     auditLog: { create: jest.Mock; findMany: jest.Mock };
     department: { findFirst: jest.Mock; create: jest.Mock; count: jest.Mock };
     branch: { findFirst: jest.Mock };
@@ -35,7 +35,7 @@ describe('SettingsService role boundaries', () => {
       permission: { findMany: jest.fn() },
       rolePermission: { findMany: jest.fn(), deleteMany: jest.fn(), createMany: jest.fn() },
       user: { findFirst: jest.fn(), findUnique: jest.fn(), update: jest.fn() },
-      session: { findMany: jest.fn().mockResolvedValue([]), updateMany: jest.fn().mockResolvedValue({ count: 0 }) },
+      session: { findMany: jest.fn().mockResolvedValue([]), findFirst: jest.fn().mockResolvedValue({ organizationId: 'org-1' }), updateMany: jest.fn().mockResolvedValue({ count: 0 }) },
       auditLog: { create: jest.fn(), findMany: jest.fn().mockResolvedValue([]) },
       department: { findFirst: jest.fn(), create: jest.fn(), count: jest.fn() },
       branch: { findFirst: jest.fn() },
@@ -170,9 +170,13 @@ describe('SettingsService role boundaries', () => {
   });
 
   it('revokes only the requested user-owned session', async () => {
+    prisma.session.findFirst.mockResolvedValue({ organizationId: 'org-1' });
     prisma.session.updateMany.mockResolvedValue({ count: 1 });
     await expect(service.revokePersonalSession('user-1', 'session-1')).resolves.toEqual({ revoked: true });
+    expect(prisma.session.findFirst).toHaveBeenCalledWith({ where: { id: 'session-1', userId: 'user-1', revokedAt: null }, select: { organizationId: true } });
     expect(prisma.session.updateMany).toHaveBeenCalledWith(expect.objectContaining({ where: { id: 'session-1', userId: 'user-1', revokedAt: null } }));
+    expect(prisma.auditLog.create).toHaveBeenCalledWith({ data: { userId: 'user-1', organizationId: 'org-1', action: 'session.revoke', entityType: 'Session', entityId: 'session-1' } });
+    expect(prisma.$transaction).toHaveBeenCalledTimes(1);
   });
 
   it('returns only the signed-in user security audit events and last recorded password change', async () => {

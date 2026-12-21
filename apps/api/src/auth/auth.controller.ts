@@ -188,7 +188,10 @@ export class AuthController {
         previousRefreshTokens: this.cookieValues(req, 'refresh_token'),
       });
     } catch (error) {
-      if (error instanceof UnauthorizedException) this.recordFailedAttempt(key);
+      if (error instanceof UnauthorizedException) {
+        this.recordFailedAttempt(key);
+        await this.auth.recordFailedLoginAttempt({ ipAddress: ip, userAgent: req.headers['user-agent'] });
+      }
       throw error;
     }
     this.clearFailedAttempts(key);
