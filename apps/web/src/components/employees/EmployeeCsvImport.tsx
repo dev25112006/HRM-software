@@ -3,6 +3,7 @@
 import { useState } from 'react';
 import { Button } from '@/components/ui/Button';
 import { apiFetch } from '@/lib/http';
+import { createUtf8CsvBlob } from '@/lib/csv';
 
 const REQUIRED = ['firstName', 'lastName', 'workEmail', 'hireDate', 'employmentType'];
 const TEMPLATE = 'firstName,lastName,middleName,workEmail,personalEmail,phone,employeeId,departmentId,designationId,branchId,hireDate,employmentType,employmentStatus,dateOfBirth,gender,nationality,managerId\nAsha,Shah,,asha@example.com,,,EMP-1001,,,,2026-01-15,FULL_TIME,ACTIVE,,,,\n';
@@ -50,7 +51,7 @@ export function EmployeeCsvImport({ onComplete }: { onComplete: () => void }) {
     if (!result) return;
     const quote = (raw: string) => { const value = /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw; return `"${value.replaceAll('"', '""')}"`; };
     const lines = [['row', 'email', 'status', 'reason'], ...result.results.filter((row) => row.status !== 'created').map((row) => [String(row.row), row.email ?? '', row.status, row.reason ?? ''])];
-    const url = URL.createObjectURL(new Blob([lines.map((line) => line.map(quote).join(',')).join('\r\n')], { type: 'text/csv' })); const link = document.createElement('a'); link.href = url; link.download = 'employee-import-errors.csv'; link.click(); window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    const url = URL.createObjectURL(createUtf8CsvBlob(lines.map((line) => line.map(quote).join(',')).join('\r\n'))); const link = document.createElement('a'); link.href = url; link.download = 'employee-import-errors.csv'; link.click(); window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
   const submit = async () => {
     if (!file || issues.length || !window.confirm(`Import ${preview.length > 0 ? 'the selected CSV' : 'employees'}? Each row will be validated and committed independently.`)) return;

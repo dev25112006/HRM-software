@@ -197,7 +197,7 @@ describe('ReportsService access boundaries', () => {
     }));
   });
 
-  it('returns only this organizationâ€™s valid vendor purchases for the selected dates', async () => {
+  it('returns only this organization’s valid vendor purchases for the selected dates', async () => {
     prisma.vendor.count.mockResolvedValue(0);
     prisma.vendor.groupBy.mockResolvedValue([]);
     prisma.vendor.findMany.mockResolvedValue([]);

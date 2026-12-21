@@ -146,7 +146,7 @@ export function EnterpriseEmployeeChatbot() {
     : ['Employee headcount', 'Attendance summary', 'Pending leave requests', 'Recruitment summary', 'Payroll status', 'HR policies'];
 
   const testConnection = async () => {
-    setSettingsBusy(true); setSettingsMessage('Testing connectionâ€¦');
+    setSettingsBusy(true); setSettingsMessage('Testing connection…');
     try {
       const result = await requestJson<{ success: boolean; connected: boolean; model: string; latencyMs: number }>('/ai/settings/test', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ provider, ...(provider === 'openai-compatible' ? { endpoint } : {}), ...(apiKey.trim() ? { apiKey: apiKey.trim() } : {}), model }) });
       setSettingsMessage(`Connected successfully to ${result.model} (${result.latencyMs} ms).`);
@@ -165,7 +165,7 @@ export function EnterpriseEmployeeChatbot() {
   };
 
   const saveConfiguration = async () => {
-    setSettingsBusy(true); setSettingsMessage('Saving encrypted configurationâ€¦');
+    setSettingsBusy(true); setSettingsMessage('Saving encrypted configuration…');
     try {
       await requestJson('/ai/settings', { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ provider, ...(provider === 'openai-compatible' ? { endpoint } : {}), ...(apiKey.trim() ? { apiKey: apiKey.trim() } : {}), model }) });
       setApiKey(''); setSettingsMessage('Configuration saved. Your API key is encrypted and will not be shown again.');
@@ -176,7 +176,7 @@ export function EnterpriseEmployeeChatbot() {
   };
 
   const chooseTokenMode = async () => {
-    setSettingsBusy(true); setSettingsMessage('Checking token serviceâ€¦');
+    setSettingsBusy(true); setSettingsMessage('Checking token service…');
     try {
       await requestJson('/ai/settings/mode', { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ mode: 'PEOPLE_PILOT_TOKENS' }) });
       await refreshSettings(); await refreshTokens(); setView('chat'); setSettingsMessage('Eli is ready to use People Pilot AI tokens.');
@@ -257,12 +257,12 @@ export function EnterpriseEmployeeChatbot() {
               {tokenUnavailable && <p className="mt-4 rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs leading-5 text-amber-900 dark:border-amber-900 dark:bg-amber-950/30 dark:text-amber-100">{tokenUnavailable.includes('PACKAGES') ? 'Token packages have not been configured yet. Pricing will appear when People Pilot publishes packages.' : 'Token checkout is not configured for this workspace yet.'}</p>}
               {tokenBalance > 0 && <button type="button" disabled={settingsBusy} onClick={() => void chooseTokenMode()} className="mt-3 w-fit rounded-xl bg-orange-700 px-3 py-2.5 text-xs font-semibold text-white disabled:opacity-50">Use People Pilot AI Tokens</button>}
               {tokenPackages.length > 0 && <div className="mt-4 space-y-2">{tokenPackages.map((item) => <article key={item.key} className="flex items-center justify-between gap-3 rounded-xl border border-border bg-card p-3"><div><p className="text-sm font-semibold">{item.name}</p><p className="text-xs text-muted-foreground">{item.tokens.toLocaleString()} tokens</p></div><button type="button" disabled={settingsBusy} onClick={() => void buyTokens(item)} className="rounded-lg bg-orange-700 px-3 py-2 text-xs font-semibold text-white disabled:opacity-50">{money(item.amountMinor, item.currency)}</button></article>)}</div>}
-              <div className="mt-5"><h4 className="text-xs font-semibold">Recent token activity</h4>{tokenTransactions.length ? <div className="mt-2 space-y-2">{tokenTransactions.slice(0, 8).map((row, index) => <div key={`${row.createdAt}-${index}`} className="flex justify-between gap-2 rounded-lg bg-background px-3 py-2 text-[11px]"><span>{row.kind === 'PURCHASE' ? 'Purchased' : row.kind === 'USAGE' ? 'Eli usage' : row.kind}</span><span className={row.amount > 0 ? 'text-emerald-700' : 'text-muted-foreground'}>{row.amount > 0 ? '+' : ''}{row.amount.toLocaleString()} Â· {new Date(row.createdAt).toLocaleDateString()}</span></div>)}</div> : <p className="mt-2 text-xs text-muted-foreground">No token transactions have been recorded.</p>}</div>
+              <div className="mt-5"><h4 className="text-xs font-semibold">Recent token activity</h4>{tokenTransactions.length ? <div className="mt-2 space-y-2">{tokenTransactions.slice(0, 8).map((row, index) => <div key={`${row.createdAt}-${index}`} className="flex justify-between gap-2 rounded-lg bg-background px-3 py-2 text-[11px]"><span>{row.kind === 'PURCHASE' ? 'Purchased' : row.kind === 'USAGE' ? 'Eli usage' : row.kind}</span><span className={row.amount > 0 ? 'text-emerald-700' : 'text-muted-foreground'}>{row.amount > 0 ? '+' : ''}{row.amount.toLocaleString()} · {new Date(row.createdAt).toLocaleDateString()}</span></div>)}</div> : <p className="mt-2 text-xs text-muted-foreground">No token transactions have been recorded.</p>}</div>
               <div className="mt-4 rounded-xl border border-border bg-card p-3"><h4 className="text-xs font-semibold">Usage and estimated cost</h4>{tokenUsage.length ? <div className="mt-2 space-y-2">{tokenUsage.map((row) => <div key={`${row.provider}-${row.model}-${row.currency ?? 'none'}`} className="text-[11px]"><p className="font-medium">{row.provider} · {row.model}</p><p className="mt-0.5 text-muted-foreground">{row.totalTokens.toLocaleString()} tokens in {row.requestCount.toLocaleString()} requests{row.estimatedRequests ? ` · ${row.estimatedRequests} token count(s) estimated` : ''}</p><p className="text-muted-foreground">{row.estimatedCost === null ? 'Provider pricing is not configured' : `Estimated cost ${row.currency ?? ''} ${row.estimatedCost}`}</p></div>)}</div> : <p className="mt-1 text-xs text-muted-foreground">No AI usage has been recorded for this organization.</p>}</div>
             </>}
             {settingsMessage && <p role="status" className="mt-3 rounded-lg bg-background p-2.5 text-xs text-muted-foreground">{settingsMessage}</p>}
           </section> : <>
-            {settingsLoading && isAiAdmin && !settings ? <div className="flex flex-1 items-center justify-center gap-2 text-sm text-muted-foreground"><Loader2 className="h-4 w-4 animate-spin"/>Preparing Eliâ€¦</div> : <>
+            {settingsLoading && isAiAdmin && !settings ? <div className="flex flex-1 items-center justify-center gap-2 text-sm text-muted-foreground"><Loader2 className="h-4 w-4 animate-spin"/>Preparing Eli…</div> : <>
               {isAiAdmin && settings?.mode === 'PEOPLE_PILOT_TOKENS' && <div className="border-b border-border bg-card px-2 py-1 text-right text-[10px] text-orange-800 dark:text-orange-200">{settings.tokenBalance.toLocaleString()} tokens</div>}
               <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto bg-muted/25 p-3.5" aria-live="polite">
                 {messages.map((message) => <div key={message.id} className={`eli-message-in group relative min-w-0 max-w-[90%] whitespace-pre-wrap break-words rounded-2xl px-3.5 py-2.5 text-sm shadow-sm [overflow-wrap:anywhere] ${message.role === 'user' ? 'ml-auto rounded-br-md bg-orange-700 text-white' : 'mr-auto rounded-bl-md border border-border bg-card text-foreground'}`}><p>{message.content}</p><div className="mt-1.5 flex items-center gap-2 opacity-60"><time className="text-[10px]" dateTime={message.timestamp}>{new Date(message.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</time>{message.source && <span className="text-[10px]">· Live {message.source} data</span>}{message.role === 'assistant' && message.id !== 0 && <button type="button" onClick={() => void copyMessage(message)} aria-label="Copy Eli response" className="ml-auto rounded p-1 hover:bg-muted" title="Copy response">{copiedMessage === message.id ? <Check className="h-3 w-3"/> : <Clipboard className="h-3 w-3"/>}</button>}</div></div>)}

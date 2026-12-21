@@ -1,4 +1,4 @@
-// HRM Platform â€” Initial Multi-Tenant Schema (corrected)
+// HRM Platform — Initial Multi-Tenant Schema (corrected)
 // Payroll, attendance, leave, recruitment, and country-specific rules are
 // intentionally omitted and designed to be additive in later migrations.
 

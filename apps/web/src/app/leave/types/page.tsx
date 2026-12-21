@@ -54,7 +54,7 @@ export default function LeaveTypesPage() {
 
   const remove = async (id: string) => { if (!confirm('Deactivate this leave type?')) return; try { await L.deleteLeaveType(id); setMessage('Leave type deactivated.'); load(); } catch (err) { setError(err instanceof Error ? err.message : 'Delete failed'); } };
 
-  if (loading) return <div className="px-4 py-8 text-sm text-slate-500">LoadingÃ¢â‚¬Â¦</div>;
+  if (loading) return <div className="px-4 py-8 text-sm text-slate-500">Loading…</div>;
 
   return (
 
@@ -112,7 +112,7 @@ export default function LeaveTypesPage() {
 
         <div className="sm:col-span-2 flex gap-2">
 
-          <Button type="submit" disabled={saving}>{saving ? 'SavingÃ¢â‚¬Â¦' : editingId ? 'Update type' : 'Create type'}</Button>
+          <Button type="submit" disabled={saving}>{saving ? 'Saving…' : editingId ? 'Update type' : 'Create type'}</Button>
 
           {editingId && <Button type="button" variant="outline" onClick={() => { setEditingId(null); setForm(emptyForm); }}>Cancel edit</Button>}
 

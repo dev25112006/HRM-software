@@ -580,7 +580,7 @@ export default function PayrollPage() {
   }
 
   async function downloadBulkPayslips(periodId: string) {
-    setBulkReport('Preparing payslip archiveâ€¦'); const response = await apiFetch(`/payroll/periods/${periodId}/payslips.zip`);
+    setBulkReport('Preparing payslip archive…'); const response = await apiFetch(`/payroll/periods/${periodId}/payslips.zip`);
     if (!response.ok) {
       let message = 'Bulk payslip archive could not be generated.';
       try { const body = await response.json() as { message?: string | string[] }; if (body.message) message = Array.isArray(body.message) ? body.message.join(', ') : body.message; } catch { /* response was not JSON */ }
@@ -601,7 +601,7 @@ export default function PayrollPage() {
     );
   }
 
-  if (loading) return <main aria-busy="true" className="p-6 text-sm text-muted-foreground">Loading payrollâ€¦</main>;
+  if (loading) return <main aria-busy="true" className="p-6 text-sm text-muted-foreground">Loading payroll…</main>;
 
   return (
     <main className="space-y-6">
@@ -627,11 +627,11 @@ export default function PayrollPage() {
                 totals[record.currency] = total;
                 return totals;
               }, {});
-              const historyTotal = Object.entries(totalsByCurrency).map(([code, total]) => `${formatCurrency(total.gross, code)} gross Â· ${formatCurrency(total.deductions, code)} deductions`).join(' Â· ');
+              const historyTotal = Object.entries(totalsByCurrency).map(([code, total]) => `${formatCurrency(total.gross, code)} gross · ${formatCurrency(total.deductions, code)} deductions`).join(' · ');
               return [
-                { label: 'Latest net pay', value: latest ? formatCurrency(latest.netPay, latest.currency) : 'â€”', accent: 'border-success/20 bg-success/5' },
-                { label: 'Latest gross pay', value: latest ? formatCurrency(latest.grossEarnings, latest.currency) : 'â€”', accent: 'border-primary/20 bg-primary/5' },
-                { label: 'Recorded deductions', value: latest ? formatCurrency(latest.totalDeductions, latest.currency) : 'â€”', accent: 'border-danger/20 bg-danger/5' },
+                { label: 'Latest net pay', value: latest ? formatCurrency(latest.netPay, latest.currency) : '—', accent: 'border-success/20 bg-success/5' },
+                { label: 'Latest gross pay', value: latest ? formatCurrency(latest.grossEarnings, latest.currency) : '—', accent: 'border-primary/20 bg-primary/5' },
+                { label: 'Recorded deductions', value: latest ? formatCurrency(latest.totalDeductions, latest.currency) : '—', accent: 'border-danger/20 bg-danger/5' },
                 { label: 'Payslip history total', value: ownRecords.length ? historyTotal : 'No records', accent: 'border-info/20 bg-info/5' },
               ].map((card) => <article key={card.label} className={`rounded-2xl border p-4 shadow-sm ${card.accent} bg-card`}><p className="text-sm text-muted-foreground">{card.label}</p><p className="mt-2 text-xl font-semibold text-foreground">{card.value}</p></article>);
             })()}
@@ -643,15 +643,15 @@ export default function PayrollPage() {
               {ownRecords.map((record) => (
                 <li key={record.id} className="flex flex-wrap items-center justify-between gap-3 p-5">
                   <div>
-                    <p className="font-medium">{formatPayrollDate(record.payrollPeriod.startDate)} â€“ {formatPayrollDate(record.payrollPeriod.endDate)}</p>
-                    <p className="text-sm text-muted-foreground">{record.payrollPeriod.status} Â· {record.unpaidDays} unpaid days</p>
+                    <p className="font-medium">{formatPayrollDate(record.payrollPeriod.startDate)} – {formatPayrollDate(record.payrollPeriod.endDate)}</p>
+                    <p className="text-sm text-muted-foreground">{record.payrollPeriod.status} · {record.unpaidDays} unpaid days</p>
                   </div>
                   <div className="text-right">
-                    <p className="text-xs text-muted-foreground">Basic pay {formatCurrency(record.basePay ?? record.monthlyBaseSalary ?? 'â€”', record.currency)}</p>
+                    <p className="text-xs text-muted-foreground">Basic pay {formatCurrency(record.basePay ?? record.monthlyBaseSalary ?? '—', record.currency)}</p>
                     <p className="font-semibold">{formatCurrency(record.netPay, record.currency)}</p>
                     <button type="button" onClick={() => void downloadPayslip(record.id).catch((reason) => setError(reason instanceof Error ? reason.message : 'Payslip download failed.'))} className="mt-2 rounded-md border border-border px-3 py-1.5 text-xs font-medium hover:bg-muted">Download PDF</button>
                     {record.payslipDetailLevel === 'DETAILED' && !!record.calculationDetails?.components?.length && <ul className="mt-2 space-y-1 border-t border-border pt-2 text-left text-xs text-muted-foreground">{record.calculationDetails.components.map((component, index) => <li key={`${component.code}-${index}`} className="flex justify-between gap-3"><span>{component.code} ({component.type.toLowerCase()})</span><span>{formatCurrency(component.amount, record.currency)}</span></li>)}</ul>}
-                    <p className="text-xs text-muted-foreground">Gross {formatCurrency(record.grossEarnings, record.currency)} Â· Deductions {formatCurrency(record.totalDeductions, record.currency)}</p>
+                    <p className="text-xs text-muted-foreground">Gross {formatCurrency(record.grossEarnings, record.currency)} · Deductions {formatCurrency(record.totalDeductions, record.currency)}</p>
                   </div>
                 </li>
               ))}
@@ -693,13 +693,13 @@ export default function PayrollPage() {
             <article className="rounded-xl border border-border bg-card p-5 shadow-sm"><h2 className="font-semibold">Department salary distribution</h2><p className="mt-1 text-sm text-muted-foreground">Active assigned monthly base · {currency}</p>{departmentPayrollStats.length ? <div className="mt-5 space-y-4">{departmentPayrollStats.map(({name,amount}) => { const max = Math.max(...departmentPayrollStats.map((item) => item.amount), 1); return <div key={name}><div className="mb-1 flex justify-between gap-2 text-xs"><span className="truncate">{name}</span><span>{formatCurrency(amount, currency)}</span></div><div className="h-2 rounded-full bg-muted"><div className="h-full rounded-full bg-[#0e4b5a]" style={{width:`${Math.max(3, amount / max * 100)}%`}}/></div></div>; })}</div> : <p className="mt-5 rounded-lg bg-muted/40 p-4 text-sm text-muted-foreground">Department distribution is available when employees have active salary assignments.</p>}</article>
           </section>
           <section className="grid gap-4 xl:grid-cols-[minmax(0,1.2fr)_minmax(300px,0.8fr)]">
-            <article className="rounded-xl border border-border bg-card p-5 shadow-sm"><div className="flex items-start justify-between"><div><h2 className="font-semibold">Salary Range Distribution</h2><p className="mt-2 text-sm text-muted-foreground">Monthly base salaries Â· active assignments</p></div><span className="rounded-full bg-primary/10 px-3 py-1 text-xs font-medium text-primary">{dashboard?.activeSalaryAssignments ?? 0} employees</span></div>
-              {salaryStats.length ? <div className="mt-6 space-y-3">{salaryStats.map((group) => { const maximum = Math.max(1, ...group.salaries); const ranges = [{ label: 'Under 25%', count: group.salaries.filter((v) => v < maximum * .25).length }, { label: '25â€“50%', count: group.salaries.filter((v) => v >= maximum * .25 && v < maximum * .5).length }, { label: '50â€“75%', count: group.salaries.filter((v) => v >= maximum * .5 && v < maximum * .75).length }, { label: '75â€“100%', count: group.salaries.filter((v) => v >= maximum * .75).length }]; return <div key={group.code} className="space-y-3">{ranges.map((range, index) => <div key={range.label}><div className="mb-1 flex justify-between text-xs"><span>{range.label} of highest salary</span><span>{range.count} Â· {group.code}</span></div><div className="h-2 rounded-full bg-muted"><div className={`h-full rounded-full ${index === 3 ? 'bg-primary' : 'bg-primary/40'}`} style={{ width: `${group.count ? Math.max(5, (range.count / group.count) * 100) : 0}%` }} /></div></div>)}</div>; })}</div> : <p className="mt-6 rounded-lg bg-muted/40 p-4 text-sm text-muted-foreground">Salary distribution will appear when active salary assignments are available.</p>}
+            <article className="rounded-xl border border-border bg-card p-5 shadow-sm"><div className="flex items-start justify-between"><div><h2 className="font-semibold">Salary Range Distribution</h2><p className="mt-2 text-sm text-muted-foreground">Monthly base salaries · active assignments</p></div><span className="rounded-full bg-primary/10 px-3 py-1 text-xs font-medium text-primary">{dashboard?.activeSalaryAssignments ?? 0} employees</span></div>
+              {salaryStats.length ? <div className="mt-6 space-y-3">{salaryStats.map((group) => { const maximum = Math.max(1, ...group.salaries); const ranges = [{ label: 'Under 25%', count: group.salaries.filter((v) => v < maximum * .25).length }, { label: '25–50%', count: group.salaries.filter((v) => v >= maximum * .25 && v < maximum * .5).length }, { label: '50–75%', count: group.salaries.filter((v) => v >= maximum * .5 && v < maximum * .75).length }, { label: '75–100%', count: group.salaries.filter((v) => v >= maximum * .75).length }]; return <div key={group.code} className="space-y-3">{ranges.map((range, index) => <div key={range.label}><div className="mb-1 flex justify-between text-xs"><span>{range.label} of highest salary</span><span>{range.count} · {group.code}</span></div><div className="h-2 rounded-full bg-muted"><div className={`h-full rounded-full ${index === 3 ? 'bg-primary' : 'bg-primary/40'}`} style={{ width: `${group.count ? Math.max(5, (range.count / group.count) * 100) : 0}%` }} /></div></div>)}</div>; })}</div> : <p className="mt-6 rounded-lg bg-muted/40 p-4 text-sm text-muted-foreground">Salary distribution will appear when active salary assignments are available.</p>}
             </article>
             <article className="rounded-xl border border-border bg-card p-5 shadow-sm"><h2 className="font-semibold">Payroll highlights</h2><div className="mt-4 grid gap-3 sm:grid-cols-2 xl:grid-cols-1">{[
-              { label: 'Highest salary', value: salaryStats.map((g) => formatCurrency(g.highest, g.code)).join(' Â· ') || 'â€”', note: 'Highest active monthly base' },
-              { label: 'Average salary', value: salaryStats.map((g) => formatCurrency(g.average, g.code)).join(' Â· ') || 'â€”', note: 'Active monthly base average' },
-              { label: 'After deduction', value: periodSummary?.totals.map((item) => formatCurrency(item.netPay, item.currency)).join(' Â· ') || 'â€”', note: 'Selected payroll period net payable' },
+              { label: 'Highest salary', value: salaryStats.map((g) => formatCurrency(g.highest, g.code)).join(' · ') || '—', note: 'Highest active monthly base' },
+              { label: 'Average salary', value: salaryStats.map((g) => formatCurrency(g.average, g.code)).join(' · ') || '—', note: 'Active monthly base average' },
+              { label: 'After deduction', value: periodSummary?.totals.map((item) => formatCurrency(item.netPay, item.currency)).join(' · ') || '—', note: 'Selected payroll period net payable' },
               { label: 'Variable pay', value: 'Unavailable', note: 'Not returned by the current payroll summary API' },
             ].map((item) => <div key={item.label} className="rounded-lg border border-border p-3"><p className="text-xs text-muted-foreground">{item.label}</p><p className="mt-1 font-semibold">{item.value}</p><p className="mt-1 text-xs text-muted-foreground">{item.note}</p></div>)}</div></article>
           </section>
@@ -754,14 +754,14 @@ export default function PayrollPage() {
             <form onSubmit={attachComponent} className="grid gap-3 rounded-xl border border-border bg-card p-5">
               <h2 className="font-semibold">Add component to structure</h2>
               <select required value={attachStructureId} onChange={(event) => setAttachStructureId(event.target.value)} className="rounded-md border px-3 py-2"><option value="">Select structure</option>{structures.map((item) => <option key={item.id} value={item.id}>{item.name} ({currencyLabel(item.currency)})</option>)}</select>
-              <select required value={attachComponentId} onChange={(event) => setAttachComponentId(event.target.value)} className="rounded-md border px-3 py-2"><option value="">Select component</option>{components.map((item) => <option key={item.id} value={item.id}>{item.name} Â· {item.type}</option>)}</select>
+              <select required value={attachComponentId} onChange={(event) => setAttachComponentId(event.target.value)} className="rounded-md border px-3 py-2"><option value="">Select component</option>{components.map((item) => <option key={item.id} value={item.id}>{item.name} · {item.type}</option>)}</select>
               <input required type="number" min="0" step="0.0001" placeholder="Amount / percent" value={attachAmount} onChange={(event) => setAttachAmount(event.target.value)} className="rounded-md border px-3 py-2" />
               <button disabled={busy} className="rounded-md border px-4 py-2 text-sm disabled:opacity-50">Add component</button>
             </form>
 
             <form onSubmit={assignStructure} className="grid gap-3 rounded-xl border border-border bg-card p-5">
               <h2 className="font-semibold">Assign salary structure</h2>
-              <select required value={assignmentEmployeeId} onChange={(event) => setAssignmentEmployeeId(event.target.value)} className="rounded-md border px-3 py-2"><option value="">Select employee</option>{employees.map((employee) => <option key={employee.id} value={employee.id}>{employee.employeeId} Â· {employee.user.firstName} {employee.user.lastName}</option>)}</select>
+              <select required value={assignmentEmployeeId} onChange={(event) => setAssignmentEmployeeId(event.target.value)} className="rounded-md border px-3 py-2"><option value="">Select employee</option>{employees.map((employee) => <option key={employee.id} value={employee.id}>{employee.employeeId} · {employee.user.firstName} {employee.user.lastName}</option>)}</select>
               <select required value={assignmentStructureId} onChange={(event) => setAssignmentStructureId(event.target.value)} className="rounded-md border px-3 py-2"><option value="">Select structure</option>{structures.map((item) => <option key={item.id} value={item.id}>{item.name} ({currencyLabel(item.currency)})</option>)}</select>
               <input required type="date" value={assignmentStart} onChange={(event) => setAssignmentStart(event.target.value)} className="rounded-md border px-3 py-2" />
               <button disabled={busy} className="rounded-md border px-4 py-2 text-sm disabled:opacity-50">Assign structure</button>
@@ -776,8 +776,8 @@ export default function PayrollPage() {
                   {assignments.map((assignment) => (
                     <li key={assignment.id} className="flex flex-col gap-3 p-4 sm:flex-row sm:items-center sm:justify-between">
                       <div>
-                        <p className="font-medium">{assignment.employeeProfile.employeeId} Â· {assignment.employeeProfile.user.firstName} {assignment.employeeProfile.user.lastName}</p>
-                        <p className="text-sm text-muted-foreground">{assignment.salaryStructure.name} ({assignment.salaryStructure.currency}) Â· from {formatPayrollDate(assignment.effectiveFrom)}{assignment.effectiveTo ? ` to ${formatPayrollDate(assignment.effectiveTo)}` : ' Â· active'}</p>
+                        <p className="font-medium">{assignment.employeeProfile.employeeId} · {assignment.employeeProfile.user.firstName} {assignment.employeeProfile.user.lastName}</p>
+                        <p className="text-sm text-muted-foreground">{assignment.salaryStructure.name} ({assignment.salaryStructure.currency}) · from {formatPayrollDate(assignment.effectiveFrom)}{assignment.effectiveTo ? ` to ${formatPayrollDate(assignment.effectiveTo)}` : ' · active'}</p>
                       </div>
                       {!assignment.effectiveTo && <button disabled={busy} onClick={() => void endAssignment(assignment)} className="rounded-md border px-3 py-1.5 text-sm disabled:opacity-50">End assignment</button>}
                     </li>
@@ -820,8 +820,8 @@ export default function PayrollPage() {
                 {visiblePeriods.map((period) => (
                   <li key={period.id} className="flex flex-col gap-3 p-5 xl:flex-row xl:items-center xl:justify-between">
                     <div>
-                      <p className="font-medium">{formatPayrollDate(period.startDate)} â€“ {formatPayrollDate(period.endDate)}</p>
-                      <p className="text-sm text-muted-foreground">{period.status} Â· {period._count.records} payroll records</p>
+                      <p className="font-medium">{formatPayrollDate(period.startDate)} – {formatPayrollDate(period.endDate)}</p>
+                      <p className="text-sm text-muted-foreground">{period.status} · {period._count.records} payroll records</p>
                     </div>
                     <div className="flex flex-wrap gap-2">
                       {(period.status === 'DRAFT' || period.status === 'CALCULATED') && permissions.includes('payroll.calculate') ? <button disabled={busy} onClick={() => void periodAction(period.id, 'calculate')} className="rounded-md border px-3 py-1.5 text-sm">Calculate</button> : null}
@@ -849,11 +849,11 @@ export default function PayrollPage() {
                 <div className="rounded-xl bg-muted/40 p-3"><p className="text-xs text-muted-foreground">Recorded unpaid days</p><p className="mt-1 text-lg font-semibold">{recordSummary.unpaidDays.toLocaleString(undefined, { maximumFractionDigits: 2 })}</p></div>
               </div>
               {periodPaymentReport && <div className="flex flex-wrap gap-x-6 gap-y-2 border-b border-border px-4 pb-4 text-sm">{periodPaymentReport.totalsByCurrency.map((total) => <p key={total.currency}><strong>{total.currency} payment totals</strong> · adjusted {formatCurrency(total.adjustedAmount, total.currency)} · paid {formatCurrency(total.paidAmount, total.currency)} · outstanding {formatCurrency(total.outstandingAmount, total.currency)}</p>)}</div>}
-              {recordsLoading ? <p className="p-5 text-sm text-muted-foreground">Loading payroll recordsâ€¦</p> : periodRecords.length === 0 ? <p className="p-5 text-sm text-muted-foreground">No records for this period.</p> : visiblePayrollRecords.length === 0 ? <p className="p-5 text-sm text-muted-foreground">No employees match this search.</p> : (
+              {recordsLoading ? <p className="p-5 text-sm text-muted-foreground">Loading payroll records…</p> : periodRecords.length === 0 ? <p className="p-5 text-sm text-muted-foreground">No records for this period.</p> : visiblePayrollRecords.length === 0 ? <p className="p-5 text-sm text-muted-foreground">No employees match this search.</p> : (
                 <div className="overflow-x-auto">
                   <table className="min-w-[760px] w-full text-left text-sm">
                     <thead className="bg-muted/50 text-muted-foreground"><tr><th className="p-3">Employee</th><th className="p-3">Gross</th><th className="p-3">Deductions</th><th className="p-3">Net</th><th className="p-3">Unpaid days</th><th className="p-3">Actions</th></tr></thead>
-                    <tbody className="divide-y divide-border">{visiblePayrollRecords.map((record) => <tr key={record.id} className="hover:bg-muted/30"><td className="p-3"><span className="font-medium">{record.employeeProfile?.employeeId} Â· {record.employeeProfile?.user.firstName} {record.employeeProfile?.user.lastName}</span>{record.calculationDetails?.attendanceDeduction && record.calculationDetails.attendanceDeduction.days > 0 && <p className="mt-1 text-xs text-warning">Attendance base-pay reduction: {formatCurrency(record.calculationDetails.attendanceDeduction.basePayReduction, record.currency)} ({record.calculationDetails.attendanceDeduction.days} days; included in base-pay proration)</p>}{Boolean(record.calculationDetails?.attendanceEvents?.length) && <details className="mt-2"><summary className="cursor-pointer text-xs text-primary">Attendance review ({record.calculationDetails?.attendanceEvents?.length})</summary><ul className="mt-2 space-y-1 text-xs text-muted-foreground">{record.calculationDetails?.attendanceEvents?.map((event) => <li key={`${event.date}-${event.status}`}>{event.date} Â· {event.status.replaceAll('_', ' ')} Â· {event.deductionApplied ? `${event.deductionDays} deduction days applied` : event.payrollReview ? 'flagged for payroll review' : 'no attendance deduction'} Â· {event.lateMinutes} late minutes</li>)}</ul></details>}</td><td className="p-3">{formatCurrency(record.grossEarnings, record.currency)}</td><td className="p-3">{formatCurrency(record.totalDeductions, record.currency)}</td><td className="p-3 font-medium">{formatCurrency(record.netPay, record.currency)}</td><td className="p-3">{record.unpaidDays}</td><td className="p-3"><div className="flex flex-wrap gap-2">{periods.find((period) => period.id === selectedPeriodId)?.status === 'FINALIZED' && <><button type="button" onClick={() => void downloadPayslip(record.id).catch((reason) => setError(reason instanceof Error ? reason.message : 'Payslip download failed.'))} className="rounded-md border border-border px-2 py-1 text-xs hover:bg-muted">Download PDF</button><button type="button" onClick={() => void loadRecordLedger(record.id)} className="rounded-md border border-border px-2 py-1 text-xs hover:bg-muted">Payment / adjustment history</button></>}</div></td></tr>)}</tbody>
+                    <tbody className="divide-y divide-border">{visiblePayrollRecords.map((record) => <tr key={record.id} className="hover:bg-muted/30"><td className="p-3"><span className="font-medium">{record.employeeProfile?.employeeId} · {record.employeeProfile?.user.firstName} {record.employeeProfile?.user.lastName}</span>{record.calculationDetails?.attendanceDeduction && record.calculationDetails.attendanceDeduction.days > 0 && <p className="mt-1 text-xs text-warning">Attendance base-pay reduction: {formatCurrency(record.calculationDetails.attendanceDeduction.basePayReduction, record.currency)} ({record.calculationDetails.attendanceDeduction.days} days; included in base-pay proration)</p>}{Boolean(record.calculationDetails?.attendanceEvents?.length) && <details className="mt-2"><summary className="cursor-pointer text-xs text-primary">Attendance review ({record.calculationDetails?.attendanceEvents?.length})</summary><ul className="mt-2 space-y-1 text-xs text-muted-foreground">{record.calculationDetails?.attendanceEvents?.map((event) => <li key={`${event.date}-${event.status}`}>{event.date} · {event.status.replaceAll('_', ' ')} · {event.deductionApplied ? `${event.deductionDays} deduction days applied` : event.payrollReview ? 'flagged for payroll review' : 'no attendance deduction'} · {event.lateMinutes} late minutes</li>)}</ul></details>}</td><td className="p-3">{formatCurrency(record.grossEarnings, record.currency)}</td><td className="p-3">{formatCurrency(record.totalDeductions, record.currency)}</td><td className="p-3 font-medium">{formatCurrency(record.netPay, record.currency)}</td><td className="p-3">{record.unpaidDays}</td><td className="p-3"><div className="flex flex-wrap gap-2">{periods.find((period) => period.id === selectedPeriodId)?.status === 'FINALIZED' && <><button type="button" onClick={() => void downloadPayslip(record.id).catch((reason) => setError(reason instanceof Error ? reason.message : 'Payslip download failed.'))} className="rounded-md border border-border px-2 py-1 text-xs hover:bg-muted">Download PDF</button><button type="button" onClick={() => void loadRecordLedger(record.id)} className="rounded-md border border-border px-2 py-1 text-xs hover:bg-muted">Payment / adjustment history</button></>}</div></td></tr>)}</tbody>
                   </table>
                 </div>
               )}
@@ -884,12 +884,12 @@ export default function PayrollPage() {
           }} className="w-full max-w-lg rounded-2xl border border-border bg-card p-5 shadow-xl">
             <div className="flex items-start justify-between gap-3">
               <div><p className="text-xs font-semibold uppercase tracking-widest text-primary">Salary setup</p><h2 id="salary-modal-title" className="mt-1 text-lg font-semibold">Add employee salary</h2></div>
-              <button type="button" aria-label="Close salary dialog" onClick={() => setSalaryModalOpen(false)} className="rounded-lg p-2 text-muted-foreground hover:bg-muted">Ã—</button>
+              <button type="button" aria-label="Close salary dialog" onClick={() => setSalaryModalOpen(false)} className="rounded-lg p-2 text-muted-foreground hover:bg-muted">×</button>
             </div>
             <div className="mt-5 grid gap-3 sm:grid-cols-2">
               <label className="text-sm">Employee
                 <select required value={assignmentEmployeeId} onChange={(event) => setAssignmentEmployeeId(event.target.value)} className="mt-1 h-10 w-full rounded-lg border border-border bg-background px-3 text-sm">
-                  <option value="">Select employee</option>{employees.map((employee) => <option key={employee.id} value={employee.id}>{employee.employeeId} Â· {employee.user.firstName} {employee.user.lastName}</option>)}
+                  <option value="">Select employee</option>{employees.map((employee) => <option key={employee.id} value={employee.id}>{employee.employeeId} · {employee.user.firstName} {employee.user.lastName}</option>)}
                 </select>
               </label>
               <label className="text-sm">Salary structure
