@@ -1,5 +1,5 @@
 import { API_BASE_URL, apiFetch, clearAuthSession, invalidateAuthRequests, runAuthMutation } from '@/lib/http';
-import { createLoginRequestPayload, LoginRequestValidationError } from '@/lib/login-request';
+import { createLoginRequestPayload, LoginRequestValidationError, REMEMBER_ME_DEFAULT } from '@/lib/login-request';
 import { readFreshSessionCache, SESSION_CACHE_TTL_MS } from './session-cache';
 
 export type OrganizationRef = { id: string; name: string; slug: string };
@@ -115,7 +115,7 @@ function mapMe(body: unknown): AuthUser {
   };
 }
 
-export async function login(email: string, password: string, rememberMe = true): Promise<AuthUser> {
+export async function login(email: string, password: string, rememberMe = REMEMBER_ME_DEFAULT): Promise<AuthUser> {
   let payload: ReturnType<typeof createLoginRequestPayload>;
   try {
     payload = createLoginRequestPayload(email, password, rememberMe);

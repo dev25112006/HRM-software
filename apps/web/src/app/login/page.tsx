@@ -6,7 +6,7 @@ import { fetchMe, login, AuthError, requestPasswordReset } from '@/lib/auth';
 import * as P from '@/lib/platform';
 import { BrandLogo } from '@/components/branding/BrandLogo';
 import { API_BASE_URL } from '@/lib/http';
-import { LOGIN_PASSWORD_MAX_LENGTH } from '@/lib/login-request';
+import { LOGIN_PASSWORD_MAX_LENGTH, REMEMBER_ME_DEFAULT } from '@/lib/login-request';
 
 type View = 'login' | 'forgot';
 
@@ -20,7 +20,7 @@ export default function LoginPage() {
   const [notice, setNotice] = useState('');
   const [loading, setLoading] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
-  const [rememberMe, setRememberMe] = useState(true);
+  const [rememberMe, setRememberMe] = useState(REMEMBER_ME_DEFAULT);
   const [tenantBranding, setTenantBranding] = useState<{ slug: string; companyName: string; hasLogo: boolean } | null>(null);
 
   useEffect(() => {
@@ -171,7 +171,7 @@ export default function LoginPage() {
             {notice && <Alert kind="success" message={notice}/>}
             <div><label htmlFor="email" className="mb-1.5 block text-[13px] font-semibold text-slate-700 sm:mb-2">Email Address</label><div className="login-input flex h-[50px] items-center gap-3 rounded-xl border border-slate-200 bg-white px-4 shadow-[0_2px_8px_rgba(31,27,75,.025)] transition sm:h-[54px]"><Icon name="mail"/><input id="email" name="email" type="email" placeholder="Enter your email" value={email} onChange={(event) => setEmail(event.target.value)} required autoComplete="username" autoCapitalize="none" spellCheck={false} className="h-full min-w-0 flex-1 bg-transparent text-sm text-slate-800 outline-none placeholder:text-slate-400" /></div></div>
             <div><label htmlFor="password" className="mb-1.5 block text-[13px] font-semibold text-slate-700 sm:mb-2">Password</label><div className="login-input flex h-[50px] items-center gap-3 rounded-xl border border-slate-200 bg-white px-4 shadow-[0_2px_8px_rgba(31,27,75,.025)] transition sm:h-[54px]"><Icon name="lock"/><input id="password" name="password" type={showPassword ? 'text' : 'password'} placeholder="Enter your password" value={password} onChange={(event) => setPassword(event.target.value)} required maxLength={LOGIN_PASSWORD_MAX_LENGTH} autoComplete="current-password" className="h-full min-w-0 flex-1 bg-transparent text-sm text-slate-800 outline-none placeholder:text-slate-400"/><button type="button" onClick={() => setShowPassword((current) => !current)} aria-label={showPassword ? 'Hide password' : 'Show password'} aria-pressed={showPassword} className="rounded-md p-1 text-slate-400 transition hover:text-amber-700 focus-visible:text-amber-700"><Icon name={showPassword ? 'eyeOff' : 'eye'}/></button></div></div>
-            <div className="flex items-center justify-between gap-3 pt-0.5 text-[13px]"><label className="flex cursor-pointer items-center gap-2.5 font-medium text-slate-600"><input type="checkbox" checked={rememberMe} onChange={(event) => setRememberMe(event.target.checked)} className="h-4 w-4 rounded border-slate-300 accent-amber-600"/>Remember me</label><button type="button" onClick={() => switchView('forgot')} className="font-semibold text-amber-700 transition hover:text-amber-900">Forgot password?</button></div>
+            <div className="flex items-center justify-between gap-3 pt-0.5 text-[13px]"><label className="flex cursor-pointer items-center gap-2.5 font-medium text-slate-600"><input type="checkbox" checked={rememberMe} onChange={(event) => setRememberMe(event.target.checked)} className="h-4 w-4 rounded border-slate-300 accent-amber-600"/>Remember me for up to 7 days</label><button type="button" onClick={() => switchView('forgot')} className="font-semibold text-amber-700 transition hover:text-amber-900">Forgot password?</button></div>
             <button type="submit" disabled={loading} onClick={(event) => { const form = event.currentTarget.form; if (form && !form.checkValidity()) form.reportValidity(); }} className="login-button group mt-1 flex h-[50px] w-full items-center justify-center gap-2 rounded-xl bg-[#B45309] text-sm font-semibold text-white shadow-[0_12px_24px_rgba(6,29,59,.16)] transition duration-200 hover:-translate-y-0.5 hover:shadow-[0_16px_30px_rgba(6,29,59,.24)] active:translate-y-0 disabled:cursor-wait disabled:opacity-70 sm:h-[54px]">{loading ? <><Spinner/>Signing in…</> : <>Login <Icon name="arrow" className="transition-transform group-hover:translate-x-1"/></>}</button>
           </form> : <form onSubmit={handleResetRequest} className="space-y-4" noValidate>
             {error && <Alert kind="error" message={error}/>}{notice && <Alert kind="success" message={notice}/>}

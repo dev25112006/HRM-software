@@ -125,11 +125,16 @@ describe('AuthService', () => {
         expect(result.user.email).toBe(baseUser.email);
         expect(result.organization.id).toBe(org.id);
         expect(result.permissions).toEqual(['employees.view']);
+        const accessPayload = service.verifyAccessToken(result.accessToken);
+        expect(accessPayload?.exp! - accessPayload?.iat!).toBe(15 * 60);
 
         const sessionArg = prisma.session.create.mock.calls[0][0].data;
         expect(sessionArg.refreshTokenHash).toBe(sha256(result.refreshToken));
         expect(sessionArg.refreshTokenHash).not.toBe(result.refreshToken);
         expect(sessionArg.userId).toBe(baseUser.id);
+        const sevenDays = 7 * 24 * 60 * 60 * 1000;
+        expect(sessionArg.expiresAt.getTime()).toBeGreaterThanOrEqual(Date.now() + sevenDays - 1000);
+        expect(sessionArg.expiresAt.getTime()).toBeLessThanOrEqual(Date.now() + sevenDays);
       } finally {
         jest.restoreAllMocks();
       }
@@ -244,6 +249,7 @@ describe('AuthService', () => {
       prisma.session.findFirst.mockResolvedValueOnce(session);
       prisma.session.updateMany.mockResolvedValueOnce({ count: 1 });
 
+      const refreshStartedAt = Date.now();
       const result = await service.refresh(token);
       expect(result.accessToken).toBeTruthy();
       expect(result.refreshToken).not.toBe(token);
@@ -251,6 +257,10 @@ describe('AuthService', () => {
         where: { id: 'sess-1', refreshTokenHash: hash, revokedAt: null, expiresAt: { gt: expect.any(Date) } },
         data: expect.objectContaining({ refreshTokenHash: expect.any(String) }),
       });
+      const expiresAt = prisma.session.updateMany.mock.calls[0][0].data.expiresAt as Date;
+      const sevenDays = 7 * 24 * 60 * 60 * 1000;
+      expect(expiresAt.getTime()).toBeGreaterThanOrEqual(refreshStartedAt + sevenDays - 1000);
+      expect(expiresAt.getTime()).toBeLessThanOrEqual(Date.now() + sevenDays);
       jest.restoreAllMocks();
     });
 

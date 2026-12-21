@@ -129,7 +129,7 @@ export class AuthController {
     this.attempts.delete(key);
   }
 
-  private setCookies(res: Response, accessToken: string, refreshToken: string, rememberMe = true) {
+  private setCookies(res: Response, accessToken: string, refreshToken: string, rememberMe = false) {
     // Production startup requires an explicit policy. Lax is appropriate for
     // the documented same-site app/API custom-domain topology; cross-site
     // cookies require None + Secure and may still be blocked by browser policy.
@@ -193,7 +193,7 @@ export class AuthController {
     }
     this.clearFailedAttempts(key);
     this.clearAuthCookies(res, req);
-    this.setCookies(res, result.accessToken, result.refreshToken, dto.rememberMe ?? true);
+    this.setCookies(res, result.accessToken, result.refreshToken, dto.rememberMe ?? false);
     return {
       user: result.user,
       organization: result.organization,
