@@ -20,6 +20,7 @@ import { JwtPayload } from '../auth/crypto';
 import { CreateEmployeeDto } from './dto/create-employee.dto';
 import { UpdateEmployeeDto } from './dto/update-employee.dto';
 import { UpdateStatusDto } from './dto/update-status.dto';
+import { EmployeeArchiveDto } from './dto/employee-archive.dto';
 import { QueryEmployeesDto } from './dto/query-employees.dto';
 import { UpdateOwnProfileDto } from './dto/update-own-profile.dto';
 import { CreateBranchDto, CreateDesignationDto } from './dto/employee-profile-details.dto';
@@ -144,6 +145,24 @@ export class EmployeesController {
   @Permissions('employees.deactivate')
   updateStatus(@Req() req: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string, @Body() dto: UpdateStatusDto) {
     return this.service.updateStatus(req.user as JwtPayload, id, dto);
+  }
+
+  @Post(':id/archive')
+  @Permissions('employees.deactivate')
+  archive(@Req() req: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string, @Body() dto: EmployeeArchiveDto) {
+    return this.service.archive(req.user as JwtPayload, id, dto.reason);
+  }
+
+  @Post(':id/restore')
+  @Permissions('employees.deactivate')
+  restore(@Req() req: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string) {
+    return this.service.restore(req.user as JwtPayload, id);
+  }
+
+  @Delete(':id')
+  @Permissions('employees.deactivate')
+  deletePermanently(@Req() req: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string) {
+    return this.service.deletePermanently(req.user as JwtPayload, id);
   }
 }
 

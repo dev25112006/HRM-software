@@ -11,6 +11,8 @@ import {
   fetchEmployeeStats,
   fetchEmployees,
   updateEmployeeStatus,
+  archiveEmployee,
+  restoreEmployee,
   type Employee,
   type EmployeeStats,
   type EmploymentStatus,
@@ -32,6 +34,7 @@ import { Dropdown } from '@/components/ui/Dropdown';
 import { IconUser, IconSearch, IconX } from '@/components/ui/icons';
 import { EmployeeCsvImport } from './EmployeeCsvImport';
 import { isCurrentEmployeeSearchRequest } from '@/lib/employee-search-state';
+import { fetchMe } from '@/lib/auth';
 
 function IconEye({ className }: { className?: string }) {
   return (
@@ -87,6 +90,9 @@ export default function EmployeeDirectory() {
   const [branches, setBranches] = useState<{ id: string; name: string }[]>([]);
   const [designations, setDesignations] = useState<{ id: string; name: string }[]>([]);
   const [statusActionError, setStatusActionError] = useState<string | null>(null);
+  const [statusActionNotice, setStatusActionNotice] = useState<string | null>(null);
+  const [canManageLifecycle, setCanManageLifecycle] = useState(false);
+  const [archivedView, setArchivedView] = useState(false);
   const [viewMode, setViewMode] = useState<'list' | 'grid'>('list');
   const [filtersOpen, setFiltersOpen] = useState(false);
 
@@ -119,6 +125,7 @@ export default function EmployeeDirectory() {
         branchId: branch || undefined,
         designationId: designation || undefined,
         status: employmentStatus || undefined,
+        archived: archivedView,
         sortBy,
         sortDir,
         page: meta.page,
@@ -132,7 +139,7 @@ export default function EmployeeDirectory() {
     } finally {
       if (isCurrentEmployeeSearchRequest(version, requestVersion.current)) setLoading(false);
     }
-  }, [debouncedSearch, department, branch, designation, employmentStatus, sortBy, sortDir, meta.page, meta.pageSize]);
+  }, [debouncedSearch, department, branch, designation, employmentStatus, archivedView, sortBy, sortDir, meta.page, meta.pageSize]);
 
   const loadStats = useCallback(async () => {
     try {
@@ -171,6 +178,12 @@ export default function EmployeeDirectory() {
 
   useEffect(() => {
     let active = true;
+    void fetchMe().then((user) => { if (active) setCanManageLifecycle(user.permissions.includes('employees.deactivate')); }).catch(() => { if (active) setCanManageLifecycle(false); });
+    return () => { active = false; };
+  }, []);
+
+  useEffect(() => {
+    let active = true;
     Promise.all([fetchDepartments(), fetchBranches(), fetchDesignations()])
       .then(([departmentRows, branchRows, designationRows]) => {
         if (active) { setDepartments(departmentRows); setBranches(branchRows); setDesignations(designationRows); }
@@ -191,7 +204,13 @@ export default function EmployeeDirectory() {
     if (!confirmTarget) return;
     setStatusActionError(null);
     try {
-      await updateEmployeeStatus(confirmTarget.id, confirmTarget.to);
+      const reason = confirmTarget.to === 'INACTIVE' ? window.prompt('Reason for deactivation (required):')?.trim() : undefined;
+      if (confirmTarget.to === 'INACTIVE' && (!reason || reason.length < 3)) {
+        setStatusActionError('Enter a deactivation reason of at least 3 characters.');
+        return;
+      }
+      await updateEmployeeStatus(confirmTarget.id, confirmTarget.to, reason);
+      setStatusActionNotice(confirmTarget.to === 'INACTIVE' ? 'Employment deactivated. Organization sign-in access remains controlled separately in Manage Account Access.' : 'Employment status updated. Organization sign-in access was not changed.');
       setConfirmOpen(false);
       setConfirmTarget(null);
       await Promise.all([load(), loadStats()]);
@@ -200,6 +219,20 @@ export default function EmployeeDirectory() {
         err instanceof Error ? err.message : 'Unable to update employee status.',
       );
     }
+  };
+
+  const handleArchive = async (id: string) => {
+    const reason = window.prompt('Archive reason (required):')?.trim();
+    if (!reason || reason.length < 3) { setStatusActionError('Enter an archive reason of at least 3 characters.'); return; }
+    if (!window.confirm('Archive this employee record? Historical records will be retained.')) return;
+    try { setStatusActionError(null); await archiveEmployee(id, reason); setStatusActionNotice('Employee archived. Historical records were retained.'); await load(); }
+    catch (cause) { setStatusActionError(cause instanceof Error ? cause.message : 'Employee could not be archived.'); }
+  };
+
+  const handleRestore = async (id: string) => {
+    if (!window.confirm('Restore this employee record? Employment status and sign-in access will remain unchanged.')) return;
+    try { setStatusActionError(null); await restoreEmployee(id); setStatusActionNotice('Employee record restored. Employment status and sign-in access were not changed.'); await load(); }
+    catch (cause) { setStatusActionError(cause instanceof Error ? cause.message : 'Employee could not be restored.'); }
   };
 
   return (
@@ -225,6 +258,7 @@ export default function EmployeeDirectory() {
               <button type="button" onClick={() => setViewMode('grid')} aria-label="Grid view" aria-pressed={viewMode === 'grid'} className={`grid h-8 w-8 place-items-center rounded ${viewMode === 'grid' ? 'bg-[#fb6120] text-white' : 'text-muted-foreground hover:bg-muted'}`}><LayoutGrid className="h-4 w-4"/></button>
             </div>
             <EmployeeCsvImport onComplete={() => { void Promise.all([load(), loadStats()]); }} />
+            {canManageLifecycle && <Button type="button" size="sm" variant="outline" aria-pressed={archivedView} onClick={() => { setArchivedView((v) => !v); setMeta((m) => ({ ...m, page: 1 })); }}>{archivedView ? 'View active records' : 'View archived records'}</Button>}
             <Link href="/employees/new">
               <Button size="sm" className="bg-[#fb6120] hover:bg-[#e95313]">Add Employee</Button>
             </Link>
@@ -241,6 +275,7 @@ export default function EmployeeDirectory() {
           {statusActionError}
         </div>
       )}
+      {statusActionNotice && <div role="status" className="rounded-xl border border-emerald-600/20 bg-emerald-50 px-4 py-3 text-sm text-emerald-800">{statusActionNotice}</div>}
 
       {referenceError && (
         <div className="rounded-xl border border-warning/20 bg-warning/5 px-4 py-3 text-sm text-warning" role="status">
@@ -303,9 +338,11 @@ export default function EmployeeDirectory() {
             const isActive = emp.employmentStatus === 'ACTIVE';
             return <article key={emp.id} className="relative rounded-md border border-[#e5e7eb] bg-white p-5 text-center shadow-[0_1px_1px_rgba(15,23,42,.08)]">
               <span className="absolute right-3 top-3"><Dropdown trigger={<Button variant="ghost" size="icon" aria-label={`Actions for ${name}`}><MoreVertical className="h-4 w-4"/></Button>} items={[
-                { id: 'view', label: 'View employee', icon: <IconEye className="h-4 w-4"/>, onClick: () => router.push(`/employees/${emp.id}`) },
-                { id: 'edit', label: 'Edit employee', icon: <IconEdit className="h-4 w-4"/>, onClick: () => router.push(`/employees/${emp.id}/edit`) },
-                { id: isActive ? 'deactivate' : 'activate', label: isActive ? 'Deactivate' : 'Activate', danger: isActive, icon: <IconX className="h-4 w-4"/>, onClick: () => { setConfirmTarget({ id: emp.id, to: isActive ? 'TERMINATED' : 'ACTIVE', label: isActive ? 'Deactivate' : 'Activate' }); setConfirmOpen(true); } },
+                ...(!archivedView ? [{ id: 'view', label: 'View employee', icon: <IconEye className="h-4 w-4"/>, onClick: () => router.push(`/employees/${emp.id}`) }, { id: 'edit', label: 'Edit employee', icon: <IconEdit className="h-4 w-4"/>, onClick: () => router.push(`/employees/${emp.id}/edit`) }] : []),
+                ...(canManageLifecycle && !archivedView && isActive ? [{ id: 'deactivate', label: 'Deactivate employment', danger: true, icon: <IconX className="h-4 w-4"/>, onClick: () => { setConfirmTarget({ id: emp.id, to: 'INACTIVE', label: 'Deactivate' }); setConfirmOpen(true); } }] : []),
+                ...(canManageLifecycle && !archivedView && emp.employmentStatus === 'INACTIVE' ? [{ id: 'activate', label: 'Reactivate employment', icon: <IconX className="h-4 w-4"/>, onClick: () => { setConfirmTarget({ id: emp.id, to: 'ACTIVE', label: 'Reactivate' }); setConfirmOpen(true); } }] : []),
+                ...(canManageLifecycle && !archivedView && ['INACTIVE', 'TERMINATED', 'RESIGNED', 'RETIRED'].includes(emp.employmentStatus) ? [{ id: 'archive', label: 'Archive record', danger: true, icon: <IconX className="h-4 w-4"/>, onClick: () => void handleArchive(emp.id) }] : []),
+                ...(canManageLifecycle && archivedView ? [{ id: 'restore', label: 'Restore record', icon: <IconX className="h-4 w-4"/>, onClick: () => void handleRestore(emp.id) }] : []),
               ]}/></span>
               <button type="button" onClick={() => router.push(`/employees/${emp.id}`)} className="mx-auto block rounded-full border border-[#fb6120] p-1"><span className="relative block"><Avatar name={name} src={resolveAvatarUrl(emp.user.avatarUrl, emp.user.id)} size="lg"/><i className={`absolute bottom-0 right-0 h-3 w-3 rounded-full border-2 border-white ${isActive ? 'bg-[#00c861]' : 'bg-[#ed1111]'}`}/></span></button>
               <h3 className="mt-3 text-sm font-semibold text-[#12294a]">{name}</h3><p className="mt-1 inline-block rounded bg-[#f9eefa] px-2 py-1 text-xs text-[#ad35c1]">{emp.designation?.name ?? emp.department?.name ?? 'Employee'}</p>
@@ -363,9 +400,11 @@ export default function EmployeeDirectory() {
                           <Dropdown
                             trigger={<Button variant="ghost" size="icon" aria-label={`Actions for ${name}`}><IconUser className="h-4 w-4" /></Button>}
                             items={[
-                              { id: 'view', label: 'View', icon: <IconEye className="h-4 w-4" />, onClick: () => router.push(`/employees/${emp.id}`) },
-                              { id: 'edit', label: 'Edit', icon: <IconEdit className="h-4 w-4" />, onClick: () => router.push(`/employees/${emp.id}/edit`) },
-                              { id: isActive ? 'deactivate' : 'activate', label: isActive ? 'Deactivate' : 'Activate', danger: isActive, icon: <IconX className="h-4 w-4" />, onClick: () => { setConfirmTarget({ id: emp.id, to: isActive ? 'TERMINATED' : 'ACTIVE', label: isActive ? 'Deactivate' : 'Activate' }); setConfirmOpen(true); } },
+                              ...(!archivedView ? [{ id: 'view', label: 'View', icon: <IconEye className="h-4 w-4" />, onClick: () => router.push(`/employees/${emp.id}`) }, { id: 'edit', label: 'Edit', icon: <IconEdit className="h-4 w-4" />, onClick: () => router.push(`/employees/${emp.id}/edit`) }] : []),
+                              ...(canManageLifecycle && !archivedView && isActive ? [{ id: 'deactivate', label: 'Deactivate employment', danger: true, icon: <IconX className="h-4 w-4" />, onClick: () => { setConfirmTarget({ id: emp.id, to: 'INACTIVE', label: 'Deactivate' }); setConfirmOpen(true); } }] : []),
+                              ...(canManageLifecycle && !archivedView && emp.employmentStatus === 'INACTIVE' ? [{ id: 'activate', label: 'Reactivate employment', icon: <IconX className="h-4 w-4" />, onClick: () => { setConfirmTarget({ id: emp.id, to: 'ACTIVE', label: 'Reactivate' }); setConfirmOpen(true); } }] : []),
+                              ...(canManageLifecycle && !archivedView && ['INACTIVE', 'TERMINATED', 'RESIGNED', 'RETIRED'].includes(emp.employmentStatus) ? [{ id: 'archive', label: 'Archive record', danger: true, icon: <IconX className="h-4 w-4" />, onClick: () => void handleArchive(emp.id) }] : []),
+                              ...(canManageLifecycle && archivedView ? [{ id: 'restore', label: 'Restore record', icon: <IconX className="h-4 w-4" />, onClick: () => void handleRestore(emp.id) }] : []),
                             ]}
                           />
                         </span>
@@ -395,7 +434,7 @@ export default function EmployeeDirectory() {
           onConfirm={() => { void handleStatusUpdate(); }}
           title={`Confirm ${confirmTarget?.label}`}
           description={`Are you sure you want to ${confirmTarget?.label.toLowerCase()} this employee?`}
-          danger={confirmTarget?.to === 'TERMINATED'}
+          danger={confirmTarget?.to === 'INACTIVE'}
           confirmLabel={confirmTarget?.label}
         />
       )}

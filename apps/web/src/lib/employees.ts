@@ -132,7 +132,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return (await res.json()) as T;
 }
 
-export async function fetchEmployees(params: Record<string, string | number | undefined>): Promise<EmployeeListResponse> {
+export async function fetchEmployees(params: Record<string, string | number | boolean | undefined>): Promise<EmployeeListResponse> {
   const search = new URLSearchParams();
   Object.entries(params).forEach(([key, value]) => {
     if (value !== undefined && value !== '' && value !== null) search.set(key, String(value));
@@ -233,6 +233,18 @@ export async function updateEmployee(id: string, payload: Record<string, unknown
   return request<Employee>(`/employees/${id}`, { method: 'PATCH', body: JSON.stringify(payload) });
 }
 
-export async function updateEmployeeStatus(id: string, status: EmploymentStatus): Promise<Employee> {
-  return request<Employee>(`/employees/${id}/status`, { method: 'PATCH', body: JSON.stringify({ status }) });
+export async function updateEmployeeStatus(id: string, status: EmploymentStatus, reason?: string): Promise<Employee> {
+  return request<Employee>(`/employees/${id}/status`, { method: 'PATCH', body: JSON.stringify({ status, ...(reason ? { reason } : {}) }) });
+}
+
+export async function archiveEmployee(id: string, reason: string): Promise<{ changed: boolean; archived: boolean }> {
+  return request(`/employees/${id}/archive`, { method: 'POST', body: JSON.stringify({ reason }) });
+}
+
+export async function restoreEmployee(id: string): Promise<{ changed: boolean; archived: boolean; employmentStatus: EmploymentStatus }> {
+  return request(`/employees/${id}/restore`, { method: 'POST' });
+}
+
+export async function deleteEmployeePermanently(id: string): Promise<never> {
+  return request(`/employees/${id}`, { method: 'DELETE' });
 }

@@ -671,15 +671,20 @@ export class EmployeesService {
     tx: Prisma.TransactionClient,
     orgId: string,
     employeeId: string,
+    includeArchived = false,
   ) {
-    const employees = await tx.$queryRaw<{ id: string }[]>`
-      SELECT "id"
-      FROM "EmployeeProfile"
-      WHERE "id" = ${employeeId}
-        AND "organizationId" = ${orgId}
-        AND "deletedAt" IS NULL
-      FOR UPDATE
-    `;
+    const employees = includeArchived
+      ? await tx.$queryRaw<{ id: string }[]>`
+          SELECT "id" FROM "EmployeeProfile"
+          WHERE "id" = ${employeeId} AND "organizationId" = ${orgId}
+          FOR UPDATE
+        `
+      : await tx.$queryRaw<{ id: string }[]>`
+          SELECT "id" FROM "EmployeeProfile"
+          WHERE "id" = ${employeeId} AND "organizationId" = ${orgId}
+            AND "deletedAt" IS NULL
+          FOR UPDATE
+        `;
     if (employees.length === 0)
       throw new NotFoundException("Employee not found");
   }
@@ -711,13 +716,16 @@ export class EmployeesService {
 
   async findAll(user: JwtPayload, query: QueryEmployeesDto) {
     const orgId = this.getOrgId(user);
+    if (query.archived && !user.permissions?.includes("employees.deactivate")) {
+      throw new ForbiddenException("You do not have permission to view archived employee records");
+    }
     const page = query.page ?? 1;
     const pageSize = query.pageSize ?? 20;
     const skip = (page - 1) * pageSize;
 
     const where: Prisma.EmployeeProfileWhereInput = {
       organizationId: orgId,
-      deletedAt: null,
+      deletedAt: query.archived ? { not: null } : null,
       ...this.getScopeWhere(await this.getEmployeeAccessScope(user, orgId)),
     };
 
@@ -1950,6 +1958,9 @@ export class EmployeesService {
       if (!existing) throw new NotFoundException("Employee not found");
 
       const statusChanged = dto.status !== existing.employmentStatus;
+      if (statusChanged && dto.status === "INACTIVE" && (dto.reason?.trim().length ?? 0) < 3) {
+        throw new BadRequestException("A reason of at least 3 characters is required to deactivate an employee");
+      }
       let previousRecord: { id: string; effectiveFrom: Date } | null = null;
       let effectiveFrom: Date | undefined;
       if (statusChanged) {
@@ -2012,13 +2023,111 @@ export class EmployeesService {
             employmentType: existing.employmentType,
             employmentStatus: dto.status,
             changedById: user.sub,
-            reason: "Status change",
+            reason: dto.reason?.trim() || "Status change",
+          },
+        });
+        await tx.auditLog.create({
+          data: {
+            userId: user.sub,
+            organizationId: orgId,
+            action: dto.status === "INACTIVE" ? "employee.deactivate" : "employee.status.change",
+            entityType: "EmployeeProfile",
+            entityId: id,
+            oldValues: { employmentStatus: existing.employmentStatus } as Prisma.InputJsonValue,
+            newValues: { employmentStatus: dto.status, reason: dto.reason?.trim() || null } as Prisma.InputJsonValue,
           },
         });
       }
 
       return profile;
     });
+  }
+
+  async archive(user: JwtPayload, id: string, reason: string) {
+    const organizationId = this.getOrgId(user);
+    const scope = await this.assertEmployeeInScope(user, organizationId, id);
+    const cleanReason = reason?.normalize("NFKC").trim();
+    if (!cleanReason || cleanReason.length < 3 || cleanReason.length > 500) {
+      throw new BadRequestException("An archive reason between 3 and 500 characters is required");
+    }
+    return this.prisma.$transaction(async (tx) => {
+      await this.lockEmployeeForHistoryChange(tx, organizationId, id, true);
+      const employee = await tx.employeeProfile.findFirst({
+        where: { id, organizationId, ...(scope.userId ? { userId: scope.userId } : {}) },
+        select: { id: true, userId: true, employeeId: true, employmentStatus: true, deletedAt: true },
+      });
+      if (!employee) throw new NotFoundException("Employee not found");
+      if (employee.deletedAt) return { changed: false, archived: true, deletedAt: employee.deletedAt };
+      if (!["INACTIVE", "TERMINATED", "RESIGNED", "RETIRED"].includes(employee.employmentStatus)) {
+        throw new ConflictException("Deactivate or end the employee's employment before archiving the record");
+      }
+      const memberships = await tx.organizationMembership.findMany({
+        where: { organizationId, userId: employee.userId, isActive: true },
+        select: { id: true },
+      });
+      if (memberships.length > 0) throw new ConflictException("Disable this employee's organization sign-in access before archiving the record");
+
+      const deletedAt = new Date();
+      const result = await tx.employeeProfile.updateMany({
+        where: { id, organizationId, deletedAt: null },
+        data: { deletedAt },
+      });
+      if (result.count !== 1) throw new ConflictException("Employee record changed concurrently. Refresh and retry.");
+      await tx.auditLog.create({
+        data: {
+          userId: user.sub,
+          organizationId,
+          action: "employee.archive",
+          entityType: "EmployeeProfile",
+          entityId: id,
+          oldValues: { employeeId: employee.employeeId, employmentStatus: employee.employmentStatus } as Prisma.InputJsonValue,
+          newValues: { deletedAt: deletedAt.toISOString(), reason: cleanReason } as Prisma.InputJsonValue,
+        },
+      });
+      return { changed: true, archived: true, deletedAt };
+    });
+  }
+
+  async restore(user: JwtPayload, id: string) {
+    const organizationId = this.getOrgId(user);
+    const scope = await this.assertEmployeeInScope(user, organizationId, id);
+    return this.prisma.$transaction(async (tx) => {
+      await this.lockEmployeeForHistoryChange(tx, organizationId, id, true);
+      const employee = await tx.employeeProfile.findFirst({
+        where: { id, organizationId, ...(scope.userId ? { userId: scope.userId } : {}) },
+        select: { id: true, userId: true, employeeId: true, employmentStatus: true, deletedAt: true },
+      });
+      if (!employee) throw new NotFoundException("Employee not found");
+      if (!employee.deletedAt) return { changed: false, archived: false, employmentStatus: employee.employmentStatus };
+      const result = await tx.employeeProfile.updateMany({
+        where: { id, organizationId, deletedAt: employee.deletedAt },
+        data: { deletedAt: null },
+      });
+      if (result.count !== 1) throw new ConflictException("Employee archive changed concurrently. Refresh and retry.");
+      await tx.auditLog.create({
+        data: {
+          userId: user.sub,
+          organizationId,
+          action: "employee.restore",
+          entityType: "EmployeeProfile",
+          entityId: id,
+          oldValues: { deletedAt: employee.deletedAt.toISOString() } as Prisma.InputJsonValue,
+          newValues: { employmentStatus: employee.employmentStatus, accountAccessReactivated: false } as Prisma.InputJsonValue,
+        },
+      });
+      return { changed: true, archived: false, employmentStatus: employee.employmentStatus };
+    });
+  }
+
+  async deletePermanently(user: JwtPayload, id: string): Promise<never> {
+    const organizationId = this.getOrgId(user);
+    const scope = await this.assertEmployeeInScope(user, organizationId, id);
+    const employee = await this.prisma.employeeProfile.findFirst({
+      where: { id, organizationId, ...(scope.userId ? { userId: scope.userId } : {}) },
+      select: { id: true },
+    });
+    if (!employee) throw new NotFoundException("Employee not found");
+    throw new ConflictException("Permanent employee deletion is disabled to preserve payroll, attendance, leave, and document history. Archive the employee record instead.");
   }
 
   async listDepartments(user: JwtPayload) {

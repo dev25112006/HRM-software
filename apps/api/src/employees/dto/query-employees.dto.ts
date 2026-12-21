@@ -1,8 +1,13 @@
-import { IsOptional, IsString, IsInt, Min, Max, IsEnum, IsUUID, MaxLength, IsIn } from 'class-validator';
-import { Type } from 'class-transformer';
+import { IsOptional, IsString, IsInt, Min, Max, IsEnum, IsUUID, MaxLength, IsIn, IsBoolean } from 'class-validator';
+import { Transform, Type } from 'class-transformer';
 import { EmploymentStatus } from '@prisma/client';
 
 export class QueryEmployeesDto {
+  @IsOptional()
+  @Transform(({ value }) => value === 'true' ? true : value === 'false' ? false : value)
+  @IsBoolean()
+  archived?: boolean = false;
+
   @IsOptional()
   @IsString()
   @MaxLength(100)
