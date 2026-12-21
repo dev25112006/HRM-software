@@ -260,6 +260,9 @@ describe('PayrollService', () => {
       },
       attendanceRecord: {
         findMany: jest.fn().mockResolvedValue([
+          ...Array.from({ length: 29 }, (_, index) => new Date(Date.UTC(2024, 1, index + 1)))
+            .filter((date) => ![0, 6].includes(date.getUTCDay()))
+            .map((date) => ({ date, status: 'PRESENT' })),
           { date: new Date('2024-02-02T00:00:00.000Z'), status: 'ABSENT' },
           { date: new Date('2024-02-03T00:00:00.000Z'), status: 'HALF_DAY' },
           { date: new Date('2024-02-04T00:00:00.000Z'), status: 'ABSENT' },
@@ -306,7 +309,7 @@ describe('PayrollService', () => {
     expect(details.paidHolidayDates).toEqual(['2024-02-04']);
     expect(details.unpaidHolidayDates).toEqual(['2024-02-05']);
     expect(details.unpaidHolidayCount).toBe(1);
-    expect(details.attendanceIssues).toContainEqual({ date: '2024-02-01', reason: 'MISSING_ATTENDANCE' });
+    expect(details.attendanceIssues).toEqual([]);
     expect(details.attendanceIssues?.some((issue) => issue.date === '2024-02-03')).toBe(false);
     expect(tx.auditLog.create).toHaveBeenCalledWith(expect.objectContaining({
       data: expect.objectContaining({ action: 'payroll.period.calculate', organizationId: 'org-1' }),
@@ -376,9 +379,16 @@ describe('PayrollService', () => {
   });
 
   it('prorates a mid-month joiner by eligible calendar days', async () => {
-    const harness = createConcurrencyHarness(PayrollPeriodStatus.DRAFT, { employeeHireDate: new Date('2024-02-15T00:00:00.000Z') });
+    const harness = createConcurrencyHarness(PayrollPeriodStatus.DRAFT, { employeeHireDate: new Date('2024-02-15T00:00:00.000Z'), completeAttendance: true });
     await harness.service.calculatePayrollPeriod(user, 'period-1');
     expect(harness.getRecords()[0]).toEqual(expect.objectContaining({ basePay: new Prisma.Decimal('517.24') }));
+  });
+
+  it('blocks payroll calculation with a clear error when mandatory workday attendance is missing', async () => {
+    const harness = createConcurrencyHarness(PayrollPeriodStatus.DRAFT, { employeeHireDate: new Date('2024-02-01T00:00:00.000Z') });
+    await expect(harness.service.calculatePayrollPeriod(user, 'period-1')).rejects.toThrow(/missing attendance.*Resolve attendance before calculating payroll/i);
+    expect(harness.getStatus()).toBe(PayrollPeriodStatus.DRAFT);
+    expect(harness.getRecords()).toEqual([{ id: 'existing-record' }]);
   });
 
   it('previews with the shared calculator in a read-only transaction and leaves payroll state untouched', async () => {
@@ -481,6 +491,7 @@ describe('PayrollService', () => {
       employeeHireDate: new Date('2024-02-01T00:00:00.000Z'),
       employmentStatus: 'TERMINATED',
       employmentRecords: [{ effectiveFrom: new Date('2024-02-15T00:00:00.000Z'), employmentStatus: 'TERMINATED' }],
+      completeAttendance: true,
     });
     await harness.service.calculatePayrollPeriod(user, 'period-1');
     expect(harness.getRecords()[0]).toEqual(expect.objectContaining({ basePay: new Prisma.Decimal('517.24') }));
@@ -629,11 +640,28 @@ describe('PayrollService', () => {
     });
 
     expect(createdAssignment).toEqual(expect.objectContaining({
+      effectiveFrom: new Date('2026-01-01T00:00:00.000Z'),
       salaryType: 'ANNUAL',
       salaryAmount: new Prisma.Decimal('120000'),
       monthlyBaseSalaryOverride: new Prisma.Decimal('10000'),
       annualCtc: new Prisma.Decimal('150000'),
     }));
+  });
+
+  it('stores a date-only salary assignment as the selected calendar date', async () => {
+    let createdAssignment: Record<string, unknown> | undefined;
+    const tx = {
+      $queryRaw: jest.fn().mockResolvedValue([{ id: 'employee-1' }]),
+      salaryStructure: { findFirst: jest.fn().mockResolvedValue({ id: 'structure-1' }) },
+      employeeSalaryAssignment: {
+        findFirst: jest.fn().mockResolvedValue(null),
+        create: jest.fn().mockImplementation(({ data }) => { createdAssignment = data; return Promise.resolve(data); }),
+      },
+      auditLog: { create: jest.fn().mockResolvedValue(undefined) },
+    };
+    const service = new PayrollService({ $transaction: jest.fn((callback: (client: typeof tx) => Promise<unknown>) => callback(tx)) } as unknown as PrismaService);
+    await service.assignSalaryStructure(user, { employeeProfileId: 'employee-1', salaryStructureId: 'structure-1', effectiveFrom: '2026-12-20', salaryType: 'MONTHLY', salaryAmount: '10000' });
+    expect(createdAssignment?.effectiveFrom).toEqual(new Date('2026-12-20T00:00:00.000Z'));
   });
 
   it('requires an explicit monthly equivalent for hourly payroll assignments', async () => {

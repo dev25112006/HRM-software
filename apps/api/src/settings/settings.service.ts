@@ -398,6 +398,9 @@ export class SettingsService {
     const settings = this.getSettingsObject(
       membership.organization.settings,
     );
+    const isIndianOrganization = typeof settings.companyCountry === 'string'
+      && ['india', 'भारत'].includes(settings.companyCountry.trim().toLowerCase());
+    const defaultTimezone = isIndianOrganization ? 'Asia/Kolkata' : 'UTC';
 
     const result = {
       organizationId: membership.organization.id,
@@ -412,12 +415,12 @@ export class SettingsService {
       companyPostalCode: typeof settings.companyPostalCode === 'string' ? settings.companyPostalCode : '',
       companyWebsite: typeof settings.companyWebsite === 'string' ? settings.companyWebsite : '',
       companyLogoRef: typeof settings.companyLogoRef === 'string' ? settings.companyLogoRef : null,
-      timezone: settings.timezone ?? 'UTC',
-      currency: typeof settings.currency === 'string' ? settings.currency : 'USD',
+      timezone: typeof settings.timezone === 'string' ? settings.timezone : defaultTimezone,
+      currency: typeof settings.currency === 'string' ? settings.currency : isIndianOrganization ? 'INR' : 'USD',
       locale: settings.locale ?? 'en',
       seoSettings: settings.seoSettings ?? { metaTitle: '', metaKeywords: '', metaDescription: '', canonicalUrl: '', ogTitle: '', ogDescription: '', ogImageUrl: '' },
       recordPrefixes: settings.recordPrefixes ?? { employee: 'EMP-', invoice: 'INV-', candidate: 'CAND-', referral: 'REF-', client: 'CLI-', ticket: 'TIC-', job: 'JOB-', asset: 'AST-' },
-      languageSettings: settings.languageSettings ?? { defaultLanguage: 'en', availableLanguages: ['en'], languageSwitcher: false, timezone: 'UTC', dateFormat: 'DD/MM/YYYY', timeFormat: '24h', financialYearStart: 'APRIL', startingMonth: 'JANUARY' },
+      languageSettings: settings.languageSettings ?? { defaultLanguage: 'en', availableLanguages: ['en'], languageSwitcher: false, timezone: defaultTimezone, dateFormat: 'DD/MM/YYYY', timeFormat: '24h', financialYearStart: 'APRIL', startingMonth: 'JANUARY' },
       modulePreferences: settings.modulePreferences ?? { employees: true, clients: true, projects: true, contacts: true, companies: true, deals: true, leads: true, pipeline: true, activities: true, sales: true, accounting: true, reports: true },
       branchManagement: settings.branchManagement ?? true,
       departmentManagement: settings.departmentManagement ?? true,

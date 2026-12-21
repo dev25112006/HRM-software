@@ -714,6 +714,9 @@ export class PayrollService {
 
   private async computePayrollPeriod(user: JwtPayload, id: string, employeeProfileIds: string[] | undefined, preview: boolean) {
     const organizationId = this.getOrgId(user);
+    if (employeeProfileIds && employeeProfileIds.length === 0) {
+      throw new BadRequestException('Select at least one employee to calculate payroll');
+    }
     return this.prisma.$transaction(async (tx) => {
       if (preview) await tx.$executeRaw`SET TRANSACTION READ ONLY`;
       else await tx.$queryRaw<{ id: string }[]>`
@@ -729,6 +732,11 @@ export class PayrollService {
       if (!period) throw new NotFoundException('Payroll period not found');
       if (period.status !== PayrollPeriodStatus.DRAFT && period.status !== PayrollPeriodStatus.CALCULATED) {
         throw new ConflictException('Only draft or calculated payroll periods may be calculated');
+      }
+      const expectedPeriodEnd = new Date(Date.UTC(period.startDate.getUTCFullYear(), period.startDate.getUTCMonth() + 1, 0));
+      if (period.startDate.getUTCDate() !== 1 || period.endDate.getUTCFullYear() !== period.startDate.getUTCFullYear()
+        || period.endDate.getUTCMonth() !== period.startDate.getUTCMonth() || period.endDate.getTime() !== expectedPeriodEnd.getTime()) {
+        throw new BadRequestException('Payroll periods must cover one complete calendar month');
       }
       const daysInPeriod = calendarDays(period.startDate, period.endDate);
       const organizationSettings = await tx.organization.findUnique({ where: { id: organizationId }, select: { settings: true } });
@@ -925,6 +933,9 @@ export class PayrollService {
             if (!attendanceByDate.has(key)) attendanceIssues.push({ date: key, reason: 'MISSING_ATTENDANCE' });
           }
         }
+        if (!preview && attendanceIssues.length) {
+          throw new ConflictException(`Employee ${employee.employeeId} has missing attendance for ${attendanceIssues.map((issue) => issue.date).join(', ')}. Resolve attendance before calculating payroll.`);
+        }
         const attendanceDeductionDays = [...attendanceDeductionByDate].reduce((sum, [date, amount]) => sum + Math.max(0, amount - (unpaidLeaveDeductionByDate.get(date) ?? 0)), 0);
         const eligibleDays = eligibleDateKeys.size;
         const unpaidDaysNumber = Math.min(eligibleDays, [...deductionByDate.values()].reduce((sum, days) => sum + days, 0));
@@ -936,6 +947,9 @@ export class PayrollService {
           const ratio = new Prisma.Decimal(payableDays).dividedBy(daysInPeriod);
           return { assignment, dates, monthlyBase, payableDays, ratio };
         }).filter((segment) => segment.dates.length > 0);
+        if (new Set(segments.map((segment) => segment.assignment.salaryStructure.currency)).size > 1) {
+          throw new ConflictException(`Employee ${employee.employeeId} has salary assignments in different currencies within this period`);
+        }
         const basePay = roundMoney(segments.reduce((sum, segment) => sum.plus(segment.monthlyBase.mul(segment.ratio)), MONEY_ZERO));
         const weightedMonthlyBase = eligibleDays ? segments.reduce((sum, segment) => sum.plus(segment.monthlyBase.mul(segment.dates.length)), MONEY_ZERO).dividedBy(eligibleDays).toDecimalPlaces(2, Prisma.Decimal.ROUND_HALF_UP) : MONEY_ZERO;
         const attendanceBasePayReduction = roundMoney(segments.reduce((sum, segment) => {
@@ -1083,7 +1097,7 @@ export class PayrollService {
         recordCount: records.length,
       });
       return { period: updated, recordCount: records.length };
-    });
+    }, { maxWait: 10_000, timeout: 30_000 });
   }
 
   async transitionPayrollPeriod(user: JwtPayload, id: string, next: PeriodTransition) {

@@ -91,6 +91,14 @@ describe('SettingsService role boundaries', () => {
     expect(prisma.organizationMembership.findFirst).toHaveBeenCalledWith(expect.objectContaining({ where: { userId: 'hr-user', organizationId: 'org-b', isActive: true, organization: { deletedAt: null } } }));
   });
 
+  it('uses India organization defaults only when currency and timezone are not configured', async () => {
+    prisma.organizationMembership.findFirst.mockResolvedValue({ role: { key: 'org_admin', permissions: [] }, organization: { id: 'org-in', name: 'India Org', settings: { companyCountry: 'India' } } });
+    await expect(service.getOrganizationSettings('org-in', 'admin-in', 'org_admin')).resolves.toMatchObject({ currency: 'INR', timezone: 'Asia/Kolkata' });
+
+    prisma.organizationMembership.findFirst.mockResolvedValue({ role: { key: 'org_admin', permissions: [] }, organization: { id: 'org-us', name: 'US Org', settings: { companyCountry: 'United States' } } });
+    await expect(service.getOrganizationSettings('org-us', 'admin-us', 'org_admin')).resolves.toMatchObject({ currency: 'USD', timezone: 'UTC' });
+  });
+
   it('limits HR manager writes to a field backed by the assigned permission', async () => {
     prisma.organizationMembership.findFirst.mockResolvedValue({ role: { key: 'hr_manager', permissions: [{ permission: { key: 'leave.manage' } }] }, organization: { id: 'org-a', name: 'Acme', settings: { leavePolicies: true, payrollConfiguration: true } } });
     await expect(service.updateOrganizationSettings('org-a', 'hr-user', 'hr_manager', { payrollConfiguration: false })).rejects.toBeInstanceOf(ForbiddenException);

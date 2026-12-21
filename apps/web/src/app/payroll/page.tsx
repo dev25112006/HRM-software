@@ -2,6 +2,7 @@
 
 import { FormEvent, useCallback, useEffect, useMemo, useReducer, useState } from 'react';
 import { apiFetch } from '@/lib/http';
+import { readJsonResponse } from '@/lib/http-response';
 import { fetchMe } from '@/lib/auth';
 import { COMMON_CURRENCIES, currencyLabel, formatCurrency } from '@/lib/currency';
 import { localDateInputValue, localMonthInputValue } from '@/lib/date-input';
@@ -78,15 +79,6 @@ interface PayrollPreview {
   mutating: false;
 }
 
-function messageFrom(body: unknown, fallback: string) {
-  if (typeof body === 'object' && body !== null && 'message' in body) {
-    const message = (body as { message?: unknown }).message;
-    if (typeof message === 'string') return message;
-    if (Array.isArray(message)) return message.join(', ');
-  }
-  return fallback;
-}
-
 function formatPayrollDate(value: string) {
   const dateOnly = value.slice(0, 10);
   return new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeZone: 'UTC' }).format(new Date(`${dateOnly}T00:00:00.000Z`));
@@ -100,9 +92,7 @@ async function jsonRequest(path: string, method = 'GET', data?: unknown) {
       body: JSON.stringify(data),
     }),
   });
-  const body: unknown = await response.json();
-  if (!response.ok) throw new Error(messageFrom(body, `Request failed (${response.status})`));
-  return body;
+  return readJsonResponse(response, 'Payroll data could not be loaded.');
 }
 
 export default function PayrollPage() {
@@ -180,33 +170,29 @@ export default function PayrollPage() {
   const [attachAmount, setAttachAmount] = useState('');
 
   const load = useCallback(async () => {
+    setLoading(true);
     setError('');
     try {
       const currentUser = await fetchMe();
       setPermissions(currentUser.permissions);
       if (!currentUser.permissions.includes('payroll.view')) {
         const selfResponse = await apiFetch('/payroll/my/records');
-        const selfBody: unknown = await selfResponse.json();
-        if (!selfResponse.ok) {
+        let selfBody: unknown;
+        try { selfBody = await readJsonResponse(selfResponse, 'Employee payslips could not be loaded.'); }
+        catch (reason) {
           if (selfResponse.status === 403) setAccessMode('denied');
-          const message = selfResponse.status >= 500
-            ? 'Employee payslips could not be loaded. Please try again.'
-            : messageFrom(selfBody, `Access denied (${selfResponse.status})`);
-          throw new Error(message);
+          throw reason;
         }
         setOwnRecords(selfBody as PayrollRecord[]);
         setAccessMode('employee');
         return;
       }
-      const settings = await jsonRequest('/settings/organization') as { currency?: string; timezone?: string; companyName?: string; companyAddress?: string; companyEmail?: string; companyPhone?: string; companyLogoRef?: string | null };
-      setCurrency(settings.currency ?? 'USD');
-      setOrganizationTimeZone(settings.timezone ?? 'UTC');
+      const settings = await jsonRequest('/settings/organization') as { currency?: string; timezone?: string; companyCountry?: string; companyName?: string; companyAddress?: string; companyEmail?: string; companyPhone?: string; companyLogoRef?: string | null };
+      setCurrency(settings.currency ?? (settings.companyCountry?.trim().toLowerCase() === 'india' ? 'INR' : 'USD'));
+      setOrganizationTimeZone(settings.timezone ?? (settings.companyCountry?.trim().toLowerCase() === 'india' ? 'Asia/Kolkata' : 'UTC'));
       setOrganizationProfile(settings);
       const dashboardResponse = await apiFetch('/payroll/dashboard');
-      const dashboardBody: unknown = await dashboardResponse.json();
-      if (!dashboardResponse.ok) {
-        throw new Error(messageFrom(dashboardBody, `Request failed (${dashboardResponse.status})`));
-      }
+      const dashboardBody: unknown = await readJsonResponse(dashboardResponse, 'Payroll dashboard could not be loaded.');
       const [periodBody, structureBody, componentBody, assignmentBody, employeeBody, statutoryBody] = await Promise.all([
         jsonRequest('/payroll/periods'),
         jsonRequest('/payroll/salary-structures'),
@@ -409,7 +395,7 @@ export default function PayrollPage() {
     await submitRequest('/payroll/salary-assignments', 'POST', {
       employeeProfileId: assignmentEmployeeId,
       salaryStructureId: assignmentStructureId,
-      effectiveFrom: new Date(`${assignmentStart}T00:00:00`).toISOString(),
+      effectiveFrom: assignmentStart,
     }, () => {
       setAssignmentEmployeeId('');
       setAssignmentStructureId('');
@@ -627,7 +613,7 @@ export default function PayrollPage() {
         {accessMode === 'manager' && permissions.includes('payroll.manage.salary') && <button type="button" onClick={() => setSalaryModalOpen(true)} className="h-10 rounded-lg bg-primary px-4 text-sm font-semibold text-primary-foreground hover:opacity-90">Add Salary</button>}
         {accessMode !== 'manager' && <p className="w-full text-xs text-muted-foreground">Organization defaults: {currencyLabel(currency)} · {organizationTimeZone}</p>}
       </header>
-      {error && <p role="alert" className="rounded-lg border border-danger/30 bg-danger/5 p-3 text-sm text-danger">{error}</p>}
+      {error && <p role="alert" className="rounded-lg border border-danger/30 bg-danger/5 p-3 text-sm text-danger">{error}{accessMode !== 'employee' && <button type="button" onClick={() => void load()} className="ml-3 font-semibold underline">Retry loading payroll</button>}</p>}
 
       {accessMode === 'employee' ? (
         <>
@@ -791,7 +777,7 @@ export default function PayrollPage() {
                     <li key={assignment.id} className="flex flex-col gap-3 p-4 sm:flex-row sm:items-center sm:justify-between">
                       <div>
                         <p className="font-medium">{assignment.employeeProfile.employeeId} Â· {assignment.employeeProfile.user.firstName} {assignment.employeeProfile.user.lastName}</p>
-                        <p className="text-sm text-muted-foreground">{assignment.salaryStructure.name} ({assignment.salaryStructure.currency}) Â· from {new Date(assignment.effectiveFrom).toLocaleDateString()}{assignment.effectiveTo ? ` to ${new Date(assignment.effectiveTo).toLocaleDateString()}` : ' Â· active'}</p>
+                        <p className="text-sm text-muted-foreground">{assignment.salaryStructure.name} ({assignment.salaryStructure.currency}) Â· from {formatPayrollDate(assignment.effectiveFrom)}{assignment.effectiveTo ? ` to ${formatPayrollDate(assignment.effectiveTo)}` : ' Â· active'}</p>
                       </div>
                       {!assignment.effectiveTo && <button disabled={busy} onClick={() => void endAssignment(assignment)} className="rounded-md border px-3 py-1.5 text-sm disabled:opacity-50">End assignment</button>}
                     </li>
@@ -888,7 +874,7 @@ export default function PayrollPage() {
             void submitRequest('/payroll/salary-assignments', 'POST', {
               employeeProfileId: assignmentEmployeeId,
               salaryStructureId: assignmentStructureId,
-              effectiveFrom: new Date(`${assignmentStart}T00:00:00`).toISOString(),
+              effectiveFrom: assignmentStart,
             }, () => {
               setAssignmentEmployeeId('');
               setAssignmentStructureId('');
