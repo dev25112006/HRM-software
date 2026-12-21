@@ -724,6 +724,7 @@ export class EmployeesService {
     if (query.status) where.employmentStatus = query.status;
     if (query.departmentId) where.departmentId = query.departmentId;
     if (query.branchId) where.branchId = query.branchId;
+    if (query.designationId) where.designationId = query.designationId;
 
     if (query.search) {
       const s = query.search.trim();
@@ -733,16 +734,45 @@ export class EmployeesService {
         { user: { lastName: { contains: s, mode: "insensitive" } } },
         { user: { email: { contains: s, mode: "insensitive" } } },
         { department: { name: { contains: s, mode: "insensitive" } } },
+        { designation: { name: { contains: s, mode: "insensitive" } } },
+        { branch: { name: { contains: s, mode: "insensitive" } } },
       ];
     }
+
+    const direction = query.sortDir ?? "asc";
+    const orderBy: Prisma.EmployeeProfileOrderByWithRelationInput[] = (() => {
+      switch (query.sortBy) {
+        case "name": return [{ user: { firstName: direction } }, { user: { lastName: direction } }, { id: "asc" }];
+        case "employeeId": return [{ employeeId: direction }, { id: "asc" }];
+        case "email": return [{ user: { email: direction } }, { id: "asc" }];
+        case "department": return [{ department: { name: direction } }, { id: "asc" }];
+        case "designation": return [{ designation: { name: direction } }, { id: "asc" }];
+        case "branch": return [{ branch: { name: direction } }, { id: "asc" }];
+        case "hireDate": return [{ hireDate: direction }, { id: "asc" }];
+        case "status": return [{ employmentStatus: direction }, { id: "asc" }];
+        default: return [{ createdAt: "desc" }, { id: "asc" }];
+      }
+    })();
 
     const [items, total] = await this.prisma.$transaction([
       this.prisma.employeeProfile.findMany({
         where,
         skip,
         take: pageSize,
-        orderBy: { createdAt: "desc" },
-        include: {
+        orderBy,
+        select: {
+          id: true,
+          employeeId: true,
+          userId: true,
+          branchId: true,
+          departmentId: true,
+          designationId: true,
+          hireDate: true,
+          employmentType: true,
+          employmentStatus: true,
+          managerId: true,
+          createdAt: true,
+          updatedAt: true,
           user: {
             select: {
               id: true,
