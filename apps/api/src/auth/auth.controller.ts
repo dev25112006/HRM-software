@@ -120,6 +120,11 @@ export class AuthController {
     else existing.count += 1;
   }
 
+  private consumeRateLimit(key: string) {
+    this.rateLimit(key);
+    this.recordFailedAttempt(key);
+  }
+
   private clearFailedAttempts(key: string) {
     this.attempts.delete(key);
   }
@@ -219,14 +224,14 @@ export class AuthController {
 
   @Post('password/forgot')
   async requestPasswordReset(@Body() dto: PasswordResetRequestDto, @Req() req: Request) {
-    this.rateLimit(`password-reset-request:${this.clientIp(req)}`);
+    this.consumeRateLimit(`password-reset-request:${this.clientIp(req)}`);
     await this.auth.requestPasswordReset(dto.email, { ipAddress: req.ip, userAgent: req.headers['user-agent'] });
     return { accepted: true, message: 'If an active account exists and email delivery is configured, a secure reset link will be sent shortly.' };
   }
 
   @Post('password/reset')
   async resetPassword(@Body() dto: PasswordResetDto, @Req() req: Request, @Res({ passthrough: true }) res: Response) {
-    this.rateLimit(`password-reset-complete:${this.clientIp(req)}`);
+    this.consumeRateLimit(`password-reset-complete:${this.clientIp(req)}`);
     const result = await this.auth.resetPassword(dto.token, dto.password, dto.confirmPassword, { ipAddress: req.ip, userAgent: req.headers['user-agent'] });
     this.clearAuthCookies(res, req);
     return result;
@@ -244,7 +249,7 @@ export class AuthController {
 
   @Post('activate')
   async activateOrganizationInvite(@Body() dto: ActivateOrganizationInviteDto, @Req() req: Request) {
-    this.rateLimit(`activate:${this.clientIp(req)}`);
+    this.consumeRateLimit(`activate:${this.clientIp(req)}`);
     return this.auth.activateOrganizationInvite(dto.token, dto.password);
   }
 

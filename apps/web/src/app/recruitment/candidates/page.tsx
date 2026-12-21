@@ -1,178 +1,58 @@
 'use client';
 
-import { FormEvent, useCallback, useEffect, useState } from 'react';
+import { FormEvent, useCallback, useEffect, useMemo, useState } from 'react';
+import Link from 'next/link';
+import { Archive, Columns, Download, LayoutGrid, List, Plus, Search, User } from 'lucide-react';
 import { apiFetch } from '@/lib/http';
 
-interface Candidate {
-  id: string;
-  firstName: string;
-  lastName: string;
-  email: string;
-  phone: string | null;
-  currentTitle: string | null;
-  isActive: boolean;
-}
-
-interface CandidateResult {
-  items: Candidate[];
-  total: number;
-}
-
-function messageFrom(body: unknown, fallback: string): string {
-  if (typeof body === 'object' && body !== null && 'message' in body) {
-    const message = (body as { message?: unknown }).message;
-    if (typeof message === 'string') return message;
-    if (Array.isArray(message)) return message.join(', ');
-  }
-  return fallback;
-}
+type Candidate = { id: string; firstName: string; lastName: string; email: string; phone: string | null; currentTitle: string | null; currentCompany?: string | null; currentLocation?: string | null; experienceYears?: number | null; isActive: boolean; createdAt?: string; };
+type Application = { id: string; stage: string; appliedAt: string; hasResume?: boolean; candidate: Candidate; jobOpening: { id: string; title: string }; };
+type View = 'category' | 'list' | 'grid';
+type Form = { firstName: string; lastName: string; email: string; phone: string; currentTitle: string };
+const blankForm: Form = { firstName: '', lastName: '', email: '', phone: '', currentTitle: '' };
+const stages = [
+  { id: 'NEW', label: 'New', color: '#c149c8', stages: ['APPLIED', 'SCREENING'] },
+  { id: 'SCHEDULED', label: 'Scheduled', color: '#ff3d91', stages: ['SHORTLISTED'] },
+  { id: 'INTERVIEWED', label: 'Interviewed', color: '#2686ff', stages: ['INTERVIEW', 'SELECTED'] },
+  { id: 'OFFERED', label: 'Offered', color: '#ffb900', stages: ['OFFER_RELEASED'] },
+  { id: 'HIRED', label: 'Hired', color: '#00c667', stages: ['HIRED'] },
+];
+const statusColor: Record<string, string> = { APPLIED: '#c149c8', SCREENING: '#c149c8', SHORTLISTED: '#ff3d91', INTERVIEW: '#2686ff', SELECTED: '#2686ff', OFFER_RELEASED: '#ffb900', HIRED: '#00c667', REJECTED: '#ed1111', WITHDRAWN: '#65758a' };
+function responseMessage(body: unknown, fallback: string): string { if (typeof body === 'object' && body !== null && 'message' in body) { const message = (body as { message?: unknown }).message; if (typeof message === 'string') return message; if (Array.isArray(message)) return message.join(', '); } return fallback; }
 
 export default function RecruitmentCandidatesPage() {
-  const [result, setResult] = useState<CandidateResult>({ items: [], total: 0 });
-  const [loading, setLoading] = useState(true);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState('');
-  const [editingId, setEditingId] = useState<string | null>(null);
-  const [form, setForm] = useState({ firstName: '', lastName: '', email: '', phone: '', currentTitle: '' });
+  const [candidates, setCandidates] = useState<Candidate[]>([]);
+  const [applications, setApplications] = useState<Application[]>([]);
+  const [loading, setLoading] = useState(true); const [busy, setBusy] = useState(false); const [error, setError] = useState('');
+  const [editingId, setEditingId] = useState<string | null>(null); const [formOpen, setFormOpen] = useState(false); const [form, setForm] = useState<Form>(blankForm);
+  const [view, setView] = useState<View>('category'); const [search, setSearch] = useState(''); const [roleFilter, setRoleFilter] = useState(''); const [statusFilter, setStatusFilter] = useState(''); const [page, setPage] = useState(1); const pageSize = 10;
+  const load = useCallback(async () => { setLoading(true); setError(''); try { const responses = await Promise.all([apiFetch('/recruitment/candidates?page=1&pageSize=100'), apiFetch('/recruitment/applications')]); const bodies: unknown[] = await Promise.all(responses.map((r) => r.json())); const failed = responses.findIndex((r) => !r.ok); if (failed >= 0) throw new Error(responseMessage(bodies[failed], `Request failed (${responses[failed]?.status})`)); setCandidates((bodies[0] as { items: Candidate[] }).items ?? []); setApplications(bodies[1] as Application[]); } catch (cause) { setError(cause instanceof Error ? cause.message : 'Unable to load candidates.'); } finally { setLoading(false); } }, []);
+  useEffect(() => { void load(); }, [load]);
 
-  const load = useCallback(async () => {
-    setError('');
-    try {
-      const response = await apiFetch('/recruitment/candidates?page=1&pageSize=100');
-      const body: unknown = await response.json();
-      if (!response.ok) throw new Error(messageFrom(body, `Request failed (${response.status})`));
-      setResult(body as CandidateResult);
-    } catch (reason) {
-      setError(reason instanceof Error ? reason.message : 'Unable to load candidates.');
-    } finally {
-      setLoading(false);
-    }
-  }, []);
+  const applicationByCandidate = useMemo(() => { const map = new Map<string, Application>(); for (const app of [...applications].sort((a,b) => Date.parse(b.appliedAt)-Date.parse(a.appliedAt))) if (!map.has(app.candidate.id)) map.set(app.candidate.id, app); return map; }, [applications]);
+  const enriched = useMemo(() => candidates.map((candidate) => ({ candidate, application: applicationByCandidate.get(candidate.id) })), [candidates, applicationByCandidate]);
+  const roles = useMemo(() => [...new Set(enriched.map(({ application }) => application?.jobOpening.title).filter((v): v is string => Boolean(v)))].sort(), [enriched]);
+  const filtered = useMemo(() => enriched.filter(({ candidate, application }) => { const fullName = `${candidate.firstName} ${candidate.lastName}`.toLowerCase(); const stage = application?.stage ?? (candidate.isActive ? 'APPLIED' : 'WITHDRAWN'); return (!search || `${fullName} ${candidate.email} ${candidate.currentTitle ?? ''}`.toLowerCase().includes(search.toLowerCase())) && (!roleFilter || application?.jobOpening.title === roleFilter) && (!statusFilter || stage === statusFilter); }), [enriched, search, roleFilter, statusFilter]);
+  const pageItems = filtered.slice((page-1)*pageSize, page*pageSize);
+  function edit(candidate: Candidate) { setEditingId(candidate.id); setForm({ firstName: candidate.firstName, lastName: candidate.lastName, email: candidate.email, phone: candidate.phone ?? '', currentTitle: candidate.currentTitle ?? '' }); setFormOpen(true); }
+  async function submit(event: FormEvent<HTMLFormElement>) { event.preventDefault(); setBusy(true); setError(''); try { const response = await apiFetch(editingId ? `/recruitment/candidates/${editingId}` : '/recruitment/candidates', { method: editingId ? 'PATCH' : 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...form, phone: form.phone || undefined, currentTitle: form.currentTitle || undefined }) }); const body: unknown = await response.json(); if (!response.ok) throw new Error(responseMessage(body, `Request failed (${response.status})`)); setForm(blankForm); setEditingId(null); setFormOpen(false); await load(); } catch (cause) { setError(cause instanceof Error ? cause.message : 'Unable to save candidate.'); } finally { setBusy(false); } }
+  async function archive(candidate: Candidate) { if (!window.confirm(`Archive ${candidate.firstName} ${candidate.lastName}?`)) return; setBusy(true); setError(''); try { const response = await apiFetch(`/recruitment/candidates/${candidate.id}`, { method: 'DELETE' }); const body: unknown = await response.json(); if (!response.ok) throw new Error(responseMessage(body, `Request failed (${response.status})`)); await load(); } catch (cause) { setError(cause instanceof Error ? cause.message : 'Unable to archive candidate.'); } finally { setBusy(false); } }
+  function resume(application?: Application) { if (!application?.hasResume) return; void (async () => { try { const response = await apiFetch(`/recruitment/applications/${application.id}/resume`); if (!response.ok) throw new Error('Resume could not be downloaded.'); const url = URL.createObjectURL(await response.blob()); const anchor = document.createElement('a'); anchor.href=url; anchor.download=`candidate-${application.candidate.id}-resume`; anchor.click(); URL.revokeObjectURL(url); } catch (e) { setError(e instanceof Error ? e.message : 'Resume could not be downloaded.'); } })(); }
+  const name = (c: Candidate) => `${c.firstName} ${c.lastName}`;
+  const title = (c: Candidate) => c.currentTitle || 'Candidate';
+  const stageLabel = (app?: Application, c?: Candidate) => (app?.stage ?? (c?.isActive ? 'APPLIED' : 'WITHDRAWN')).replaceAll('_',' ');
+  const menu = (candidate: Candidate, application?: Application) => <div className="flex flex-wrap gap-2"><button type="button" onClick={() => edit(candidate)} className="rounded-md border border-[#e4e7eb] px-3 py-1.5 text-xs hover:bg-[#fff2ec]">Edit</button>{application?.hasResume && <button type="button" onClick={() => resume(application)} aria-label="Download resume" className="rounded-md border border-[#e4e7eb] p-1.5 text-[#607086]"><Download className="h-4 w-4"/></button>}<button type="button" disabled={busy} onClick={() => void archive(candidate)} aria-label="Archive candidate" className="rounded-md border border-[#f7c8c8] p-1.5 text-red-600 disabled:opacity-50"><Archive className="h-4 w-4"/></button></div>;
+  const candidateCard = ({ candidate, application }: { candidate: Candidate; application?: Application }) => <article key={candidate.id} className="rounded-md border border-[#e5e7eb] bg-white p-4 shadow-[0_1px_1px_rgba(15,23,42,.08)]"><div className="flex items-start gap-3"><div className="grid h-12 w-12 shrink-0 place-items-center rounded bg-[#edf2f4] text-[#145568]"><User className="h-6 w-6"/></div><div className="min-w-0 flex-1"><div className="flex flex-wrap items-center gap-2"><h3 className="font-semibold text-[#13294b]">{name(candidate)}</h3><span className="rounded bg-[#fff0e9] px-2 py-0.5 text-[11px] text-[#fb6120]">{candidate.id.slice(0,8)}</span></div><p className="truncate text-sm text-[#62748a]">{candidate.email}</p></div><span className="text-[#18324f]">⋮</span></div><div className="mt-4 border-t border-[#eceef0] pt-3"><div className="grid grid-cols-2 gap-2 text-sm"><div><span className="block text-[#718096]">Applied Role</span><strong className="mt-1 block truncate font-medium text-[#172c49]">{application?.jobOpening.title ?? title(candidate)}</strong></div><div className="border-l border-[#eceef0] pl-3"><span className="block text-[#718096]">Applied Date</span><strong className="mt-1 block font-medium text-[#172c49]">{application ? new Date(application.appliedAt).toLocaleDateString(undefined,{day:'2-digit',month:'short',year:'numeric'}) : '—'}</strong></div></div><div className="mt-3 flex items-center justify-between gap-2"><span className="rounded px-2 py-1 text-xs font-medium text-white" style={{backgroundColor:statusColor[application?.stage ?? 'APPLIED'] ?? '#65758a'}}>{stageLabel(application,candidate)}</span>{menu(candidate,application)}</div></div></article>;
 
-  useEffect(() => {
-    void load();
-  }, [load]);
-
-  function edit(candidate: Candidate) {
-    setEditingId(candidate.id);
-    setForm({
-      firstName: candidate.firstName,
-      lastName: candidate.lastName,
-      email: candidate.email,
-      phone: candidate.phone ?? '',
-      currentTitle: candidate.currentTitle ?? '',
-    });
-  }
-
-  async function submit(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    setBusy(true);
-    setError('');
-    try {
-      const response = await apiFetch(
-        editingId ? `/recruitment/candidates/${editingId}` : '/recruitment/candidates',
-        {
-          method: editingId ? 'PATCH' : 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            ...form,
-            phone: form.phone || undefined,
-            currentTitle: form.currentTitle || undefined,
-          }),
-        },
-      );
-      const body: unknown = await response.json();
-      if (!response.ok) throw new Error(messageFrom(body, `Request failed (${response.status})`));
-      setForm({ firstName: '', lastName: '', email: '', phone: '', currentTitle: '' });
-      setEditingId(null);
-      await load();
-    } catch (reason) {
-      setError(reason instanceof Error ? reason.message : 'Unable to save candidate.');
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function archive(candidate: Candidate) {
-    if (!window.confirm(`Archive ${candidate.firstName} ${candidate.lastName}?`)) return;
-    setBusy(true);
-    setError('');
-    try {
-      const response = await apiFetch(`/recruitment/candidates/${candidate.id}`, { method: 'DELETE' });
-      const body: unknown = await response.json();
-      if (!response.ok) throw new Error(messageFrom(body, `Request failed (${response.status})`));
-      await load();
-    } catch (reason) {
-      setError(reason instanceof Error ? reason.message : 'Unable to archive candidate.');
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  return (
-    <main className="space-y-6">
-      <header>
-        <h1 className="text-2xl font-semibold text-slate-900">Candidates</h1>
-        <p className="mt-1 text-sm text-slate-500">Organization-scoped candidate profiles.</p>
-      </header>
-
-      {error && <p role="alert" className="rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-700">{error}</p>}
-
-      <form onSubmit={submit} className="grid gap-3 rounded-xl border border-slate-200 bg-white p-5 sm:grid-cols-2">
-        <h2 className="sm:col-span-2 text-base font-semibold">{editingId ? 'Update candidate' : 'Add candidate'}</h2>
-        {([
-          ['firstName', 'First name'],
-          ['lastName', 'Last name'],
-          ['email', 'Email'],
-          ['phone', 'Phone'],
-          ['currentTitle', 'Current title'],
-        ] as const).map(([key, label]) => (
-          <label key={key} className="grid gap-1 text-sm text-slate-700">
-            {label}
-            <input
-              required={key === 'firstName' || key === 'lastName' || key === 'email'}
-              type={key === 'email' ? 'email' : 'text'}
-              value={form[key]}
-              onChange={(event) => setForm((current) => ({ ...current, [key]: event.target.value }))}
-              className="rounded-md border border-slate-300 px-3 py-2"
-            />
-          </label>
-        ))}
-        <div className="flex items-end gap-2 sm:col-span-2">
-          <button disabled={busy} className="rounded-md bg-blue-700 px-4 py-2 text-sm font-medium text-white disabled:opacity-50">
-            {busy ? 'Saving…' : editingId ? 'Save changes' : 'Add candidate'}
-          </button>
-          {editingId && (
-            <button type="button" onClick={() => setEditingId(null)} className="rounded-md border px-4 py-2 text-sm">
-              Cancel
-            </button>
-          )}
-        </div>
-      </form>
-
-      <section className="overflow-hidden rounded-xl border border-slate-200 bg-white">
-        <div className="border-b border-slate-100 px-5 py-4">
-          <h2 className="font-semibold text-slate-900">Candidate directory ({result.total})</h2>
-        </div>
-        {loading ? <p className="p-5 text-sm text-slate-500">Loading candidates…</p> : result.items.length === 0 ? (
-          <p className="p-5 text-sm text-slate-500">No candidates found.</p>
-        ) : (
-          <ul className="divide-y divide-slate-100">
-            {result.items.map((candidate) => (
-              <li key={candidate.id} className="flex flex-col gap-3 p-5 sm:flex-row sm:items-center sm:justify-between">
-                <div>
-                  <p className="font-medium text-slate-900">{candidate.firstName} {candidate.lastName}</p>
-                  <p className="text-sm text-slate-500">{candidate.email}{candidate.currentTitle ? ` · ${candidate.currentTitle}` : ''}</p>
-                </div>
-                <div className="flex gap-2">
-                  <button type="button" onClick={() => edit(candidate)} className="rounded-md border px-3 py-1.5 text-sm">Edit</button>
-                  <button type="button" disabled={busy} onClick={() => void archive(candidate)} className="rounded-md border border-red-200 px-3 py-1.5 text-sm text-red-700 disabled:opacity-50">Archive</button>
-                </div>
-              </li>
-            ))}
-          </ul>
-        )}
-      </section>
-    </main>
-  );
+  return <main className="space-y-5 text-[#142b4b]">
+    <header className="flex flex-wrap items-center justify-between gap-4"><div><h1 className="text-3xl font-semibold tracking-tight">Candidates</h1><nav className="mt-1 text-sm text-[#66788e]"><Link href="/recruitment" className="hover:text-[#fb6120]">⌂　›　Recruitment</Link>　›　Candidates {view !== 'category' ? ` ${view === 'list' ? 'List' : 'Grid'}` : 'Kanban'}</nav></div><div className="flex flex-wrap items-center gap-2"><div className="flex rounded-md border border-[#e5e7eb] bg-white p-1" aria-label="Candidate view"><ViewButton active={view==='category'} label="Category" onClick={()=>setView('category')} icon={<Columns className="h-4 w-4"/>}/><ViewButton active={view==='list'} label="List" onClick={()=>setView('list')} icon={<List className="h-4 w-4"/>}/><ViewButton active={view==='grid'} label="Grid" onClick={()=>setView('grid')} icon={<LayoutGrid className="h-4 w-4"/>}/></div><button type="button" onClick={()=>setFormOpen((v)=>!v)} className="inline-flex items-center gap-2 rounded-md bg-[#fb6120] px-4 py-2.5 text-sm font-medium text-white hover:bg-[#e95313]"><Plus className="h-4 w-4"/>Add Candidate</button></div></header>
+    {error && <p role="alert" className="rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-700">{error}</p>}
+    {formOpen && <form onSubmit={submit} className="grid gap-3 rounded-md border border-[#e5e7eb] bg-white p-5 sm:grid-cols-2"><h2 className="text-base font-semibold sm:col-span-2">{editingId?'Update candidate':'Add candidate'}</h2>{([['firstName','First name'],['lastName','Last name'],['email','Email'],['phone','Phone'],['currentTitle','Current title']] as const).map(([key,label])=><label key={key} className="grid gap-1 text-sm text-[#566a82]">{label}<input required={key==='firstName'||key==='lastName'||key==='email'} type={key==='email'?'email':'text'} value={form[key]} onChange={(event)=>setForm((v)=>({...v,[key]:event.target.value}))} className="rounded-md border border-[#dfe3e8] bg-white px-3 py-2.5 text-[#142b4b] outline-none focus:border-[#fb6120]"/></label>)}<div className="flex items-center gap-2 sm:col-span-2"><button disabled={busy} className="rounded-md bg-[#fb6120] px-4 py-2 text-sm font-medium text-white disabled:opacity-50">{busy?'Saving…':editingId?'Save changes':'Add candidate'}</button><button type="button" onClick={()=>{setFormOpen(false);setEditingId(null);setForm(blankForm);}} className="rounded-md border px-4 py-2 text-sm">Cancel</button></div></form>}
+    <section className="rounded-md border border-[#e5e7eb] bg-white shadow-[0_1px_1px_rgba(15,23,42,.08)]"><div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#e8eaed] px-5 py-4"><h2 className="font-semibold">{view==='category'?'Candidates Kanban':view==='list'?'Candidates List':'Candidates Grid'}</h2><div className="flex flex-wrap gap-2"><label className="relative"><Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[#8390a0]"/><input aria-label="Search candidates" placeholder="Search" value={search} onChange={(e)=>{setSearch(e.target.value);setPage(1);}} className="w-44 rounded-md border border-[#e5e7eb] py-2 pl-9 pr-3 text-sm"/></label><select aria-label="Role filter" value={roleFilter} onChange={(e)=>{setRoleFilter(e.target.value);setPage(1);}} className="rounded-md border border-[#e5e7eb] px-3 py-2 text-sm"><option value="">All roles</option>{roles.map((r)=><option key={r}>{r}</option>)}</select><select aria-label="Status filter" value={statusFilter} onChange={(e)=>{setStatusFilter(e.target.value);setPage(1);}} className="rounded-md border border-[#e5e7eb] px-3 py-2 text-sm"><option value="">All statuses</option>{[...new Set(enriched.map(({application,candidate})=>application?.stage ?? (candidate.isActive?'APPLIED':'WITHDRAWN')))].sort().map((s)=><option key={s} value={s}>{s.replaceAll('_',' ')}</option>)}</select></div></div>
+      {loading ? <div className="p-8 text-center text-sm text-[#718096]">Loading candidates…</div> : view==='category' ? <div className="grid gap-4 overflow-x-auto p-4 md:grid-cols-2 xl:grid-cols-5">{stages.map((stage)=>{const members=filtered.filter(({application,candidate})=>stage.stages.includes(application?.stage ?? (candidate.isActive?'APPLIED':'WITHDRAWN')));return <section key={stage.id} className="min-w-0 rounded-md bg-[#edf2f4] p-3"><div className="mb-2 flex items-center gap-2 rounded-md bg-white px-3 py-3"><span className="h-3 w-3 rounded-full" style={{backgroundColor:stage.color}}/><h3 className="font-semibold">{stage.label}</h3><span className="rounded-full bg-[#f4f5f7] px-2 py-0.5 text-xs text-[#65758a]">{members.length}</span></div><div className="space-y-3">{members.slice(0,20).map(candidateCard)}{members.length===0&&<p className="rounded-md border border-dashed border-[#d8dee4] bg-white p-4 text-center text-xs text-[#78869a]">No candidates in this stage.</p>}</div></section>;})}</div> : view==='grid' ? <div className="grid gap-4 p-4 sm:grid-cols-2 xl:grid-cols-4">{pageItems.map(candidateCard)}{!pageItems.length&&<p className="p-6 text-sm text-[#718096]">No candidates match these filters.</p>}</div> : <div className="overflow-x-auto"><table className="min-w-[1050px] w-full text-sm"><thead className="bg-[#f1f2f4] text-left text-[#111827]"><tr>{['Cand ID','Candidate','Applied Role','Phone','Applied Date','Resume','Status','Actions'].map((h)=><th key={h} className="px-4 py-3 font-semibold">{h}</th>)}</tr></thead><tbody>{pageItems.map(({candidate,application})=><tr key={candidate.id} className="border-t border-[#e7e9ec] hover:bg-[#fafbfc]"><td className="px-4 py-3">{candidate.id.slice(0,8)}</td><td className="px-4 py-3"><div className="flex items-center gap-3"><div className="grid h-9 w-9 place-items-center rounded-full bg-[#edf2f4] text-xs font-semibold text-[#145568]">{candidate.firstName.slice(0,1)}{candidate.lastName.slice(0,1)}</div><div><strong className="block font-medium">{name(candidate)}</strong><span className="text-[#687990]">{candidate.email}</span></div></div></td><td className="px-4 py-3">{application?.jobOpening.title ?? title(candidate)}</td><td className="px-4 py-3">{candidate.phone ?? '—'}</td><td className="px-4 py-3">{application?new Date(application.appliedAt).toLocaleDateString(): '—'}</td><td className="px-4 py-3">{application?.hasResume?<button onClick={()=>resume(application)} className="text-[#536b85]" aria-label="Download resume"><Download className="h-4 w-4"/></button>:'—'}</td><td className="px-4 py-3"><span className="rounded border px-2 py-1 text-xs" style={{borderColor:statusColor[application?.stage??'APPLIED'],color:statusColor[application?.stage??'APPLIED']}}>• {stageLabel(application,candidate)}</span></td><td className="px-4 py-3">{menu(candidate,application)}</td></tr>)}</tbody></table>{!pageItems.length&&<p className="p-6 text-sm text-[#718096]">No candidates match these filters.</p>}</div>}
+      {view!=='category'&&filtered.length>pageSize&&<div className="flex items-center justify-between border-t border-[#e8eaed] px-5 py-3 text-sm"><span>Showing {(page-1)*pageSize+1}–{Math.min(page*pageSize,filtered.length)} of {filtered.length}</span><div className="flex gap-2"><button disabled={page===1} onClick={()=>setPage((p)=>p-1)} className="rounded border px-3 py-1 disabled:opacity-40">Previous</button><button disabled={page*pageSize>=filtered.length} onClick={()=>setPage((p)=>p+1)} className="rounded border px-3 py-1 disabled:opacity-40">Next</button></div></div>}
+    </section>
+  </main>;
 }
+
+function ViewButton({active,label,onClick,icon}:{active:boolean;label:string;onClick:()=>void;icon:React.ReactNode}){return <button type="button" aria-label={`${label} view`} aria-pressed={active} onClick={onClick} className={`grid h-8 w-8 place-items-center rounded ${active?'bg-[#fb6120] text-white':'text-[#607086] hover:bg-[#f1f3f5]'}`}>{icon}</button>}

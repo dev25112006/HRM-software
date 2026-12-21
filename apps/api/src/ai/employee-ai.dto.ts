@@ -1,4 +1,4 @@
-import { IsBoolean, IsOptional, IsString, MaxLength, MinLength } from 'class-validator';
+import { IsBoolean, IsObject, IsOptional, IsString, MaxLength, MinLength } from 'class-validator';
 
 export class EmployeeAiChatDto {
   @IsString()
@@ -14,4 +14,18 @@ export class EmployeeAiChatDto {
   @IsString()
   @MaxLength(2000)
   confirmationToken?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(80)
+  dashboard?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(20)
+  date?: string;
+
+  @IsOptional()
+  @IsObject()
+  filters?: Record<string, unknown>;
 }

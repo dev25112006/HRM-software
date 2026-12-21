@@ -36,6 +36,7 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
     const initial = getInitialTheme();
     setThemeState(initial);
     document.documentElement.classList.toggle('dark', initial === 'dark');
+    document.documentElement.style.colorScheme = initial;
     setMounted(true);
   }, []);
 
@@ -47,6 +48,7 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
       // ignore
     }
     document.documentElement.classList.toggle('dark', next === 'dark');
+    document.documentElement.style.colorScheme = next;
   }, []);
 
   const toggleTheme = useCallback(() => {

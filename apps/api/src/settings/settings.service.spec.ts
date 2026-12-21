@@ -1,6 +1,7 @@
-import { ForbiddenException } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { SettingsService } from './settings.service';
+import { hashPassword } from '../auth/crypto';
 
 describe('SettingsService role boundaries', () => {
   let prisma: {
@@ -12,12 +13,20 @@ describe('SettingsService role boundaries', () => {
     rolePermission: { findMany: jest.Mock; deleteMany: jest.Mock; createMany: jest.Mock };
     user: { findFirst: jest.Mock; findUnique: jest.Mock; update: jest.Mock };
     session: { findMany: jest.Mock; updateMany: jest.Mock };
-    auditLog: { create: jest.Mock };
+    auditLog: { create: jest.Mock; findMany: jest.Mock };
+    department: { findFirst: jest.Mock; create: jest.Mock; count: jest.Mock };
+    branch: { findFirst: jest.Mock };
+    employeeProfile: { findFirst: jest.Mock };
+    employeeProfileDetails: { upsert: jest.Mock };
+    tenantSubscription: { findUnique: jest.Mock };
+    $queryRaw: jest.Mock;
     $transaction: jest.Mock;
   };
   let service: SettingsService;
+  const storage = { save: jest.fn(), remove: jest.fn(), read: jest.fn(), maxFileSizeBytes: jest.fn().mockReturnValue(10 * 1024 * 1024) };
 
   beforeEach(() => {
+    jest.clearAllMocks();
     prisma = {
       organizationMembership: { findFirst: jest.fn() },
       organization: { update: jest.fn() },
@@ -27,15 +36,43 @@ describe('SettingsService role boundaries', () => {
       rolePermission: { findMany: jest.fn(), deleteMany: jest.fn(), createMany: jest.fn() },
       user: { findFirst: jest.fn(), findUnique: jest.fn(), update: jest.fn() },
       session: { findMany: jest.fn().mockResolvedValue([]), updateMany: jest.fn().mockResolvedValue({ count: 0 }) },
-      auditLog: { create: jest.fn() },
+      auditLog: { create: jest.fn(), findMany: jest.fn().mockResolvedValue([]) },
+      department: { findFirst: jest.fn(), create: jest.fn(), count: jest.fn() },
+      branch: { findFirst: jest.fn() },
+      employeeProfile: { findFirst: jest.fn() },
+      employeeProfileDetails: { upsert: jest.fn() },
+      tenantSubscription: { findUnique: jest.fn() },
+      $queryRaw: jest.fn().mockResolvedValue([{ acquired: true }]),
       $transaction: jest.fn(async (callback: (tx: unknown) => unknown) => callback(prisma)),
     };
-    service = new SettingsService(prisma as unknown as PrismaService);
+    service = new SettingsService(prisma as unknown as PrismaService, storage as never);
   });
 
   it('rejects non-platform roles from global configuration', async () => {
     await expect(service.getPlatformSettings('org_admin', 'user-1')).rejects.toBeInstanceOf(ForbiddenException);
     expect(prisma.platformSetting.findUnique).not.toHaveBeenCalled();
+  });
+
+  it('creates distinct departments for Enterprise within the authenticated tenant', async () => {
+    prisma.organizationMembership.findFirst.mockResolvedValue({ role: { key: 'org_admin', permissions: [] } });
+    prisma.tenantSubscription.findUnique.mockResolvedValue({ entitlements: {}, plan: { key: 'enterprise', entitlements: { maxDepartments: 1 } } });
+    prisma.department.findFirst.mockResolvedValue(null);
+    prisma.department.create.mockResolvedValue({ id: 'department-1', organizationId: 'org-1', name: 'People Operations', code: null, branchId: null, headId: null, parentId: null });
+    prisma.auditLog.create.mockResolvedValue({});
+
+    await expect(service.createDepartment('org-1', 'admin-1', { name: ' People Operations ' })).resolves.toMatchObject({ organizationId: 'org-1', name: 'People Operations' });
+    expect(prisma.$queryRaw).toHaveBeenCalled();
+    expect(prisma.department.count).not.toHaveBeenCalled();
+    expect(prisma.department.create).toHaveBeenCalledWith({ data: expect.objectContaining({ organizationId: 'org-1', name: 'People Operations' }) });
+  });
+
+  it('rejects duplicate department names in the same tenant with a useful conflict', async () => {
+    prisma.organizationMembership.findFirst.mockResolvedValue({ role: { key: 'org_admin', permissions: [] } });
+    prisma.tenantSubscription.findUnique.mockResolvedValue({ entitlements: {}, plan: { key: 'enterprise', entitlements: {} } });
+    prisma.department.findFirst.mockResolvedValue({ id: 'department-existing' });
+
+    await expect(service.createDepartment('org-1', 'admin-1', { name: 'People Operations' })).rejects.toBeInstanceOf(ConflictException);
+    expect(prisma.department.create).not.toHaveBeenCalled();
   });
 
   it('persists and audits platform configuration only for a platform admin', async () => {
@@ -54,10 +91,50 @@ describe('SettingsService role boundaries', () => {
     expect(prisma.organizationMembership.findFirst).toHaveBeenCalledWith(expect.objectContaining({ where: { userId: 'hr-user', organizationId: 'org-b', isActive: true, organization: { deletedAt: null } } }));
   });
 
+  it('uses India organization defaults only when currency and timezone are not configured', async () => {
+    prisma.organizationMembership.findFirst.mockResolvedValue({ role: { key: 'org_admin', permissions: [] }, organization: { id: 'org-in', name: 'India Org', settings: { companyCountry: 'India' } } });
+    await expect(service.getOrganizationSettings('org-in', 'admin-in', 'org_admin')).resolves.toMatchObject({ currency: 'INR', timezone: 'Asia/Kolkata' });
+
+    prisma.organizationMembership.findFirst.mockResolvedValue({ role: { key: 'org_admin', permissions: [] }, organization: { id: 'org-us', name: 'US Org', settings: { companyCountry: 'United States' } } });
+    await expect(service.getOrganizationSettings('org-us', 'admin-us', 'org_admin')).resolves.toMatchObject({ currency: 'USD', timezone: 'UTC' });
+  });
+
   it('limits HR manager writes to a field backed by the assigned permission', async () => {
     prisma.organizationMembership.findFirst.mockResolvedValue({ role: { key: 'hr_manager', permissions: [{ permission: { key: 'leave.manage' } }] }, organization: { id: 'org-a', name: 'Acme', settings: { leavePolicies: true, payrollConfiguration: true } } });
     await expect(service.updateOrganizationSettings('org-a', 'hr-user', 'hr_manager', { payrollConfiguration: false })).rejects.toBeInstanceOf(ForbiddenException);
     expect(prisma.organization.update).not.toHaveBeenCalled();
+    await expect(service.updateOrganizationSettings('org-a', 'hr-user', 'hr_manager', { modulePreferences: { employees: false } })).rejects.toBeInstanceOf(ForbiddenException);
+  });
+
+  it('persists tenant module preferences only for authorized HR settings managers', async () => {
+    prisma.organizationMembership.findFirst.mockResolvedValue({ role: { key: 'hr_manager', permissions: [{ permission: { key: 'settings.hr.manage' } }] }, organization: { id: 'org-a', name: 'Acme', settings: { modulePreferences: { reports: true, employees: true } } } });
+    prisma.organization.update.mockResolvedValue({});
+    prisma.auditLog.create.mockResolvedValue({});
+    await service.updateOrganizationSettings('org-a', 'hr-1', 'hr_manager', { modulePreferences: { employees: false } });
+    const saved = prisma.organization.update.mock.calls[0][0].data.settings;
+    expect(saved).toMatchObject({ modulePreferences: { employees: false, reports: true } });
+    expect(prisma.auditLog.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ organizationId: 'org-a', action: 'settings.organization.update' }) }));
+  });
+
+  it('persists tenant SEO, record prefixes, and supported locale choices without replacing other settings', async () => {
+    const prior = { companyName: 'Acme', timezone: 'UTC' };
+    prisma.organizationMembership.findFirst.mockResolvedValue({ role: { key: 'org_admin', permissions: [] }, organization: { id: 'org-a', name: 'Acme', settings: prior } });
+    prisma.organization.update.mockResolvedValue({});
+    prisma.auditLog.create.mockResolvedValue({});
+    await service.updateOrganizationSettings('org-a', 'admin-1', 'org_admin', {
+      seoSettings: { metaTitle: 'Acme Careers' }, recordPrefixes: { employee: 'ACME-' },
+      languageSettings: { defaultLanguage: 'hi', availableLanguages: ['en', 'hi'], languageSwitcher: true },
+    });
+    const saved = prisma.organization.update.mock.calls[0][0].data.settings;
+    expect(saved).toMatchObject({ companyName: 'Acme', timezone: 'UTC', seoSettings: { metaTitle: 'Acme Careers' }, recordPrefixes: { employee: 'ACME-' }, languageSettings: { defaultLanguage: 'hi', availableLanguages: ['en', 'hi'], languageSwitcher: true } });
+    expect(prisma.auditLog.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ action: 'settings.organization.update', organizationId: 'org-a' }) }));
+  });
+
+  it('requires the explicit HR settings permission and rejects a disabled default locale', async () => {
+    prisma.organizationMembership.findFirst.mockResolvedValue({ role: { key: 'hr_manager', permissions: [{ permission: { key: 'settings.hr.manage' } }] }, organization: { id: 'org-a', name: 'Acme', settings: {} } });
+    await expect(service.updateOrganizationSettings('org-a', 'hr-1', 'hr_manager', { languageSettings: { defaultLanguage: 'hi', availableLanguages: ['en'] } })).rejects.toBeInstanceOf(BadRequestException);
+    expect(prisma.organization.update).not.toHaveBeenCalled();
+    await expect(service.updateOrganizationSettings('org-a', 'hr-1', 'hr_manager', { seoSettings: { metaTitle: 'Careers' } })).resolves.toBeDefined();
   });
 
   it('uses organization admin access without accepting another tenant from user input', async () => {
@@ -98,6 +175,25 @@ describe('SettingsService role boundaries', () => {
     expect(prisma.session.updateMany).toHaveBeenCalledWith(expect.objectContaining({ where: { id: 'session-1', userId: 'user-1', revokedAt: null } }));
   });
 
+  it('returns only the signed-in user security audit events and last recorded password change', async () => {
+    const changedAt = new Date('2026-12-14T10:00:00.000Z');
+    prisma.user.findUnique.mockResolvedValue({ id: 'user-1', isActive: true });
+    prisma.auditLog.findMany.mockResolvedValue([{ id: 'event-1', action: 'settings.password.change', entityType: 'User', createdAt: changedAt, ipAddress: null, userAgent: null }]);
+    await expect(service.listPersonalSecurityActivity('user-1')).resolves.toEqual({ lastPasswordChangedAt: changedAt, events: [expect.objectContaining({ id: 'event-1' })] });
+    expect(prisma.auditLog.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({ userId: 'user-1' }), take: 50 }));
+  });
+
+  it('audits a password update and revokes other sessions transactionally', async () => {
+    prisma.user.findUnique.mockResolvedValue({ id: 'user-1', isActive: true, passwordHash: hashPassword('CurrentPassword1!') });
+    prisma.user.update.mockResolvedValue({});
+    prisma.session.updateMany.mockResolvedValue({ count: 2 });
+    prisma.auditLog.create.mockResolvedValue({});
+    await expect(service.changePassword('user-1', { currentPassword: 'CurrentPassword1!', newPassword: 'BrandNewPassword2!' }, 'session-current')).resolves.toEqual({ message: 'Password changed successfully' });
+    expect(prisma.user.update).toHaveBeenCalledWith(expect.objectContaining({ where: { id: 'user-1' }, data: { passwordHash: expect.any(String) } }));
+    expect(prisma.session.updateMany).toHaveBeenCalledWith(expect.objectContaining({ where: { userId: 'user-1', id: { not: 'session-current' }, revokedAt: null } }));
+    expect(prisma.auditLog.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ action: 'settings.password.change', userId: 'user-1' }) }));
+  });
+
   it('revokes other active sessions while preserving the current session', async () => {
     prisma.session.updateMany.mockResolvedValue({ count: 2 });
     await expect(service.revokeOtherSessions('user-1', 'current-session')).resolves.toEqual({ revokedCount: 2 });
@@ -119,5 +215,141 @@ describe('SettingsService role boundaries', () => {
     await service.updatePersonalSettings('user-1', { firstName: 'Asha New' }, 'org-1');
     expect(prisma.user.update).toHaveBeenCalledWith(expect.objectContaining({ where: { id: 'user-1' }, data: expect.objectContaining({ firstName: 'Asha New' }) }));
     expect(prisma.auditLog.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ userId: 'user-1', organizationId: 'org-1', action: 'settings.personal.update', entityId: 'user-1' }) }));
+  });
+
+  it('updates employee address details through the authenticated organization profile only', async () => {
+    prisma.user.findUnique.mockResolvedValue({ id: 'user-1', isActive: true, firstName: 'Asha', lastName: 'Rao', phone: null, timeZone: 'UTC', locale: 'en', avatarUrl: null });
+    prisma.employeeProfile.findFirst.mockResolvedValue({ id: 'employee-1' });
+    prisma.user.update.mockResolvedValue({});
+    prisma.employeeProfileDetails.upsert.mockResolvedValue({});
+    prisma.auditLog.create.mockResolvedValue({});
+    await service.updatePersonalSettings('user-1', { city: 'Pune', postalCode: '411001' }, 'org-1');
+    expect(prisma.employeeProfile.findFirst).toHaveBeenCalledWith(expect.objectContaining({ where: { userId: 'user-1', organizationId: 'org-1', deletedAt: null } }));
+    expect(prisma.employeeProfileDetails.upsert).toHaveBeenCalledWith(expect.objectContaining({
+      where: { employeeProfileId_organizationId: { employeeProfileId: 'employee-1', organizationId: 'org-1' } },
+      create: expect.objectContaining({ employeeProfileId: 'employee-1', organizationId: 'org-1', city: 'Pune', postalCode: '411001' }),
+    }));
+  });
+
+  it('persists the authenticated user language preference rather than organization settings', async () => {
+    prisma.user.findUnique.mockResolvedValue({ id: 'user-1', isActive: true, firstName: 'Asha', lastName: 'Rao', phone: null, timeZone: 'UTC', locale: 'hi', avatarUrl: null });
+    prisma.user.update.mockResolvedValue({});
+    prisma.auditLog.create.mockResolvedValue({});
+    await service.updatePersonalSettings('user-1', { locale: 'hi' }, 'org-1');
+    expect(prisma.user.update).toHaveBeenCalledWith(expect.objectContaining({ where: { id: 'user-1' }, data: expect.objectContaining({ locale: 'hi' }) }));
+    expect(prisma.auditLog.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ userId: 'user-1', organizationId: 'org-1' }) }));
+  });
+
+  it('updates company details only on the authenticated tenant and preserves existing settings', async () => {
+    prisma.organizationMembership.findFirst.mockResolvedValue({ role: { key: 'org_admin', permissions: [] }, organization: { id: 'org-1', name: 'Old Name', email: 'old@example.com', settings: { existingSetting: true } } });
+    prisma.organization.update.mockResolvedValue({});
+    prisma.auditLog.create.mockResolvedValue({});
+    await service.updateOrganizationSettings('org-1', 'admin-1', 'org_admin', { companyName: 'New Name', companyEmail: 'office@example.test', companyPhone: '+1 555 123 4567', companyWebsite: 'https://example.test', companyAddress: '10 Main Street', companyCity: 'Pune', companyState: 'MH', companyCountry: 'India', companyPostalCode: '411001', timezone: 'Asia/Kolkata', currency: 'INR' });
+    expect(prisma.organizationMembership.findFirst).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({ organizationId: 'org-1', userId: 'admin-1' }) }));
+    expect(prisma.organization.update).toHaveBeenCalledWith(expect.objectContaining({ where: { id: 'org-1' }, data: expect.objectContaining({ name: 'New Name', email: 'office@example.test', settings: expect.objectContaining({ existingSetting: true, companyPhone: '+1 555 123 4567', companyWebsite: 'https://example.test', companyAddress: '10 Main Street', companyCity: 'Pune', companyState: 'MH', companyCountry: 'India', companyPostalCode: '411001', timezone: 'Asia/Kolkata', currency: 'INR' }) }) }));
+  });
+
+  it('stores a company logo against the authenticated organization membership only', async () => {
+    prisma.organizationMembership.findFirst.mockResolvedValue({ role: { key: 'org_admin', permissions: [] }, organization: { id: 'org-1', name: 'Acme', email: null, settings: { previous: true, companyLogoRef: 'company-logo:image/png:old.enc' } } });
+    prisma.organization.update.mockResolvedValue({});
+    prisma.auditLog.create.mockResolvedValue({});
+    storage.save.mockResolvedValue({ storageKey: 'new-logo.enc' });
+    const result = await service.uploadOrganizationLogo('org-1', 'admin-1', { originalname: 'brand.png', mimetype: 'image/png', buffer: Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]) });
+    expect(result.companyLogoRef).toBe('company-logo:image/png:new-logo.enc');
+    expect(prisma.organizationMembership.findFirst).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({ organizationId: 'org-1', userId: 'admin-1' }) }));
+    expect(prisma.organization.update).toHaveBeenCalledWith(expect.objectContaining({ where: { id: 'org-1' }, data: { settings: expect.objectContaining({ previous: true, companyLogoRef: 'company-logo:image/png:new-logo.enc' }) } }));
+    expect(storage.remove).toHaveBeenCalledWith('old.enc');
+  });
+
+  it('retrieves a logo only through an active membership in the requested organization', async () => {
+    prisma.organizationMembership.findFirst.mockResolvedValue({ organization: { settings: { companyLogoRef: 'company-logo:image/png:11111111-1111-4111-8111-111111111111.enc' } } });
+    storage.read.mockResolvedValue(Buffer.from('png'));
+    await expect(service.readOrganizationLogo('org-a', 'member-a')).resolves.toEqual({ buffer: Buffer.from('png'), mimeType: 'image/png' });
+    expect(prisma.organizationMembership.findFirst).toHaveBeenCalledWith(expect.objectContaining({ where: { organizationId: 'org-a', userId: 'member-a', isActive: true, organization: { deletedAt: null } } }));
+    expect(storage.read).toHaveBeenCalledWith('11111111-1111-4111-8111-111111111111.enc');
+  });
+
+  it('rejects logo retrieval without an active organization membership', async () => {
+    prisma.organizationMembership.findFirst.mockResolvedValue(null);
+    await expect(service.readOrganizationLogo('org-a', 'member-b')).rejects.toBeInstanceOf(ForbiddenException);
+    expect(storage.read).not.toHaveBeenCalled();
+  });
+
+  it('retrieves a profile photo only when both users belong to the authenticated organization', async () => {
+    prisma.organizationMembership.findFirst.mockResolvedValue({ id: 'membership-a' });
+    prisma.user.findFirst.mockResolvedValue({ avatarUrl: 'profile-photo:image/jpeg:22222222-2222-4222-8222-222222222222.enc' });
+    storage.read.mockResolvedValue(Buffer.from('jpeg'));
+    await expect(service.readProfilePhoto({ sub: 'actor-a', orgId: 'org-a', permissions: ['employees.view'] }, 'employee-a')).resolves.toEqual({ buffer: Buffer.from('jpeg'), mimeType: 'image/jpeg' });
+    expect(prisma.organizationMembership.findFirst).toHaveBeenCalledWith(expect.objectContaining({ where: { organizationId: 'org-a', userId: 'actor-a', isActive: true } }));
+    expect(prisma.user.findFirst).toHaveBeenCalledWith(expect.objectContaining({ where: { id: 'employee-a', isActive: true, memberships: { some: { organizationId: 'org-a', isActive: true } } } }));
+    expect(storage.read).toHaveBeenCalledWith('22222222-2222-4222-8222-222222222222.enc');
+  });
+
+  it('rejects cross-organization profile photo reads before accessing storage', async () => {
+    prisma.organizationMembership.findFirst.mockResolvedValue(null);
+    prisma.user.findFirst.mockResolvedValue(null);
+    await expect(service.readProfilePhoto({ sub: 'actor-a', orgId: 'org-a', role: 'org_admin' }, 'employee-b')).rejects.toBeInstanceOf(NotFoundException);
+    expect(storage.read).not.toHaveBeenCalled();
+  });
+
+  it('rejects unsupported profile image types before storing any file', async () => {
+    await expect(service.uploadOwnProfilePhoto('user-1', 'org-1', { originalname: 'avatar.svg', mimetype: 'image/svg+xml', buffer: Buffer.from('<svg/>') })).rejects.toThrow('Profile images must be PNG or JPG/JPEG files with a matching extension');
+    expect(storage.save).not.toHaveBeenCalled();
+  });
+
+  it('rejects image data whose bytes do not match its declared image type', async () => {
+    await expect(service.uploadOwnProfilePhoto('user-1', 'org-1', { originalname: 'avatar.png', mimetype: 'image/png', buffer: Buffer.from('not actually png') })).rejects.toThrow('file content does not match');
+    expect(storage.save).not.toHaveBeenCalled();
+  });
+
+  it('rejects a company logo with invalid image bytes before storing it', async () => {
+    prisma.organizationMembership.findFirst.mockResolvedValue({ role: { key: 'org_admin', permissions: [] }, organization: { id: 'org-1', settings: {} } });
+    await expect(service.uploadOrganizationLogo('org-1', 'admin-1', { originalname: 'brand.png', mimetype: 'image/png', buffer: Buffer.from('not actually png') })).rejects.toThrow('file content does not match');
+    expect(storage.save).not.toHaveBeenCalled();
+  });
+
+  it('caps profile photos at 5 MB even if general document storage allows larger files', async () => {
+    expect(service.getUploadLimitBytes()).toBe(10 * 1024 * 1024);
+    expect(service.getProfilePhotoLimitBytes()).toBe(5 * 1024 * 1024);
+    prisma.user.findFirst.mockResolvedValue({ avatarUrl: null });
+    prisma.user.update.mockResolvedValue({});
+    prisma.auditLog.create.mockResolvedValue({});
+    storage.save.mockResolvedValue({ storageKey: 'five-mb-photo.enc' });
+    await expect(service.uploadOwnProfilePhoto('user-1', 'org-1', { originalname: 'avatar.png', mimetype: 'image/png', buffer: Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(5 * 1024 * 1024 - 8)]) })).resolves.toEqual({ profilePhoto: 'profile-photo:image/png:five-mb-photo.enc' });
+    jest.clearAllMocks();
+    await expect(service.uploadOwnProfilePhoto('user-1', 'org-1', { originalname: 'avatar.png', mimetype: 'image/png', buffer: Buffer.alloc(5 * 1024 * 1024 + 1) })).rejects.toBeInstanceOf(BadRequestException);
+    expect(storage.save).not.toHaveBeenCalled();
+  });
+
+  it('stores and updates only the authenticated user avatar reference', async () => {
+    prisma.user.findFirst.mockResolvedValue({ avatarUrl: null });
+    prisma.user.update.mockResolvedValue({});
+    prisma.auditLog.create.mockResolvedValue({});
+    storage.save.mockResolvedValue({ storageKey: 'generated-photo-key.enc' });
+    const result = await service.uploadOwnProfilePhoto('signed-in-user', 'org-1', { originalname: 'selfie.jpg', mimetype: 'image/jpeg', buffer: Buffer.from([0xff, 0xd8, 0xff, 0xd9]) });
+    expect(result.profilePhoto).toBe('profile-photo:image/jpeg:generated-photo-key.enc');
+    expect(prisma.user.update).toHaveBeenCalledWith({ where: { id: 'signed-in-user' }, data: { avatarUrl: 'profile-photo:image/jpeg:generated-photo-key.enc' } });
+    expect(prisma.auditLog.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ userId: 'signed-in-user', organizationId: 'org-1', action: 'profile.photo.upload' }) }));
+  });
+
+  it('keeps the newly saved photo when cleanup of the previous photo fails', async () => {
+    prisma.user.findFirst.mockResolvedValue({ avatarUrl: 'profile-photo:image/png:old-photo.enc' });
+    prisma.user.update.mockResolvedValue({});
+    prisma.auditLog.create.mockResolvedValue({});
+    storage.save.mockResolvedValue({ storageKey: 'new-photo.enc' });
+    storage.remove.mockRejectedValueOnce(new Error('old object could not be removed'));
+
+    await expect(service.uploadOwnProfilePhoto('user-1', 'org-1', {
+      originalname: 'avatar.png',
+      mimetype: 'image/png',
+      buffer: Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    })).resolves.toEqual({ profilePhoto: 'profile-photo:image/png:new-photo.enc' });
+
+    expect(prisma.user.update).toHaveBeenCalledWith({
+      where: { id: 'user-1' },
+      data: { avatarUrl: 'profile-photo:image/png:new-photo.enc' },
+    });
+    expect(storage.remove).toHaveBeenCalledTimes(1);
+    expect(storage.remove).toHaveBeenCalledWith('old-photo.enc');
   });
 });

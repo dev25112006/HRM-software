@@ -23,7 +23,7 @@ describe('plan entitlement configuration', () => {
   });
 
   it('rejects non-integer and negative employee or storage limits', () => {
-    for (const entitlements of [{ maxEmployees: 25.5 }, { maxEmployees: -1 }, { maxStorageMb: '2500' }]) {
+    for (const entitlements of [{ maxEmployees: 25.5 }, { maxEmployees: -1 }, { maxStorageMb: '2500' }, { maxDepartments: 5.5 }, { maxDepartments: -1 }]) {
       expect(() => validatePlanEntitlements(entitlements)).toThrow(BadRequestException);
     }
   });
@@ -45,5 +45,6 @@ describe('plan entitlement configuration', () => {
   it('serves UI module choices from the enforced plan module catalog', () => {
     expect(planModuleOptions().map(({ key }) => key)).toContain('employees');
     expect(planModuleOptions().map(({ key }) => key)).toContain('leave-basic');
+    expect(planModuleOptions().map(({ key }) => key)).toContain('projects');
   });
 });

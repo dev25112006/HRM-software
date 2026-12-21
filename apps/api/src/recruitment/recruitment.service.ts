@@ -11,6 +11,8 @@ import { randomUUID } from 'node:crypto';
 import { JwtPayload } from '../auth/crypto';
 import { PrismaService } from '../prisma/prisma.service';
 import { DocumentStorage } from '../documents/document-storage';
+import { EmployeeLifecycleService } from '../employee-lifecycle/employee-lifecycle.service';
+import { EmailService } from '../email/email.service';
 import {
   CandidateQueryDto,
   CreateApplicationDto,
@@ -45,7 +47,7 @@ type Tx = Prisma.TransactionClient;
 
 @Injectable()
 export class RecruitmentService {
-  constructor(private readonly prisma: PrismaService, @Optional() private readonly documentStorage?: DocumentStorage) {}
+  constructor(private readonly prisma: PrismaService, @Optional() private readonly documentStorage?: DocumentStorage, @Optional() private readonly lifecycle?: EmployeeLifecycleService, @Optional() private readonly email?: EmailService) {}
 
   private requirePublicationManager(user: JwtPayload) {
     if (!['org_admin', 'hr_manager'].includes(user.role ?? '') || !user.permissions?.includes('recruitment.manage.job-openings')) throw new ForbiddenException('Only authorized organization administrators and HR managers can manage job publication');
@@ -638,6 +640,11 @@ export class RecruitmentService {
     if (!applicationState || !['SHORTLISTED', 'INTERVIEW'].includes(applicationState.stage)) {
       throw new ConflictException('Interviews may only be scheduled for shortlisted or interviewing applications');
     }
+    if (dto.mode === 'video') {
+      try { const meeting = new URL(dto.locationOrLink ?? ''); if (meeting.protocol !== 'https:') throw new Error(); }
+      catch { throw new BadRequestException('A valid HTTPS meeting URL is required for a video interview invitation'); }
+    }
+    if (dto.mode === 'in-person' && !dto.locationOrLink?.trim()) throw new BadRequestException('Interview location is required for an in-person interview invitation');
     if (dto.interviewerIds?.length) {
       if (dto.interviewerIds.length !== new Set(dto.interviewerIds).size) {
         throw new BadRequestException('Interviewer IDs must be unique');
@@ -670,6 +677,17 @@ export class RecruitmentService {
           status: 'SCHEDULED',
         },
       });
+      if (this.email) {
+        const [candidate, job, organization, interviewers] = await Promise.all([
+          tx.candidate.findFirst({ where: { id: application.candidateId, organizationId }, select: { firstName: true, lastName: true, email: true } }),
+          tx.jobOpening.findFirst({ where: { id: application.jobOpeningId, organizationId }, select: { title: true } }),
+          tx.organization.findUnique({ where: { id: organizationId }, select: { name: true, email: true } }),
+          tx.user.findMany({ where: { id: { in: dto.interviewerIds ?? [] } }, select: { firstName: true, lastName: true } }),
+        ]);
+        if (!candidate?.email || !job?.title) throw new BadRequestException('Candidate email and job title are required before an interview invitation can be sent');
+        const scheduledAt = interview.scheduledAt;
+        await this.email.enqueue(tx, { organizationId, recipient: candidate.email, category: 'RECRUITMENT_INTERVIEW', templateKey: 'interview_invitation', idempotencyKey: `interview:${interview.id}:scheduled:${scheduledAt.toISOString()}`, relatedEntityType: 'Interview', relatedEntityId: interview.id, data: { companyName: organization?.name ?? 'your organization', supportEmail: organization?.email ?? '', candidateName: `${candidate.firstName} ${candidate.lastName}`, jobTitle: job.title, interviewDate: scheduledAt.toISOString().slice(0, 10), interviewTime: scheduledAt.toISOString().slice(11, 16), timeZone: 'UTC', mode: interview.mode, meetingUrl: interview.mode === 'video' ? interview.locationOrLink : '', location: interview.mode === 'in-person' ? interview.locationOrLink : '', interviewer: interviewers[0] ? `${interviewers[0].firstName} ${interviewers[0].lastName}` : 'Hiring team', instructions: interview.description ?? '' } });
+      }
       await this.audit(tx, user, 'recruitment.interview.schedule', 'Interview', interview.id, undefined, {
         applicationId: application.id,
         scheduledAt: interview.scheduledAt.toISOString(),
@@ -748,6 +766,21 @@ export class RecruitmentService {
       }, {
         status: interview.status,
       });
+      const cancelled = dto.status === 'CANCELLED' && existing.status !== 'CANCELLED';
+      const rescheduled = Boolean(dto.scheduledAt && new Date(dto.scheduledAt).getTime() !== existing.scheduledAt.getTime());
+      if (this.email && (cancelled || rescheduled)) {
+        const [candidate, job, organization, interviewers] = await Promise.all([
+          tx.candidate.findFirst({ where: { id: interview.candidateId!, organizationId }, select: { firstName: true, lastName: true, email: true } }),
+          interview.jobOpeningId ? tx.jobOpening.findFirst({ where: { id: interview.jobOpeningId, organizationId }, select: { title: true } }) : null,
+          tx.organization.findUnique({ where: { id: organizationId }, select: { name: true, email: true } }),
+          tx.user.findMany({ where: { id: { in: interview.interviewerIds } }, select: { firstName: true, lastName: true } }),
+        ]);
+        if (!candidate?.email || !job?.title) throw new BadRequestException('Candidate email and job title are required before an interview notice can be sent');
+        if (rescheduled && interview.mode === 'video') { try { const meeting = new URL(interview.locationOrLink); if (meeting.protocol !== 'https:') throw new Error(); } catch { throw new BadRequestException('A valid HTTPS meeting URL is required to reschedule a video interview'); } }
+        if (rescheduled && interview.mode === 'in-person' && !interview.locationOrLink.trim()) throw new BadRequestException('Interview location is required to reschedule an in-person interview');
+        const key = cancelled ? `interview:${interview.id}:cancelled:${interview.updatedAt.toISOString()}` : `interview:${interview.id}:rescheduled:${interview.scheduledAt.toISOString()}`;
+        await this.email.enqueue(tx, { organizationId, recipient: candidate.email, category: 'RECRUITMENT_INTERVIEW', templateKey: cancelled ? 'interview_cancelled' : 'interview_rescheduled', idempotencyKey: key, relatedEntityType: 'Interview', relatedEntityId: interview.id, data: { companyName: organization?.name ?? 'your organization', supportEmail: organization?.email ?? '', candidateName: `${candidate.firstName} ${candidate.lastName}`, jobTitle: job.title, interviewDate: interview.scheduledAt.toISOString().slice(0, 10), interviewTime: interview.scheduledAt.toISOString().slice(11, 16), timeZone: 'UTC', mode: interview.mode, meetingUrl: interview.mode === 'video' ? interview.locationOrLink : '', location: interview.mode === 'in-person' ? interview.locationOrLink : '', interviewer: interviewers[0] ? `${interviewers[0].firstName} ${interviewers[0].lastName}` : 'Hiring team', instructions: interview.description ?? '' } });
+      }
       return interview;
     });
   }
@@ -891,7 +924,7 @@ export class RecruitmentService {
 
   async updateJobOffer(user: JwtPayload, id: string, dto: UpdateOfferDto) {
     const organizationId = this.getOrgId(user);
-    return this.prisma.$transaction(async (tx) => {
+    const result = await this.prisma.$transaction(async (tx) => {
       const existing = await tx.jobOffer.findFirst({
         where: { id, organizationId },
         include: { candidate: { select: { id: true, email: true } } },
@@ -989,6 +1022,11 @@ export class RecruitmentService {
         onboardingRequired: dto.status === 'ACCEPTED' && !linkedEmployeeProfileId,
       };
     });
+    if (dto.status === 'ACCEPTED' && result.linkedEmployeeProfileId && this.lifecycle) {
+      const onboarding = await this.lifecycle.startOnboardingFromRecruitment(user, result.linkedEmployeeProfileId);
+      return { ...result, onboardingCase: onboarding };
+    }
+    return result;
   }
 
   async findOfferEmployeeMatches(user: JwtPayload, id: string) {
@@ -1017,7 +1055,7 @@ export class RecruitmentService {
 
   async linkOfferEmployee(user: JwtPayload, id: string, dto: LinkOfferEmployeeDto) {
     const organizationId = this.getOrgId(user);
-    return this.prisma.$transaction(async (tx) => {
+    const result = await this.prisma.$transaction(async (tx) => {
       const offer = await tx.jobOffer.findFirst({
         where: { id, organizationId, status: 'ACCEPTED', linkedEmployeeProfileId: null },
         include: { candidate: { select: { email: true } } },
@@ -1053,5 +1091,9 @@ export class RecruitmentService {
       });
       return linked;
     });
+    const onboarding = this.lifecycle
+      ? await this.lifecycle.startOnboardingFromRecruitment(user, dto.employeeProfileId)
+      : null;
+    return { ...result, onboardingCase: onboarding };
   }
 }

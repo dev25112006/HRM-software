@@ -13,6 +13,30 @@ export type LeaveType = {
   requiresDocument: boolean;
   isActive: boolean;
   usage?: { applications: number; balances: number };
+  policies?: LeavePolicy[];
+};
+
+export type LeavePolicy = {
+  id: string;
+  effectiveFrom: string;
+  annualEntitlementDays: number;
+  accrualFrequency: 'NONE' | 'ANNUAL' | 'MONTHLY';
+  monthlyAccrualPostingDay: number | null;
+  annualAccrualMonth: number | null;
+  annualAccrualDay: number | null;
+  joinerProrationRule: 'NONE' | 'DAILY' | 'MONTHLY';
+  exitProrationRule: 'NONE' | 'DAILY' | 'MONTHLY';
+  prorationRounding: 'DOWN' | 'NEAREST' | 'UP';
+  effectiveDateRule: 'ON_EFFECTIVE_DATE' | 'NEXT_MONTH';
+  carryForwardEligible: boolean;
+  carryForwardCapDays: number;
+  carryForwardExpiryMonths: number | null;
+  dayCountingMode: 'CALENDAR_DAYS' | 'BUSINESS_DAYS';
+  countWeekends: boolean;
+  countWeeklyOffs: boolean;
+  countHolidays: boolean;
+  weeklyOffDays: number[];
+  partialDayAllowed: boolean;
 };
 
 export type LeaveBalance = {
@@ -20,16 +44,34 @@ export type LeaveBalance = {
   organizationId: string;
   employeeProfileId: string;
   leaveTypeId: string;
+  leavePolicyId?: string | null;
   periodStart: string;
   periodEnd: string;
   entitlementDays: number;
+  annualEntitlementDays?: number;
   accruedDays: number;
   usedDays: number;
   pendingDays: number;
   adjustmentDays: number;
-  availableDays: number;
+  openingBalanceDays?: number;
+  availableDays: number | null;
+  carryForwardDays?: number;
+  carryForwardExpiresAt?: string | null;
+  carryForwardLots?: Array<{ grantDays: number; remainingDays: number; expiresAt: string }>;
+  balanceValid?: boolean;
+  balanceIssue?: string | null;
   leaveType?: { id: string; name: string; code: string; paid: boolean };
   employeeProfile?: { id: string; employeeId: string; user?: { firstName: string; lastName: string; email: string } };
+};
+
+export type DepartmentLeavePolicy = {
+  id: string;
+  departmentId: string;
+  leaveTypeId: string;
+  year: number;
+  entitlementDays: number;
+  department: { id: string; name: string };
+  leaveType: { id: string; name: string; code: string };
 };
 
 export type LeaveApproval = {
@@ -58,6 +100,8 @@ export type LeaveApplication = {
   reviewComment?: string | null;
   cancelledAt?: string | null;
   cancellationReason?: string | null;
+  leavePolicy?: Partial<LeavePolicy> | null;
+  balance?: { availableDays: number | null; usedDays?: number; pendingDays?: number; balanceValid: boolean; balanceIssue?: string | null };
   leaveType?: { id: string; code: string; name: string; paid: boolean };
   employeeProfile?: { id: string; employeeId: string; user?: { firstName: string; lastName: string; email: string } };
   approvals?: LeaveApproval[];
@@ -98,6 +142,12 @@ export async function updateLeaveType(id: string, payload: Record<string, unknow
   return request<LeaveType>(`/leave/types/${id}`, { method: 'PATCH', body: JSON.stringify(payload) });
 }
 
+export async function createLeavePolicy(id: string, payload: Omit<LeavePolicy, 'id'>) {
+  const result = await apiFetch(`/leave/types/${id}/policies`, { method: 'POST', body: JSON.stringify(payload) });
+  if (!result.ok) throw new Error('Could not save leave policy.');
+  return result.json() as Promise<LeavePolicy>;
+}
+
 export async function deleteLeaveType(id: string) {
   return request<{ deleted: boolean; id: string }>(`/leave/types/${id}/delete`, { method: 'PATCH' });
 }
@@ -114,8 +164,32 @@ export async function fetchEmployeeBalances(employeeId: string) {
   return request<Paginated<LeaveBalance>>(`/leave/balances/${employeeId}`);
 }
 
+export async function fetchMyBalances() {
+  return request<Paginated<LeaveBalance>>('/leave/balances/mine');
+}
+
 export async function adjustBalance(payload: Record<string, unknown>) {
   return request<LeaveBalance>('/leave/balances/adjust', { method: 'POST', body: JSON.stringify(payload) });
+}
+
+export async function reviewBalanceReconciliation(balanceId: string) {
+  return request<{ balance: LeaveBalance; eligiblePolicies: LeavePolicy[]; reconciliationHistory: Array<{ userId: string | null; createdAt: string; oldValues: unknown; newValues: unknown }>; alreadyReconciled: boolean; blockers: string[] }>(`/leave/balances/reconciliation/${balanceId}`);
+}
+
+export async function reconcileBalance(payload: { balanceId: string; leavePolicyId: string; openingBalanceDays: number }) {
+  return request<{ balanceId: string; leavePolicyId: string; openingBalanceDays: number; calculation: { availableDays: number } }>('/leave/balances/reconciliation', { method: 'POST', body: JSON.stringify(payload) });
+}
+
+export async function previewBalanceReconciliation(payload: { balanceId: string; leavePolicyId: string; openingBalanceDays: number }) {
+  return request<{ calculation: { availableDays: number }; components: Record<string, number> }>('/leave/balances/reconciliation/preview', { method: 'POST', body: JSON.stringify(payload) });
+}
+
+export async function fetchDepartmentLeavePolicies(year: number) {
+  return request<DepartmentLeavePolicy[]>(`/leave/department-policies?year=${year}`);
+}
+
+export async function setDepartmentLeavePolicy(payload: { departmentId: string; leaveTypeId: string; year: number; entitlementDays: number }) {
+  return request<DepartmentLeavePolicy>('/leave/department-policies', { method: 'POST', body: JSON.stringify(payload) });
 }
 
 export async function fetchApplications(params: Record<string, string | number | undefined> = {}) {
@@ -124,6 +198,12 @@ export async function fetchApplications(params: Record<string, string | number |
     if (v !== undefined && v !== '' && v !== null) search.set(k, String(v));
   });
   return request<Paginated<LeaveApplication>>(`/leave/applications?${search.toString()}`);
+}
+
+export async function fetchMyApplications(params: Record<string, string | number | undefined> = {}) {
+  const search = new URLSearchParams();
+  Object.entries(params).forEach(([key, value]) => { if (value !== undefined && value !== '' && value !== null) search.set(key, String(value)); });
+  return request<Paginated<LeaveApplication>>(`/leave/applications/mine?${search.toString()}`);
 }
 
 export async function fetchApplication(id: string) {

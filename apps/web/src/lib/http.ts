@@ -1,14 +1,81 @@
-const API_BASE_URL =
+export const API_BASE_URL =
   process.env.NEXT_PUBLIC_API_BASE_URL?.replace(/\/$/, '') ?? 'http://localhost:4000';
 
-let refreshPromise: Promise<boolean> | null = null;
+export function resolveAvatarUrl(reference: string | null | undefined, userId?: string | null): string | undefined {
+  if (!reference) return undefined;
+  if (reference.startsWith('profile-photo:') && userId) return `${API_BASE_URL}/settings/profile-photos/${encodeURIComponent(userId)}`;
+  return reference;
+}
+
+/** Convert an absolute URL on the configured API origin to an apiFetch path. */
+export function resolveApiRequestPath(reference: string, apiBaseUrl = API_BASE_URL): string | null {
+  try {
+    const base = new URL(apiBaseUrl);
+    const parsed = new URL(reference, base.origin);
+    if (parsed.origin !== base.origin) return null;
+    const basePath = base.pathname.replace(/\/$/, '');
+    const hasBasePath = !!basePath && (parsed.pathname === basePath || parsed.pathname.startsWith(`${basePath}/`));
+    const pathname = hasBasePath ? parsed.pathname.slice(basePath.length) || '/' : parsed.pathname;
+    return `${pathname}${parsed.search}`;
+  } catch {
+    return null;
+  }
+}
+
+type RefreshOutcome = 'refreshed' | 'unauthorized' | 'unavailable' | 'superseded';
+const AUTH_REFRESH_TIMEOUT_MS = 10_000;
+
+let refreshPromise: Promise<RefreshOutcome> | null = null;
+let refreshController: AbortController | null = null;
+let authRequestGeneration = 0;
+let authMutationQueue: Promise<void> = Promise.resolve();
+let authMutationCount = 0;
 let redirectingToLogin = false;
 const inFlightGets = new Map<string, Promise<Response>>();
+
+/** Fence cached/in-flight requests when this browser changes authenticated identity. */
+export function invalidateAuthRequests() {
+  authRequestGeneration += 1;
+  inFlightGets.clear();
+  refreshController?.abort();
+  refreshController = null;
+  refreshPromise = null;
+}
+
+/** Run cookie-mutating authentication requests in issue order. */
+export function runAuthMutation<T>(operation: () => Promise<T>): Promise<T> {
+  authMutationCount += 1;
+  const execute = async () => {
+    try {
+      return await operation();
+    } finally {
+      authMutationCount -= 1;
+    }
+  };
+  const pending = authMutationQueue.then(execute, execute);
+  authMutationQueue = pending.then(() => undefined, () => undefined);
+  return pending;
+}
+
+export async function clearAuthSession(expectedGeneration?: number): Promise<boolean> {
+  if (expectedGeneration !== undefined && expectedGeneration !== authRequestGeneration) return false;
+  invalidateAuthRequests();
+  const logoutGeneration = authRequestGeneration;
+  return runAuthMutation(async () => {
+    // A newer login/logout may have superseded this queued cleanup.
+    if (logoutGeneration !== authRequestGeneration) return false;
+    await fetch(`${API_BASE_URL}/auth/logout`, {
+      method: 'POST',
+      credentials: 'include',
+    });
+    return logoutGeneration === authRequestGeneration;
+  }).catch(() => false);
+}
 
 async function fetchGetOnce(url: string, init: RequestInit): Promise<Response> {
   const headers = new Headers(init.headers);
   const headerKey = [...headers.entries()].sort(([left], [right]) => left.localeCompare(right)).map(([key, value]) => `${key}:${value}`).join('\n');
-  const key = `${url}\n${init.credentials ?? 'include'}\n${init.cache ?? ''}\n${headerKey}`;
+  const key = `${authRequestGeneration}\n${url}\n${init.credentials ?? 'include'}\n${init.cache ?? ''}\n${headerKey}`;
   let pending = inFlightGets.get(key);
   if (!pending) {
     pending = fetch(url, { ...init, credentials: 'include' });
@@ -21,21 +88,37 @@ async function fetchGetOnce(url: string, init: RequestInit): Promise<Response> {
   }
 }
 
-export async function refreshSession(): Promise<boolean> {
+export async function refreshSession(): Promise<RefreshOutcome> {
   if (!refreshPromise) {
-    refreshPromise = (async () => {
+    const generation = authRequestGeneration;
+    const controller = new AbortController();
+    refreshController = controller;
+    const pending = runAuthMutation(async () => {
+      if (generation !== authRequestGeneration) return 'superseded' as const;
+      const timeout = setTimeout(() => controller.abort(), AUTH_REFRESH_TIMEOUT_MS);
       try {
         const res = await fetch(`${API_BASE_URL}/auth/refresh`, {
           method: 'POST',
           credentials: 'include',
+          signal: controller.signal,
         });
-        return res.ok;
+        if (generation !== authRequestGeneration) return 'superseded' as const;
+        if (res.ok) return 'refreshed' as const;
+        if (res.status === 401 || res.status === 403) return 'unauthorized' as const;
+        return 'unavailable' as const;
       } catch {
-        return false;
+        return generation === authRequestGeneration ? 'unavailable' as const : 'superseded' as const;
       } finally {
-        refreshPromise = null;
+        clearTimeout(timeout);
       }
-    })();
+    });
+    refreshPromise = pending;
+    void pending.then(() => {
+      if (refreshPromise === pending) {
+        refreshPromise = null;
+        refreshController = null;
+      }
+    });
   }
   return refreshPromise;
 }
@@ -58,27 +141,40 @@ const NO_REFRESH_PATHS = [
 const NO_REDIRECT_PATHS = [...NO_REFRESH_PATHS, '/auth/me'];
 
 export async function apiFetch(path: string, init: RequestInit = {}, retry = true): Promise<Response> {
-  const url = `${API_BASE_URL}${path}`;
+  const requestGeneration = authRequestGeneration;
+  // Requests started during a login/logout must not observe the cookies between
+  // the old and new identity operations.
+  if (authMutationCount > 0) await authMutationQueue;
+  if (requestGeneration !== authRequestGeneration) {
+    if (init.method?.toUpperCase() === 'GET' || !init.method) return apiFetch(path, init, retry);
+    throw new Error('The signed-in account changed while this request was waiting. Retry the action.');
+  }
+  const normalizedPath = path.replace(/^(?:\/api-backend)+(\/|$)/, '$1');
+  const url = `${API_BASE_URL}${normalizedPath}`;
+  const headers = new Headers(init.headers);
   const request: RequestInit = {
     ...init,
     credentials: 'include',
-    headers: {
-      ...(init.headers ?? {}),
-    },
+    headers,
   };
   const res = request.method?.toUpperCase() === 'GET' || !request.method
     ? await fetchGetOnce(url, request)
     : await fetch(url, request);
 
+  if (requestGeneration !== authRequestGeneration) {
+    if (request.method?.toUpperCase() === 'GET' || !request.method) return apiFetch(path, init, retry);
+    throw new Error('The signed-in account changed while this request was running. Retry the action.');
+  }
+
   const isAuthEndpoint = NO_REFRESH_PATHS.some((prefix) => path.startsWith(prefix));
-  if (res.status === 401 && !isAuthEndpoint && retry) {
-    const refreshed = await refreshSession();
-    if (refreshed) {
-      return apiFetch(path, init, false);
-    }
-    if (!NO_REDIRECT_PATHS.some((prefix) => path.startsWith(prefix))) {
-      redirectToLogin();
-    }
+  if (res.status === 401 && !isAuthEndpoint) {
+    const refreshOutcome = retry ? await refreshSession() : 'unavailable';
+    if (refreshOutcome === 'refreshed') return apiFetch(path, init, false);
+    // The refresh can finish after a login or account switch. In that case its
+    // 401 belongs to the previous identity and must not clear the new cookies.
+    if (refreshOutcome !== 'unauthorized' || requestGeneration !== authRequestGeneration) return res;
+    const cleared = await clearAuthSession(requestGeneration);
+    if (cleared && !NO_REDIRECT_PATHS.some((prefix) => path.startsWith(prefix))) redirectToLogin();
   }
 
   return res;

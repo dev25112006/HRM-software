@@ -3,6 +3,7 @@ import { createCipheriv, createDecipheriv, randomBytes, randomUUID } from 'node:
 import { extname } from 'node:path';
 import { UploadedFile } from '../common/uploaded-file';
 import { PrismaService } from '../prisma/prisma.service';
+import { DocumentStorage } from '../documents/document-storage';
 
 const MAX_BYTES = 5 * 1024 * 1024;
 const ENCRYPTED_SIGNATURE = Buffer.from('HRMATT01');
@@ -15,7 +16,7 @@ function validImage(buffer: Buffer, mimeType: string): boolean {
 
 @Injectable()
 export class AttendanceEvidenceStorage {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(private readonly prisma: PrismaService, private readonly documents?: DocumentStorage) {}
 
   private encryptionKey(): Buffer {
     const value = process.env.FILE_STORAGE_ENCRYPTION_KEY?.trim();
@@ -25,10 +26,11 @@ export class AttendanceEvidenceStorage {
     return Buffer.from(value, 'hex');
   }
 
-  async save(file?: UploadedFile): Promise<string> {
+  async save(file?: UploadedFile, organizationId?: string, ownerId?: string): Promise<string> {
     if (!file?.buffer?.length) throw new BadRequestException('A camera image is required');
     if (file.size > MAX_BYTES) throw new BadRequestException('Attendance image must be 5 MB or smaller');
     if (!validImage(file.buffer, file.mimetype)) throw new BadRequestException('Upload a valid JPEG, PNG, or WebP image');
+    if (this.documents) return (await this.documents.save(file, { organizationId, ownerId, category: 'attendance-evidence' })).storageKey;
     const extension = file.mimetype === 'image/jpeg' ? '.jpg' : file.mimetype === 'image/png' ? '.png' : '.webp';
     const name = `${randomUUID()}${extension}`;
     const key = this.encryptionKey();
@@ -44,11 +46,12 @@ export class AttendanceEvidenceStorage {
   }
 
   async read(name: string): Promise<Buffer> {
+    if (/^[0-9a-f-]{36}\.enc$/i.test(name) && this.documents) return this.documents.read(name);
     if (!/^[0-9a-f-]+\.(jpg|png|webp)$/i.test(name) || extname(name) !== `.${name.split('.').pop()}`) throw new NotFoundException();
     let payload: Buffer;
     try {
       const file = await this.prisma.storedFile.findUnique({ where: { storageKey: name }, select: { content: true } });
-      if (!file) throw new Error('Missing stored file');
+      if (!file?.content) throw new Error('Missing stored file');
       payload = Buffer.from(file.content);
     } catch {
       throw new NotFoundException('Attendance evidence not found');
@@ -71,6 +74,7 @@ export class AttendanceEvidenceStorage {
   }
 
   async remove(name: string): Promise<void> {
+    if (/^[0-9a-f-]{36}\.enc$/i.test(name) && this.documents) { await this.documents.remove(name); return; }
     try { await this.prisma.storedFile.deleteMany({ where: { storageKey: name } }); } catch { /* best-effort cleanup */ }
   }
 }

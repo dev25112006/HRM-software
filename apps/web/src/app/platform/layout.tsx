@@ -4,12 +4,14 @@ import { useEffect, useState } from 'react';
 import { useRouter, usePathname } from 'next/navigation';
 import Link from 'next/link';
 import {
-  BarChart, Building2, ChevronLeft, ChevronRight, CreditCard, FileText,
+  BarChart, Building2, ChevronLeft, ChevronRight, CreditCard, FileText, Search,
   LayoutDashboard, Mail, Package, Settings, ShieldCheck, ShoppingCart, Users, UserPlus,
 } from 'lucide-react';
 import { fetchMe, logout as apiLogout } from '@/lib/auth';
 import * as P from '@/lib/platform';
 import { BrandLogo } from '@/components/branding/BrandLogo';
+import { GlobalSearch } from '@/components/layout/GlobalSearch';
+import { canOpenPlatformRoute } from '@/lib/platform-route-access';
 
 const navItems = [
   { href: '/platform', label: 'Dashboard', Icon: LayoutDashboard },
@@ -23,7 +25,7 @@ const navItems = [
   { href: '/platform/catalogue', label: 'Product Catalogue', Icon: ShoppingCart },
   { href: '/platform/orders', label: 'Orders & Payments', Icon: CreditCard },
   { href: '/documents', label: 'Documents', Icon: FileText },
-  { href: '/reports', label: 'Reports', Icon: BarChart },
+  { href: '/reports/platform', label: 'Reports', Icon: BarChart },
   { href: '/platform/settings', label: 'Platform Settings', Icon: Settings },
   { href: '/platform/audit-logs', label: 'Audit Logs', Icon: FileText },
 ];
@@ -40,6 +42,15 @@ export default function PlatformLayout({ children }: { children: React.ReactNode
   const [mobileOpen, setMobileOpen] = useState(false);
   const [collapsed, setCollapsed] = useState(false);
   const [sidebarPreferenceLoaded, setSidebarPreferenceLoaded] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
+
+  useEffect(() => {
+    const openSearch = (event: KeyboardEvent) => {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') { event.preventDefault(); setSearchOpen(true); }
+    };
+    window.addEventListener('keydown', openSearch);
+    return () => window.removeEventListener('keydown', openSearch);
+  }, []);
 
   useEffect(() => {
     try { setCollapsed(window.localStorage.getItem('myr-platform-sidebar-collapsed') === 'true'); }
@@ -66,7 +77,7 @@ export default function PlatformLayout({ children }: { children: React.ReactNode
         if (me.id !== session.id) throw new Error('Platform profile does not match the authenticated session.');
         if (cancelled) return;
         setUser(me);
-        setAllowed(true);
+        setAllowed(canOpenPlatformRoute(pathname ?? '/platform', me.platformPermissions ?? []));
       } catch (err) {
         if (cancelled) return;
         const msg = err instanceof Error ? err.message : '';
@@ -108,7 +119,7 @@ export default function PlatformLayout({ children }: { children: React.ReactNode
         </button>
       </div>
       <nav className={`flex-1 space-y-1 overflow-y-auto py-4 ${collapsed ? 'px-2 lg:px-2' : 'px-3'}`}>
-        {navItems.map((item) => {
+        {navItems.filter((item) => canOpenPlatformRoute(item.href, user?.platformPermissions ?? [])).map((item) => {
           const active = item.href === '/platform' ? pathname === item.href : pathname === item.href || Boolean(pathname?.startsWith(`${item.href}/`));
           const Icon = item.Icon;
           return (
@@ -157,9 +168,12 @@ export default function PlatformLayout({ children }: { children: React.ReactNode
                   <h1 className="text-lg font-semibold text-foreground">{activeLabel}</h1>
                 </div>
               </div>
-              <div className="text-right">
+              <div className="flex items-center gap-3">
+                <button type="button" onClick={() => setSearchOpen(true)} aria-label="Search organizations" className="inline-flex items-center gap-2 rounded-lg border border-border px-3 py-2 text-sm text-muted-foreground hover:bg-muted"><Search className="h-4 w-4" /><span className="hidden sm:inline">Search</span><kbd className="hidden rounded border border-border px-1 text-[10px] sm:inline">Ctrl K</kbd></button>
+                <div className="text-right">
                 <p className="text-sm font-medium text-foreground">{user?.firstName} {user?.lastName}</p>
                 <p className="text-xs text-muted-foreground">Super Admin</p>
+                </div>
               </div>
             </div>
           </header>
@@ -168,6 +182,7 @@ export default function PlatformLayout({ children }: { children: React.ReactNode
           </main>
         </div>
       </div>
+      <GlobalSearch open={searchOpen} onClose={() => setSearchOpen(false)} platform />
     </div>
   );
 }

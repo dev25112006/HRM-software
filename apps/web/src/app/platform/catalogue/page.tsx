@@ -1,5 +1,7 @@
 'use client';
 
+import { formatCurrency } from '@/lib/currency';
+
 import { FormEvent, useCallback, useEffect, useState } from 'react';
 import { apiFetch } from '@/lib/http';
 
@@ -7,7 +9,7 @@ type Price = { id: string; amountMinor: number; currency: string; billingInterva
 type Plan = { id: string; key: string; name: string; description: string | null; isActive: boolean; entitlements: unknown; prices: Price[] };
 type Product = { id: string; slug: string; name: string; description: string | null; isActive: boolean; plans: Plan[] };
 const initialEntitlements = '{"maxEmployees":10,"modules":["attendance","leave"]}';
-const fmt = (p: Price) => new Intl.NumberFormat(undefined, { style: 'currency', currency: p.currency }).format(p.amountMinor / 100);
+const fmt = (p: Price) => formatCurrency(p.amountMinor / 100, p.currency);
 
 export default function PlatformCataloguePage() {
   const [products, setProducts] = useState<Product[]>([]);

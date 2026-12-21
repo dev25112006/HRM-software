@@ -1,4 +1,4 @@
-import { validateEnv } from './env.validation';
+import { EnvValidationError, validateEnv } from './env.validation';
 
 const productionEnv = {
   NODE_ENV: 'production',
@@ -14,13 +14,60 @@ const productionEnv = {
 };
 
 describe('production environment security configuration', () => {
+  it('requires a valid PostgreSQL DATABASE_URL and bounds startup retry settings', () => {
+    expect(() => validateEnv({ NODE_ENV: 'test', JWT_SECRET: productionEnv.JWT_SECRET })).toThrow('DATABASE_URL:');
+    expect(() => validateEnv({ NODE_ENV: 'test', JWT_SECRET: productionEnv.JWT_SECRET, DATABASE_URL: 'https://db.example.invalid/app' })).toThrow('must be a valid PostgreSQL connection URL');
+    expect(validateEnv({ NODE_ENV: 'test', JWT_SECRET: productionEnv.JWT_SECRET, DATABASE_URL: productionEnv.DATABASE_URL })).toMatchObject({
+      DATABASE_CONNECT_MAX_ATTEMPTS: 5,
+      DATABASE_CONNECT_RETRY_BASE_MS: 1000,
+    });
+    expect(() => validateEnv({ NODE_ENV: 'test', JWT_SECRET: productionEnv.JWT_SECRET, DATABASE_URL: productionEnv.DATABASE_URL, DATABASE_CONNECT_MAX_ATTEMPTS: '11' })).toThrow('DATABASE_CONNECT_MAX_ATTEMPTS');
+  });
+
+  it('reports invalid variable names without echoing configured values', () => {
+    const secretValue = 'do-not-log-this-value';
+    try {
+      validateEnv({
+        ...productionEnv,
+        PAYMENT_PROVIDER_MODE: secretValue,
+      });
+      throw new Error('Expected environment validation to fail');
+    } catch (error) {
+      expect(error).toBeInstanceOf(EnvValidationError);
+      expect((error as EnvValidationError).issues).toContainEqual({
+        variable: 'PAYMENT_PROVIDER_MODE',
+        message: 'must be a valid value for PAYMENT_PROVIDER_MODE',
+      });
+      expect((error as Error).message).toContain('PAYMENT_PROVIDER_MODE');
+      expect((error as Error).message).not.toContain(secretValue);
+    }
+  });
+
+  it('requires secure Cloudinary configuration in production but keeps missing development setup optional', () => {
+    const development = { NODE_ENV: 'development', DATABASE_URL: productionEnv.DATABASE_URL, JWT_SECRET: productionEnv.JWT_SECRET, STORAGE_PROVIDER: 'cloudinary' };
+    expect(() => validateEnv(development)).not.toThrow();
+    const cloudinaryProduction = { ...productionEnv, STORAGE_PROVIDER: 'cloudinary' };
+    expect(() => validateEnv(cloudinaryProduction)).toThrow('CLOUDINARY_CLOUD_NAME: is required in production');
+    const configured = { ...cloudinaryProduction, CLOUDINARY_CLOUD_NAME: 'test-cloud', CLOUDINARY_API_KEY: 'test-key', CLOUDINARY_API_SECRET: 'test-secret', CLOUDINARY_SECURE: 'true' };
+    expect(() => validateEnv(configured)).not.toThrow();
+    expect(() => validateEnv({ ...configured, CLOUDINARY_SECURE: 'false' })).toThrow('CLOUDINARY_SECURE: must be true in production');
+    expect(() => validateEnv({ NODE_ENV: 'development', DATABASE_URL: productionEnv.DATABASE_URL, JWT_SECRET: productionEnv.JWT_SECRET, CLOUDINARY_CLOUD_NAME: 'test-cloud', CLOUDINARY_API_KEY: 'test-key', CLOUDINARY_API_SECRET: 'test-secret' })).toThrow('STORAGE_PROVIDER: must be explicitly set to cloudinary');
+  });
+
+  it('requires complete private R2 configuration when R2 storage is selected', () => {
+    const base = { NODE_ENV: 'development', DATABASE_URL: productionEnv.DATABASE_URL, JWT_SECRET: productionEnv.JWT_SECRET, STORAGE_PROVIDER: 'r2' };
+    expect(() => validateEnv(base)).toThrow('R2_ACCOUNT_ID: is required when STORAGE_PROVIDER=r2');
+    expect(() => validateEnv({ ...base, R2_ACCOUNT_ID: 'account', R2_ACCESS_KEY_ID: 'access', R2_SECRET_ACCESS_KEY: 'secret', R2_BUCKET_NAME: 'private-files', R2_ENDPOINT: 'https://account.r2.cloudflarestorage.com' })).not.toThrow();
+    expect(() => validateEnv({ ...base, R2_ACCOUNT_ID: 'account', R2_ACCESS_KEY_ID: 'access', R2_SECRET_ACCESS_KEY: 'secret', R2_BUCKET_NAME: 'private-files', R2_ENDPOINT: 'http://account.r2.cloudflarestorage.com' })).toThrow('R2_ENDPOINT: must use HTTPS');
+  });
+
   it('treats blank optional settings in copied env templates as unset', () => {
     expect(() => validateEnv({
       NODE_ENV: 'development',
       DATABASE_URL: productionEnv.DATABASE_URL,
       JWT_SECRET: productionEnv.JWT_SECRET,
+      FILE_STORAGE_ENCRYPTION_KEY: productionEnv.FILE_STORAGE_ENCRYPTION_KEY,
       AUTH_COOKIE_SAME_SITE: '',
-      FILE_STORAGE_ENCRYPTION_KEY: '',
       EMAIL_PROVIDER_URL: '',
       EMAIL_PROVIDER_API_KEY: '',
       PAYU_MERCHANT_KEY: '',
@@ -37,6 +84,10 @@ describe('production environment security configuration', () => {
     expect(() => validateEnv({ ...productionEnv, PAYMENT_PROVIDER_MODE: 'sandbox' })).toThrow('sandbox mode is not allowed');
   });
 
+  it('rejects loopback API binding in production', () => {
+    expect(() => validateEnv({ ...productionEnv, API_HOST: '127.0.0.1' })).toThrow('API_HOST: must be 0.0.0.0 in production so Render can reach the API');
+  });
+
   it('requires live PayU in production and test PayU in staging', () => {
     const livePayu = { ...productionEnv, PAYMENT_PROVIDER_MODE: 'payu', PAYU_ENV: 'test', PAYU_MERCHANT_KEY: 'key', PAYU_MERCHANT_SALT: 'salt', PAYU_SUCCESS_URL: 'https://api.example.invalid/return', PAYU_FAILURE_URL: 'https://api.example.invalid/return', PUBLIC_APP_URL: 'https://app.example.invalid' };
     expect(() => validateEnv(livePayu)).toThrow('PAYU_ENV: must be explicitly set to production for live PayU');
@@ -45,11 +96,10 @@ describe('production environment security configuration', () => {
     expect(() => validateEnv({ ...livePayu, DEPLOYMENT_ENV: 'staging' })).not.toThrow();
   });
 
-  it('requires a complete email provider configuration in production', () => {
-    expect(() => validateEnv({ ...productionEnv, EMAIL_PROVIDER_URL: undefined })).toThrow('EMAIL_PROVIDER_URL and EMAIL_PROVIDER_API_KEY are required in production');
-    expect(() => validateEnv({ ...productionEnv, EMAIL_PROVIDER_API_KEY: undefined })).toThrow('EMAIL_PROVIDER_URL and EMAIL_PROVIDER_API_KEY are required in production');
+  it('allows tenant Google App Password configuration without global SMTP credentials in production', () => {
+    const { EMAIL_PROVIDER_URL: _url, EMAIL_PROVIDER_API_KEY: _key, ...tenantEmailEnv } = productionEnv;
+    expect(() => validateEnv(tenantEmailEnv)).not.toThrow();
   });
-
   it('rejects a production PayU environment outside production', () => {
     expect(() => validateEnv({
       NODE_ENV: 'development',
@@ -64,6 +114,7 @@ describe('production environment security configuration', () => {
       NODE_ENV: 'development',
       DATABASE_URL: productionEnv.DATABASE_URL,
       JWT_SECRET: productionEnv.JWT_SECRET,
+      FILE_STORAGE_ENCRYPTION_KEY: productionEnv.FILE_STORAGE_ENCRYPTION_KEY,
       PAYMENT_PROVIDER_MODE: 'payu',
       PAYU_ENV: 'test',
       PAYU_MERCHANT_KEY: 'test-merchant-key',
@@ -85,6 +136,7 @@ describe('production environment security configuration', () => {
       NODE_ENV: 'development',
       DATABASE_URL: productionEnv.DATABASE_URL,
       JWT_SECRET: productionEnv.JWT_SECRET,
+      FILE_STORAGE_ENCRYPTION_KEY: productionEnv.FILE_STORAGE_ENCRYPTION_KEY,
       EMAIL_PROVIDER_URL: 'https://mailer.example.invalid/send',
     })).toThrow('EMAIL_PROVIDER_API_KEY: must be configured together');
   });
@@ -119,7 +171,21 @@ describe('production environment security configuration', () => {
     expect(() => validateEnv({ ...productionEnv, FILE_STORAGE_ENCRYPTION_KEY: '' })).toThrow('FILE_STORAGE_ENCRYPTION_KEY');
   });
 
-  it.each(['PUBLIC_APP_URL', 'EMAIL_PROVIDER_URL', 'PAYU_SUCCESS_URL', 'PAYU_FAILURE_URL'] as const)(
+  it('requires the shared encryption key in production when Cloudinary is selected', () => {
+    expect(() => validateEnv({
+      ...productionEnv,
+      STORAGE_PROVIDER: 'cloudinary',
+      FILE_STORAGE_ENCRYPTION_KEY: '',
+    })).toThrow('FILE_STORAGE_ENCRYPTION_KEY: is required in production for encrypted application data');
+  });
+
+  it('fails fast in development when PostgreSQL file storage has no encryption key', () => {
+    const developmentEnv = { NODE_ENV: 'development', DATABASE_URL: productionEnv.DATABASE_URL, JWT_SECRET: productionEnv.JWT_SECRET };
+    expect(() => validateEnv(developmentEnv)).toThrow('FILE_STORAGE_ENCRYPTION_KEY: is required when STORAGE_PROVIDER=postgres');
+    expect(() => validateEnv({ ...developmentEnv, FILE_STORAGE_ENCRYPTION_KEY: 'a'.repeat(64) })).not.toThrow();
+  });
+
+  it.each(['PUBLIC_APP_URL', 'APP_URL', 'EMAIL_PROVIDER_URL', 'PAYU_SUCCESS_URL', 'PAYU_FAILURE_URL'] as const)(
     'requires %s to use HTTPS in production',
     (field) => {
       expect(() => validateEnv({ ...productionEnv, [field]: 'http://provider.example.invalid/path' })).toThrow(`${field} must use HTTPS`);

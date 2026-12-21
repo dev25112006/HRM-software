@@ -7,6 +7,7 @@ import { AttendanceModule } from '../attendance/attendance.module';
 import { LeaveModule } from '../leave/leave.module';
 import { PayrollModule } from '../payroll/payroll.module';
 import { EmployeeExperienceModule } from '../employee-experience/employee-experience.module';
+import { CommerceModule } from '../commerce/commerce.module';
 
-@Module({ imports: [PrismaModule, AttendanceModule, LeaveModule, PayrollModule, EmployeeExperienceModule], controllers: [EmployeeAiController], providers: [EmployeeAiService, EmployeeAiProviderService] })
+@Module({ imports: [PrismaModule, AttendanceModule, LeaveModule, PayrollModule, EmployeeExperienceModule, CommerceModule], controllers: [EmployeeAiController], providers: [EmployeeAiService, EmployeeAiProviderService] })
 export class AiModule {}

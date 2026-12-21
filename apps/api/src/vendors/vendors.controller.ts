@@ -1,7 +1,7 @@
 import { Body, Controller, Delete, Get, Param, Patch, Post, Query, Req, Res } from '@nestjs/common';
 import type { Response } from 'express';
 import { AuthenticatedRequest } from '../auth/auth.types';
-import { CreateVendorDto, UpdateVendorDto, VendorListQueryDto, VendorStatusDto } from './dto/vendor.dto';
+import { CreateVendorDto, CreateVendorPurchaseDto, UpdateVendorDto, VendorListQueryDto, VendorStatusDto } from './dto/vendor.dto';
 import { VendorsService } from './vendors.service';
 
 @Controller('vendors')
@@ -13,6 +13,12 @@ export class VendorsController {
 
   @Get('stats')
   stats(@Req() req: AuthenticatedRequest) { return this.vendors.stats(req.user!); }
+
+  @Post('purchases')
+  createPurchase(@Req() req: AuthenticatedRequest, @Body() dto: CreateVendorPurchaseDto) { return this.vendors.createPurchase(req.user!, dto); }
+
+  @Get('purchases/:id')
+  getPurchase(@Req() req: AuthenticatedRequest, @Param('id') id: string) { return this.vendors.getPurchase(req.user!, id); }
 
   @Get('export')
   async export(@Req() req: AuthenticatedRequest, @Query() query: VendorListQueryDto, @Res({ passthrough: true }) response: Response) {

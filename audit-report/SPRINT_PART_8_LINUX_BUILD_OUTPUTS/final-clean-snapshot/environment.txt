@@ -1,0 +1,7 @@
+Container image: node:20.19.5-bookworm-slim
+Image digest: sha256:9e70124bd00f47dd023e349cd587132ae61892acc0e47ed641416c3e18f401c3
+Node: v20.19.5
+pnpm: 10.5.2
+Host Docker engine: Linux x86_64
+DATABASE_URL: dummy localhost URL only; not connected to a database
+Snapshot excluded .git, environment files, logs, node_modules, and build/cache outputs

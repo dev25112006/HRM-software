@@ -2,6 +2,7 @@
 
 import { FormEvent, useCallback, useEffect, useState } from 'react';
 import { apiFetch } from '@/lib/http';
+import { localDateInputValue } from '@/lib/date-input';
 
 interface Candidate { id: string; firstName: string; lastName: string; }
 interface Job { id: string; title: string; }
@@ -29,6 +30,18 @@ function messageFrom(body: unknown, fallback: string) {
   return fallback;
 }
 
+function dateAfterDays(days: number) {
+  const date = new Date();
+  date.setDate(date.getDate() + days);
+  return localDateInputValue(date);
+}
+
+function dateOffset(value: string, days: number) {
+  const date = new Date(`${value}T00:00:00`);
+  date.setDate(date.getDate() + days);
+  return localDateInputValue(date);
+}
+
 export default function RecruitmentOffersPage() {
   const [offers, setOffers] = useState<Offer[]>([]);
   const [candidates, setCandidates] = useState<Candidate[]>([]);
@@ -38,8 +51,8 @@ export default function RecruitmentOffersPage() {
   const [jobOpeningId, setJobOpeningId] = useState('');
   const [designation, setDesignation] = useState('');
   const [salary, setSalary] = useState('');
-  const [joiningDate, setJoiningDate] = useState('');
-  const [expiryDate, setExpiryDate] = useState('');
+  const [joiningDate, setJoiningDate] = useState(() => dateAfterDays(30));
+  const [expiryDate, setExpiryDate] = useState(() => dateAfterDays(7));
   const [employeeChoices, setEmployeeChoices] = useState<Record<string, string>>({});
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -91,8 +104,8 @@ export default function RecruitmentOffersPage() {
       setJobOpeningId('');
       setDesignation('');
       setSalary('');
-      setJoiningDate('');
-      setExpiryDate('');
+      setJoiningDate(dateAfterDays(30));
+      setExpiryDate(dateAfterDays(7));
       await load();
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : 'Unable to create offer.');
@@ -186,10 +199,10 @@ export default function RecruitmentOffersPage() {
           <input required type="number" min="0.01" step="0.01" value={salary} onChange={(event) => setSalary(event.target.value)} className="rounded-md border px-3 py-2" />
         </label>
         <label className="grid gap-1 text-sm">Joining date
-          <input required type="date" value={joiningDate} onChange={(event) => setJoiningDate(event.target.value)} className="rounded-md border px-3 py-2" />
+          <input required type="date" min={expiryDate ? dateOffset(expiryDate, 1) : localDateInputValue()} value={joiningDate} onChange={(event) => setJoiningDate(event.target.value)} className="rounded-md border px-3 py-2" />
         </label>
         <label className="grid gap-1 text-sm">Offer expiry
-          <input required type="date" value={expiryDate} onChange={(event) => setExpiryDate(event.target.value)} className="rounded-md border px-3 py-2" />
+          <input required type="date" min={localDateInputValue()} max={joiningDate ? dateOffset(joiningDate, -1) : undefined} value={expiryDate} onChange={(event) => setExpiryDate(event.target.value)} className="rounded-md border px-3 py-2" />
         </label>
         <button disabled={busy || !candidates.length} className="rounded-md bg-blue-700 px-4 py-2 text-sm font-medium text-white disabled:opacity-50">
           Create offer

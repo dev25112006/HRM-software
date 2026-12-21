@@ -154,12 +154,28 @@ sets and receives them on its own API hostname.
 
 Production Render API configuration must include:
 
+- `NODE_ENV=production`, `DEPLOYMENT_ENV=staging` or `production`,
+  `PAYMENT_PROVIDER_MODE=disabled` or `payu`, and Render's assigned `PORT`.
+  Bind with `API_HOST=0.0.0.0`.
+- `DATABASE_URL` and a unique `JWT_SECRET` of at least 32 characters.
+- `FILE_STORAGE_ENCRYPTION_KEY`: required for encrypted application data in
+  every production deployment, including when Cloudinary or R2 is selected.
+  Use a stable, unique 64-character hexadecimal key and retain a secure backup.
 - `CORS_ORIGIN`: exact comma-separated HTTPS frontend origins; no wildcard or
   path. The API refuses production startup if this is missing or invalid.
 - `AUTH_COOKIE_SAME_SITE`: explicitly choose `lax`, `strict`, or `none` after
   confirming the frontend/API site relationship.
-- `JWT_SECRET` and other required secrets via Render's secret environment
-  settings; never put their values in this guide or repository.
+- An email transport: either HTTPS `EMAIL_PROVIDER_URL` plus
+  `EMAIL_PROVIDER_API_KEY`, or `SMTP_HOST`, `SMTP_PORT`, and `SMTP_FROM_EMAIL`.
+  If SMTP authentication is used, configure both `SMTP_USER` and
+  `SMTP_PASSWORD`. Email transport is required for production delivery.
+- Storage credentials conditional on `STORAGE_PROVIDER`: Cloudinary requires
+  `CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY`, and `CLOUDINARY_API_SECRET`;
+  R2 requires `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`,
+  `R2_BUCKET_NAME`, and HTTPS `R2_ENDPOINT`.
+
+Configure all credentials through Render's secret environment settings. Never
+put their values in this guide or repository. Blank strings count as unset.
 
 Browser requests use HttpOnly cookies with `credentials: include`; the global
 OriginGuard validates state-changing requests against the same exact origin

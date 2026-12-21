@@ -1,0 +1,125 @@
+'use client';
+
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { Check, Clock3, RefreshCw, Search, Users, X } from 'lucide-react';
+import { fetchDepartments } from '@/lib/employees';
+import * as A from '@/lib/attendance';
+
+type Action = 'PUNCH_IN' | 'PUNCH_OUT';
+
+function employeeName(employee: A.AdminAttendanceEmployee) {
+  return `${employee.user.firstName} ${employee.user.lastName}`.trim();
+}
+
+function stateFor(record: A.AttendanceRecord | null) {
+  if (!record) return 'Not punched in';
+  if (record.checkOutAt) return 'Punched out';
+  if (record.checkInAt) return record.status === 'LATE' ? 'Late · on duty' : 'On duty';
+  return record.status.replaceAll('_', ' ');
+}
+
+function eligible(employee: A.AdminAttendanceEmployee, action: Action) {
+  const record = employee.attendance;
+  return action === 'PUNCH_IN' ? !record : Boolean(record?.checkInAt && !record.checkOutAt);
+}
+
+export function AttendanceAdminActions({ canManage }: { canManage: boolean }) {
+  const [departments, setDepartments] = useState<Array<{ id: string; name: string }>>([]);
+  const [roster, setRoster] = useState<A.AdminAttendanceRoster | null>(null);
+  const [employeeId, setEmployeeId] = useState('');
+  const [departmentId, setDepartmentId] = useState('');
+  const [date, setDate] = useState('');
+  const [search, setSearch] = useState('');
+  const [appliedSearch, setAppliedSearch] = useState('');
+  const [page, setPage] = useState(1);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [confirmAction, setConfirmAction] = useState<Action | null>(null);
+  const [processing, setProcessing] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [success, setSuccess] = useState('');
+  const [bulkResult, setBulkResult] = useState<A.AdminBulkAttendanceResult | null>(null);
+
+  useEffect(() => { void fetchDepartments().then(setDepartments).catch((cause) => setError(cause instanceof Error ? cause.message : 'Departments could not be loaded.')); }, []);
+  useEffect(() => { const timer = window.setTimeout(() => { setPage(1); setAppliedSearch(search.trim()); }, 250); return () => window.clearTimeout(timer); }, [search]);
+
+  const load = useCallback(async () => {
+    setLoading(true); setError('');
+    try {
+      const next = await A.fetchAdminAttendanceRoster({ date: date || undefined, departmentId: departmentId || undefined, search: appliedSearch || undefined, page, pageSize: 100 });
+      setRoster(next);
+      if (!date) setDate(next.organizationDate);
+      if (!employeeId || !next.data.some((employee) => employee.id === employeeId)) setEmployeeId(next.data[0]?.id ?? '');
+    } catch (cause) { setError(cause instanceof Error ? cause.message : 'Attendance roster could not be loaded.'); }
+    finally { setLoading(false); }
+  }, [date, departmentId, appliedSearch, page, employeeId]);
+
+  useEffect(() => { if (canManage) void load(); else setLoading(false); }, [canManage, load]);
+  useEffect(() => { setSelectedIds([]); setBulkResult(null); }, [departmentId, appliedSearch, date, page]);
+
+  const employees = useMemo(() => roster?.data ?? [], [roster?.data]);
+  const selectedEmployee = employees.find((employee) => employee.id === employeeId);
+  const selectedRecord = selectedEmployee?.attendance ?? null;
+  const currentDate = Boolean(roster && date === roster.organizationDate);
+  const selectedEmployees = useMemo(() => employees.filter((employee) => selectedIds.includes(employee.id)), [employees, selectedIds]);
+  const onPageSelected = employees.length > 0 && employees.every((employee) => selectedIds.includes(employee.id));
+  const notEligibleCount = confirmAction ? selectedEmployees.filter((employee) => !eligible(employee, confirmAction)).length : 0;
+
+  const doIndividual = async (action: Action, target: A.AdminAttendanceEmployee) => {
+    setProcessing(true); setError(''); setSuccess(''); setBulkResult(null);
+    try {
+      await A.adminAttendancePunch(action, target.id);
+      setSuccess(`${action === 'PUNCH_IN' ? 'Punch-in' : 'Punch-out'} recorded for ${employeeName(target)}.`);
+      await load();
+    } catch (cause) { setError(cause instanceof Error ? cause.message : 'Attendance action failed.'); }
+    finally { setProcessing(false); }
+  };
+
+  const doBulk = async () => {
+    if (!confirmAction || !selectedIds.length) return;
+    setProcessing(true); setError(''); setSuccess('');
+    try {
+      const result = await A.bulkAdminAttendance(confirmAction, { employeeIds: selectedIds, ...(departmentId ? { departmentId } : {}) });
+      setBulkResult(result);
+      setSuccess(`${result.updated} updated · ${result.skipped} skipped · ${result.failed} failed.`);
+      setSelectedIds([]); setConfirmAction(null);
+      await load();
+    } catch (cause) { setError(cause instanceof Error ? cause.message : 'Bulk attendance action failed.'); }
+    finally { setProcessing(false); }
+  };
+
+  const correct = async () => {
+    if (!selectedRecord || !canManage) return;
+    const status = window.prompt('New attendance status: PRESENT, LATE, ABSENT, ON_LEAVE, HALF_DAY, or EARLY_LEAVE', selectedRecord.status);
+    if (!status) return;
+    const reason = window.prompt('Reason for this attendance correction (required):');
+    if (!reason || reason.trim().length < 3) { setError('Enter a correction reason with at least 3 characters.'); return; }
+    try { await A.updateAttendance(selectedRecord.id, { status: status.trim().toUpperCase() as A.AttendanceStatus, reason: reason.trim() }); setSuccess('Historical attendance correction saved.'); await load(); }
+    catch (cause) { setError(cause instanceof Error ? cause.message : 'Attendance correction failed.'); }
+  };
+
+  if (!canManage) return null;
+  return <section id="attendance-actions" className="overflow-hidden rounded-xl border border-border bg-card shadow-sm">
+    <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border px-5 py-4"><div><h2 className="font-semibold">Quick Attendance</h2><p className="mt-1 text-xs text-muted-foreground">Record administrative punches without employee photo or location capture.</p></div><button type="button" onClick={() => void load()} disabled={loading || processing} className="inline-flex h-9 items-center gap-2 rounded-lg border border-border px-3 text-sm hover:bg-muted disabled:opacity-60"><RefreshCw className="h-4 w-4"/>Refresh</button></div>
+    <div className="grid gap-4 p-4 xl:grid-cols-[minmax(250px,0.8fr)_minmax(0,1.8fr)]">
+      <div className="space-y-3">
+        <label className="relative block"><Search className="absolute left-3 top-3 h-4 w-4 text-muted-foreground"/><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search employees" className="h-10 w-full rounded-lg border border-border bg-background pl-9 pr-3 text-sm"/></label>
+        <label className="block text-xs font-medium text-muted-foreground">Department<select value={departmentId} onChange={(event) => { setDepartmentId(event.target.value); setPage(1); }} className="mt-1 h-10 w-full rounded-lg border border-border bg-background px-3 text-sm text-foreground"><option value="">All departments</option>{departments.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label>
+        <label className="block text-xs font-medium text-muted-foreground">Attendance date<input type="date" value={date} max={roster?.organizationDate} onChange={(event) => { setDate(event.target.value); setPage(1); }} className="mt-1 h-10 w-full rounded-lg border border-border bg-background px-3 text-sm text-foreground"/></label>
+        <label className="block text-xs font-medium text-muted-foreground">Employee<select value={employeeId} onChange={(event) => setEmployeeId(event.target.value)} className="mt-1 h-10 w-full rounded-lg border border-border bg-background px-3 text-sm text-foreground"><option value="">Select employee</option>{employees.map((employee) => <option key={employee.id} value={employee.id}>{employee.employeeId} · {employeeName(employee)}</option>)}</select></label>
+        <div className="rounded-xl border border-border bg-muted/30 p-4">
+          {loading ? <p className="text-sm text-muted-foreground">Loading attendance roster…</p> : selectedEmployee ? <><div className="flex items-start justify-between gap-3"><div><p className="font-semibold">{employeeName(selectedEmployee)}</p><p className="text-xs text-muted-foreground">{selectedEmployee.employeeId} · {selectedEmployee.department?.name ?? 'Unassigned'}</p></div><span className={`rounded-full px-2.5 py-1 text-xs font-semibold ${selectedRecord?.checkInAt && !selectedRecord.checkOutAt ? 'bg-success/10 text-success' : selectedRecord?.checkOutAt ? 'bg-muted text-muted-foreground' : 'bg-warning/10 text-warning'}`}>{stateFor(selectedRecord)}</span></div><p className="mt-3 text-xs text-muted-foreground">Punch in: {selectedRecord?.checkInAt ? new Date(selectedRecord.checkInAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '—'} <span className="mx-1">·</span> Punch out: {selectedRecord?.checkOutAt ? new Date(selectedRecord.checkOutAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '—'}</p><div className="mt-4 flex flex-wrap gap-2">{currentDate && !selectedRecord && <button type="button" disabled={processing} onClick={() => void doIndividual('PUNCH_IN', selectedEmployee)} className="inline-flex h-9 items-center gap-2 rounded-lg bg-success px-3 text-sm font-semibold text-white disabled:opacity-60"><Check className="h-4 w-4"/>Quick Punch-In</button>}{currentDate && selectedRecord?.checkInAt && !selectedRecord.checkOutAt && <button type="button" disabled={processing} onClick={() => void doIndividual('PUNCH_OUT', selectedEmployee)} className="inline-flex h-9 items-center gap-2 rounded-lg bg-primary px-3 text-sm font-semibold text-primary-foreground disabled:opacity-60"><Clock3 className="h-4 w-4"/>Quick Punch-Out</button>}{selectedRecord && <button type="button" onClick={() => void correct()} className="h-9 rounded-lg border border-border px-3 text-sm hover:bg-background">Correct record</button>}</div>{!currentDate && <p className="mt-3 text-xs text-warning">Quick punches use the organization’s current date. Use the correction action for historical changes.</p>}</> : <p className="text-sm text-muted-foreground">Select an employee to view the current attendance status.</p>}
+        </div>
+      </div>
+      <div className="min-w-0 rounded-xl border border-border">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border p-3"><div><p className="font-semibold">{departmentId ? `${departments.find((item) => item.id === departmentId)?.name ?? 'Department'} attendance` : 'Employee attendance'}</p><p className="text-xs text-muted-foreground">{roster ? `${roster.total} active employees · ${date} (${roster.timeZone})` : '—'}</p></div><label className="flex items-center gap-2 text-xs"><input type="checkbox" checked={onPageSelected} disabled={!employees.length || loading} onChange={(event) => setSelectedIds(event.target.checked ? [...new Set([...selectedIds, ...employees.map((employee) => employee.id)])] : selectedIds.filter((id) => !employees.some((employee) => employee.id === id)))} />Select all on page</label></div>
+        {selectedIds.length > 0 && <div className="flex flex-wrap items-center gap-2 border-b border-border bg-primary/5 px-3 py-2"><span className="mr-auto text-xs font-medium">{selectedIds.length} selected</span><button type="button" disabled={processing || !currentDate} onClick={() => setConfirmAction('PUNCH_IN')} className="rounded-lg bg-success px-3 py-2 text-xs font-semibold text-white disabled:opacity-50">Bulk Punch-In</button><button type="button" disabled={processing || !currentDate} onClick={() => setConfirmAction('PUNCH_OUT')} className="rounded-lg bg-primary px-3 py-2 text-xs font-semibold text-primary-foreground disabled:opacity-50">Bulk Punch-Out</button><button type="button" onClick={() => setSelectedIds([])} className="rounded-lg border border-border px-3 py-2 text-xs">Clear</button></div>}
+        <div className="max-h-[34rem] overflow-auto"><table className="w-full min-w-[650px] text-left text-sm"><thead className="sticky top-0 z-[1] bg-muted text-xs text-muted-foreground"><tr><th className="w-10 p-3"><span className="sr-only">Select</span></th><th className="p-3">Employee</th><th className="p-3">Department</th><th className="p-3">Status</th><th className="p-3">Punches</th><th className="p-3 text-right">Action</th></tr></thead><tbody className="divide-y divide-border">{employees.map((employee) => { const record = employee.attendance; return <tr key={employee.id} className="hover:bg-muted/30"><td className="p-3"><input aria-label={`Select ${employeeName(employee)}`} type="checkbox" checked={selectedIds.includes(employee.id)} onChange={(event) => setSelectedIds(event.target.checked ? [...selectedIds, employee.id] : selectedIds.filter((id) => id !== employee.id))}/></td><td className="p-3"><button type="button" onClick={() => setEmployeeId(employee.id)} className="text-left"><span className="block font-medium">{employeeName(employee)}</span><span className="text-xs text-muted-foreground">{employee.employeeId}</span></button></td><td className="p-3 text-muted-foreground">{employee.department?.name ?? '—'}</td><td className="p-3"><span className={`whitespace-nowrap rounded-full px-2 py-1 text-[11px] font-semibold ${record?.checkInAt && !record.checkOutAt ? 'bg-success/10 text-success' : record?.checkOutAt ? 'bg-muted text-muted-foreground' : 'bg-warning/10 text-warning'}`}>{stateFor(record)}</span></td><td className="p-3 text-xs text-muted-foreground">{record?.checkInAt ? new Date(record.checkInAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '—'} / {record?.checkOutAt ? new Date(record.checkOutAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '—'}</td><td className="p-3 text-right">{currentDate && !record ? <button type="button" disabled={processing} onClick={() => void doIndividual('PUNCH_IN', employee)} className="rounded-lg bg-success px-2.5 py-1.5 text-xs font-semibold text-white disabled:opacity-50">Punch-In</button> : currentDate && record?.checkInAt && !record.checkOutAt ? <button type="button" disabled={processing} onClick={() => void doIndividual('PUNCH_OUT', employee)} className="rounded-lg bg-primary px-2.5 py-1.5 text-xs font-semibold text-primary-foreground disabled:opacity-50">Punch-Out</button> : <span className="text-xs text-muted-foreground">—</span>}</td></tr>; })}{!loading && !employees.length && <tr><td colSpan={6} className="p-8 text-center text-sm text-muted-foreground">No active employees match this department and search.</td></tr>}</tbody></table></div>
+        <div className="flex items-center justify-between border-t border-border px-3 py-2 text-xs text-muted-foreground"><span>Page {roster?.page ?? page} of {Math.max(1, roster?.totalPages ?? 1)} · up to 100 employees per batch</span><div className="flex gap-2"><button type="button" disabled={page <= 1 || loading} onClick={() => setPage((value) => value - 1)} className="rounded border border-border px-2 py-1 disabled:opacity-40">Previous</button><button type="button" disabled={!roster || page >= roster.totalPages || loading} onClick={() => setPage((value) => value + 1)} className="rounded border border-border px-2 py-1 disabled:opacity-40">Next</button></div></div>
+      </div>
+    </div>
+    {error && <p role="alert" className="border-t border-danger/20 bg-danger/5 px-5 py-3 text-sm text-danger">{error}</p>}{success && <p role="status" className="border-t border-success/20 bg-success/5 px-5 py-3 text-sm text-success">{success}</p>}
+    {bulkResult && <div className="border-t border-border p-4"><p className="text-sm font-semibold">Bulk result · {bulkResult.updated} updated · {bulkResult.skipped} skipped · {bulkResult.failed} failed</p><ul className="mt-2 max-h-32 space-y-1 overflow-auto text-xs text-muted-foreground">{bulkResult.results.filter((result) => result.status !== 'UPDATED').map((result) => <li key={result.employeeId}>{employees.find((employee) => employee.id === result.employeeId)?.employeeId ?? result.employeeId}: {result.status.toLowerCase()} — {result.reason}</li>)}</ul></div>}
+    {confirmAction && <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/50 p-4" role="presentation"><div role="dialog" aria-modal="true" aria-labelledby="bulk-attendance-title" className="w-full max-w-lg rounded-2xl border border-border bg-card p-5 shadow-2xl"><div className="flex items-start justify-between gap-3"><div><h3 id="bulk-attendance-title" className="text-lg font-semibold">Confirm {confirmAction === 'PUNCH_IN' ? 'Bulk Punch-In' : 'Bulk Punch-Out'}</h3><p className="mt-1 text-sm text-muted-foreground">Review the employees before applying this attendance action.</p></div><button type="button" onClick={() => setConfirmAction(null)} aria-label="Close confirmation" className="rounded-lg p-2 hover:bg-muted"><X className="h-4 w-4"/></button></div><dl className="mt-4 grid grid-cols-2 gap-3 rounded-xl bg-muted/40 p-4 text-sm"><div><dt className="text-xs text-muted-foreground">Selected employees</dt><dd className="mt-1 font-semibold">{selectedIds.length}</dd></div><div><dt className="text-xs text-muted-foreground">Department</dt><dd className="mt-1 font-semibold">{departmentId ? departments.find((item) => item.id === departmentId)?.name : 'All departments'}</dd></div><div><dt className="text-xs text-muted-foreground">Attendance date</dt><dd className="mt-1 font-semibold">{date} · {roster?.timeZone}</dd></div><div><dt className="text-xs text-muted-foreground">Requested action</dt><dd className="mt-1 font-semibold">{confirmAction === 'PUNCH_IN' ? 'Punch-In' : 'Punch-Out'}</dd></div><div className="col-span-2 flex items-center gap-2 rounded-lg bg-warning/10 p-3 text-warning"><Users className="h-4 w-4 shrink-0"/><span>{notEligibleCount} selected employee(s) are already punched or otherwise ineligible and will be skipped or reported.</span></div></dl><div className="mt-5 flex justify-end gap-2"><button type="button" disabled={processing} onClick={() => setConfirmAction(null)} className="rounded-lg border border-border px-4 py-2 text-sm">Cancel</button><button type="button" disabled={processing} onClick={() => void doBulk()} className="rounded-lg bg-primary px-4 py-2 text-sm font-semibold text-primary-foreground disabled:opacity-60">{processing ? 'Processing…' : 'Confirm and process'}</button></div></div></div>}
+  </section>;
+}

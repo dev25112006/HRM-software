@@ -7,8 +7,11 @@ import {
   IsUUID,
   Matches,
   MaxLength,
+  ValidateNested,
 } from 'class-validator';
+import { Type } from 'class-transformer';
 import { EmploymentType, EmploymentStatus, Gender } from '@prisma/client';
+import { EmployeeProfileDetailsDto } from './employee-profile-details.dto';
 
 export class CreateEmployeeDto {
   @IsString()
@@ -23,6 +26,7 @@ export class CreateEmployeeDto {
 
   @IsOptional()
   @IsString()
+  @MaxLength(40)
   middleName?: string;
 
   @IsEmail()
@@ -80,5 +84,11 @@ export class CreateEmployeeDto {
 
   @IsOptional()
   @IsString()
+  @MaxLength(80)
   nationality?: string;
+
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => EmployeeProfileDetailsDto)
+  profileDetails?: EmployeeProfileDetailsDto;
 }

@@ -1,5 +1,7 @@
 'use client';
 
+import { formatCurrency } from '@/lib/currency';
+
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import * as P from '@/lib/platform';
 
@@ -8,7 +10,6 @@ function ProvisioningCard({ row, plans, onChanged }: { row: P.PaidProvisioning; 
   const [organizationEmail, setOrganizationEmail] = useState(row.organization.email ?? row.order.ownerEmail);
   const [adminFullName, setAdminFullName] = useState(row.order.ownerName);
   const [adminEmail, setAdminEmail] = useState(row.order.ownerEmail);
-  const [temporaryPassword, setTemporaryPassword] = useState('');
   const [planId, setPlanId] = useState(row.organization.tenantSubscription?.plan.id ?? row.order.plan.id);
   const [organizationStatus, setOrganizationStatus] = useState<'ACTIVE' | 'SUSPENDED' | 'CLOSED'>('ACTIVE');
   const [busy, setBusy] = useState(false);
@@ -20,9 +21,8 @@ function ProvisioningCard({ row, plans, onChanged }: { row: P.PaidProvisioning; 
   const create = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault(); setBusy(true); setError(''); setMessage('');
     try {
-      const result = await P.createProvisionedAdmin(row.order.id, { organizationName, organizationEmail, adminFullName, adminEmail, temporaryPassword: temporaryPassword || undefined, planId, organizationStatus });
-      setTemporaryPassword('');
-      setMessage(result.emailDelivery.status === 'SENT' ? 'Account created and welcome email accepted by the configured provider.' : result.emailDelivery.status === 'DEVELOPMENT_CAPTURED' ? 'Account created. Message captured in the development mailbox; no external email was sent.' : 'Account created, but welcome email delivery failed. You can retry below.');
+      const result = await P.createProvisionedAdmin(row.order.id, { organizationName, organizationEmail, adminFullName, adminEmail, planId, organizationStatus });
+      setMessage(result.emailDelivery.status === 'SENT' ? 'Account created. Password setup was requested, and the welcome email was accepted by the configured provider.' : result.emailDelivery.status === 'DEVELOPMENT_CAPTURED' ? 'Account created. Password setup was requested; the welcome message was captured in the development mailbox.' : 'Account created, but welcome email delivery failed. You can retry below.');
       await onChanged();
     } catch (cause) { setError(cause instanceof Error ? cause.message : 'Account provisioning failed.'); }
     finally { setBusy(false); }
@@ -32,7 +32,7 @@ function ProvisioningCard({ row, plans, onChanged }: { row: P.PaidProvisioning; 
     setBusy(true); setError(''); setMessage('');
     try {
       const result = await P.resendProvisionedAdminCredentials(row.order.id);
-      setMessage(result.emailDelivery.status === 'SENT' ? 'A new temporary password was issued and the welcome email was accepted by the configured provider.' : result.emailDelivery.status === 'DEVELOPMENT_CAPTURED' ? 'A new temporary password was issued. Message captured in the development mailbox; no external email was sent.' : 'A new temporary password was issued, but email delivery failed. Retry to issue another one.');
+      setMessage(result.emailDelivery.status === 'SENT' ? 'Password setup was requested, and the welcome email was accepted by the configured provider.' : result.emailDelivery.status === 'DEVELOPMENT_CAPTURED' ? 'Password setup was requested; the welcome message was captured in the development mailbox.' : 'Welcome email delivery failed. Retry to request another password setup link.');
       await onChanged();
     } catch (cause) { setError(cause instanceof Error ? cause.message : 'Credential delivery failed.'); }
     finally { setBusy(false); }
@@ -40,7 +40,7 @@ function ProvisioningCard({ row, plans, onChanged }: { row: P.PaidProvisioning; 
 
   return <article className="rounded-xl border border-border bg-card p-5 shadow-sm">
     <div className="flex flex-wrap items-start justify-between gap-4">
-      <div><h2 className="font-semibold">{row.organization.name}</h2><p className="mt-1 text-sm text-muted-foreground">Paid order {row.order.id} · {row.order.plan.name} · {new Intl.NumberFormat(undefined, { style: 'currency', currency: row.order.currency }).format(row.order.amountMinor / 100)}</p><p className="mt-1 text-xs text-muted-foreground">Payment verified {row.order.payments[0]?.verifiedAt ? new Date(row.order.payments[0].verifiedAt).toLocaleString() : '—'}</p></div>
+      <div><h2 className="font-semibold">{row.organization.name}</h2><p className="mt-1 text-sm text-muted-foreground">Paid order {row.order.id} · {row.order.plan.name} · {formatCurrency(row.order.amountMinor / 100, row.order.currency)}</p><p className="mt-1 text-xs text-muted-foreground">Payment verified {row.order.payments[0]?.verifiedAt ? new Date(row.order.payments[0].verifiedAt).toLocaleString() : '—'}</p></div>
       <span className="rounded-full bg-muted px-3 py-1 text-xs font-medium">{pending ? 'Account provisioning pending' : 'Admin account created'}</span>
     </div>
     {latestEmail && <p className="mt-3 text-sm text-muted-foreground">Latest welcome email: {latestEmail.status.toLowerCase().replaceAll('_', ' ')} · {new Date(latestEmail.createdAt).toLocaleString()}</p>}
@@ -52,12 +52,11 @@ function ProvisioningCard({ row, plans, onChanged }: { row: P.PaidProvisioning; 
       <label className="text-sm font-medium">Organization email<input required type="email" value={organizationEmail} onChange={(event) => setOrganizationEmail(event.target.value)} className="mt-1.5 w-full rounded-lg border border-border bg-background px-3 py-2" /></label>
       <label className="text-sm font-medium">Organization Admin full name<input required minLength={2} value={adminFullName} onChange={(event) => setAdminFullName(event.target.value)} className="mt-1.5 w-full rounded-lg border border-border bg-background px-3 py-2" /></label>
       <label className="text-sm font-medium">Admin login email<input required type="email" value={adminEmail} onChange={(event) => setAdminEmail(event.target.value)} className="mt-1.5 w-full rounded-lg border border-border bg-background px-3 py-2" /></label>
-      <label className="text-sm font-medium">Temporary password <span className="font-normal text-muted-foreground">(leave blank to generate)</span><input type="password" autoComplete="new-password" minLength={12} maxLength={128} value={temporaryPassword} onChange={(event) => setTemporaryPassword(event.target.value)} className="mt-1.5 w-full rounded-lg border border-border bg-background px-3 py-2" /></label>
       <label className="text-sm font-medium">Assigned subscription plan<select required value={planId} onChange={(event) => setPlanId(event.target.value)} className="mt-1.5 w-full rounded-lg border border-border bg-background px-3 py-2">{plans.map((plan) => <option key={plan.id} value={plan.id}>{plan.name}{plan.isActive ? '' : ' (inactive)'}</option>)}</select></label>
       <label className="text-sm font-medium">Organization status<select value={organizationStatus} onChange={(event) => setOrganizationStatus(event.target.value as typeof organizationStatus)} className="mt-1.5 w-full rounded-lg border border-border bg-background px-3 py-2"><option value="ACTIVE">Active</option><option value="SUSPENDED">Suspended</option><option value="CLOSED">Closed</option></select></label>
-      <p className="self-end text-xs text-muted-foreground">The initial password expires after 24 hours and must be changed on first sign-in. Only its hash is stored.</p>
+      <p className="self-end text-xs text-muted-foreground">The administrator receives a single-use password setup link that expires after one hour.</p>
       <button disabled={busy || !plans.length} className="rounded-lg bg-primary px-4 py-2.5 text-sm font-semibold text-primary-foreground disabled:opacity-50">{busy ? 'Creating account…' : 'Create organization account and send welcome email'}</button>
-    </form> : <div className="mt-4"><button disabled={busy} onClick={resend} className="rounded-lg border border-border px-4 py-2 text-sm font-medium hover:bg-muted disabled:opacity-50">{busy ? 'Issuing new credentials…' : 'Reset temporary password and retry welcome email'}</button><p className="mt-2 text-xs text-muted-foreground">Retrying invalidates the previous password, issues a new one, and does not create another account.</p></div>}
+    </form> : <div className="mt-4"><button disabled={busy} onClick={resend} className="rounded-lg border border-border px-4 py-2 text-sm font-medium hover:bg-muted disabled:opacity-50">{busy ? 'Sending password setup email…' : 'Resend password setup and welcome emails'}</button><p className="mt-2 text-xs text-muted-foreground">Resending invalidates any prior password setup links and does not create another account.</p></div>}
   </article>;
 }
 
@@ -75,7 +74,7 @@ export default function PlatformProvisioningPage() {
   useEffect(() => { void load(); }, [load]);
 
   return <section className="space-y-5">
-    <header><p className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">Platform administration</p><h1 className="mt-1 text-2xl font-semibold tracking-tight">Customer account provisioning</h1><p className="mt-2 max-w-3xl text-sm text-muted-foreground">Verified PayU purchases create a pending organization and subscription. Create the primary Organization Admin account here; no customer activation link is issued.</p></header>
+    <header><p className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">Platform administration</p><h1 className="mt-1 text-2xl font-semibold tracking-tight">Customer account provisioning</h1><p className="mt-2 max-w-3xl text-sm text-muted-foreground">Verified PayU purchases create a pending organization and subscription. Create the primary Organization Admin account here; password setup uses a single-use email link.</p></header>
     {error && <p role="alert" className="rounded-lg border border-border bg-muted p-3 text-sm">{error} <button onClick={() => { setLoading(true); void load(); }} className="ml-2 underline">Retry</button></p>}
     {loading ? <div className="h-48 animate-pulse rounded-xl bg-muted" /> : rows.length ? <div className="space-y-4">{rows.map((row) => <ProvisioningCard key={row.id} row={row} plans={plans} onChanged={load} />)}</div> : <div className="rounded-xl border border-dashed border-border p-8 text-center text-sm text-muted-foreground">No verified paid orders are awaiting account provisioning.</div>}
   </section>;

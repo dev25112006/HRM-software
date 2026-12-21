@@ -26,6 +26,16 @@ function createConcurrencyHarness(
     beforeEmployees?: () => Promise<void>;
     failCreateRecords?: boolean;
     onLockAcquired?: () => void;
+    employeeHireDate?: Date;
+    employmentRecords?: Array<{ effectiveFrom: Date; employmentStatus: string | null }>;
+    employmentStatus?: string;
+    salaryAssignments?: Array<Record<string, unknown>>;
+    salaryAssignmentsByEmployee?: Record<string, Array<Record<string, unknown>>>;
+    employees?: Array<Record<string, unknown>>;
+    periodMissing?: boolean;
+    failSalaryAssignmentQuery?: boolean;
+    completeAttendance?: boolean;
+    statutoryProfile?: Record<string, unknown> | null;
   } = {},
 ) {
   let status = initialStatus;
@@ -34,29 +44,46 @@ function createConcurrencyHarness(
   let activeLocks = 0;
   let maximumActiveLocks = 0;
   let employeeQueryCount = 0;
+  let lastEmployeeWhere: unknown;
+  let lastPayrollDeleteWhere: unknown;
   let lastTransaction: {
     payrollRecord: { deleteMany: jest.Mock; createMany: jest.Mock };
-    payrollPeriod: { update: jest.Mock };
+    payrollPeriod: { update: jest.Mock; findFirst: jest.Mock };
+    $executeRaw: jest.Mock;
     $queryRaw: jest.Mock;
   } | undefined;
 
   const employeeProfile = {
-    findMany: jest.fn(async () => {
+    findMany: jest.fn(async ({ where }: { where: unknown }) => {
+      lastEmployeeWhere = where;
       employeeQueryCount++;
       await options.beforeEmployees?.();
-      return [{ id: 'employee-1', employeeId: 'EMP-1' }];
+      const allEmployees = options.employees ?? [{ id: 'employee-1', employeeId: 'EMP-1', user: { firstName: 'Ada', lastName: 'Lovelace' }, hireDate: options.employeeHireDate, employmentStatus: options.employmentStatus ?? 'ACTIVE', employmentRecords: options.employmentRecords ?? [] }];
+      const ids = (where as { id?: { in?: string[] } }).id?.in;
+      return ids ? allEmployees.filter((employee) => ids.includes(String(employee.id))) : allEmployees;
     }),
   };
+  const organization = { findUnique: jest.fn().mockResolvedValue({ settings: {} }) };
+  const organizationHoliday = { findMany: jest.fn().mockResolvedValue([]) };
   const employeeSalaryAssignment = {
-    findMany: jest.fn().mockResolvedValue([{
-      salaryStructure: {
-        currency: 'USD',
-        monthlyBaseSalary: new Prisma.Decimal('1000.00'),
-        components: [],
-      },
-    }]),
+    findMany: jest.fn().mockImplementation(async ({ where }: { where: { employeeProfileId: string } }) => {
+      if (options.failSalaryAssignmentQuery) throw new Error('database unavailable');
+      return options.salaryAssignmentsByEmployee?.[where.employeeProfileId] ?? options.salaryAssignments ?? [{
+        id: 'assignment-1',
+        effectiveFrom: new Date('2024-02-01T00:00:00.000Z'),
+        effectiveTo: null,
+        monthlyBaseSalaryOverride: null,
+        salaryStructure: {
+          id: 'structure-1',
+          name: 'Monthly',
+          currency: 'USD',
+          monthlyBaseSalary: new Prisma.Decimal('1000.00'),
+          components: [],
+        },
+      }];
+    }),
   };
-  const attendanceRecord = { findMany: jest.fn().mockResolvedValue([]) };
+  const attendanceRecord = { findMany: jest.fn().mockImplementation(async ({ where }: { where: { employeeProfileId: string } }) => options.completeAttendance ? Array.from({ length: 29 }, (_, index) => new Date(Date.UTC(2024, 1, index + 1))).filter((date) => ![0, 6].includes(date.getUTCDay())).map((date) => ({ date, employeeProfileId: where.employeeProfileId, status: 'PRESENT' })) : []) };
   const leaveApplication = { findMany: jest.fn().mockResolvedValue([]) };
   const auditLog = { create: jest.fn().mockResolvedValue(undefined) };
 
@@ -66,6 +93,7 @@ function createConcurrencyHarness(
       const originalRecords = records;
       let releaseLock: (() => void) | undefined;
       const tx = {
+        $executeRaw: jest.fn().mockResolvedValue(0),
         $queryRaw: jest.fn(async (query: TemplateStringsArray) => {
           if (!query.join(' ').includes('FOR UPDATE')) {
             throw new Error('Payroll period transactions must take a row-level lock');
@@ -84,7 +112,7 @@ function createConcurrencyHarness(
           return [{ id: 'period-1' }];
         }),
         payrollPeriod: {
-          findFirst: jest.fn().mockImplementation(async () => ({
+          findFirst: jest.fn().mockImplementation(async () => options.periodMissing ? null : ({
             id: 'period-1',
             status,
             startDate: new Date('2024-02-01T00:00:00.000Z'),
@@ -96,11 +124,18 @@ function createConcurrencyHarness(
           }),
         },
         employeeProfile,
+        organization,
+        organizationPayrollStatutoryProfile: { findUnique: jest.fn().mockResolvedValue(options.statutoryProfile === undefined ? { state: 'Test State', taxYear: '2026-27', pfApplicable: false, esiApplicable: false, professionTaxApplicable: false, tdsApplicable: false } : options.statutoryProfile) },
+        employeePayrollPrivateDetails: { findUnique: jest.fn().mockResolvedValue(null) },
+        organizationHoliday,
+        employeeShiftAssignment: { findMany: jest.fn().mockResolvedValue([]) },
         employeeSalaryAssignment,
         attendanceRecord,
         leaveApplication,
         payrollRecord: {
-          deleteMany: jest.fn().mockImplementation(async () => {
+          findMany: jest.fn().mockResolvedValue([]),
+          deleteMany: jest.fn().mockImplementation(async ({ where }: { where: unknown }) => {
+            lastPayrollDeleteWhere = where;
             records = [];
             return { count: 1 };
           }),
@@ -132,15 +167,61 @@ function createConcurrencyHarness(
     getRecords: () => records,
     getMaximumActiveLocks: () => maximumActiveLocks,
     getEmployeeQueryCount: () => employeeQueryCount,
+    getLastEmployeeWhere: () => lastEmployeeWhere,
+    getLastPayrollDeleteWhere: () => lastPayrollDeleteWhere,
     getLastTransaction: () => lastTransaction,
   };
 }
 
 describe('PayrollService', () => {
+  it('reports active headcount separately from employees eligible for payroll', async () => {
+    const payrollPeriod = {
+      groupBy: jest.fn().mockResolvedValue([{ status: PayrollPeriodStatus.DRAFT, _count: { _all: 2 } }]),
+      findFirst: jest.fn().mockResolvedValue(null),
+    };
+    const employeeProfile = { count: jest.fn().mockResolvedValueOnce(4).mockResolvedValueOnce(7) };
+    const service = new PayrollService({ payrollPeriod, employeeProfile } as unknown as PrismaService);
+
+    await expect(service.dashboard(user)).resolves.toEqual({
+      activeSalaryAssignments: 4,
+      totalActiveEmployees: 7,
+      periods: { DRAFT: 2 },
+      latestPeriod: null,
+    });
+    expect(employeeProfile.count).toHaveBeenNthCalledWith(1, expect.objectContaining({
+      where: expect.objectContaining({ organizationId: 'org-1', employmentStatus: 'ACTIVE' }),
+    }));
+    expect(employeeProfile.count).toHaveBeenNthCalledWith(2, {
+      where: { organizationId: 'org-1', deletedAt: null, employmentStatus: 'ACTIVE' },
+    });
+  });
+
+  it('rejects unsupported currency codes before creating salary structures', async () => {
+    const tx = {
+      salaryStructure: { create: jest.fn() },
+      auditLog: { create: jest.fn() },
+    };
+    const prisma = {
+      $transaction: jest.fn((callback: (client: typeof tx) => Promise<unknown>) => callback(tx)),
+    } as unknown as PrismaService;
+    const service = new PayrollService(prisma);
+
+    await expect(service.createSalaryStructure(user, {
+      name: 'Invalid currency',
+      currency: 'ZZZ',
+      monthlyBaseSalary: '1000',
+    })).rejects.toThrow('Select a supported ISO 4217 currency');
+    expect(prisma.$transaction).not.toHaveBeenCalled();
+  });
+
   it('uses decimal arithmetic and avoids double-counting unpaid leave and attendance', async () => {
     const savedRecords: Array<Record<string, unknown>> = [];
     const tx = {
       $queryRaw: jest.fn().mockResolvedValue([{ id: 'period-1' }]),
+      organization: { findUnique: jest.fn().mockResolvedValue({ settings: {} }) },
+      organizationPayrollStatutoryProfile: { findUnique: jest.fn().mockResolvedValue({ state: 'Test State', taxYear: '2023-24', pfApplicable: false, esiApplicable: false, professionTaxApplicable: false, tdsApplicable: false }) },
+      organizationHoliday: { findMany: jest.fn().mockResolvedValue([{ date: new Date('2024-02-04T00:00:00.000Z'), paid: true, branchId: null, departmentId: null }, { date: new Date('2024-02-05T00:00:00.000Z'), paid: false, branchId: null, departmentId: null }]) },
+      employeeShiftAssignment: { findMany: jest.fn().mockResolvedValue([]) },
       payrollPeriod: {
         findFirst: jest.fn().mockResolvedValue({
           id: 'period-1',
@@ -150,12 +231,18 @@ describe('PayrollService', () => {
         }),
         update: jest.fn().mockResolvedValue({ id: 'period-1', status: PayrollPeriodStatus.CALCULATED }),
       },
-      employeeProfile: {
-        findMany: jest.fn().mockResolvedValue([{ id: 'employee-1', employeeId: 'EMP-1' }]),
+        employeeProfile: {
+        findMany: jest.fn().mockResolvedValue([{ id: 'employee-1', employeeId: 'EMP-1', hireDate: new Date('2024-02-01T00:00:00.000Z') }]),
       },
       employeeSalaryAssignment: {
         findMany: jest.fn().mockResolvedValue([{
+          id: 'assignment-1',
+          effectiveFrom: new Date('2024-02-01T00:00:00.000Z'),
+          effectiveTo: null,
+          monthlyBaseSalaryOverride: null,
           salaryStructure: {
+            id: 'structure-1',
+            name: 'Monthly',
             currency: 'USD',
             monthlyBaseSalary: new Prisma.Decimal('1000.00'),
             components: [
@@ -173,17 +260,21 @@ describe('PayrollService', () => {
       },
       attendanceRecord: {
         findMany: jest.fn().mockResolvedValue([
+          ...Array.from({ length: 29 }, (_, index) => new Date(Date.UTC(2024, 1, index + 1)))
+            .filter((date) => ![0, 6].includes(date.getUTCDay()))
+            .map((date) => ({ date, status: 'PRESENT' })),
           { date: new Date('2024-02-02T00:00:00.000Z'), status: 'ABSENT' },
           { date: new Date('2024-02-03T00:00:00.000Z'), status: 'HALF_DAY' },
+          { date: new Date('2024-02-04T00:00:00.000Z'), status: 'ABSENT' },
+          { date: new Date('2024-02-06T00:00:00.000Z'), status: 'ABSENT' },
         ]),
       },
       leaveApplication: {
-        findMany: jest.fn().mockResolvedValue([{
-          startDate: new Date('2024-02-02T00:00:00.000Z'),
-          endDate: new Date('2024-02-02T00:00:00.000Z'),
-          halfDayPeriod: 'FULL_DAY',
-          daysRequested: new Prisma.Decimal('1.00'),
-        }]),
+        findMany: jest.fn().mockResolvedValue([
+          { startDate: new Date('2024-02-02T00:00:00.000Z'), endDate: new Date('2024-02-02T00:00:00.000Z'), halfDayPeriod: 'FULL_DAY', daysRequested: new Prisma.Decimal('1.00'), leaveType: { paid: false } },
+          { startDate: new Date('2024-02-06T00:00:00.000Z'), endDate: new Date('2024-02-06T00:00:00.000Z'), halfDayPeriod: 'FULL_DAY', daysRequested: new Prisma.Decimal('1.00'), leaveType: { paid: true } },
+          { startDate: new Date('2024-02-03T00:00:00.000Z'), endDate: new Date('2024-02-03T00:00:00.000Z'), halfDayPeriod: 'FULL_DAY', daysRequested: new Prisma.Decimal('1.00'), leaveType: { paid: false } },
+        ]),
       },
       payrollRecord: {
         deleteMany: jest.fn(),
@@ -204,13 +295,22 @@ describe('PayrollService', () => {
     expect(result.recordCount).toBe(1);
     expect(tx.$queryRaw).toHaveBeenCalledTimes(1);
     expect(savedRecords[0]).toEqual(expect.objectContaining({
-      basePay: new Prisma.Decimal('948.28'),
-      grossEarnings: new Prisma.Decimal('1043.11'),
-      totalDeductions: new Prisma.Decimal('18.97'),
-      netPay: new Prisma.Decimal('1024.14'),
-      unpaidDays: new Prisma.Decimal('1.5'),
+      basePay: new Prisma.Decimal('931.03'),
+      grossEarnings: new Prisma.Decimal('1024.13'),
+      totalDeductions: new Prisma.Decimal('18.62'),
+      netPay: new Prisma.Decimal('1005.51'),
+      unpaidDays: new Prisma.Decimal('2.0'),
     }));
     expect(tx.payrollRecord.createMany).toHaveBeenCalledTimes(1);
+    const details = savedRecords[0]?.calculationDetails as { attendanceEvents?: Array<{ date: string; deductionApplied: boolean }>; attendanceIssues?: Array<{ date: string; reason: string }>; paidHolidayDates?: string[]; unpaidHolidayDates?: string[]; unpaidHolidayCount?: number };
+    expect(details.attendanceEvents).toHaveLength(4);
+    expect(details.attendanceEvents?.find((event) => event.date === '2024-02-04')?.deductionApplied).toBe(false);
+    expect(details.attendanceEvents?.find((event) => event.date === '2024-02-06')?.deductionApplied).toBe(false);
+    expect(details.paidHolidayDates).toEqual(['2024-02-04']);
+    expect(details.unpaidHolidayDates).toEqual(['2024-02-05']);
+    expect(details.unpaidHolidayCount).toBe(1);
+    expect(details.attendanceIssues).toEqual([]);
+    expect(details.attendanceIssues?.some((issue) => issue.date === '2024-02-03')).toBe(false);
     expect(tx.auditLog.create).toHaveBeenCalledWith(expect.objectContaining({
       data: expect.objectContaining({ action: 'payroll.period.calculate', organizationId: 'org-1' }),
     }));
@@ -236,6 +336,23 @@ describe('PayrollService', () => {
     expect(tx.auditLog.create).not.toHaveBeenCalled();
   });
 
+  it('blocks finalization while calculated records have unresolved attendance gaps', async () => {
+    const tx = {
+      $queryRaw: jest.fn().mockResolvedValue([{ id: 'period-1' }]),
+      payrollPeriod: {
+        findFirst: jest.fn().mockResolvedValue({ id: 'period-1', status: PayrollPeriodStatus.APPROVED }),
+        update: jest.fn(),
+      },
+      payrollRecord: { findMany: jest.fn().mockResolvedValue([{ employeeProfileId: 'employee-1', calculationDetails: { attendanceIssues: [{ date: '2024-02-01', reason: 'MISSING_ATTENDANCE' }] } }]) },
+      auditLog: { create: jest.fn() },
+    };
+    const prisma = { $transaction: jest.fn((callback: (client: typeof tx) => Promise<unknown>) => callback(tx)) } as unknown as PrismaService;
+    const service = new PayrollService(prisma);
+
+    await expect(service.transitionPayrollPeriod(user, 'period-1', 'FINALIZED')).rejects.toThrow('missing workday attendance');
+    expect(tx.payrollPeriod.update).not.toHaveBeenCalled();
+  });
+
   it('holds the period lock while calculating before concurrent review, approval and finalization', async () => {
     const employeesStarted = deferred<void>();
     const continueCalculation = deferred<void>();
@@ -259,6 +376,157 @@ describe('PayrollService', () => {
     expect(harness.getMaximumActiveLocks()).toBe(1);
     expect(harness.getStatus()).toBe(PayrollPeriodStatus.FINALIZED);
     expect(harness.getLastTransaction()?.$queryRaw).toBeDefined();
+  });
+
+  it('prorates a mid-month joiner by eligible calendar days', async () => {
+    const harness = createConcurrencyHarness(PayrollPeriodStatus.DRAFT, { employeeHireDate: new Date('2024-02-15T00:00:00.000Z'), completeAttendance: true });
+    await harness.service.calculatePayrollPeriod(user, 'period-1');
+    expect(harness.getRecords()[0]).toEqual(expect.objectContaining({ basePay: new Prisma.Decimal('517.24') }));
+  });
+
+  it('blocks payroll calculation with a clear error when mandatory workday attendance is missing', async () => {
+    const harness = createConcurrencyHarness(PayrollPeriodStatus.DRAFT, { employeeHireDate: new Date('2024-02-01T00:00:00.000Z') });
+    await expect(harness.service.calculatePayrollPeriod(user, 'period-1')).rejects.toThrow(/missing attendance.*Resolve attendance before calculating payroll/i);
+    expect(harness.getStatus()).toBe(PayrollPeriodStatus.DRAFT);
+    expect(harness.getRecords()).toEqual([{ id: 'existing-record' }]);
+  });
+
+  it('previews with the shared calculator in a read-only transaction and leaves payroll state untouched', async () => {
+    const harness = createConcurrencyHarness(PayrollPeriodStatus.DRAFT);
+    const result = await harness.service.previewPayrollPeriod(user, 'period-1', ['employee-1']);
+    const tx = harness.getLastTransaction();
+
+    expect(result).toMatchObject({
+      mutating: false,
+      summary: { selectedEmployees: 1, estimatedGross: '1000.00', estimatedDeductions: '0.00', estimatedNet: '1000.00' },
+      employees: [{ employeeProfileId: 'employee-1', status: 'READY', netPay: '1000.00' }],
+    });
+    expect(tx?.$executeRaw).toHaveBeenCalledTimes(1);
+    expect(tx?.$executeRaw.mock.invocationCallOrder[0]).toBeLessThan(tx?.payrollPeriod.findFirst.mock.invocationCallOrder[0]);
+    expect(tx?.payrollRecord.deleteMany).not.toHaveBeenCalled();
+    expect(tx?.payrollRecord.createMany).not.toHaveBeenCalled();
+    expect(tx?.payrollPeriod.update).not.toHaveBeenCalled();
+    expect(harness.getStatus()).toBe(PayrollPeriodStatus.DRAFT);
+    expect(harness.getRecords()).toEqual([{ id: 'existing-record' }]);
+
+    const generationHarness = createConcurrencyHarness(PayrollPeriodStatus.DRAFT);
+    await generationHarness.service.calculatePayrollPeriod(user, 'period-1', ['employee-1']);
+    const generated = generationHarness.getRecords()[0];
+    expect(result.employees[0]).toMatchObject({
+      employeeName: 'Ada Lovelace',
+      grossEarnings: (generated?.grossEarnings as Prisma.Decimal).toFixed(2),
+      deductions: (generated?.totalDeductions as Prisma.Decimal).toFixed(2),
+      netPay: (generated?.netPay as Prisma.Decimal).toFixed(2),
+      calculationDetails: generated?.calculationDetails,
+    });
+  });
+
+  it('returns one preview entry for each selected employee and separates ready amounts from blocked employees', async () => {
+    const employees = [
+      { id: 'employee-1', employeeId: 'EMP-1', user: { firstName: 'Ada', lastName: 'Lovelace' }, hireDate: new Date('2024-02-01T00:00:00.000Z'), employmentStatus: 'ACTIVE', employmentRecords: [] },
+      { id: 'employee-2', employeeId: 'EMP-2', user: { firstName: 'Grace', lastName: 'Hopper' }, hireDate: new Date('2024-02-01T00:00:00.000Z'), employmentStatus: 'ACTIVE', employmentRecords: [] },
+    ];
+    const harness = createConcurrencyHarness(PayrollPeriodStatus.DRAFT, {
+      employees,
+      salaryAssignmentsByEmployee: { 'employee-2': [] },
+      completeAttendance: true,
+    });
+    const result = await harness.service.previewPayrollPeriod(user, 'period-1', ['employee-1', 'employee-2']);
+
+    expect(result.employees).toHaveLength(2);
+    expect(result.employees).toEqual(expect.arrayContaining([
+      expect.objectContaining({ employeeId: 'EMP-1', employeeName: 'Ada Lovelace', status: 'READY' }),
+      expect.objectContaining({ employeeId: 'EMP-2', employeeName: 'Grace Hopper', status: 'BLOCKED', blockingIssues: [expect.objectContaining({ code: 'MISSING_SALARY_ASSIGNMENT' })] }),
+    ]));
+    expect(result.summary).toMatchObject({ selectedEmployees: 2, readyEmployees: 1, blockedEmployees: 1, estimatedNet: '1000.00', totalsIncludeReadyEmployeesOnly: true });
+  });
+
+  it('reports salary coverage gaps and overlaps as employee-specific blockers', async () => {
+    const assignment = (id: string, from: string, to: string | null) => ({
+      id,
+      effectiveFrom: new Date(`${from}T00:00:00.000Z`),
+      effectiveTo: to ? new Date(`${to}T00:00:00.000Z`) : null,
+      monthlyBaseSalaryOverride: null,
+      salaryStructure: { id: `structure-${id}`, name: id, currency: 'USD', monthlyBaseSalary: new Prisma.Decimal('1000'), components: [] },
+    });
+    const gap = createConcurrencyHarness(PayrollPeriodStatus.DRAFT, { salaryAssignments: [assignment('gap', '2024-02-10', null)] });
+    await expect(gap.service.previewPayrollPeriod(user, 'period-1', ['employee-1'])).resolves.toMatchObject({ employees: [{ status: 'BLOCKED', blockingIssues: [expect.objectContaining({ code: 'SALARY_ASSIGNMENT_COVERAGE_GAP' })] }] });
+
+    const overlap = createConcurrencyHarness(PayrollPeriodStatus.DRAFT, { salaryAssignments: [assignment('first', '2024-02-01', '2024-02-20'), assignment('second', '2024-02-15', null)] });
+    await expect(overlap.service.previewPayrollPeriod(user, 'period-1', ['employee-1'])).resolves.toMatchObject({ employees: [{ status: 'BLOCKED', blockingIssues: [expect.objectContaining({ code: 'SALARY_ASSIGNMENT_OVERLAP' })] }] });
+  });
+
+  it('does not silently skip an employee with no eligible employment days', async () => {
+    const harness = createConcurrencyHarness(PayrollPeriodStatus.DRAFT, { employmentStatus: 'TERMINATED' });
+    const result = await harness.service.previewPayrollPeriod(user, 'period-1', ['employee-1']);
+    expect(result.employees).toMatchObject([{ status: 'BLOCKED', blockingIssues: [expect.objectContaining({ code: 'NO_ELIGIBLE_EMPLOYMENT_DAYS' })] }]);
+  });
+
+  it('rejects selected employee IDs outside the tenant and invalid payroll period IDs', async () => {
+    const foreignEmployee = createConcurrencyHarness(PayrollPeriodStatus.DRAFT);
+    await expect(foreignEmployee.service.previewPayrollPeriod(user, 'period-1', ['foreign-tenant-id'])).rejects.toThrow('not found in this organization');
+    const invalidPeriod = createConcurrencyHarness(PayrollPeriodStatus.DRAFT, { periodMissing: true });
+    await expect(invalidPeriod.service.previewPayrollPeriod(user, 'period-1', ['employee-1'])).rejects.toThrow('Payroll period not found');
+  });
+
+  it('propagates database failures instead of reporting employee blockers', async () => {
+    const harness = createConcurrencyHarness(PayrollPeriodStatus.DRAFT, { failSalaryAssignmentQuery: true });
+    await expect(harness.service.previewPayrollPeriod(user, 'period-1', ['employee-1'])).rejects.toThrow('database unavailable');
+  });
+
+  it('blocks statutory calculations when organization applicability is not configured and when enabled schemes lack verified rules', async () => {
+    const missing = createConcurrencyHarness(PayrollPeriodStatus.DRAFT, { statutoryProfile: null });
+    const missingResult = await missing.service.previewPayrollPeriod(user, 'period-1', ['employee-1']);
+    expect(missingResult.employees[0]?.blockingIssues).toContainEqual(expect.objectContaining({ code: 'ORGANIZATION_STATUTORY_CONFIGURATION_MISSING' }));
+    await expect(missing.service.calculatePayrollPeriod(user, 'period-1', ['employee-1'])).rejects.toThrow('Payroll generation is blocked');
+
+    const enabled = createConcurrencyHarness(PayrollPeriodStatus.DRAFT, { statutoryProfile: { state: 'Unspecified state', taxYear: '2026-27', pfApplicable: true, esiApplicable: true, professionTaxApplicable: true, tdsApplicable: true } });
+    const enabledResult = await enabled.service.previewPayrollPeriod(user, 'period-1', ['employee-1']);
+    expect(enabledResult.employees[0]?.blockingIssues.map((issue: { code: string }) => issue.code)).toEqual(expect.arrayContaining(['PF_VERIFIED_RULES_UNAVAILABLE', 'ESI_VERIFIED_RULES_UNAVAILABLE', 'PT_VERIFIED_RULES_UNAVAILABLE', 'TDS_VERIFIED_RULES_UNAVAILABLE', 'EMPLOYEE_TAX_REGIME_MISSING']));
+    await expect(enabled.service.calculatePayrollPeriod(user, 'period-1', ['employee-1'])).rejects.toThrow('Payroll generation is blocked');
+  });
+
+  it('includes the effective exit date as the final payable calendar day', async () => {
+    const harness = createConcurrencyHarness(PayrollPeriodStatus.DRAFT, {
+      employeeHireDate: new Date('2024-02-01T00:00:00.000Z'),
+      employmentStatus: 'TERMINATED',
+      employmentRecords: [{ effectiveFrom: new Date('2024-02-15T00:00:00.000Z'), employmentStatus: 'TERMINATED' }],
+      completeAttendance: true,
+    });
+    await harness.service.calculatePayrollPeriod(user, 'period-1');
+    expect(harness.getRecords()[0]).toEqual(expect.objectContaining({ basePay: new Prisma.Decimal('517.24') }));
+  });
+
+  it('splits a payroll calculation across sequential salary assignments', async () => {
+    const assignment = (id: string, effectiveFrom: string, effectiveTo: string | null, salary: string) => ({
+      id,
+      effectiveFrom: new Date(`${effectiveFrom}T00:00:00.000Z`),
+      effectiveTo: effectiveTo ? new Date(`${effectiveTo}T00:00:00.000Z`) : null,
+      monthlyBaseSalaryOverride: null,
+      salaryStructure: { id: `structure-${id}`, name: id, currency: 'USD', monthlyBaseSalary: new Prisma.Decimal(salary), components: [] },
+    });
+    const harness = createConcurrencyHarness(PayrollPeriodStatus.DRAFT, {
+      salaryAssignments: [assignment('first', '2024-02-01', '2024-02-14', '1000'), assignment('second', '2024-02-15', null, '2000')],
+    });
+
+    await harness.service.calculatePayrollPeriod(user, 'period-1');
+
+    expect(harness.getRecords()[0]).toEqual(expect.objectContaining({
+      basePay: new Prisma.Decimal('1517.24'),
+      salaryStructureId: 'structure-first',
+    }));
+    const details = harness.getRecords()[0]?.calculationDetails as { salarySegments?: Array<{ effectiveFrom: string; effectiveTo: string; monthlyBaseSalary: string }> };
+    expect(details.salarySegments).toEqual([
+      expect.objectContaining({ effectiveFrom: '2024-02-01', effectiveTo: '2024-02-14', monthlyBaseSalary: '1000.00' }),
+      expect.objectContaining({ effectiveFrom: '2024-02-15', effectiveTo: '2024-02-29', monthlyBaseSalary: '2000.00' }),
+    ]);
+  });
+
+  it('scopes calculation and record replacement to selected employees', async () => {
+    const harness = createConcurrencyHarness(PayrollPeriodStatus.DRAFT);
+    await harness.service.calculatePayrollPeriod(user, 'period-1', ['employee-1']);
+    expect(harness.getLastEmployeeWhere()).toEqual(expect.objectContaining({ id: { in: ['employee-1'] } }));
+    expect(harness.getLastPayrollDeleteWhere()).toEqual(expect.objectContaining({ employeeProfileId: { in: ['employee-1'] } }));
   });
 
   it('serializes a calculation attempted concurrently with approval of a reviewed period', async () => {
@@ -341,5 +609,132 @@ describe('PayrollService', () => {
     };
     const result = await new PayrollService(prisma as unknown as PrismaService).findMyPayrollRecords(user);
     expect(result[0]).toMatchObject({ id: 'record-1', payslipDetailLevel: 'DETAILED', calculationDetails: breakdown });
+  });
+
+  it('converts an annual salary to the monthly payroll-engine base without altering the entered amount', async () => {
+    let createdAssignment: Record<string, unknown> | undefined;
+    const tx = {
+      $queryRaw: jest.fn().mockResolvedValue([{ id: 'employee-1' }]),
+      salaryStructure: { findFirst: jest.fn().mockResolvedValue({ id: 'structure-1' }) },
+      employeeSalaryAssignment: {
+        findFirst: jest.fn().mockResolvedValue(null),
+        create: jest.fn().mockImplementation(({ data }) => {
+          createdAssignment = data;
+          return Promise.resolve(data);
+        }),
+      },
+      auditLog: { create: jest.fn().mockResolvedValue(undefined) },
+    };
+    const prisma = {
+      $transaction: jest.fn((callback: (client: typeof tx) => Promise<unknown>) => callback(tx)),
+    } as unknown as PrismaService;
+    const service = new PayrollService(prisma);
+
+    await service.assignSalaryStructure(user, {
+      employeeProfileId: 'employee-1',
+      salaryStructureId: 'structure-1',
+      effectiveFrom: '2026-01-01',
+      salaryType: 'ANNUAL',
+      salaryAmount: '120000',
+      annualCtc: '150000',
+    });
+
+    expect(createdAssignment).toEqual(expect.objectContaining({
+      effectiveFrom: new Date('2026-01-01T00:00:00.000Z'),
+      salaryType: 'ANNUAL',
+      salaryAmount: new Prisma.Decimal('120000'),
+      monthlyBaseSalaryOverride: new Prisma.Decimal('10000'),
+      annualCtc: new Prisma.Decimal('150000'),
+    }));
+  });
+
+  it('stores a date-only salary assignment as the selected calendar date', async () => {
+    let createdAssignment: Record<string, unknown> | undefined;
+    const tx = {
+      $queryRaw: jest.fn().mockResolvedValue([{ id: 'employee-1' }]),
+      salaryStructure: { findFirst: jest.fn().mockResolvedValue({ id: 'structure-1' }) },
+      employeeSalaryAssignment: {
+        findFirst: jest.fn().mockResolvedValue(null),
+        create: jest.fn().mockImplementation(({ data }) => { createdAssignment = data; return Promise.resolve(data); }),
+      },
+      auditLog: { create: jest.fn().mockResolvedValue(undefined) },
+    };
+    const service = new PayrollService({ $transaction: jest.fn((callback: (client: typeof tx) => Promise<unknown>) => callback(tx)) } as unknown as PrismaService);
+    await service.assignSalaryStructure(user, { employeeProfileId: 'employee-1', salaryStructureId: 'structure-1', effectiveFrom: '2026-12-20', salaryType: 'MONTHLY', salaryAmount: '10000' });
+    expect(createdAssignment?.effectiveFrom).toEqual(new Date('2026-12-20T00:00:00.000Z'));
+  });
+
+  it('requires an explicit monthly equivalent for hourly payroll assignments', async () => {
+    const prisma = { $transaction: jest.fn() } as unknown as PrismaService;
+    const service = new PayrollService(prisma);
+
+    await expect(service.assignSalaryStructure(user, {
+      employeeProfileId: 'employee-1',
+      salaryStructureId: 'structure-1',
+      effectiveFrom: '2026-01-01',
+      salaryType: 'HOURLY',
+      salaryAmount: '50',
+    })).rejects.toThrow('explicit monthly equivalent');
+    expect(prisma.$transaction).not.toHaveBeenCalled();
+  });
+
+  it('does not expose payroll private details outside a manager reporting hierarchy', async () => {
+    const privateDetails = { findUnique: jest.fn() };
+    const prisma = {
+      employeeProfile: {
+        findFirst: jest.fn().mockResolvedValue({ id: 'manager-1' }),
+        findMany: jest.fn()
+          .mockResolvedValueOnce([{ id: 'report-1' }])
+          .mockResolvedValueOnce([]),
+      },
+      employeePayrollPrivateDetails: privateDetails,
+    } as unknown as PrismaService;
+    const service = new PayrollService(prisma);
+    const manager = { ...user, role: 'manager' };
+
+    await expect(service.findEmployeePayrollPrivateDetails(manager, 'unrelated-employee'))
+      .rejects.toThrow('Employee not found');
+    expect(privateDetails.findUnique).not.toHaveBeenCalled();
+  });
+
+  it('encrypts bank and tax details at rest and decrypts them only through the payroll service', async () => {
+    const previousKey = process.env.FILE_STORAGE_ENCRYPTION_KEY;
+    process.env.FILE_STORAGE_ENCRYPTION_KEY = 'c'.repeat(64);
+    let encryptedDetails = '';
+    const privateDetails = {
+      findUnique: jest.fn().mockImplementation(async () => encryptedDetails ? { encryptedDetails } : null),
+      upsert: jest.fn().mockImplementation(async ({ create }) => {
+        encryptedDetails = create.encryptedDetails;
+        return { encryptedDetails };
+      }),
+    };
+    const tx = {
+      employeeProfile: { findFirst: jest.fn().mockResolvedValue({ id: 'employee-1' }) },
+      employeePayrollPrivateDetails: privateDetails,
+      auditLog: { create: jest.fn().mockResolvedValue(undefined) },
+    };
+    const prisma = {
+      $transaction: jest.fn((callback: (client: typeof tx) => Promise<unknown>) => callback(tx)),
+      employeeProfile: { findFirst: jest.fn().mockResolvedValue({ id: 'employee-1' }) },
+      employeePayrollPrivateDetails: privateDetails,
+    } as unknown as PrismaService;
+    const service = new PayrollService(prisma);
+    try {
+      await service.updateEmployeePayrollPrivateDetails(user, 'employee-1', {
+        accountHolderName: 'Alex Doe',
+        accountNumber: '1234567890',
+        pan: 'ABCDE1234F',
+      });
+
+      expect(encryptedDetails).not.toContain('1234567890');
+      await expect(service.findEmployeePayrollPrivateDetails(user, 'employee-1')).resolves.toEqual({
+        accountHolderName: 'Alex Doe',
+        accountNumber: '1234567890',
+        pan: 'ABCDE1234F',
+      });
+    } finally {
+      if (previousKey === undefined) delete process.env.FILE_STORAGE_ENCRYPTION_KEY;
+      else process.env.FILE_STORAGE_ENCRYPTION_KEY = previousKey;
+    }
   });
 });

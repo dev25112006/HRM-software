@@ -3,6 +3,7 @@ import type { Metadata, Viewport } from "next";
 import type { ReactNode } from "react";
 import { ThemeProvider } from "@/components/providers/ThemeProvider";
 import { AppShell } from "@/components/layout/AppShell";
+import { LocaleProvider } from "@/components/providers/LocaleProvider";
 import "./globals.css";
 
 export const metadata: Metadata = {
@@ -21,8 +22,11 @@ export const metadata: Metadata = {
   creator: "People Pilot",
   manifest: "/manifest.webmanifest",
   icons: {
-    icon: [{ url: "/brand/people-pilot-logo.png", type: "image/png" }],
-    apple: [{ url: "/brand/people-pilot-logo.png", type: "image/png" }],
+    icon: [
+      { url: "/brand/app-icon-christmas-192.png", sizes: "192x192", type: "image/png" },
+      { url: "/brand/app-icon-christmas-512.png", sizes: "512x512", type: "image/png" },
+    ],
+    apple: [{ url: "/brand/app-icon-christmas-512.png", sizes: "512x512", type: "image/png" }],
   },
   robots: {
     index: true,
@@ -44,7 +48,7 @@ export default function RootLayout({
   return (
     <html lang="en" data-scroll-behavior="smooth" suppressHydrationWarning>
       <body className="bg-background text-foreground">
-        <ThemeProvider><AppShell>{children}</AppShell></ThemeProvider>
+        <LocaleProvider><ThemeProvider><AppShell>{children}</AppShell></ThemeProvider></LocaleProvider>
       </body>
     </html>
   );

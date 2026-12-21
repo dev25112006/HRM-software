@@ -1,8 +1,13 @@
 import { IsUUID, IsDateString, IsOptional } from 'class-validator';
 
 export class AssignShiftDto {
+  @IsOptional()
   @IsUUID()
-  employeeId!: string;
+  employeeId?: string;
+
+  @IsOptional()
+  @IsUUID()
+  departmentId?: string;
 
   @IsUUID()
   shiftId!: string;

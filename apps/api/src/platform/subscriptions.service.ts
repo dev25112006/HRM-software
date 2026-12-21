@@ -1,4 +1,4 @@
-import { Injectable, NotFoundException, BadRequestException, ConflictException } from '@nestjs/common';
+﻿import { Injectable, NotFoundException, BadRequestException, ConflictException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { getSubscriptionLifecycle } from '../auth/subscription-lifecycle';
 import { calculateBillingTotalMinor, calculateMonthlyTotalMinor, getConfiguredEmployeeLimit, getConfiguredUserLimit, getPerUserMonthlyFeeMinor } from './subscription-billing';
@@ -26,7 +26,7 @@ export class SubscriptionsService {
     });
     const [billableUsers, employeeCount] = await Promise.all([
       this.prisma.organizationMembership.count({ where: { organizationId: orgId, user: { deletedAt: null, platformRoleId: null } } }),
-      this.prisma.organizationMembership.count({ where: { organizationId: orgId, role: { key: 'employee' }, user: { deletedAt: null, platformRoleId: null, OR: [{ employeeProfiles: { none: { organizationId: orgId } } }, { employeeProfiles: { some: { organizationId: orgId, deletedAt: null } } }] } } }),
+      this.prisma.organizationMembership.count({ where: { organizationId: orgId, role: { key: 'employee' }, user: { deletedAt: null, platformRoleId: null, OR: [{ employeeProfiles: { none: { organizationId: orgId } } }, { employeeProfiles: { some: { organizationId: orgId, deletedAt: null, employmentStatus: { notIn: ['TERMINATED', 'RESIGNED', 'RETIRED', 'INACTIVE'] } } } }] } } }),
     ]);
     if (!subscription) return {
       subscription: null,
@@ -65,7 +65,7 @@ export class SubscriptionsService {
         plan: { id: subscription.plan.id, key: subscription.plan.key, name: subscription.plan.name, description: subscription.plan.description, tierRank: subscription.plan.tierRank },
         price: subscription.price ? { id: subscription.price.id, amountMinor: subscription.price.amountMinor, currency: subscription.price.currency, billingInterval: subscription.price.billingInterval } : null,
         entitlements,
-        scheduledChange,
+        scheduledChange: subscription.plan.key === 'enterprise' ? null : scheduledChange,
       },
       usage: { billableUsers, employeeCount, userLimit, employeeLimit, availableSeats: userLimit === null ? null : Math.max(0, userLimit - billableUsers), availableEmployees: employeeLimit === null ? null : Math.max(0, employeeLimit - employeeCount), perUserMonthlyFeeMinor, flatMonthlyFeeMinor, monthlyTotalMinor, billingTotalMinor, billingInterval, isWithinLimit: userLimit === null || billableUsers <= userLimit, isWithinEmployeeLimit: employeeLimit === null || employeeCount <= employeeLimit },
       daysRemaining: lifecycle.expiresAt ? Math.max(0, Math.ceil((lifecycle.expiresAt.getTime() - Date.now()) / 86_400_000)) : null,
@@ -76,6 +76,7 @@ export class SubscriptionsService {
     return this.prisma.$transaction(async (tx) => {
       const current = await tx.tenantSubscription.findUnique({ where: { organizationId: orgId }, include: { plan: true, price: true } });
       if (!current || current.status !== 'ACTIVE' || !current.endsAt || current.endsAt <= new Date()) throw new ConflictException('A downgrade can be scheduled only for an active subscription with a future renewal date.');
+      if (current.plan.key === 'enterprise') throw new BadRequestException('Enterprise subscriptions cannot schedule a downgrade.');
       const interval = current.price?.billingInterval === 'YEARLY' ? 'YEARLY' : 'MONTHLY';
       const target = await tx.subscriptionPlan.findFirst({ where: { key: planKey, isActive: true, product: { slug: 'hrm', isActive: true } }, include: { prices: { where: { isActive: true, currency: 'INR', billingInterval: interval }, orderBy: { version: 'desc' }, take: 1 } } });
       if (!target || target.tierRank >= current.plan.tierRank) throw new BadRequestException('Choose an available lower plan to schedule a downgrade.');
@@ -84,7 +85,7 @@ export class SubscriptionsService {
       const registeredUsers = await tx.organizationMembership.count({ where: { organizationId: orgId, user: { deletedAt: null, platformRoleId: null } } });
       const seatLimit = getConfiguredUserLimit(target.entitlements);
       if (seatLimit !== null && registeredUsers > seatLimit) throw new BadRequestException(`This workspace has ${registeredUsers} registered users, above the ${target.name} limit of ${seatLimit}. Remove memberships before scheduling or renewing on this plan. No users or data will be deleted automatically.`);
-      const employeeCount = await tx.organizationMembership.count({ where: { organizationId: orgId, role: { key: 'employee' }, user: { deletedAt: null, platformRoleId: null, OR: [{ employeeProfiles: { none: { organizationId: orgId } } }, { employeeProfiles: { some: { organizationId: orgId, deletedAt: null } } }] } } });
+      const employeeCount = await tx.organizationMembership.count({ where: { organizationId: orgId, role: { key: 'employee' }, user: { deletedAt: null, platformRoleId: null, OR: [{ employeeProfiles: { none: { organizationId: orgId } } }, { employeeProfiles: { some: { organizationId: orgId, deletedAt: null, employmentStatus: { notIn: ['TERMINATED', 'RESIGNED', 'RETIRED', 'INACTIVE'] } } } }] } } });
       const employeeLimit = getConfiguredEmployeeLimit(target.entitlements);
       if (employeeLimit !== null && employeeCount > employeeLimit) throw new BadRequestException(`This workspace has ${employeeCount} employees, above the ${target.name} limit of ${employeeLimit}. Remove or deactivate employee records before scheduling or renewing on this plan.`);
       const previous = await findLatestPlanChange(tx, orgId, current.id);
@@ -147,7 +148,7 @@ export class SubscriptionsService {
     return Promise.all(subscriptions.map(async (subscription) => {
       const [registeredUsers, employees] = await Promise.all([
         this.prisma.organizationMembership.count({ where: { organizationId: subscription.organizationId, user: { deletedAt: null, platformRoleId: null } } }),
-        this.prisma.organizationMembership.count({ where: { organizationId: subscription.organizationId, role: { key: 'employee' }, user: { deletedAt: null, platformRoleId: null, OR: [{ employeeProfiles: { none: { organizationId: subscription.organizationId } } }, { employeeProfiles: { some: { organizationId: subscription.organizationId, deletedAt: null } } }] } } }),
+        this.prisma.organizationMembership.count({ where: { organizationId: subscription.organizationId, role: { key: 'employee' }, user: { deletedAt: null, platformRoleId: null, OR: [{ employeeProfiles: { none: { organizationId: subscription.organizationId } } }, { employeeProfiles: { some: { organizationId: subscription.organizationId, deletedAt: null, employmentStatus: { notIn: ['TERMINATED', 'RESIGNED', 'RETIRED', 'INACTIVE'] } } } }] } } }),
       ]);
       const entitlements = subscription.entitlements && typeof subscription.entitlements === 'object' && !Array.isArray(subscription.entitlements)
         ? subscription.entitlements as Record<string, unknown>

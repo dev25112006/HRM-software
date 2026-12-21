@@ -1,8 +1,9 @@
-'use client';
+﻿'use client';
 
 import { useCallback, useEffect, useState } from 'react';
 import * as P from '@/lib/platform';
 import { apiFetch } from '@/lib/http';
+import { formatCurrency } from '@/lib/currency';
 
 type EntitlementDraft = {
   employeeLimit: string;
@@ -176,13 +177,16 @@ export default function PlatformPlansPage() {
     updateEdit(planId, { entitlements: { ...current.entitlements, ...changes } });
   };
 
-  if (loading) return <div className="text-sm text-slate-500">Loading plans…</div>;
+  if (loading) return <div className="text-sm text-slate-500">Loading plansâ€¦</div>;
 
   return (
     <div className="space-y-6">
-      <header><h1 className="text-2xl font-semibold tracking-tight text-slate-900">Subscription plans</h1><p className="mt-1 text-sm text-slate-600">Set each plan’s employee and storage limits, supported modules, and versioned prices.</p></header>
+      <header><h1 className="text-2xl font-semibold tracking-tight text-slate-900">Subscription plans</h1><p className="mt-1 text-sm text-slate-600">Set each planâ€™s employee and storage limits, supported modules, and versioned prices.</p></header>
       {error && <div role="alert" className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700">{error}</div>}
       {message && <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-sm text-emerald-700">{message}</div>}
+      <aside className="rounded-xl border border-blue-200 bg-blue-50 px-4 py-3 text-sm text-blue-900">
+        <strong>Onboarding &amp; Offboarding entitlement:</strong> this module is provided by the Employee management module and is available to organizations only while their Enterprise subscription is active. Review the Enterprise planâ€™s active status and included modules below; employee records remain protected by lifecycle permissions.
+      </aside>
 
       <form onSubmit={create} className="grid gap-3 rounded-xl border border-slate-200 bg-white p-5 shadow-card sm:grid-cols-4">
         <select aria-label="Plan" value={key} onChange={(event) => setKey(event.target.value)} className="rounded-lg border px-3 py-2 text-sm" required><option value="">Choose approved plan</option><option value="professional">Professional</option><option value="enterprise">Enterprise</option></select>
@@ -199,7 +203,7 @@ export default function PlatformPlansPage() {
           const options = [...moduleOptions, ...selectedUnknown];
           return (
             <article key={plan.id} className="space-y-4 rounded-xl border border-slate-200 bg-white p-5 shadow-card">
-              <div className="flex flex-wrap items-center justify-between gap-2"><div><p className="text-xs font-medium uppercase tracking-wide text-slate-500">{plan.key} · rank {(plan as P.PlatformPlan & { tierRank?: number }).tierRank ?? 0}</p><h2 className="text-lg font-semibold">{plan.name}</h2></div><span className={`rounded-full px-2 py-1 text-xs ${plan.isActive ? 'bg-emerald-100 text-emerald-800' : 'bg-amber-100 text-amber-800'}`}>{plan.isActive ? 'Active' : 'Inactive'}</span></div>
+              <div className="flex flex-wrap items-center justify-between gap-2"><div><p className="text-xs font-medium uppercase tracking-wide text-slate-500">{plan.key} Â· rank {(plan as P.PlatformPlan & { tierRank?: number }).tierRank ?? 0}</p><h2 className="text-lg font-semibold">{plan.name}</h2></div><span className={`rounded-full px-2 py-1 text-xs ${plan.isActive ? 'bg-emerald-100 text-emerald-800' : 'bg-amber-100 text-amber-800'}`}>{plan.isActive ? 'Active' : 'Inactive'}</span></div>
 
               <div className="grid gap-3 md:grid-cols-3">
                 <label className="text-xs text-slate-600">Display name<input value={edit.name} onChange={(event) => updateEdit(plan.id, { name: event.target.value })} className="mt-1 w-full rounded border px-3 py-2 text-sm" /></label>
@@ -222,7 +226,7 @@ export default function PlatformPlansPage() {
               </fieldset>
 
               <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={edit.isActive} onChange={(event) => updateEdit(plan.id, { isActive: event.target.checked })} /> Active (requires an INR monthly flat fee and configured modules)</label>
-              <div className="flex flex-wrap items-center justify-between gap-3"><div className="flex flex-wrap gap-2">{(plan.prices ?? []).map((price) => <span key={price.id} className="rounded-md bg-slate-100 px-2 py-1 text-xs">{price.currency} {(price.amountMinor / 100).toFixed(2)} / {price.billingInterval.toLowerCase()} · v{price.version}</span>)}{!plan.prices?.length && <span className="text-xs text-slate-500">No prices configured</span>}</div><button type="button" onClick={() => void save(plan)} className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white">Save plan</button></div>
+              <div className="flex flex-wrap items-center justify-between gap-3"><div className="flex flex-wrap gap-2">{(plan.prices ?? []).map((price) => <span key={price.id} className="rounded-md bg-slate-100 px-2 py-1 text-xs">{formatCurrency(price.amountMinor / 100, price.currency)} / {price.billingInterval.toLowerCase()} Â· v{price.version}</span>)}{!plan.prices?.length && <span className="text-xs text-slate-500">No prices configured</span>}</div><button type="button" onClick={() => void save(plan)} className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white">Save plan</button></div>
               <div className="flex flex-wrap items-end gap-2 border-t pt-3"><label className="text-xs text-slate-600">Billing interval<select value={draft.interval} onChange={(event) => setPriceDraft({ ...priceDraft, [plan.id]: { ...draft, interval: event.target.value as 'MONTHLY' | 'YEARLY' } })} className="mt-1 block rounded border px-3 py-2 text-sm"><option value="MONTHLY">Monthly</option><option value="YEARLY">Yearly</option></select></label><label className="text-xs text-slate-600">Price (paise per billing cycle)<input type="number" min="1" value={draft.amount} onChange={(event) => setPriceDraft({ ...priceDraft, [plan.id]: { ...draft, amount: event.target.value } })} placeholder={draft.interval === 'MONTHLY' ? 'e.g. 269900' : 'e.g. 2966600'} className="mt-1 block rounded border px-3 py-2 text-sm" /></label><button type="button" onClick={() => void addPrice(plan)} className="rounded-lg border border-slate-300 px-4 py-2 text-sm font-medium">Add {draft.interval.toLowerCase()} price version</button></div>
             </article>
           );

@@ -32,7 +32,7 @@ export function DataTable<T>({
   return (
     <div className={`overflow-x-auto rounded-xl border border-border bg-card ${className}`}>
       <table className="min-w-full divide-y divide-border text-sm">
-        <thead className="bg-muted/50">
+        <thead className="bg-muted/70">
           <tr>
             {columns.map((col) => (
               <th

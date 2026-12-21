@@ -37,7 +37,8 @@ describe('AuthController (e2e)', () => {
       user: { findUnique: jest.fn() },
       organizationMembership: { findFirst: jest.fn() },
       tenantSubscription: { findUnique: jest.fn().mockResolvedValue(null) },
-      session: { create: jest.fn(), findFirst: jest.fn(), update: jest.fn(), updateMany: jest.fn() },
+      session: { create: jest.fn(), findFirst: jest.fn(), update: jest.fn(), updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
+      auditLog: { create: jest.fn().mockResolvedValue({}) },
     };
     prisma.user.findUnique.mockResolvedValue(baseUser);
     prisma.organizationMembership.findFirst.mockResolvedValue(membership);
@@ -127,6 +128,15 @@ describe('AuthController (e2e)', () => {
         .expect(400);
     });
 
+    it('rejects a non-string password before calling authentication', async () => {
+      const login = jest.spyOn(app.get(AuthService), 'login');
+      await request(app.getHttpServer())
+        .post('/auth/login')
+        .send({ email: 'jane@example.com', password: { value: 'not-a-password' } })
+        .expect(400);
+      expect(login).not.toHaveBeenCalled();
+    });
+
     it('rejects oversized passwords before password hashing', async () => {
       const auth = app.get(AuthService);
       const login = jest.spyOn(auth, 'login');
@@ -142,6 +152,33 @@ describe('AuthController (e2e)', () => {
         .send({ token: 'a'.repeat(64), password: 'x'.repeat(1025), confirmPassword: 'x'.repeat(1025) })
         .expect(400);
       expect(reset).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('unauthenticated sensitive-operation rate limits', () => {
+    it('counts successful password-reset requests instead of only checking an empty counter', async () => {
+      const requestReset = jest.spyOn(app.get(AuthService), 'requestPasswordReset').mockResolvedValue({ accepted: true });
+      for (let attempt = 0; attempt < 10; attempt += 1) {
+        await request(app.getHttpServer()).post('/auth/password/forgot').send({ email: 'jane@example.com' }).expect(201);
+      }
+      await request(app.getHttpServer()).post('/auth/password/forgot').send({ email: 'jane@example.com' }).expect(429);
+      expect(requestReset).toHaveBeenCalledTimes(10);
+    });
+
+    it('counts password-reset completions and invite activations', async () => {
+      const auth = app.get(AuthService);
+      const resetPassword = jest.spyOn(auth, 'resetPassword').mockResolvedValue({ reset: true });
+      const activate = jest.spyOn(auth, 'activateOrganizationInvite').mockResolvedValue({ activated: true } as never);
+      for (let attempt = 0; attempt < 10; attempt += 1) {
+        await request(app.getHttpServer()).post('/auth/password/reset').send({ token: 'a'.repeat(64), password: 'a'.repeat(12), confirmPassword: 'a'.repeat(12) }).expect(201);
+      }
+      await request(app.getHttpServer()).post('/auth/password/reset').send({ token: 'a'.repeat(64), password: 'a'.repeat(12), confirmPassword: 'a'.repeat(12) }).expect(429);
+      for (let attempt = 0; attempt < 10; attempt += 1) {
+        await request(app.getHttpServer()).post('/auth/activate').send({ token: 'b'.repeat(32), password: 'b'.repeat(12) }).expect(201);
+      }
+      await request(app.getHttpServer()).post('/auth/activate').send({ token: 'b'.repeat(32), password: 'b'.repeat(12) }).expect(429);
+      expect(resetPassword).toHaveBeenCalledTimes(10);
+      expect(activate).toHaveBeenCalledTimes(10);
     });
   });
 
@@ -252,6 +289,7 @@ describe('AuthController (e2e)', () => {
       });
       try {
         const response = await request(app.getHttpServer()).post('/auth/login').send({ email: 'jane@example.com', password: 'test-password' }).expect(201);
+        expect(auth.login).toHaveBeenCalledWith('jane@example.com', 'test-password', expect.objectContaining({ ipAddress: expect.any(String) }));
         const cookies = (response.headers['set-cookie'] ?? []) as string[];
         for (const name of ['access_token=', 'refresh_token=', 'remember_me=']) {
           const cookie = cookies.filter((value) => value.startsWith(name)).at(-1);

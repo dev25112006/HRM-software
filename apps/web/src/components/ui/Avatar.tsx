@@ -1,9 +1,13 @@
+'use client';
 import type { HTMLAttributes } from 'react';
+import { PrivateImage } from '@/components/PrivateImage';
+import { resolveAvatarUrl } from '@/lib/http';
 
 export interface AvatarProps extends HTMLAttributes<HTMLSpanElement> {
   name?: string;
   src?: string | null;
   size?: 'sm' | 'md' | 'lg' | 'xl';
+  userId?: string;
 }
 
 const sizes: Record<string, string> = {
@@ -23,16 +27,13 @@ function initials(name?: string) {
     .toUpperCase();
 }
 
-export function Avatar({ name, src, size = 'md', className = '', ...props }: AvatarProps) {
+export function Avatar({ name, src, userId, size = 'md', className = '', ...props }: AvatarProps) {
   return (
     <span
       className={`inline-flex items-center justify-center overflow-hidden rounded-full bg-primary/10 font-semibold text-primary ${sizes[size]} ${className}`}
       {...props}
     >
-      {src ? (
-        // eslint-disable-next-line @next/next/no-img-element
-        <img src={src} alt={name || 'Avatar'} className="h-full w-full object-cover" />
-      ) : (
+      {src ? <PrivateImage src={resolveAvatarUrl(src, userId) ?? src} alt={name || 'Avatar'} className="h-full w-full object-cover" /> : (
         initials(name)
       )}
     </span>

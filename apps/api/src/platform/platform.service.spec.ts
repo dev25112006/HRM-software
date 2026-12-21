@@ -3,15 +3,20 @@ import { PlatformService } from './platform.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { PlanEntitlementService } from './plan-entitlement.service';
 import { CommerceService } from '../commerce/commerce.service';
+import { ProvisioningService } from '../provisioning/provisioning.service';
+import { AuthService } from '../auth/auth.service';
 import { PLAN_MODULES } from './plan-configuration';
 
 describe('PlatformService', () => {
   let service: PlatformService;
   let prisma: any;
+  let previousNodeEnv: string | undefined;
 
   const platformUser: any = { sub: 'platform-user', orgId: null, permissions: [] };
 
   beforeEach(async () => {
+    previousNodeEnv = process.env.NODE_ENV;
+    process.env.NODE_ENV = 'test';
     prisma = {
       $queryRaw: jest.fn(),
       $transaction: jest.fn(async (arg: any) => (typeof arg === 'function' ? arg(prisma) : Promise.all(arg))),
@@ -95,12 +100,35 @@ describe('PlatformService', () => {
       providers: [
         PlatformService,
         { provide: PrismaService, useValue: prisma },
-        { provide: CommerceService, useValue: { sendProvisioningWelcomeEmail: jest.fn().mockResolvedValue({ status: 'SENT', sent: true }) } },
+        { provide: CommerceService, useValue: { sendProvisioningWelcomeEmail: jest.fn().mockResolvedValue({ status: 'SENT', sent: true }), sendManualWorkspaceInvitation: jest.fn().mockResolvedValue({ status: 'SENT', sent: true }) } },
+        { provide: ProvisioningService, useValue: { createManualWorkspace: jest.fn() } },
+        { provide: AuthService, useValue: { requestPasswordReset: jest.fn().mockResolvedValue({ accepted: true }) } },
         { provide: PlanEntitlementService, useValue: { getPlanEntitlement: jest.fn().mockResolvedValue({ isActive: true, employeeLimit: null }), countBillableUsers: jest.fn().mockResolvedValue(0), countBillableEmployees: jest.fn().mockResolvedValue(0), enforceRegisteredUserLimit: jest.fn().mockResolvedValue(undefined) } },
       ],
     }).compile();
 
     service = module.get<PlatformService>(PlatformService);
+  });
+
+  afterEach(() => {
+    if (previousNodeEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = previousNodeEnv;
+  });
+
+  it('allows an authorized platform tenant manager to create a manual workspace without returning the invite token', async () => {
+    prisma.user.findUnique.mockResolvedValue({ id: 'platform-user', isActive: true, platformRole: { scope: 'PLATFORM', permissions: [{ permission: { key: 'platform.tenants.manage' } }] } });
+    const provisioning = (service as any).provisioning;
+    provisioning.createManualWorkspace.mockResolvedValue({ organization: { id: 'org-manual', name: 'Manual', slug: 'manual', status: 'ACTIVE' }, subscription: { status: 'TRIAL', planId: 'plan-1' }, invitation: { id: 'invite-1', email: 'admin@example.com', expiresAt: new Date() }, invitationToken: 'secret-token' });
+    const result = await service.createManualWorkspace(platformUser, { organizationName: 'Manual', slug: 'manual', adminFullName: 'Admin User', adminEmail: 'admin@example.com', planId: 'plan-1', status: 'TRIAL', trialDays: 14, reason: 'Approved pilot' } as any);
+    expect(result).not.toHaveProperty('invitationToken');
+    expect(result.emailDelivery).toEqual({ status: 'SENT', sent: true });
+    expect(provisioning.createManualWorkspace).toHaveBeenCalledWith('platform-user', expect.objectContaining({ slug: 'manual' }));
+  });
+
+  it('forbids non-platform users from manually creating workspaces', async () => {
+    prisma.user.findUnique.mockResolvedValue({ id: 'platform-user', isActive: true, platformRole: null });
+    await expect(service.createManualWorkspace(platformUser, { organizationName: 'Manual', slug: 'manual', adminFullName: 'Admin User', adminEmail: 'admin@example.com', planId: 'plan-1', status: 'ACTIVE', reason: 'Approved access' } as any)).rejects.toThrow('Insufficient permissions');
+    expect((service as any).provisioning.createManualWorkspace).not.toHaveBeenCalled();
   });
 
   it('rejects users without a platform role', async () => {
@@ -363,9 +391,10 @@ describe('PlatformService', () => {
     prisma.tenantSubscription.update.mockResolvedValue({});
     prisma.provisioningRequest.update.mockResolvedValue({});
     prisma.$transaction.mockImplementation(async (callback: any) => callback(prisma));
-    const result = await service.createProvisionedAdmin(platformUser, 'order-1', { organizationName: 'Acme', organizationEmail: 'office@acme.com', adminFullName: 'Jane Owner', adminEmail: 'admin@acme.com', temporaryPassword: 'only-for-email-123', planId: 'plan-1', organizationStatus: 'ACTIVE' });
+    const result = await service.createProvisionedAdmin(platformUser, 'order-1', { organizationName: 'Acme', organizationEmail: 'office@acme.com', adminFullName: 'Jane Owner', adminEmail: 'admin@acme.com', planId: 'plan-1', organizationStatus: 'ACTIVE' });
     expect(result.admin).toEqual({ id: 'admin-1', email: 'admin@acme.com', firstName: 'Jane', lastName: 'Owner' });
-    expect(JSON.stringify(result)).not.toContain('only-for-email-123');
+    expect(JSON.stringify(result)).not.toMatch(/password|credential/i);
+    expect((service as any).auth.requestPasswordReset).toHaveBeenCalledWith('admin@acme.com');
     expect(prisma.user.create.mock.calls[0][0].data).toMatchObject({ mustChangePassword: true, email: 'admin@acme.com' });
     expect(prisma.organizationMembership.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ userId: 'admin-1', organizationId: 'org-1', roleId: 'role-1' }) }));
     expect(prisma.auditLog.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ action: 'tenant.credential.issued', newValues: expect.not.objectContaining({ password: expect.anything() }) }) }));
@@ -427,12 +456,13 @@ describe('PlatformService', () => {
     prisma.$transaction.mockImplementation(async (callback: any) => callback(prisma));
     const sendWelcome = jest.spyOn((service as any).commerce, 'sendProvisioningWelcomeEmail').mockResolvedValue({ status: 'FAILED', sent: false });
 
-    const result = await service.resendProvisionedAdminCredentials(platformUser, 'order-1', {});
+    const result = await service.resendProvisionedAdminCredentials(platformUser, 'order-1');
 
     expect(result.emailDelivery.status).toBe('FAILED');
     expect(prisma.user.update).toHaveBeenCalledWith(expect.objectContaining({ where: { id: 'admin-1' }, data: expect.objectContaining({ mustChangePassword: true }) }));
     expect(prisma.user.create).not.toHaveBeenCalled();
     expect(sendWelcome).toHaveBeenCalledWith(expect.objectContaining({ orderId: 'order-1', adminUserId: 'admin-1' }));
+    expect((service as any).auth.requestPasswordReset).toHaveBeenCalledWith('admin@acme.com');
     expect(JSON.stringify(sendWelcome.mock.calls)).not.toContain(prisma.user.update.mock.calls[0][0].data.passwordHash);
   });
 

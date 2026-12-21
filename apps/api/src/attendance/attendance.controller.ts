@@ -32,6 +32,7 @@ import { QueryAttendanceDto } from './dto/query-attendance.dto';
 import { CreateShiftDto } from './dto/create-shift.dto';
 import { UpdateShiftDto } from './dto/update-shift.dto';
 import { AssignShiftDto } from './dto/assign-shift.dto';
+import { AdminAttendanceRosterDto, AdminAttendancePunchDto, BulkAdminAttendanceDto } from './dto/admin-attendance.dto';
 
 @Controller('attendance')
 export class AttendanceController {
@@ -86,6 +87,33 @@ export class AttendanceController {
     return this.service.requirements(user);
   }
 
+  @Get('me')
+  @Permissions('attendance.checkin')
+  myStatus(@Req() req: AuthenticatedRequest) {
+    return this.service.myStatus(this.getUser(req));
+  }
+
+  @Get('my/history')
+  @Permissions('attendance.checkin')
+  myHistory(
+    @Req() req: AuthenticatedRequest,
+    @Query() query: QueryAttendanceDto,
+  ) {
+    return this.service.myHistory(this.getUser(req), query);
+  }
+
+  @Post('break/start')
+  @Permissions('attendance.checkin')
+  startBreak(@Req() req: AuthenticatedRequest) {
+    return this.service.startBreak(this.getUser(req));
+  }
+
+  @Post('break/resume')
+  @Permissions('attendance.checkin')
+  resumeWork(@Req() req: AuthenticatedRequest) {
+    return this.service.resumeWork(this.getUser(req));
+  }
+
   @Get('shifts')
   @Permissions('attendance.view')
   listShifts(@Req() req: AuthenticatedRequest) {
@@ -130,6 +158,54 @@ export class AttendanceController {
     this.requireAnyPermission(user, 'attendance.manage');
 
     return this.service.assignShift(user, dto);
+  }
+
+  @Get('shift-assignments')
+  @Permissions('attendance.view')
+  listShiftAssignments(@Req() req: AuthenticatedRequest) {
+    const user = this.getUser(req);
+    this.requireAnyPermission(user, 'attendance.view', 'attendance.manage');
+    return this.service.listShiftAssignments(user);
+  }
+
+  @Get('admin/roster')
+  @Permissions('attendance.manage')
+  adminRoster(@Req() req: AuthenticatedRequest, @Query() query: AdminAttendanceRosterDto) {
+    const user = this.getUser(req);
+    this.requireAnyPermission(user, 'attendance.manage');
+    return this.service.adminRoster(user, query);
+  }
+
+  @Post('admin/punch-in')
+  @Permissions('attendance.manage')
+  adminPunchIn(@Req() req: AuthenticatedRequest, @Body() dto: AdminAttendancePunchDto) {
+    const user = this.getUser(req);
+    this.requireAnyPermission(user, 'attendance.manage');
+    return this.service.adminPunch(user, dto.employeeId, 'PUNCH_IN');
+  }
+
+  @Post('admin/punch-out')
+  @Permissions('attendance.manage')
+  adminPunchOut(@Req() req: AuthenticatedRequest, @Body() dto: AdminAttendancePunchDto) {
+    const user = this.getUser(req);
+    this.requireAnyPermission(user, 'attendance.manage');
+    return this.service.adminPunch(user, dto.employeeId, 'PUNCH_OUT');
+  }
+
+  @Post('admin/bulk-punch-in')
+  @Permissions('attendance.manage')
+  bulkAdminPunchIn(@Req() req: AuthenticatedRequest, @Body() dto: BulkAdminAttendanceDto) {
+    const user = this.getUser(req);
+    this.requireAnyPermission(user, 'attendance.manage');
+    return this.service.bulkAdminPunch(user, dto, 'PUNCH_IN');
+  }
+
+  @Post('admin/bulk-punch-out')
+  @Permissions('attendance.manage')
+  bulkAdminPunchOut(@Req() req: AuthenticatedRequest, @Body() dto: BulkAdminAttendanceDto) {
+    const user = this.getUser(req);
+    this.requireAnyPermission(user, 'attendance.manage');
+    return this.service.bulkAdminPunch(user, dto, 'PUNCH_OUT');
   }
 
   @Get('employees/:employeeId')

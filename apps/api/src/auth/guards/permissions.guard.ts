@@ -5,7 +5,7 @@ import { PERMISSIONS_KEY } from '../decorators/permissions.decorator';
 @Injectable()
 export class PermissionsGuard implements CanActivate {
   private readonly implications: Record<string, string[]> = {
-    'attendance.manage': ['attendance.view'],
+    'attendance.manage': ['attendance.view', 'attendance.checkin', 'attendance.checkout'],
     'employees.create': ['employees.view'],
     'employees.update': ['employees.view'],
     'employees.deactivate': ['employees.view'],

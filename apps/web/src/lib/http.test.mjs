@@ -1,0 +1,392 @@
+import assert from 'node:assert/strict';
+import { registerHooks } from 'node:module';
+import test from 'node:test';
+import { apiFetch, invalidateAuthRequests, refreshSession, resolveApiRequestPath } from './http.ts';
+
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier === '@/lib/http') return nextResolve(new URL('./http.ts', import.meta.url).href, context);
+    if (specifier === '@/lib/login-request') return nextResolve(new URL('./login-request.ts', import.meta.url).href, context);
+    return nextResolve(specifier, context);
+  },
+});
+
+const { login, logout } = await import('./auth.ts');
+
+test('private image API URLs strip the configured API base path exactly once', () => {
+  assert.equal(resolveApiRequestPath('https://web.example.test/api-backend/settings/profile-photos/user-1', 'https://web.example.test/api-backend'), '/settings/profile-photos/user-1');
+  assert.equal(resolveApiRequestPath('https://web.example.test/api-backend/settings/organization/logo?size=small', 'https://web.example.test/api-backend'), '/settings/organization/logo?size=small');
+  assert.equal(resolveApiRequestPath('/settings/organization/logo', 'https://web.example.test/api-backend'), '/settings/organization/logo');
+  assert.equal(resolveApiRequestPath('https://cdn.example.test/photo.jpg', 'https://web.example.test/api-backend'), null);
+});
+
+function deferred() {
+  let resolve;
+  const promise = new Promise((done) => { resolve = done; });
+  return { promise, resolve };
+}
+
+function signedInResponse(email = 'new.user@example.test') {
+  return Response.json({
+    user: { id: email, email, firstName: 'New', lastName: 'User' },
+    organization: { id: 'org-new', name: 'New Org', slug: 'new-org' },
+    role: 'org_admin',
+    permissions: [],
+  });
+}
+
+function endpoint(url) {
+  return new URL(String(url)).pathname;
+}
+
+async function waitFor(predicate) {
+  for (let i = 0; i < 50; i += 1) {
+    if (predicate()) return;
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  }
+  throw new Error('Timed out waiting for the expected auth request');
+}
+
+test('a stale organization-admin 401 cannot clear the account that logs in before refresh finishes', async () => {
+  const originalFetch = globalThis.fetch;
+  const refreshResponse = deferred();
+  const calls = [];
+  globalThis.fetch = async (url, init) => {
+    const path = endpoint(url);
+    calls.push(path);
+    if (path.endsWith('/organization-admin/resource')) return new Response('{}', { status: 401 });
+    if (path.endsWith('/auth/refresh')) return refreshResponse.promise;
+    if (path.endsWith('/auth/logout')) return new Response('{}', { status: 201 });
+    if (path.endsWith('/auth/login')) return signedInResponse();
+    throw new Error(`Unexpected request ${path}`);
+  };
+
+  try {
+    const adminRequest = apiFetch('/organization-admin/resource');
+    await waitFor(() => calls.includes('/auth/refresh'));
+    const newLogin = login('new.user@example.test', 'password');
+    refreshResponse.resolve(new Response('{}', { status: 401 }));
+    const [response, user] = await Promise.all([adminRequest, newLogin]);
+
+    assert.equal(response.status, 401);
+    assert.equal(user.email, 'new.user@example.test');
+    assert.equal(calls.filter((path) => path.endsWith('/auth/logout')).length, 1);
+    assert.ok(calls.indexOf('/auth/logout') > calls.indexOf('/auth/refresh'));
+    assert.ok(calls.indexOf('/auth/login') > calls.indexOf('/auth/logout'));
+  } finally {
+    globalThis.fetch = originalFetch;
+    invalidateAuthRequests();
+  }
+});
+
+test('an old failed refresh cannot log out a newer login', async () => {
+  const originalFetch = globalThis.fetch;
+  const refreshResponse = deferred();
+  const calls = [];
+  globalThis.fetch = async (url) => {
+    const path = endpoint(url);
+    calls.push(path);
+    if (path.endsWith('/auth/refresh')) return refreshResponse.promise;
+    if (path.endsWith('/auth/logout')) return new Response('{}', { status: 201 });
+    if (path.endsWith('/auth/login')) return signedInResponse();
+    throw new Error(`Unexpected request ${path}`);
+  };
+
+  try {
+    const oldRefresh = refreshSession();
+    await waitFor(() => calls.includes('/auth/refresh'));
+    const newLogin = login('new.user@example.test', 'password');
+    refreshResponse.resolve(new Response('{}', { status: 401 }));
+    assert.equal(await oldRefresh, 'superseded');
+    assert.equal((await newLogin).email, 'new.user@example.test');
+    assert.equal(calls.filter((path) => path.endsWith('/auth/logout')).length, 1);
+  } finally {
+    globalThis.fetch = originalFetch;
+    invalidateAuthRequests();
+  }
+});
+
+test('refresh HTTP 500 preserves the session and does not send logout', async () => {
+  const originalFetch = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (url) => {
+    const path = endpoint(url);
+    calls.push(path);
+    if (path.endsWith('/auth/refresh')) return new Response('{}', { status: 500 });
+    return new Response('{}', { status: 401 });
+  };
+
+  try {
+    const response = await apiFetch('/protected-resource');
+    assert.equal(response.status, 401);
+    assert.equal(calls.filter((path) => path.endsWith('/auth/logout')).length, 0);
+    assert.equal(calls.filter((path) => path.endsWith('/auth/refresh')).length, 1);
+  } finally {
+    globalThis.fetch = originalFetch;
+    invalidateAuthRequests();
+  }
+});
+
+test('refresh network failure preserves the session and does not send logout', async () => {
+  const originalFetch = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (url) => {
+    const path = endpoint(url);
+    calls.push(path);
+    if (path.endsWith('/auth/refresh')) throw new TypeError('network unavailable');
+    return new Response('{}', { status: 401 });
+  };
+
+  try {
+    const response = await apiFetch('/protected-resource');
+    assert.equal(response.status, 401);
+    assert.equal(calls.filter((path) => path.endsWith('/auth/logout')).length, 0);
+  } finally {
+    globalThis.fetch = originalFetch;
+    invalidateAuthRequests();
+  }
+});
+
+test('a refresh abort without an identity change is classified as unavailable', async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    if (endpoint(url).endsWith('/auth/refresh')) throw new DOMException('Request timed out', 'AbortError');
+    return new Response('{}', { status: 401 });
+  };
+
+  try {
+    assert.equal(await refreshSession(), 'unavailable');
+  } finally {
+    globalThis.fetch = originalFetch;
+    invalidateAuthRequests();
+  }
+});
+
+test('refresh abort caused by an identity switch is superseded and cannot clear the new session', async () => {
+  const originalFetch = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (url, init) => {
+    const path = endpoint(url);
+    calls.push(path);
+    if (path.endsWith('/auth/refresh')) {
+      return new Promise((_, reject) => {
+        init.signal.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true });
+      });
+    }
+    if (path.endsWith('/auth/logout')) return new Response('{}', { status: 201 });
+    if (path.endsWith('/auth/login')) return signedInResponse();
+    throw new Error(`Unexpected request ${path}`);
+  };
+
+  try {
+    const oldRefresh = refreshSession();
+    await waitFor(() => calls.includes('/auth/refresh'));
+    const newLogin = login('new.user@example.test', 'password');
+    assert.equal(await oldRefresh, 'superseded');
+    assert.equal((await newLogin).email, 'new.user@example.test');
+    assert.equal(calls.filter((path) => path.endsWith('/auth/logout')).length, 1);
+  } finally {
+    globalThis.fetch = originalFetch;
+    invalidateAuthRequests();
+  }
+});
+
+test('a definitive refresh 401 triggers exactly one cleanup logout', async () => {
+  const originalFetch = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (url) => {
+    const path = endpoint(url);
+    calls.push(path);
+    if (path.endsWith('/auth/refresh')) return new Response('{}', { status: 401 });
+    if (path.endsWith('/auth/logout')) return new Response('{}', { status: 201 });
+    return new Response('{}', { status: 401 });
+  };
+
+  try {
+    const response = await apiFetch('/protected-resource');
+    assert.equal(response.status, 401);
+    assert.equal(calls.filter((path) => path.endsWith('/auth/refresh')).length, 1);
+    assert.equal(calls.filter((path) => path.endsWith('/auth/logout')).length, 1);
+  } finally {
+    globalThis.fetch = originalFetch;
+    invalidateAuthRequests();
+  }
+});
+
+test('an old logout response completes before a newer login can issue its cookie', async () => {
+  const originalFetch = globalThis.fetch;
+  const oldLogoutResponse = deferred();
+  const calls = [];
+  globalThis.fetch = async (url) => {
+    const path = endpoint(url);
+    calls.push(path);
+    if (path.endsWith('/auth/logout') && calls.filter((p) => p.endsWith('/auth/logout')).length === 1) return oldLogoutResponse.promise;
+    if (path.endsWith('/auth/logout')) return new Response('{}', { status: 201 });
+    if (path.endsWith('/auth/login')) return signedInResponse();
+    throw new Error(`Unexpected request ${path}`);
+  };
+
+  try {
+    const oldLogout = logout();
+    await waitFor(() => calls.includes('/auth/logout'));
+    const newLogin = login('new.user@example.test', 'password');
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(calls.includes('/auth/login'), false);
+    oldLogoutResponse.resolve(new Response('{}', { status: 201 }));
+
+    await oldLogout;
+    assert.equal((await newLogin).email, 'new.user@example.test');
+    assert.ok(calls.indexOf('/auth/login') > calls.lastIndexOf('/auth/logout'));
+  } finally {
+    globalThis.fetch = originalFetch;
+    invalidateAuthRequests();
+  }
+});
+
+test('concurrent 401 responses share refresh and issue only one session cleanup', async () => {
+  const originalFetch = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (url) => {
+    const path = endpoint(url);
+    calls.push(path);
+    if (path.endsWith('/auth/refresh')) return new Response('{}', { status: 401 });
+    if (path.endsWith('/auth/logout')) return new Response('{}', { status: 201 });
+    return new Response('{}', { status: 401 });
+  };
+
+  try {
+    const responses = await Promise.all([apiFetch('/first'), apiFetch('/second')]);
+    assert.deepEqual(responses.map((response) => response.status), [401, 401]);
+    assert.equal(calls.filter((path) => path.endsWith('/auth/refresh')).length, 1);
+    assert.equal(calls.filter((path) => path.endsWith('/auth/logout')).length, 1);
+  } finally {
+    globalThis.fetch = originalFetch;
+    invalidateAuthRequests();
+  }
+});
+
+test('a normal refresh retries the original request once', async () => {
+  const originalFetch = globalThis.fetch;
+  const calls = [];
+  let resourceCalls = 0;
+  globalThis.fetch = async (url) => {
+    const path = endpoint(url);
+    calls.push(path);
+    if (path.endsWith('/auth/refresh')) return new Response('{}', { status: 200 });
+    if (path.endsWith('/resource')) {
+      resourceCalls += 1;
+      return resourceCalls === 1 ? new Response('{}', { status: 401 }) : new Response('ok', { status: 200 });
+    }
+    throw new Error(`Unexpected request ${path}`);
+  };
+
+  try {
+    const response = await apiFetch('/resource');
+    assert.equal(response.status, 200);
+    assert.deepEqual(calls, ['/resource', '/auth/refresh', '/resource']);
+  } finally {
+    globalThis.fetch = originalFetch;
+    invalidateAuthRequests();
+  }
+});
+
+test('normal logout followed by login leaves the login as the last cookie operation', async () => {
+  const originalFetch = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (url) => {
+    const path = endpoint(url);
+    calls.push(path);
+    if (path.endsWith('/auth/logout')) return new Response('{}', { status: 201 });
+    if (path.endsWith('/auth/login')) return signedInResponse();
+    throw new Error(`Unexpected request ${path}`);
+  };
+
+  try {
+    await logout();
+    const user = await login('new.user@example.test', 'password');
+    assert.equal(user.email, 'new.user@example.test');
+    assert.ok(calls.lastIndexOf('/auth/login') > calls.lastIndexOf('/auth/logout'));
+  } finally {
+    globalThis.fetch = originalFetch;
+    invalidateAuthRequests();
+  }
+});
+
+test('a GET completing after account switching retries under the new identity', async () => {
+  const originalFetch = globalThis.fetch;
+  const oldResponse = deferred();
+  let meCalls = 0;
+  globalThis.fetch = async (url) => {
+    const path = endpoint(url);
+    if (path.endsWith('/auth/me')) {
+      meCalls += 1;
+      return meCalls === 1 ? oldResponse.promise : Response.json({ identity: 'new' });
+    }
+    if (path.endsWith('/auth/logout')) return new Response('{}', { status: 201 });
+    if (path.endsWith('/auth/login')) return signedInResponse();
+    throw new Error(`Unexpected request ${path}`);
+  };
+
+  try {
+    const oldRequest = apiFetch('/auth/me');
+    await waitFor(() => meCalls === 1);
+    await login('new.user@example.test', 'password');
+    oldResponse.resolve(Response.json({ identity: 'old' }));
+    assert.deepEqual(await (await oldRequest).json(), { identity: 'new' });
+    assert.equal(meCalls, 2);
+  } finally {
+    globalThis.fetch = originalFetch;
+    invalidateAuthRequests();
+  }
+});
+
+test('a non-GET request completing after account switching is rejected as stale', async () => {
+  const originalFetch = globalThis.fetch;
+  const oldResponse = deferred();
+  let resourceStarted = false;
+  globalThis.fetch = async (url) => {
+    const path = endpoint(url);
+    if (path.endsWith('/resource')) {
+      resourceStarted = true;
+      return oldResponse.promise;
+    }
+    if (path.endsWith('/auth/logout')) return new Response('{}', { status: 201 });
+    if (path.endsWith('/auth/login')) return signedInResponse();
+    throw new Error(`Unexpected request ${path}`);
+  };
+
+  try {
+    const oldRequest = apiFetch('/resource', { method: 'POST', body: '{}' });
+    await waitFor(() => resourceStarted);
+    await login('new.user@example.test', 'password');
+    oldResponse.resolve(new Response('done', { status: 200 }));
+    await assert.rejects(oldRequest, /account changed while this request was running/);
+  } finally {
+    globalThis.fetch = originalFetch;
+    invalidateAuthRequests();
+  }
+});
+
+test('a GET from the prior identity is neither reused nor returned after generation changes', async () => {
+  const originalFetch = globalThis.fetch;
+  const oldResponse = deferred();
+  let calls = 0;
+  globalThis.fetch = async () => {
+    calls += 1;
+    return calls === 1 ? oldResponse.promise : new Response('new identity');
+  };
+
+  try {
+    const oldRequest = apiFetch('/auth/me');
+    invalidateAuthRequests();
+    const newRequest = apiFetch('/auth/me');
+    await waitFor(() => calls === 2);
+    oldResponse.resolve(new Response('old identity'));
+    assert.equal(await (await oldRequest).text(), 'new identity');
+    assert.equal(await (await newRequest).text(), 'new identity');
+    assert.equal(calls, 3);
+  } finally {
+    globalThis.fetch = originalFetch;
+    invalidateAuthRequests();
+  }
+});

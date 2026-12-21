@@ -1,15 +1,39 @@
-import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException, HttpException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { Prisma, VendorStatus } from '@prisma/client';
+import { randomBytes } from 'node:crypto';
 import { PrismaService } from '../prisma/prisma.service';
 import { AuthenticatedRequest } from '../auth/auth.types';
-import { CreateVendorDto, UpdateVendorDto, VendorListQueryDto } from './dto/vendor.dto';
+import { CreateVendorDto, CreateVendorPurchaseDto, UpdateVendorDto, VendorListQueryDto } from './dto/vendor.dto';
 
 type Actor = NonNullable<AuthenticatedRequest['user']>;
 type VendorFilter = Omit<VendorListQueryDto, 'page' | 'limit' | 'sortBy' | 'sortOrder'>;
 
 @Injectable()
 export class VendorsService {
+  private readonly logger = new Logger(VendorsService.name);
+
   constructor(private readonly prisma: PrismaService) {}
+
+  private generateVendorCode(): string {
+    return `VND-${randomBytes(6).toString('hex').toUpperCase()}`;
+  }
+
+  private isVendorCodeCollision(error: unknown): boolean {
+    if (!(error instanceof Prisma.PrismaClientKnownRequestError) || error.code !== 'P2002') return false;
+    const target = error.meta?.target;
+    const constraint = error.meta?.constraint;
+    const description = [constraint, ...(Array.isArray(target) ? target : [target])].filter(Boolean).join(' ');
+    return /vendorCode|Vendor_organizationId_vendorCode_key/i.test(description);
+  }
+
+  private logUnexpectedFailure(operation: string, organizationId: string, actorId: string, error: unknown) {
+    if (error instanceof HttpException) return;
+    if (error instanceof Prisma.PrismaClientKnownRequestError) {
+      this.logger.error(`${operation} failed (organizationId=${organizationId}, actorId=${actorId}, prismaCode=${error.code})`);
+    } else {
+      this.logger.error(`${operation} failed (organizationId=${organizationId}, actorId=${actorId}, error=${error instanceof Error ? error.message : String(error)})`);
+    }
+  }
 
   private async authorize(actor: Actor, write = false) {
     if (!actor.orgId) throw new ForbiddenException('Organization context is required');
@@ -49,16 +73,30 @@ export class VendorsService {
     if (dto.rating !== undefined && roleKey !== 'org_admin') throw new ForbiddenException('Only organization administrators may set vendor ratings');
     const duplicate = await this.prisma.vendor.findFirst({ where: { organizationId, archivedAt: null, vendorName: { equals: dto.vendorName.trim(), mode: 'insensitive' }, category: { equals: dto.category.trim(), mode: 'insensitive' } }, select: { id: true } });
     if (duplicate) throw new ConflictException('A vendor with this name and category already exists in your organization');
-    try {
-      return await this.prisma.$transaction(async (tx) => {
-        const vendor = await tx.vendor.create({ data: { ...dto, email: dto.email?.trim().toLowerCase() || null, vendorName: dto.vendorName.trim(), category: dto.category.trim(), contactPerson: dto.contactPerson.trim(), organizationId, createdById: actor.sub } });
-        await tx.auditLog.create({ data: { organizationId, userId: actor.sub, action: 'vendor.create', entityType: 'Vendor', entityId: vendor.id, newValues: { vendorName: vendor.vendorName, category: vendor.category, status: vendor.status } } });
-        return vendor;
-      });
-    } catch (error) {
-      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') throw new ConflictException('A vendor with matching unique details already exists in your organization');
-      throw error;
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      try {
+        return await this.prisma.$transaction(async (tx) => {
+          const vendor = await tx.vendor.create({ data: {
+            vendorCode: this.generateVendorCode(), organizationId,
+            vendorName: dto.vendorName.trim(), category: dto.category.trim(), contactPerson: dto.contactPerson.trim(),
+            email: dto.email?.trim().toLowerCase() || null, phone: dto.phone, address: dto.address, taxId: dto.taxId,
+            paymentTerms: dto.paymentTerms, description: dto.description,
+            invoiceDetails: dto.invoiceDetails ?? dto.description ?? null,
+            paymentDetails: dto.paymentDetails ?? dto.notes ?? null,
+            paymentStatus: dto.paymentStatus, status: dto.status, rating: dto.rating, notes: dto.notes,
+            createdById: actor.sub,
+          } });
+          await tx.auditLog.create({ data: { organizationId, userId: actor.sub, action: 'vendor.create', entityType: 'Vendor', entityId: vendor.id, newValues: { vendorName: vendor.vendorName, category: vendor.category, status: vendor.status, paymentStatus: vendor.paymentStatus, vendorCode: vendor.vendorCode } } });
+          return vendor;
+        });
+      } catch (error) {
+        if (this.isVendorCodeCollision(error) && attempt < 4) continue;
+        if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') throw new ConflictException('A vendor with matching unique details already exists in your organization');
+        this.logUnexpectedFailure('Vendor create', organizationId, actor.sub, error);
+        throw error;
+      }
     }
+    throw new ConflictException('Could not allocate a unique vendor code. Please retry.');
   }
 
   async list(actor: Actor, query: VendorListQueryDto) {
@@ -74,7 +112,15 @@ export class VendorsService {
       this.prisma.vendor.findMany({ where, orderBy: { [sortBy]: sortOrder }, skip: (page - 1) * limit, take: limit }),
       this.prisma.vendor.count({ where }),
     ]);
-    return { items, page, limit, total, pages: Math.ceil(total / limit) };
+    const purchaseTotals = items.length ? await this.prisma.vendorPurchase.groupBy({
+      by: ['vendorId'], where: { organizationId, vendorId: { in: items.map((vendor) => vendor.id) }, status: 'VALID' },
+      _count: { _all: true }, _sum: { totalAmount: true }, _min: { purchaseDate: true }, _max: { purchaseDate: true },
+    }) : [];
+    const totalsByVendor = new Map(purchaseTotals.map((purchase) => [purchase.vendorId, purchase]));
+    return { items: items.map((vendor) => {
+      const purchase = totalsByVendor.get(vendor.id);
+      return { ...vendor, purchaseCount: purchase?._count._all ?? 0, totalSpend: purchase?._sum.totalAmount?.toString() ?? '0.00', firstPurchaseDate: purchase?._min.purchaseDate ?? null, lastPurchaseDate: purchase?._max.purchaseDate ?? null };
+    }), page, limit, total, pages: Math.ceil(total / limit) };
   }
 
   async stats(actor: Actor) {
@@ -94,7 +140,38 @@ export class VendorsService {
     const vendor = await this.prisma.vendor.findFirst({ where: { id, organizationId, archivedAt: null } });
     if (!vendor) throw new NotFoundException('Vendor not found');
     const audit = await this.prisma.auditLog.findMany({ where: { organizationId, entityType: 'Vendor', entityId: id }, orderBy: { createdAt: 'desc' }, take: 30, select: { id: true, action: true, oldValues: true, newValues: true, createdAt: true, user: { select: { firstName: true, lastName: true } } } });
-    return { ...vendor, audit };
+    const [purchaseCount, spend, firstPurchase, lastPurchase, purchases] = await Promise.all([
+      this.prisma.vendorPurchase.count({ where: { organizationId, vendorId: id, status: 'VALID' } }),
+      this.prisma.vendorPurchase.aggregate({ where: { organizationId, vendorId: id, status: 'VALID' }, _sum: { totalAmount: true } }),
+      this.prisma.vendorPurchase.findFirst({ where: { organizationId, vendorId: id, status: 'VALID' }, orderBy: { purchaseDate: 'asc' } }),
+      this.prisma.vendorPurchase.findFirst({ where: { organizationId, vendorId: id, status: 'VALID' }, orderBy: { purchaseDate: 'desc' } }),
+      this.prisma.vendorPurchase.findMany({ where: { organizationId, vendorId: id }, orderBy: [{ purchaseDate: 'desc' }, { createdAt: 'desc' }], take: 100 }),
+    ]);
+    return { ...vendor, audit, purchaseCount, totalSpend: spend._sum.totalAmount?.toString() ?? '0.00', firstPurchaseDate: firstPurchase?.purchaseDate ?? null, lastPurchaseDate: lastPurchase?.purchaseDate ?? null, purchases };
+  }
+
+  async createPurchase(actor: Actor, dto: CreateVendorPurchaseDto) {
+    const { organizationId } = await this.authorize(actor, true);
+    const vendor = await this.prisma.vendor.findFirst({ where: { id: dto.vendorId, organizationId, archivedAt: null } });
+    if (!vendor) throw new NotFoundException('Active vendor not found in your organization');
+    const totalAmount = new Prisma.Decimal(dto.totalPrice).toDecimalPlaces(2);
+    return this.prisma.$transaction(async (tx) => {
+      const purchase = await tx.vendorPurchase.create({ data: {
+        organizationId, vendorId: vendor.id, purchaseDate: new Date(dto.purchaseDate), description: dto.description.trim(),
+        quantity: new Prisma.Decimal(1), unitPrice: totalAmount, totalAmount,
+        subdescription: dto.subdescription?.trim() || null, paymentStatus: dto.paymentStatus,
+        dueDate: dto.dueDate ? new Date(dto.dueDate) : null, createdById: actor.sub,
+      } });
+      await tx.auditLog.create({ data: { organizationId, userId: actor.sub, action: 'vendor.purchase.create', entityType: 'VendorPurchase', entityId: purchase.id, newValues: { vendorId: vendor.id, description: purchase.description, totalAmount: totalAmount.toString(), purchaseDate: purchase.purchaseDate.toISOString() } } });
+      return purchase;
+    });
+  }
+
+  async getPurchase(actor: Actor, id: string) {
+    const { organizationId } = await this.authorize(actor);
+    const purchase = await this.prisma.vendorPurchase.findFirst({ where: { id, organizationId }, include: { vendor: { select: { id: true, vendorName: true, category: true } } } });
+    if (!purchase) throw new NotFoundException('Purchase not found');
+    return purchase;
   }
 
   async update(actor: Actor, id: string, dto: UpdateVendorDto) {
@@ -116,16 +193,23 @@ export class VendorsService {
     }
     try {
       return await this.prisma.$transaction(async (tx) => {
-        const data: Prisma.VendorUncheckedUpdateManyInput = { ...dto, ...(dto.email !== undefined ? { email: dto.email?.trim().toLowerCase() || null } : {}), updatedById: actor.sub };
+        const data: Prisma.VendorUncheckedUpdateManyInput = {
+          ...dto,
+          ...(dto.invoiceDetails === undefined && dto.description !== undefined ? { invoiceDetails: dto.description } : {}),
+          ...(dto.paymentDetails === undefined && dto.notes !== undefined ? { paymentDetails: dto.notes } : {}),
+          ...(dto.email !== undefined ? { email: dto.email?.trim().toLowerCase() || null } : {}),
+          updatedById: actor.sub,
+        };
         const result = await tx.vendor.updateMany({ where: { id, organizationId, archivedAt: null }, data });
         if (result.count !== 1) throw new NotFoundException('Vendor not found');
         const updated = await tx.vendor.findFirst({ where: { id, organizationId, archivedAt: null } });
         if (!updated) throw new NotFoundException('Vendor not found');
-        await tx.auditLog.create({ data: { organizationId, userId: actor.sub, action: 'vendor.update', entityType: 'Vendor', entityId: id, oldValues: { changedFields: Object.keys(dto), vendorName: old.vendorName, category: old.category, status: old.status }, newValues: { changedFields: Object.keys(dto), vendorName: updated.vendorName, category: updated.category, status: updated.status } } });
+        await tx.auditLog.create({ data: { organizationId, userId: actor.sub, action: 'vendor.update', entityType: 'Vendor', entityId: id, oldValues: { changedFields: Object.keys(dto), vendorName: old.vendorName, category: old.category, status: old.status, paymentStatus: old.paymentStatus }, newValues: { changedFields: Object.keys(dto), vendorName: updated.vendorName, category: updated.category, status: updated.status, paymentStatus: updated.paymentStatus } } });
         return updated;
       });
     } catch (error) {
       if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') throw new ConflictException('A vendor with matching unique details already exists in your organization');
+      this.logUnexpectedFailure('Vendor update', organizationId, actor.sub, error);
       throw error;
     }
   }
@@ -155,8 +239,8 @@ export class VendorsService {
       if (/^[\s]*[=+\-@]/.test(text)) text = `'${text}`;
       return `"${text.replace(/"/g, '""')}"`;
     };
-    const header = ['Vendor', 'Category', 'Contact Person', 'Email', 'Phone', 'Address', 'Description', 'Notes', 'Status', 'Rating', 'Created At'];
-    const lines = rows.map((row) => [row.vendorName, row.category, row.contactPerson, row.email, row.phone, row.address, row.description, row.notes, row.status, row.rating, row.createdAt.toISOString()].map(cell).join(','));
+    const header = ['Vendor', 'Category', 'Contact Person', 'Email', 'Phone', 'Address', 'Invoice/Bill Details', 'Payment Details', 'Payment Status', 'Status', 'Rating', 'Created At'];
+    const lines = rows.map((row) => [row.vendorName, row.category, row.contactPerson, row.email, row.phone, row.address, row.invoiceDetails, row.paymentDetails, row.paymentStatus, row.status, row.rating, row.createdAt.toISOString()].map(cell).join(','));
     return [header.map(cell).join(','), ...lines].join('\r\n');
   }
 }

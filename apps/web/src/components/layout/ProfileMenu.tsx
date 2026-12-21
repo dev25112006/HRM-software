@@ -5,9 +5,13 @@ import { useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { AuthUser } from '@/lib/auth';
 import { IconUser, IconChevronDown, IconLogOut, IconMail } from '@/components/ui/icons';
+import { Avatar } from '@/components/ui/Avatar';
+import { useLocale } from '@/components/providers/LocaleProvider';
 
 export function ProfileMenu({ user, onLogout }: { user?: AuthUser | null; onLogout?: () => void }) {
+  const { t, locale, availableLocales, languageSwitcherEnabled, setLocale } = useLocale();
   const [open, setOpen] = useState(false);
+  const [languageError, setLanguageError] = useState('');
   const ref = useRef<HTMLDivElement>(null);
 
   const displayName = user
@@ -46,9 +50,7 @@ export function ProfileMenu({ user, onLogout }: { user?: AuthUser | null; onLogo
         aria-haspopup="menu"
         onClick={() => setOpen((prev) => !prev)}
       >
-        <span className="flex h-8 w-8 items-center justify-center rounded-full bg-primary text-xs font-semibold text-white">
-          {initials}
-        </span>
+        <Avatar name={displayName} src={user?.avatarUrl} userId={user?.id} size="sm" className="h-8 w-8 bg-primary text-white" />
         <span className="hidden max-w-[140px] truncate sm:inline font-medium">{displayName}</span>
         <span className="hidden rounded-full bg-muted px-2 py-0.5 text-[11px] font-medium text-muted-foreground sm:inline">
           {role}
@@ -74,7 +76,7 @@ export function ProfileMenu({ user, onLogout }: { user?: AuthUser | null; onLogo
               onClick={() => setOpen(false)}
             >
               <IconUser className="h-4 w-4 shrink-0" aria-hidden="true" />
-              Profile
+              {t('profile')}
             </Link>
             <Link
               href="/settings"
@@ -82,8 +84,9 @@ export function ProfileMenu({ user, onLogout }: { user?: AuthUser | null; onLogo
               onClick={() => setOpen(false)}
             >
               <IconMail className="h-4 w-4 shrink-0" aria-hidden="true" />
-              Settings
+              {t('settings')}
             </Link>
+            {languageSwitcherEnabled && <label className="mx-2 my-1 block rounded-lg px-2 py-2 text-xs font-medium text-muted-foreground">{t('language')}<select aria-label={t('language')} value={locale} onChange={(event) => { setLanguageError(''); void setLocale(event.target.value as 'en' | 'hi').catch((cause: unknown) => setLanguageError(cause instanceof Error ? cause.message : 'Could not save language preference.')); }} className="mt-1.5 h-9 w-full rounded-md border border-border bg-background px-2 text-sm text-foreground"><option value="en" disabled={!availableLocales.includes('en')}>English</option><option value="hi" disabled={!availableLocales.includes('hi')}>हिन्दी</option></select>{languageError && <span role="alert" className="mt-1 block text-[11px] text-red-600">{languageError}</span>}</label>}
             <div className="my-1 h-px bg-muted" />
             <button
               type="button"
@@ -94,7 +97,7 @@ export function ProfileMenu({ user, onLogout }: { user?: AuthUser | null; onLogo
               className="flex w-full items-center gap-3 rounded-lg px-3 py-2 text-sm text-red-600 transition-colors hover:bg-red-50 hover:text-red-700"
             >
               <IconLogOut className="h-4 w-4 shrink-0" aria-hidden="true" />
-              Sign out
+              {t('logout')}
             </button>
           </div>
         </div>

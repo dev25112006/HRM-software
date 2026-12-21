@@ -3,16 +3,17 @@ import { LeaveService } from './leave.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { ForbiddenException, NotFoundException } from '@nestjs/common';
-import { LeaveHalfDayPeriod, LeaveTransactionType, LeaveStatus, LeaveApprovalStatus } from '@prisma/client';
+import { LeaveHalfDayPeriod, LeaveTransactionType, LeaveStatus, LeaveApprovalStatus, LeaveAccrualFrequency, LeaveDayCountingMode } from '@prisma/client';
 
 describe('LeaveService', () => {
   let service: LeaveService;
   let prisma: any;
 
   const user: any = { sub: 'user-1', email: 'employee@example.com', orgId: 'org-1', role: 'employee', permissions: [] };
-  const employee: any = { id: 'emp-1', organizationId: 'org-1', userId: 'user-1', employeeId: 'E001', user: { id: 'user-1', timeZone: 'UTC', firstName: 'Jane', lastName: 'Doe', email: 'jane@example.com' } };
+  const employee: any = { id: 'emp-1', organizationId: 'org-1', userId: 'user-1', employeeId: 'E001', hireDate: new Date('2020-01-01T00:00:00Z'), employmentStatus: 'ACTIVE', profileDetails: null, user: { id: 'user-1', timeZone: 'UTC', firstName: 'Jane', lastName: 'Doe', email: 'jane@example.com' } };
   const otherEmployee: any = { id: 'emp-2', organizationId: 'org-1', userId: 'user-2', employeeId: 'E002', user: { id: 'user-2', timeZone: 'UTC', firstName: 'John', lastName: 'Smith', email: 'john@example.com' } };
   const leaveType: any = { id: 'lt-1', organizationId: 'org-1', code: 'AL', name: 'Annual Leave', paid: true, annualEntitlementDays: 20, carryForwardDays: 5, maxConsecutiveDays: null, advanceNoticeDays: 0, requiresDocument: false, isActive: true, deletedAt: null };
+  const leavePolicy: any = { id: 'lp-1', organizationId: 'org-1', leaveTypeId: 'lt-1', effectiveFrom: new Date('2020-01-01T00:00:00Z'), annualEntitlementDays: 20, accrualFrequency: LeaveAccrualFrequency.NONE, monthlyAccrualPostingDay: null, annualAccrualMonth: null, annualAccrualDay: null, joinerProrationRule: 'NONE', exitProrationRule: 'NONE', prorationRounding: 'NEAREST', effectiveDateRule: 'ON_EFFECTIVE_DATE', carryForwardEligible: false, carryForwardCapDays: 0, carryForwardExpiryMonths: null, dayCountingMode: LeaveDayCountingMode.CALENDAR_DAYS, countWeekends: true, countWeeklyOffs: true, countHolidays: true, weeklyOffDays: [], partialDayAllowed: true };
 
   beforeEach(async () => {
     prisma = {
@@ -25,11 +26,18 @@ describe('LeaveService', () => {
           return null;
         }),
         findUnique: jest.fn().mockResolvedValue({ manager: { userId: 'mgr-1' } }),
+        findMany: jest.fn().mockResolvedValue([]),
       },
-      organizationMembership: { findMany: jest.fn().mockResolvedValue([]) },
+      department: { findFirst: jest.fn().mockResolvedValue({ id: 'dept-1' }) },
+      departmentLeavePolicy: { findMany: jest.fn().mockResolvedValue([]), upsert: jest.fn().mockResolvedValue({ id: 'policy-1' }), findUnique: jest.fn() },
+      leavePolicy: { findMany: jest.fn().mockResolvedValue([]), findFirst: jest.fn(({ where }: any) => Promise.resolve(where?.effectiveFrom?.gt ? null : leavePolicy)), create: jest.fn().mockResolvedValue(leavePolicy) },
+      organizationHoliday: { findMany: jest.fn().mockResolvedValue([]) },
+      organizationMembership: { findMany: jest.fn().mockResolvedValue([]), findFirst: jest.fn().mockResolvedValue({ userId: 'mgr-1' }) },
       leaveType: { findFirst: jest.fn().mockResolvedValue(null), findMany: jest.fn().mockResolvedValue([]), create: jest.fn(), update: jest.fn(), count: jest.fn().mockResolvedValue(0) },
-      leaveBalance: { findFirst: jest.fn(), findMany: jest.fn(), count: jest.fn().mockResolvedValue(0), updateMany: jest.fn().mockResolvedValue({ count: 1 }), update: jest.fn().mockResolvedValue({}) },
+      leaveBalance: { findFirst: jest.fn(), findUnique: jest.fn(), findMany: jest.fn().mockResolvedValue([]), count: jest.fn().mockResolvedValue(0), upsert: jest.fn(), create: jest.fn(async ({ data }: any) => ({ id: 'allocated-balance', accruedDays: 0, adjustmentDays: 0, usedDays: 0, pendingDays: 0, carryForwardDays: 0, ...data })), updateMany: jest.fn().mockResolvedValue({ count: 1 }), update: jest.fn().mockResolvedValue({}) },
       leaveBalanceLedger: { create: jest.fn().mockResolvedValue({}) },
+      leaveCarryForwardLot: { findFirst: jest.fn(), findMany: jest.fn().mockResolvedValue([]), create: jest.fn().mockResolvedValue({ id: 'lot-1' }), updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
+      leaveApplicationConsumption: { create: jest.fn().mockResolvedValue({}), findMany: jest.fn().mockResolvedValue([]), updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
       leaveApplication: { findFirst: jest.fn(), findMany: jest.fn(), count: jest.fn().mockResolvedValue(0), create: jest.fn().mockResolvedValue({ id: 'app-1' }), update: jest.fn().mockResolvedValue({ id: 'app-1' }), updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
       leaveApproval: { create: jest.fn().mockResolvedValue({}), findMany: jest.fn().mockResolvedValue([]), findFirst: jest.fn(), update: jest.fn().mockResolvedValue({}), updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
       attendanceRecord: { findUnique: jest.fn().mockResolvedValue(null), create: jest.fn().mockResolvedValue({}), deleteMany: jest.fn().mockResolvedValue({ count: 0 }) },
@@ -68,6 +76,19 @@ describe('LeaveService', () => {
     await expect(service.createLeaveType(user, { code: 'AL', name: 'Annual Leave' } as any)).rejects.toThrow('Leave type code already exists');
   });
 
+  it('creates an explicit policy version without rewriting an earlier version', async () => {
+    prisma.leaveType.findFirst.mockResolvedValue(leaveType);
+    await service.createPolicyVersion({ ...user, permissions: ['leave.manage.types'] }, 'lt-1', { effectiveFrom: '2027-01-01', annualEntitlementDays: 18, accrualFrequency: LeaveAccrualFrequency.MONTHLY, monthlyAccrualPostingDay: 15, annualAccrualMonth: null, annualAccrualDay: null, joinerProrationRule: 'MONTHLY', exitProrationRule: 'DAILY', prorationRounding: 'NEAREST', effectiveDateRule: 'NEXT_MONTH', carryForwardEligible: true, carryForwardCapDays: 4, carryForwardExpiryMonths: 6, dayCountingMode: LeaveDayCountingMode.BUSINESS_DAYS, countWeekends: false, countWeeklyOffs: false, countHolidays: false, weeklyOffDays: [0, 6], partialDayAllowed: true });
+    expect(prisma.leavePolicy.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ organizationId: 'org-1', leaveTypeId: 'lt-1', annualEntitlementDays: 18, carryForwardExpiryMonths: 6, weeklyOffDays: [0, 6] }) }));
+  });
+
+  it('blocks an application when the organization has no effective policy', async () => {
+    prisma.leaveType.findFirst.mockResolvedValue(leaveType);
+    prisma.leavePolicy.findFirst.mockResolvedValue(null);
+    await expect(service.createApplication(user, { leaveTypeId: 'lt-1', startDate: '2027-01-10', endDate: '2027-01-10', reason: 'policy missing' } as any)).rejects.toThrow('Leave policy is not configured');
+    expect(prisma.leaveApplication.create).not.toHaveBeenCalled();
+  });
+
   it('rejects leave type delete when historical applications exist', async () => {
     prisma.leaveType.findFirst.mockResolvedValue(leaveType);
     prisma.leaveApplication.count.mockResolvedValue(3);
@@ -83,10 +104,90 @@ describe('LeaveService', () => {
     expect(prisma.leaveType.update).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ isActive: false }) }));
   });
 
+  it('updates department allocations while preserving used, pending, and adjustment days', async () => {
+    prisma.leaveType.findFirst.mockResolvedValue(leaveType);
+    prisma.employeeProfile.findMany.mockResolvedValue([{ id: 'emp-1' }]);
+    prisma.leaveBalance.findUnique.mockResolvedValue({
+      id: 'bal-1',
+      entitlementDays: 10,
+      adjustmentDays: 2,
+      usedDays: 4,
+      pendingDays: 1,
+    });
+
+    prisma.leaveBalance.update.mockResolvedValue({ id: 'bal-1' });
+    prisma.departmentLeavePolicy.upsert.mockResolvedValue({
+      id: 'policy-1',
+      department: { id: 'dept-1', name: 'Engineering' },
+      leaveType: { id: 'lt-1', name: 'Annual Leave', code: 'AL' },
+    });
+
+    await service.setDepartmentPolicy({ ...user, permissions: ['leave.manage.balances'] }, {
+      departmentId: 'dept-1',
+      leaveTypeId: 'lt-1',
+      year: 2027,
+      entitlementDays: 12,
+    } as any);
+
+    expect(prisma.leaveBalance.update).toHaveBeenCalledWith(expect.objectContaining({
+      where: { id: 'bal-1' },
+      data: { entitlementDays: 12, availableDays: 9 },
+    }));
+    expect(prisma.leaveBalanceLedger.create).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ transactionType: LeaveTransactionType.ENTITLEMENT, days: 2, balanceAfter: 9 }),
+    }));
+    expect(prisma.auditLog.create).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ action: 'leave.department-policy.set', entityType: 'DepartmentLeavePolicy' }),
+    }));
+  });
+
+  it('initializes the selected employee balance from their current department policy when viewed', async () => {
+    prisma.employeeProfile.findFirst.mockResolvedValue({ ...employee, departmentId: 'dept-1' });
+    prisma.departmentLeavePolicy.findMany.mockResolvedValue([{ leaveTypeId: 'lt-1' }]);
+    prisma.departmentLeavePolicy.findUnique.mockResolvedValue({ entitlementDays: 15 });
+    prisma.leaveBalance.findUnique.mockResolvedValue(null);
+    prisma.leaveBalance.create.mockResolvedValue({ id: 'bal-policy', entitlementDays: 15, availableDays: 15 });
+
+    await service.listBalances(user, { page: 1, pageSize: 20 } as any);
+
+    expect(prisma.leaveBalance.create).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ organizationId: 'org-1', employeeProfileId: 'emp-1', leaveTypeId: 'lt-1', entitlementDays: 15, availableDays: 15 }),
+    }));
+    expect(prisma.leaveBalanceLedger.create).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ leaveBalanceId: 'bal-policy', transactionType: LeaveTransactionType.ENTITLEMENT }),
+    }));
+  });
+
+  it('calculates report balances from tenant-scoped components: 20 entitlement - 4 used - 2 pending = 14', async () => {
+    prisma.leaveBalance.findMany.mockResolvedValueOnce([{ id: 'bal-report', leavePolicyId: 'lp-1', leavePolicy, entitlementDays: 20, accruedDays: 0, adjustmentDays: 0, usedDays: 4, pendingDays: 2, carryForwardDays: 0, carryForwardExpiresAt: null, leaveType: { name: 'Annual' }, employeeProfile: { hireDate: new Date('2020-01-01Z') } }]);
+    await expect(service.calculateBalanceSummaryForReport('org-1', { departmentId: 'dept-1' })).resolves.toMatchObject({ availableDays: 14, usedDays: 4, pendingDays: 2, invalidBalances: 0, byLeaveType: [{ type: 'Annual', availableDays: 14 }] });
+    expect(prisma.leaveBalance.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({ organizationId: 'org-1', employeeProfile: expect.objectContaining({ departmentId: 'dept-1' }) }), take: 500 }));
+  });
+
+  it('previews and reconciles a legacy opening balance explicitly: 12 policy entitlement + 3 opening - 2 used - 1 pending = 12', async () => {
+    prisma.leaveBalance.findFirst.mockResolvedValue({ id: 'legacy-bal', organizationId: 'org-1', leaveTypeId: 'lt-1', leavePolicyId: null, reconciledAt: null, periodStart: new Date('2026-01-01Z'), entitlementDays: 0, accruedDays: 0, adjustmentDays: 0, openingBalanceDays: 0, usedDays: 2, pendingDays: 1, carryForwardDays: 0, carryForwardExpiresAt: null, availableDays: 0, employeeProfile: { hireDate: new Date('2020-01-01Z') } });
+    prisma.leavePolicy.findFirst.mockResolvedValue({ ...leavePolicy, id: 'lp-2026', effectiveFrom: new Date('2026-01-01Z'), annualEntitlementDays: 12 });
+    const dto = { balanceId: 'legacy-bal', leavePolicyId: 'lp-2026', openingBalanceDays: 3 };
+    await expect(service.previewBalanceReconciliation(user, dto as any)).resolves.toMatchObject({ calculation: { availableDays: 12 } });
+    await expect(service.reconcileBalance(user, dto as any)).resolves.toMatchObject({ balanceId: 'legacy-bal', calculation: { availableDays: 12 } });
+    expect(prisma.leaveBalance.updateMany).toHaveBeenCalledWith(expect.objectContaining({ where: { id: 'legacy-bal', organizationId: 'org-1', leavePolicyId: null, reconciledAt: null }, data: expect.objectContaining({ leavePolicyId: 'lp-2026', openingBalanceDays: 3, availableDays: 12, reconciledById: 'user-1' }) }));
+    expect(prisma.auditLog.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ action: 'leave.balance.reconcile', entityId: 'legacy-bal' }) }));
+  });
+
+  it('rejects a policy from another tenant and prevents duplicate reconciliation', async () => {
+    prisma.leaveBalance.findFirst.mockResolvedValue({ id: 'legacy-bal', organizationId: 'org-1', leaveTypeId: 'lt-1', leavePolicyId: 'lp-existing', reconciledAt: new Date(), periodStart: new Date('2026-01-01Z') });
+    await expect(service.reconcileBalance(user, { balanceId: 'legacy-bal', leavePolicyId: 'lp-foreign', openingBalanceDays: 0 } as any)).rejects.toThrow('already been reconciled');
+    expect(prisma.leavePolicy.findFirst).not.toHaveBeenCalled();
+    prisma.leaveBalance.findFirst.mockResolvedValue({ id: 'legacy-bal', organizationId: 'org-1', leaveTypeId: 'lt-1', leavePolicyId: null, reconciledAt: null, periodStart: new Date('2026-01-01Z') });
+    prisma.leavePolicy.findFirst.mockResolvedValue(null);
+    await expect(service.reconcileBalance(user, { balanceId: 'legacy-bal', leavePolicyId: 'lp-foreign', openingBalanceDays: 0 } as any)).rejects.toThrow('effective at the balance period start');
+    expect(prisma.leaveBalance.updateMany).not.toHaveBeenCalled();
+  });
+
   // ---- Leave applications ----
   it('submits a valid application and reserves balance atomically', async () => {
     prisma.leaveType.findFirst.mockResolvedValue(leaveType);
-    prisma.leaveBalance.findFirst.mockResolvedValue({ id: 'bal-1', availableDays: 10, pendingDays: 0 });
+    prisma.leaveBalance.findFirst.mockResolvedValue({ id: 'bal-1', leavePolicyId: 'lp-1', entitlementDays: 10, accruedDays: 0, adjustmentDays: 0, usedDays: 0, availableDays: 10, pendingDays: 0, carryForwardDays: 0 });
     prisma.leaveApplication.create.mockResolvedValue({ id: 'app-1' });
 
     const result = await service.createApplication(user, {
@@ -98,7 +199,8 @@ describe('LeaveService', () => {
 
     expect(result.id).toBe('app-1');
     expect(prisma.leaveBalance.updateMany).toHaveBeenCalledWith(expect.objectContaining({
-      data: expect.objectContaining({ pendingDays: { increment: 3 }, availableDays: { decrement: 3 } }),
+      where: expect.objectContaining({ availableDays: 10 }),
+      data: expect.objectContaining({ pendingDays: { increment: 3 }, availableDays: 7 }),
     }));
     expect(prisma.leaveBalanceLedger.create).toHaveBeenCalledWith(expect.objectContaining({
       data: expect.objectContaining({ transactionType: LeaveTransactionType.USAGE_RESERVATION, days: 3 }),
@@ -111,7 +213,7 @@ describe('LeaveService', () => {
 
   it('creates an application for an explicitly identified self profile', async () => {
     prisma.leaveType.findFirst.mockResolvedValue(leaveType);
-    prisma.leaveBalance.findFirst.mockResolvedValue({ id: 'bal-1', availableDays: 10, pendingDays: 0 });
+    prisma.leaveBalance.findFirst.mockResolvedValue({ id: 'bal-1', leavePolicyId: 'lp-1', entitlementDays: 10, accruedDays: 0, adjustmentDays: 0, usedDays: 0, availableDays: 10, pendingDays: 0 });
     await service.createApplication(user, {
       employeeId: 'emp-1',
       leaveTypeId: 'lt-1',
@@ -122,6 +224,18 @@ describe('LeaveService', () => {
     expect(prisma.leaveApplication.create).toHaveBeenCalledWith(
       expect.objectContaining({ data: expect.objectContaining({ employeeProfileId: 'emp-1' }) }),
     );
+  });
+
+  it('allows unpaid leave without inventing a paid leave allocation', async () => {
+    prisma.leaveType.findFirst.mockResolvedValue({ ...leaveType, paid: false });
+    prisma.leaveApplication.create.mockResolvedValue({ id: 'lwp-1' });
+    await service.createApplication(user, { leaveTypeId: 'lt-1', startDate: '2024-06-10', endDate: '2024-06-10', reason: 'unpaid leave' } as any);
+    expect(prisma.leaveBalanceLedger.create).not.toHaveBeenCalled();
+  });
+
+  it('rejects leave dated before employee joining', async () => {
+    prisma.leaveType.findFirst.mockResolvedValue(leaveType);
+    await expect(service.createApplication(user, { leaveTypeId: 'lt-1', startDate: '2019-12-31', endDate: '2020-01-02', reason: 'vacation' } as any)).rejects.toThrow('before the employee joining date');
   });
 
   it('rejects an application that overlaps a pending or approved request', async () => {
@@ -176,18 +290,18 @@ describe('LeaveService', () => {
 
   it('rejects an application when available balance is insufficient', async () => {
     prisma.leaveType.findFirst.mockResolvedValue(leaveType);
-    prisma.leaveBalance.findFirst.mockResolvedValue({ id: 'bal-1', availableDays: 1, pendingDays: 0 });
+    prisma.leaveBalance.findFirst.mockResolvedValue({ id: 'bal-1', leavePolicyId: 'lp-1', entitlementDays: 1, accruedDays: 0, adjustmentDays: 0, usedDays: 0, availableDays: 1, pendingDays: 0 });
     await expect(
       service.createApplication(user, { leaveTypeId: 'lt-1', startDate: '2024-06-10', endDate: '2024-06-15', reason: 'vacation' } as any),
     ).rejects.toThrow('Insufficient leave balance');
   });
 
-  it('rejects an application when no balance exists for the requested period', async () => {
+  it('initializes an allocation from the effective organization policy when no balance exists', async () => {
     prisma.leaveType.findFirst.mockResolvedValue(leaveType);
     prisma.leaveBalance.findFirst.mockResolvedValue(null);
-    await expect(
-      service.createApplication(user, { leaveTypeId: 'lt-1', startDate: '2024-06-10', endDate: '2024-06-10', reason: 'vacation' } as any),
-    ).rejects.toThrow('No leave balance found for the requested leave period');
+    await service.createApplication(user, { leaveTypeId: 'lt-1', startDate: '2024-06-10', endDate: '2024-06-10', reason: 'vacation' } as any);
+    expect(prisma.leaveBalance.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ leavePolicyId: 'lp-1', entitlementDays: 20 }) }));
+    expect(prisma.leaveBalance.updateMany).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ pendingDays: { increment: 1 }, availableDays: 19 }) }));
   });
 
   it('rejects an application when balance is in the wrong tenant', async () => {
@@ -253,7 +367,7 @@ describe('LeaveService', () => {
 
   it('throws a conflict on concurrent balance modification', async () => {
     prisma.leaveType.findFirst.mockResolvedValue(leaveType);
-    prisma.leaveBalance.findFirst.mockResolvedValue({ id: 'bal-1', availableDays: 10, pendingDays: 0 });
+    prisma.leaveBalance.findFirst.mockResolvedValue({ id: 'bal-1', leavePolicyId: 'lp-1', entitlementDays: 10, accruedDays: 0, adjustmentDays: 0, usedDays: 0, availableDays: 10, pendingDays: 0 });
     prisma.leaveBalance.updateMany.mockResolvedValue({ count: 0 });
     await expect(
       service.createApplication(user, { leaveTypeId: 'lt-1', startDate: '2024-06-10', endDate: '2024-06-10', reason: 'vacation' } as any),
@@ -297,7 +411,7 @@ describe('LeaveService', () => {
   });
 
   it('adjusts an employee balance and writes a ledger entry', async () => {
-    const balance: any = { id: 'bal-1', organizationId: 'org-1', employeeProfileId: 'emp-1', leaveTypeId: 'lt-1', availableDays: 10, adjustmentDays: 0 };
+    const balance: any = { id: 'bal-1', organizationId: 'org-1', employeeProfileId: 'emp-1', leaveTypeId: 'lt-1', entitlementDays: 10, accruedDays: 0, usedDays: 0, pendingDays: 0, carryForwardDays: 0, availableDays: 10, adjustmentDays: 0 };
     prisma.leaveType.findFirst.mockResolvedValue(leaveType);
     prisma.leaveBalance.findFirst.mockResolvedValue(balance);
     const result = await service.adjustBalance(user, { employeeId: 'emp-1', leaveTypeId: 'lt-1', amount: -4, reason: 'correction' } as any);
@@ -308,9 +422,71 @@ describe('LeaveService', () => {
     expect(result).toBe(balance);
   });
 
+  it('records accrual in accruedDays instead of treating it as a manual adjustment', async () => {
+    prisma.leaveType.findFirst.mockResolvedValue(leaveType);
+    prisma.leaveBalance.findFirst.mockResolvedValue({ id: 'bal-1', availableDays: 10, entitlementDays: 10, accruedDays: 0, adjustmentDays: 0 });
+    await service.adjustBalance(user, { employeeId: 'emp-1', leaveTypeId: 'lt-1', amount: 1, reason: 'monthly accrual', transactionType: LeaveTransactionType.ACCRUAL } as any);
+    expect(prisma.leaveBalance.updateMany).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ accruedDays: { increment: 1 }, availableDays: { increment: 1 } }) }));
+    expect(prisma.leaveBalanceLedger.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ transactionType: LeaveTransactionType.ACCRUAL, days: 1 }) }));
+  });
+
+  it('blocks carry-forward adjustments when the policy disables carry-forward', async () => {
+    prisma.leaveType.findFirst.mockResolvedValue(leaveType);
+    prisma.leaveBalance.findFirst.mockResolvedValue({ id: 'bal-1', leavePolicyId: 'lp-1', carryForwardDays: 0, availableDays: 10, entitlementDays: 10, accruedDays: 0, usedDays: 0, pendingDays: 0, adjustmentDays: 0 });
+    await expect(service.adjustBalance(user, { employeeId: 'emp-1', leaveTypeId: 'lt-1', amount: 5, reason: 'carry', transactionType: LeaveTransactionType.CARRY_FORWARD, sourceReference: 'carry-grant-test-1' } as any)).rejects.toThrow('Carry-forward is disabled');
+  });
+
+  it('consumes multiple carry-forward cohorts earliest-expiring-first with tenant-scoped conditional updates', async () => {
+    prisma.leaveCarryForwardLot.findMany.mockResolvedValue([
+      { id: 'lot-soon', grantDays: 3, remainingDays: 2, expiresAt: new Date('2027-01-01T00:00:00Z') },
+      { id: 'lot-later', grantDays: 5, remainingDays: 5, expiresAt: new Date('2027-06-01T00:00:00Z') },
+    ]);
+    await (service as any).consumeCarryForwardLots(prisma, 'org-1', 'bal-1', 4, new Date('2026-12-22T00:00:00Z'));
+    expect(prisma.leaveCarryForwardLot.updateMany).toHaveBeenNthCalledWith(1, expect.objectContaining({ where: expect.objectContaining({ id: 'lot-soon', organizationId: 'org-1' }), data: { remainingDays: { decrement: 2 } } }));
+    expect(prisma.leaveCarryForwardLot.updateMany).toHaveBeenNthCalledWith(2, expect.objectContaining({ where: expect.objectContaining({ id: 'lot-later', organizationId: 'org-1' }), data: { remainingDays: { decrement: 2 } } }));
+  });
+
+  it('creates a tenant-scoped carry-forward cohort with its policy expiry and idempotency reference', async () => {
+    prisma.leaveType.findFirst.mockResolvedValue(leaveType);
+    prisma.leavePolicy.findFirst.mockResolvedValue({ ...leavePolicy, carryForwardEligible: true, carryForwardCapDays: 8, carryForwardExpiryMonths: 6 });
+    prisma.leaveBalance.findFirst.mockResolvedValue({ id: 'bal-1', organizationId: 'org-1', employeeProfileId: 'emp-1', leaveTypeId: 'lt-1', leavePolicyId: 'lp-1', carryForwardDays: 0, availableDays: 10, entitlementDays: 10, accruedDays: 0, usedDays: 0, pendingDays: 0, adjustmentDays: 0 });
+    await service.adjustBalance({ ...user, permissions: ['leave.manage.balances'] }, { employeeId: 'emp-1', leaveTypeId: 'lt-1', amount: 4, reason: 'approved annual carry-forward', transactionType: LeaveTransactionType.CARRY_FORWARD, sourceReference: 'CF-2026-E001' } as any);
+    expect(prisma.leaveCarryForwardLot.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ organizationId: 'org-1', employeeProfileId: 'emp-1', leaveTypeId: 'lt-1', leavePolicyId: 'lp-1', leaveBalanceId: 'bal-1', grantDays: 4, remainingDays: 4, sourceReference: 'CF-2026-E001' }) }));
+  });
+
+  it('rejects a duplicate carry-forward grant reference without reporting a successful retry', async () => {
+    prisma.leaveType.findFirst.mockResolvedValue(leaveType);
+    prisma.leavePolicy.findFirst.mockResolvedValue({ ...leavePolicy, carryForwardEligible: true, carryForwardCapDays: 8, carryForwardExpiryMonths: 6 });
+    prisma.leaveBalance.findFirst.mockResolvedValue({ id: 'bal-1', organizationId: 'org-1', employeeProfileId: 'emp-1', leaveTypeId: 'lt-1', leavePolicyId: 'lp-1', carryForwardDays: 0, availableDays: 10, entitlementDays: 10, accruedDays: 0, usedDays: 0, pendingDays: 0, adjustmentDays: 0 });
+    prisma.leaveCarryForwardLot.create.mockRejectedValueOnce({ code: 'P2002' });
+
+    await expect(service.adjustBalance({ ...user, permissions: ['leave.manage.balances'] }, { employeeId: 'emp-1', leaveTypeId: 'lt-1', amount: 4, reason: 'approved annual carry-forward', transactionType: LeaveTransactionType.CARRY_FORWARD, sourceReference: 'CF-2026-E001' } as any)).rejects.toThrow('already been used');
+    expect(prisma.leaveCarryForwardLot.create).toHaveBeenCalledTimes(1);
+    expect(prisma.leaveBalance.updateMany).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({ id: 'bal-1', organizationId: 'org-1' }) }));
+  });
+
+  it('does not consume expired cohorts and blocks a concurrent lot update', async () => {
+    prisma.leaveCarryForwardLot.findMany.mockResolvedValue([{ id: 'expired', grantDays: 4, remainingDays: 4, expiresAt: new Date('2026-12-01T00:00:00Z') }]);
+    await (service as any).consumeCarryForwardLots(prisma, 'org-1', 'bal-1', 2, new Date('2026-12-22T00:00:00Z'));
+    expect(prisma.leaveCarryForwardLot.updateMany).not.toHaveBeenCalled();
+    prisma.leaveCarryForwardLot.findMany.mockResolvedValue([{ id: 'lot', grantDays: 4, remainingDays: 4, expiresAt: new Date('2027-01-01T00:00:00Z') }]);
+    prisma.leaveCarryForwardLot.updateMany.mockResolvedValueOnce({ count: 0 });
+    await expect((service as any).consumeCarryForwardLots(prisma, 'org-1', 'bal-1', 2, new Date('2026-12-22T00:00:00Z'))).rejects.toThrow('changed concurrently');
+  });
+
+  it('creates a current-year allocation from an explicit positive admin adjustment when no balance exists', async () => {
+    prisma.leaveType.findFirst.mockResolvedValue(leaveType);
+    prisma.leaveBalance.findFirst.mockResolvedValue(null);
+    prisma.leaveBalance.upsert.mockImplementation(async ({ create }: any) => ({ id: 'bal-new', ...create, availableDays: create.availableDays }));
+    const result = await service.adjustBalance({ ...user, permissions: ['leave.manage.balances'] }, { employeeId: 'emp-1', leaveTypeId: 'lt-1', amount: 12, reason: 'Initial allocation per approved HR policy' } as any);
+    expect(prisma.leaveBalance.upsert).toHaveBeenCalledWith(expect.objectContaining({ create: expect.objectContaining({ entitlementDays: 0, adjustmentDays: 12, availableDays: 12 }) }));
+    expect(prisma.leaveBalanceLedger.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ leaveBalanceId: 'bal-new', days: 12, balanceAfter: 12 }) }));
+    expect(result.id).toBe('bal-new');
+  });
+
   it('rejects a negative adjustment that would overdraw the balance', async () => {
     prisma.leaveType.findFirst.mockResolvedValue(leaveType);
-    prisma.leaveBalance.findFirst.mockResolvedValue({ id: 'bal-1', availableDays: 2, adjustmentDays: 0 });
+    prisma.leaveBalance.findFirst.mockResolvedValue({ id: 'bal-1', entitlementDays: 2, accruedDays: 0, usedDays: 0, pendingDays: 0, carryForwardDays: 0, availableDays: 2, adjustmentDays: 0 });
     await expect(
       service.adjustBalance(user, { employeeId: 'emp-1', leaveTypeId: 'lt-1', amount: -5, reason: 'correction' } as any),
     ).rejects.toThrow('Insufficient available balance for adjustment');
@@ -318,7 +494,7 @@ describe('LeaveService', () => {
   // ---- Phase 5C approvals ----
   it('approves a pending application and finalizes balance and attendance', async () => {
     const approval: any = { id: 'appr-1', approverId: 'user-1', status: LeaveApprovalStatus.PENDING, level: 1 };
-    const application: any = { id: 'app-1', organizationId: 'org-1', employeeProfileId: 'emp-1', leaveTypeId: 'lt-1', startDate: new Date('2024-06-10T00:00:00Z'), endDate: new Date('2024-06-10T00:00:00Z'), halfDayPeriod: LeaveHalfDayPeriod.FULL_DAY, daysRequested: 1, status: LeaveStatus.PENDING, approvals: [approval], employeeProfile: { userId: 'user-1' } };
+    const application: any = { id: 'app-1', organizationId: 'org-1', employeeProfileId: 'emp-1', leaveTypeId: 'lt-1', leavePolicyId: 'lp-1', startDate: new Date('2024-06-10T00:00:00Z'), endDate: new Date('2024-06-10T00:00:00Z'), halfDayPeriod: LeaveHalfDayPeriod.FULL_DAY, daysRequested: 1, status: LeaveStatus.PENDING, approvals: [approval], employeeProfile: { userId: 'applicant-1' } };
     prisma.leaveApplication.findFirst.mockResolvedValue(application);
     prisma.leaveApproval.updateMany.mockResolvedValue({ count: 1 });
     prisma.leaveApplication.update.mockResolvedValue({ id: 'app-1', status: LeaveStatus.APPROVED });
@@ -332,6 +508,24 @@ describe('LeaveService', () => {
     expect(prisma.leaveBalance.update).toHaveBeenCalled();
     expect(prisma.leaveBalanceLedger.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ transactionType: LeaveTransactionType.USAGE_CONFIRMATION }) }));
     expect(prisma.attendanceRecord.create).toHaveBeenCalled();
+  });
+
+  it('records a hand-calculated approval allocation: 2 + 3 FIFO carry days, then 1 base day for a 6-day request', async () => {
+    const application: any = { id: 'app-ledger', organizationId: 'org-1', employeeProfileId: 'emp-1', leaveTypeId: 'lt-1', leavePolicyId: 'lp-1', startDate: new Date('2026-12-22Z'), endDate: new Date('2026-12-27Z'), daysRequested: 6, status: LeaveStatus.PENDING, approvals: [{ id: 'appr-1', approverId: user.sub, status: LeaveApprovalStatus.PENDING, level: 1 }], employeeProfile: { userId: 'employee-9' }, leaveType: { paid: true } };
+    prisma.leaveApplication.findFirst.mockResolvedValueOnce(application).mockResolvedValueOnce({ id: application.id, status: LeaveStatus.APPROVED });
+    prisma.leaveBalance.findFirst.mockResolvedValue({ id: 'bal-1', pendingDays: 6, usedDays: 2 });
+    prisma.leaveCarryForwardLot.findMany.mockResolvedValue([
+      { id: 'lot-soon', grantDays: 2, remainingDays: 2, expiresAt: new Date('2027-01-01Z') },
+      { id: 'lot-later', grantDays: 3, remainingDays: 3, expiresAt: new Date('2027-06-01Z') },
+    ]);
+
+    await service.approveApplication(user, application.id);
+
+    expect(prisma.leaveApplicationConsumption.create).toHaveBeenCalledTimes(3);
+    expect(prisma.leaveApplicationConsumption.create).toHaveBeenNthCalledWith(1, expect.objectContaining({ data: expect.objectContaining({ type: 'CARRY_FORWARD', carryForwardLotId: 'lot-soon', days: 2, allocationKey: 'LOT:lot-soon' }) }));
+    expect(prisma.leaveApplicationConsumption.create).toHaveBeenNthCalledWith(2, expect.objectContaining({ data: expect.objectContaining({ type: 'CARRY_FORWARD', carryForwardLotId: 'lot-later', days: 3, allocationKey: 'LOT:lot-later' }) }));
+    expect(prisma.leaveApplicationConsumption.create).toHaveBeenNthCalledWith(3, expect.objectContaining({ data: expect.objectContaining({ type: 'BASE_BALANCE', days: 1, allocationKey: 'BASE' }) }));
+    expect(prisma.leaveBalance.update).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ pendingDays: { decrement: 6 }, usedDays: { increment: 6 }, carryForwardConsumedDays: { increment: 5 } }) }));
   });
 
   it('rejects an application and releases reserved balance', async () => {
@@ -359,6 +553,14 @@ describe('LeaveService', () => {
     const application: any = { id: 'app-1', organizationId: 'org-1', status: LeaveStatus.PENDING, approvals: [] };
     prisma.leaveApplication.findFirst.mockResolvedValue(application);
     await expect(service.approveApplication(user, 'app-1')).rejects.toThrow('not an approver');
+  });
+
+  it('prevents an applicant from approving or rejecting their own request', async () => {
+    const application: any = { id: 'app-1', organizationId: 'org-1', status: LeaveStatus.PENDING, employeeProfile: { userId: user.sub }, approvals: [{ id: 'appr-1', approverId: user.sub, status: LeaveApprovalStatus.PENDING, level: 1 }] };
+    prisma.leaveApplication.findFirst.mockResolvedValue(application);
+    await expect(service.approveApplication(user, 'app-1')).rejects.toThrow('own leave request');
+    await expect(service.rejectApplication(user, 'app-1', 'reason')).rejects.toThrow('own leave request');
+    expect(prisma.leaveApproval.updateMany).not.toHaveBeenCalled();
   });
 
   it('cancels a pending application and releases balance', async () => {
@@ -417,19 +619,90 @@ describe('LeaveService', () => {
       .mockResolvedValueOnce({ id: 'app-2', status: LeaveStatus.CANCELLED });
     prisma.leaveBalance.findFirst.mockResolvedValue({ id: 'bal-1', availableDays: 9, pendingDays: 1 });
     await service.cancelApplication(cancelManager, 'app-2');
-    expect(prisma.leaveApplication.update).toHaveBeenCalledWith(
-      expect.objectContaining({ where: { id: 'app-2' }, data: expect.objectContaining({ status: LeaveStatus.CANCELLED }) }),
-    );
+    expect(prisma.leaveApplication.updateMany).toHaveBeenCalledWith(expect.objectContaining({ where: { id: 'app-2', organizationId: 'org-1', status: LeaveStatus.PENDING }, data: expect.objectContaining({ status: LeaveStatus.CANCELLED }) }));
   });
 
   it('cancels an approved application and removes system attendance', async () => {
-    const application: any = { id: 'app-1', organizationId: 'org-1', employeeProfileId: 'emp-1', employeeProfile: { userId: 'user-1' }, leaveTypeId: 'lt-1', startDate: new Date('2024-06-10T00:00:00Z'), endDate: new Date('2024-06-10T00:00:00Z'), daysRequested: 1, status: LeaveStatus.APPROVED, halfDayPeriod: LeaveHalfDayPeriod.FULL_DAY };
+    const application: any = { id: 'app-1', organizationId: 'org-1', employeeProfileId: 'emp-1', employeeProfile: { userId: 'user-1' }, leaveTypeId: 'lt-1', leavePolicyId: 'lp-1', startDate: new Date('2024-06-10T00:00:00Z'), endDate: new Date('2024-06-10T00:00:00Z'), daysRequested: 1, status: LeaveStatus.APPROVED, halfDayPeriod: LeaveHalfDayPeriod.FULL_DAY };
     prisma.leaveApplication.findFirst.mockResolvedValue(application);
     prisma.leaveBalance.findFirst.mockResolvedValue({ id: 'bal-1', availableDays: 9, pendingDays: 0, usedDays: 1 });
+    prisma.leaveApplicationConsumption.findMany.mockResolvedValue([{ id: 'cons-base', organizationId: 'org-1', leaveApplicationId: 'app-1', leaveBalanceId: 'bal-1', employeeProfileId: 'emp-1', leavePolicyId: 'lp-1', type: 'BASE_BALANCE', carryForwardLotId: null, days: 1, restoredAt: null }]);
     prisma.leaveApplication.findFirst.mockResolvedValueOnce(application).mockResolvedValueOnce({ id: 'app-1', status: LeaveStatus.CANCELLED });
     const result = await service.cancelApplication(user, 'app-1');
     expect(result.status).toBe(LeaveStatus.CANCELLED);
     expect(prisma.attendanceRecord.deleteMany).toHaveBeenCalled();
+    expect(prisma.leaveApplicationConsumption.updateMany).toHaveBeenCalledWith(expect.objectContaining({ where: { organizationId: 'org-1', leaveApplicationId: 'app-1', restoredAt: null } }));
+    expect(prisma.leaveBalance.updateMany).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({ id: 'bal-1', usedDays: { gte: 1 } }), data: expect.objectContaining({ usedDays: { decrement: 1 }, availableDays: { increment: 1 } }) }));
+  });
+
+  it('restores exact fractional allocations and leaves an expired cohort unavailable: base .25 + active .25 + expired .50 = 1 day', async () => {
+    const application: any = { id: 'app-restore', organizationId: 'org-1', employeeProfileId: 'emp-1', employeeProfile: { userId: user.sub }, leaveTypeId: 'lt-1', leavePolicyId: 'lp-1', startDate: new Date('2026-10-01Z'), endDate: new Date('2026-10-02Z'), daysRequested: 1, status: LeaveStatus.APPROVED, halfDayPeriod: LeaveHalfDayPeriod.FULL_DAY };
+    prisma.leaveApplication.findFirst.mockResolvedValueOnce(application).mockResolvedValueOnce({ id: application.id, status: LeaveStatus.CANCELLED });
+    prisma.leaveBalance.findFirst.mockResolvedValue({ id: 'bal-1', availableDays: 0, pendingDays: 0, usedDays: 1, carryForwardConsumedDays: 0.75 });
+    prisma.leaveApplicationConsumption.findMany.mockResolvedValue([
+      { id: 'base', leaveBalanceId: 'bal-1', employeeProfileId: 'emp-1', leavePolicyId: 'lp-1', type: 'BASE_BALANCE', carryForwardLotId: null, days: 0.25 },
+      { id: 'active', leaveBalanceId: 'bal-1', employeeProfileId: 'emp-1', leavePolicyId: 'lp-1', type: 'CARRY_FORWARD', carryForwardLotId: 'lot-active', days: 0.25 },
+      { id: 'expired', leaveBalanceId: 'bal-1', employeeProfileId: 'emp-1', leavePolicyId: 'lp-1', type: 'CARRY_FORWARD', carryForwardLotId: 'lot-expired', days: 0.5 },
+    ]);
+    prisma.leaveCarryForwardLot.findFirst.mockImplementation(async ({ where }: any) => where.id === 'lot-active'
+      ? { id: 'lot-active', organizationId: 'org-1', employeeProfileId: 'emp-1', leaveBalanceId: 'bal-1', leavePolicyId: 'lp-1', grantDays: 2, remainingDays: 1, expiresAt: new Date('2027-01-01Z') }
+      : { id: 'lot-expired', organizationId: 'org-1', employeeProfileId: 'emp-1', leaveBalanceId: 'bal-1', leavePolicyId: 'lp-1', grantDays: 2, remainingDays: 0.5, expiresAt: new Date('2026-12-01Z') });
+    prisma.leaveApplicationConsumption.updateMany.mockResolvedValueOnce({ count: 3 });
+
+    await service.cancelApplication(user, application.id);
+
+    expect(prisma.leaveCarryForwardLot.updateMany).toHaveBeenNthCalledWith(1, expect.objectContaining({ where: expect.objectContaining({ id: 'lot-active', organizationId: 'org-1', remainingDays: { lte: 1.75 } }), data: { remainingDays: { increment: 0.25 } } }));
+    expect(prisma.leaveCarryForwardLot.updateMany).toHaveBeenNthCalledWith(2, expect.objectContaining({ where: expect.objectContaining({ id: 'lot-expired' }), data: { remainingDays: { increment: 0.5 } } }));
+    expect(prisma.leaveBalance.updateMany).toHaveBeenCalledWith(expect.objectContaining({ data: { usedDays: { decrement: 1 }, carryForwardConsumedDays: { decrement: 0.75 }, availableDays: { increment: 0.5 } } }));
+    expect(prisma.leaveApplicationConsumption.updateMany).toHaveBeenCalledWith(expect.objectContaining({ where: { organizationId: 'org-1', leaveApplicationId: application.id, restoredAt: null } }));
+  });
+
+  it('blocks legacy approved leave without an allocation ledger instead of guessing a cohort', async () => {
+    const application: any = { id: 'legacy-approved', organizationId: 'org-1', employeeProfileId: 'emp-1', employeeProfile: { userId: user.sub }, leaveTypeId: 'lt-1', leavePolicyId: 'lp-1', startDate: new Date('2024-01-01Z'), daysRequested: 2, status: LeaveStatus.APPROVED, leaveType: { paid: true } };
+    prisma.leaveApplication.findFirst.mockResolvedValue(application);
+    prisma.leaveBalance.findFirst.mockResolvedValue({ id: 'bal-1', usedDays: 2, carryForwardConsumedDays: 1 });
+    prisma.leaveApplicationConsumption.findMany.mockResolvedValue([]);
+
+    await expect(service.cancelApplication(user, application.id)).rejects.toThrow('predates consumption tracking');
+    expect(prisma.leaveCarryForwardLot.updateMany).not.toHaveBeenCalled();
+    expect(prisma.leaveBalance.updateMany).not.toHaveBeenCalled();
+  });
+
+  it('prevents a concurrent cancellation from restoring allocations twice', async () => {
+    prisma.leaveApplication.findFirst.mockResolvedValue({ id: 'app-race', organizationId: 'org-1', employeeProfileId: 'emp-1', employeeProfile: { userId: user.sub }, status: LeaveStatus.APPROVED, daysRequested: 1, leaveType: { paid: true } });
+    prisma.leaveApplication.updateMany.mockResolvedValueOnce({ count: 0 });
+    await expect(service.cancelApplication(user, 'app-race')).rejects.toThrow('already changed');
+    expect(prisma.leaveApplicationConsumption.findMany).not.toHaveBeenCalled();
+  });
+
+  it('rejects repeated cancellation after the first reversal has committed', async () => {
+    prisma.leaveApplication.findFirst.mockResolvedValue({ id: 'app-repeat', organizationId: 'org-1', status: LeaveStatus.CANCELLED, employeeProfile: { userId: user.sub } });
+    await expect(service.cancelApplication(user, 'app-repeat')).rejects.toThrow('already cancelled');
+    expect(prisma.leaveApplication.updateMany).not.toHaveBeenCalled();
+    expect(prisma.leaveApplicationConsumption.findMany).not.toHaveBeenCalled();
+  });
+
+  it('does not read or restore a foreign-tenant application or cohort', async () => {
+    prisma.leaveApplication.findFirst.mockResolvedValue(null);
+    await expect(service.cancelApplication({ ...user, orgId: 'org-1' }, 'tenant-b-application')).rejects.toThrow('not found');
+    expect(prisma.leaveApplication.findFirst).toHaveBeenCalledWith(expect.objectContaining({ where: { id: 'tenant-b-application', organizationId: 'org-1' } }));
+    expect(prisma.leaveApplicationConsumption.findMany).not.toHaveBeenCalled();
+    expect(prisma.leaveCarryForwardLot.updateMany).not.toHaveBeenCalled();
+  });
+
+  it('fails safely midway through cohort restoration before changing the balance; the database transaction rolls back earlier staged writes', async () => {
+    const application: any = { id: 'app-rollback', organizationId: 'org-1', employeeProfileId: 'emp-1', employeeProfile: { userId: user.sub }, leaveTypeId: 'lt-1', leavePolicyId: 'lp-1', startDate: new Date('2026-10-01Z'), daysRequested: 1, status: LeaveStatus.APPROVED, leaveType: { paid: true } };
+    prisma.leaveApplication.findFirst.mockResolvedValue(application);
+    prisma.leaveBalance.findFirst.mockResolvedValue({ id: 'bal-1', usedDays: 1, carryForwardConsumedDays: 1 });
+    prisma.leaveApplicationConsumption.findMany.mockResolvedValue([
+      { id: 'c1', leaveBalanceId: 'bal-1', employeeProfileId: 'emp-1', leavePolicyId: 'lp-1', type: 'CARRY_FORWARD', carryForwardLotId: 'lot-1', days: 0.5 },
+      { id: 'c2', leaveBalanceId: 'bal-1', employeeProfileId: 'emp-1', leavePolicyId: 'lp-1', type: 'CARRY_FORWARD', carryForwardLotId: 'lot-2', days: 0.5 },
+    ]);
+    prisma.leaveCarryForwardLot.findFirst.mockImplementation(async ({ where }: any) => ({ id: where.id, organizationId: 'org-1', employeeProfileId: 'emp-1', leaveBalanceId: 'bal-1', leavePolicyId: 'lp-1', grantDays: 1, remainingDays: where.id === 'lot-1' ? 0.5 : 0.75, expiresAt: new Date('2027-01-01Z') }));
+    prisma.leaveApplicationConsumption.updateMany.mockResolvedValueOnce({ count: 2 });
+    prisma.leaveCarryForwardLot.updateMany.mockResolvedValueOnce({ count: 1 }).mockResolvedValueOnce({ count: 0 });
+    await expect(service.cancelApplication(user, application.id)).rejects.toThrow('cannot be restored');
+    expect(prisma.leaveBalance.updateMany).not.toHaveBeenCalled();
   });
 
   it('supports multi-level approval without finalizing on first level', async () => {
@@ -445,9 +718,11 @@ describe('LeaveService', () => {
   });
 
   it('returns pending approvals for the approver', async () => {
-    prisma.leaveApproval.findMany.mockResolvedValue([{ id: 'appr-1' }]);
+    prisma.leaveApproval.findMany.mockResolvedValue([{ id: 'appr-1', leaveApplication: { id: 'app-1', organizationId: 'org-1', employeeProfileId: 'emp-1', leaveTypeId: 'lt-1', startDate: new Date('2026-12-21T00:00:00Z'), leavePolicy, leaveType: { paid: true }, employeeProfile: { hireDate: employee.hireDate } } }]);
     const result = await service.listPendingApprovals(user);
     expect(result).toHaveLength(1);
+    expect(result[0]?.leaveApplication.balance).toMatchObject({ balanceValid: false, balanceIssue: 'No balance is allocated for this employee and leave type.' });
+    expect(prisma.leaveBalance.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({ organizationId: 'org-1' }) }));
   });
 
 });

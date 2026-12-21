@@ -1,26 +1,78 @@
-import type { NextConfig } from 'next';
+﻿import type { NextConfig } from 'next';
 import { PHASE_DEVELOPMENT_SERVER } from 'next/constants';
 import path from 'node:path';
 
 const nextConfig = (phase: string): NextConfig => {
-  if (phase !== PHASE_DEVELOPMENT_SERVER) {
-    const configuredApiUrl = process.env.NEXT_PUBLIC_API_BASE_URL?.trim();
-    const configuredAppUrl = process.env.NEXT_PUBLIC_URL?.trim();
-    if (!configuredApiUrl) {
-      throw new Error('NEXT_PUBLIC_API_BASE_URL must be set for production builds.');
-    }
-    if (!configuredAppUrl) {
-      throw new Error('NEXT_PUBLIC_URL must be set for production builds.');
-    }
+  const configuredApiHostPort = process.env.API_INTERNAL_HOSTPORT?.trim();
+  const configuredApiUrl = process.env.API_INTERNAL_URL?.trim();
+  const configuredPublicApiUrl = process.env.API_PUBLIC_URL?.trim();
+
+  let apiInternalOrigin: string;
+
+  if (configuredApiHostPort || configuredApiUrl) {
+    const configuredUrl = configuredApiHostPort
+      ? `http://${configuredApiHostPort}`
+      : configuredApiUrl!;
+
     try {
-      const apiUrl = new URL(configuredApiUrl);
-      if (apiUrl.protocol !== 'https:' || apiUrl.username || apiUrl.password || apiUrl.pathname !== '/' || apiUrl.search || apiUrl.hash) throw new Error();
+      const apiUrl = new URL(configuredUrl);
+
+      if (
+        apiUrl.protocol !== 'http:' ||
+        apiUrl.username ||
+        apiUrl.password ||
+        apiUrl.pathname !== '/' ||
+        apiUrl.search ||
+        apiUrl.hash
+      ) {
+        throw new Error();
+      }
+
+      apiInternalOrigin = apiUrl.origin;
     } catch {
-      throw new Error('NEXT_PUBLIC_API_BASE_URL must be an HTTPS API origin without credentials, path, query, or fragment for production builds.');
+      throw new Error(
+        'API_INTERNAL_HOSTPORT must be a valid host:port, or API_INTERNAL_URL must be an HTTP origin.'
+      );
+    }
+  } else if (configuredPublicApiUrl) {
+    try {
+      const apiUrl = new URL(configuredPublicApiUrl);
+
+      if (
+        apiUrl.protocol !== 'https:' ||
+        apiUrl.username ||
+        apiUrl.password ||
+        apiUrl.pathname !== '/' ||
+        apiUrl.search ||
+        apiUrl.hash
+      ) {
+        throw new Error();
+      }
+
+      apiInternalOrigin = apiUrl.origin;
+    } catch {
+      throw new Error(
+        'API_PUBLIC_URL must be an HTTPS origin without credentials, path, query, or fragment.'
+      );
+    }
+  } else if (phase === PHASE_DEVELOPMENT_SERVER) {
+    apiInternalOrigin = 'http://127.0.0.1:4000';
+  } else {
+    throw new Error(
+      'Set API_INTERNAL_HOSTPORT, API_INTERNAL_URL, or API_PUBLIC_URL for production builds.'
+    );
+  }
+
+  let publicOrigin: string | undefined;
+  if (phase !== PHASE_DEVELOPMENT_SERVER) {
+    const configuredAppUrl = process.env.NEXT_PUBLIC_URL?.trim() || process.env.RENDER_EXTERNAL_URL?.trim();
+    if (!configuredAppUrl) {
+      throw new Error('Set NEXT_PUBLIC_URL or use a Render build that provides RENDER_EXTERNAL_URL.');
     }
     try {
       const appUrl = new URL(configuredAppUrl);
       if (appUrl.protocol !== 'https:' || appUrl.username || appUrl.password || appUrl.pathname !== '/' || appUrl.search || appUrl.hash) throw new Error();
+      publicOrigin = appUrl.origin;
     } catch {
       throw new Error('NEXT_PUBLIC_URL must be an HTTPS app origin without credentials, path, query, or fragment for production builds.');
     }
@@ -31,6 +83,7 @@ const nextConfig = (phase: string): NextConfig => {
     : '';
 
   return {
+    ...(publicOrigin ? { env: { NEXT_PUBLIC_URL: publicOrigin, NEXT_PUBLIC_API_BASE_URL: `${publicOrigin}/api-backend` } } : {}),
     reactStrictMode: true,
     poweredByHeader: false,
     compress: true,
@@ -57,6 +110,12 @@ const nextConfig = (phase: string): NextConfig => {
     // Isolate both modes from stale, unreadable Next output on this OneDrive path.
     distDir: process.env.HRM_NEXT_DIST_DIR ?? (phase === PHASE_DEVELOPMENT_SERVER ? '.next-development' : '.next-production'),
     outputFileTracingRoot: path.join(__dirname, '../..'),
+    async rewrites() {
+      return [
+        { source: '/api-backend/:path*', destination: `${apiInternalOrigin}/:path*` },
+        { source: '/socket.io/:path*', destination: `${apiInternalOrigin}/socket.io/:path*` },
+      ];
+    },
   };
 };
 

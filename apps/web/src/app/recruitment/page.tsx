@@ -1,260 +1,29 @@
-
 'use client';
 
 import Link from 'next/link';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { ArrowUpRight, Briefcase, Calendar, ClipboardList, RefreshCw, Users, UserCheck } from 'lucide-react';
 import { apiFetch } from '@/lib/http';
 
-interface RecruitmentDashboard {
-  jobs: {
-    total: number;
-    active: number;
-  };
-  candidates: {
-    total: number;
-  };
-  applications: {
-    total: number;
-    pending: number;
-  };
-  interviews: {
-    total: number;
-    upcoming: number;
-  };
-}
+type Dashboard={jobs:{total:number;active:number};candidates:{total:number};applications:{total:number;pending:number};interviews:{total:number;upcoming:number};offers?:{pending:number}};
+type Candidate={id:string;firstName:string;lastName:string;email:string;currentTitle?:string|null};
+type Application={id:string;stage:string;appliedAt:string;candidate:Candidate;jobOpening:{id:string;title:string}};
+type Job={id:string;title:string;status:string;location?:string|null;department?:{name:string}|null;applications?:Application[]};
+type Data={summary:Dashboard;applications:Application[];jobs:Job[]};
+const stages=[{key:'APPLIED',label:'Applied',color:'#fb6120'},{key:'SCREENING',label:'Screening',color:'#0e5368'},{key:'SHORTLISTED',label:'Shortlisted',color:'#b541c4'},{key:'INTERVIEW',label:'Interviewed',color:'#2488ff'},{key:'OFFER_RELEASED',label:'Offered',color:'#f2b400'},{key:'HIRED',label:'Hired',color:'#00c861'}];
+function errorMessage(body:unknown,status:number){if(typeof body==='object'&&body!==null&&'message'in body){const value=(body as {message?:unknown}).message;if(typeof value==='string')return value;if(Array.isArray(value))return value.join(', ');}return `Request failed (${status})`;}
 
-const EMPTY_DASHBOARD: RecruitmentDashboard = {
-  jobs: { total: 0, active: 0 },
-  candidates: { total: 0 },
-  applications: { total: 0, pending: 0 },
-  interviews: { total: 0, upcoming: 0 },
-};
-
-const metrics = [
-  {
-    key: 'jobs',
-    label: 'Total Job Openings',
-    description: 'All non-archived positions',
-    icon: '💼',
-    color: 'bg-blue-50 text-blue-700',
-    getValue: (data: RecruitmentDashboard) => data.jobs.total,
-    getDetail: (data: RecruitmentDashboard) => `${data.jobs.active} active positions`,
-  },
-  {
-    key: 'candidates',
-    label: 'Total Candidates',
-    description: 'Active candidate profiles',
-    icon: '👥',
-    color: 'bg-amber-50 text-amber-700',
-    getValue: (data: RecruitmentDashboard) => data.candidates.total,
-    getDetail: () => 'In your recruitment database',
-  },
-  {
-    key: 'applications',
-    label: 'Total Applications',
-    description: 'Applications received',
-    icon: '📄',
-    color: 'bg-amber-50 text-amber-700',
-    getValue: (data: RecruitmentDashboard) => data.applications.total,
-    getDetail: (data: RecruitmentDashboard) => `${data.applications.pending} awaiting review`,
-  },
-  {
-    key: 'interviews',
-    label: 'Total Interviews',
-    description: 'Scheduled interview records',
-    icon: '📅',
-    color: 'bg-emerald-50 text-emerald-700',
-    getValue: (data: RecruitmentDashboard) => data.interviews.total,
-    getDetail: (data: RecruitmentDashboard) => `${data.interviews.upcoming} upcoming`,
-  },
-];
-
-export default function RecruitmentPage() {
-  const [data, setData] = useState<RecruitmentDashboard>(EMPTY_DASHBOARD);
-  const [loading, setLoading] = useState(true);
-  const [refreshing, setRefreshing] = useState(false);
-  const [error, setError] = useState('');
-
-  const loadDashboard = useCallback(async () => {
-    setError('');
-    setRefreshing(true);
-
-    try {
-      const response = await apiFetch('/recruitment/dashboard', {
-        method: 'GET',
-        cache: 'no-store',
-      });
-
-      if (response.status === 403) {
-        throw new Error(
-          'Access denied. Your account needs the recruitment.view.dashboard permission.',
-        );
-      }
-
-      if (!response.ok) {
-        const body = await response.json().catch(() => null);
-        const message = Array.isArray(body?.message)
-          ? body.message.join(', ')
-          : body?.message || `Request failed with status ${response.status}`;
-
-        throw new Error(message);
-      }
-
-      const result: RecruitmentDashboard = await response.json();
-      setData(result);
-    } catch (err) {
-      setError(
-        err instanceof Error ? err.message : 'Unable to load recruitment dashboard.',
-      );
-    } finally {
-      setLoading(false);
-      setRefreshing(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    void loadDashboard();
-  }, [loadDashboard]);
-
-  return (
-    <div className="space-y-6">
-      <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
-        <div>
-          <h1 className="text-2xl font-semibold tracking-tight text-slate-900">
-            Recruitment
-          </h1>
-          <p className="mt-1 text-sm text-slate-500">
-            Monitor job openings, candidates, applications and interviews.
-          </p>
-        </div>
-
-        <button
-          type="button"
-          onClick={() => void loadDashboard()}
-          disabled={refreshing}
-          className="inline-flex items-center justify-center rounded-lg border border-slate-200 bg-white px-4 py-2 text-sm font-medium text-slate-700 shadow-sm transition hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-60"
-        >
-          {refreshing ? 'Refreshing...' : '↻ Refresh'}
-        </button>
-      </div>
-
-      {error && (
-        <div
-          role="alert"
-          className="flex flex-col gap-3 rounded-xl border border-red-200 bg-red-50 p-4 sm:flex-row sm:items-center sm:justify-between"
-        >
-          <div>
-            <p className="text-sm font-semibold text-red-800">
-              Could not load recruitment data
-            </p>
-            <p className="mt-1 text-sm text-red-700">{error}</p>
-          </div>
-          <button
-            type="button"
-            onClick={() => void loadDashboard()}
-            className="shrink-0 rounded-lg border border-red-200 bg-white px-3 py-2 text-sm font-medium text-red-700 hover:bg-red-100"
-          >
-            Try again
-          </button>
-        </div>
-      )}
-
-      <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
-        {metrics.map((metric) => (
-          <div
-            key={metric.key}
-            className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm"
-          >
-            <div className="flex items-center justify-between">
-              <p className="text-sm font-medium text-slate-500">
-                {metric.label}
-              </p>
-              <span
-                className={`flex h-10 w-10 items-center justify-center rounded-xl text-lg ${metric.color}`}
-              >
-                {metric.icon}
-              </span>
-            </div>
-
-            <p className="mt-4 text-3xl font-semibold tracking-tight text-slate-900">
-              {loading ? '—' : metric.getValue(data).toLocaleString()}
-            </p>
-
-            <p className="mt-1 text-xs text-slate-500">
-              {loading ? 'Loading...' : metric.getDetail(data)}
-            </p>
-          </div>
-        ))}
-      </div>
-
-      <section className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm">
-        <div className="flex flex-col gap-1 sm:flex-row sm:items-center sm:justify-between">
-          <div>
-            <h2 className="text-base font-semibold text-slate-900">
-              Recruitment Overview
-            </h2>
-            <p className="mt-1 text-sm text-slate-500">
-              Current recruitment activity for your organization.
-            </p>
-          </div>
-          <span className="mt-2 w-fit rounded-full bg-emerald-50 px-3 py-1 text-xs font-medium text-emerald-700 sm:mt-0">
-            Live dashboard
-          </span>
-        </div>
-
-        <div className="mt-5 grid gap-4 border-t border-slate-100 pt-5 sm:grid-cols-2">
-          <div className="rounded-lg bg-slate-50 p-4">
-            <p className="text-sm text-slate-500">Active Job Openings</p>
-            <p className="mt-2 text-2xl font-semibold text-slate-900">
-              {loading ? '—' : data.jobs.active}
-            </p>
-          </div>
-
-          <div className="rounded-lg bg-slate-50 p-4">
-            <p className="text-sm text-slate-500">Applications Awaiting Review</p>
-            <p className="mt-2 text-2xl font-semibold text-slate-900">
-              {loading ? '—' : data.applications.pending}
-            </p>
-          </div>
-
-          <div className="rounded-lg bg-slate-50 p-4">
-            <p className="text-sm text-slate-500">Upcoming Interviews</p>
-            <p className="mt-2 text-2xl font-semibold text-slate-900">
-              {loading ? '—' : data.interviews.upcoming}
-            </p>
-          </div>
-
-          <div className="rounded-lg bg-slate-50 p-4">
-            <p className="text-sm text-slate-500">Active Candidates</p>
-            <p className="mt-2 text-2xl font-semibold text-slate-900">
-              {loading ? '—' : data.candidates.total}
-            </p>
-          </div>
-        </div>
-      </section>
-
-      <section className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
-        {[
-          { href: '/recruitment/jobs', label: 'Job postings', detail: 'Create, publish, share, and measure job links' },
-          { href: '/recruitment/candidates', label: 'Candidates', detail: 'Manage candidate profiles' },
-          { href: '/recruitment/applications', label: 'Applications', detail: 'Review pipeline and stage history' },
-          { href: '/recruitment/interviews', label: 'Interviews', detail: 'Schedule interviews and record feedback' },
-          { href: '/recruitment/offers', label: 'Offers', detail: 'Create offers and track decisions' },
-        ].map((item) => (
-          <Link
-            key={item.href}
-            href={item.href}
-            className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm transition hover:border-blue-300 hover:bg-blue-50"
-          >
-            <p className="font-medium text-slate-900">{item.label}</p>
-            <p className="mt-1 text-sm text-slate-500">{item.detail}</p>
-          </Link>
-        ))}
-      </section>
-
-      <p className="text-xs text-slate-400">
-        Recruitment metrics are retrieved from the connected HRM backend.
-      </p>
-    </div>
-  );
+export default function RecruitmentPage(){
+ const [data,setData]=useState<Data|null>(null);const [loading,setLoading]=useState(true);const [refreshing,setRefreshing]=useState(false);const [error,setError]=useState('');
+ const load=useCallback(async()=>{setRefreshing(true);setError('');try{const [summaryResponse,appsResponse,jobsResponse]=await Promise.all([apiFetch('/recruitment/dashboard',{method:'GET',cache:'no-store'}),apiFetch('/recruitment/applications'),apiFetch('/recruitment/job-openings?isArchived=false&pageSize=100')]);const responses=[summaryResponse,appsResponse,jobsResponse];const bodies:unknown[]=await Promise.all(responses.map((r)=>r.json()));const failed=responses.findIndex((r)=>!r.ok);if(failed>=0)throw new Error(errorMessage(bodies[failed],responses[failed]!.status));setData({summary:bodies[0] as Dashboard,applications:bodies[1] as Application[],jobs:(bodies[2] as {items:Job[]}).items??[]});}catch(cause){setError(cause instanceof Error?cause.message:'Unable to load recruitment dashboard.');}finally{setLoading(false);setRefreshing(false);}},[]);
+ useEffect(()=>{void load();},[load]);const counts=useMemo(()=>Object.fromEntries(stages.map(s=>[s.key,data?.applications.filter(a=>a.stage===s.key).length??0])),[data]);const maxStage=Math.max(1,...Object.values(counts));const recent=data?.applications.slice(0,4)??[];
+ const cards=[{label:'Total Job Openings',value:data?.summary.jobs.total??0,detail:`${data?.summary.jobs.active??0} active positions`,icon:Briefcase,color:'#fb6120'},{label:'Total Candidates',value:data?.summary.candidates.total??0,detail:'Candidate profiles in this organization',icon:Users,color:'#0e5368'},{label:'Total Applications',value:data?.summary.applications.total??0,detail:`${data?.summary.applications.pending??0} awaiting review`,icon:ClipboardList,color:'#2488ff'},{label:'Total Interviews',value:data?.summary.interviews.total??0,detail:`${data?.summary.interviews.upcoming??0} upcoming`,icon:Calendar,color:'#b541c4'}];
+ return <main className="space-y-5 text-[#142b4b]"><header className="flex flex-wrap items-center justify-between gap-4"><div><h1 className="text-3xl font-semibold tracking-tight">Recruitment Dashboard</h1><nav className="mt-1 text-sm text-[#66788e]"><Link href="/dashboard">⌂　›　Dashboard</Link>　›　Recruitment</nav></div><button type="button" onClick={()=>void load()} disabled={refreshing} className="inline-flex items-center gap-2 rounded-md border border-[#e5e7eb] bg-white px-4 py-2 text-sm hover:bg-[#fff3ed] disabled:opacity-50"><RefreshCw className={`h-4 w-4 ${refreshing?'animate-spin':''}`}/>Refresh</button></header>
+ {error&&<div role="alert" className="rounded-md border border-red-200 bg-red-50 p-4 text-sm text-red-700"><p className="font-semibold">Could not load recruitment data</p><p className="mt-1">{error}</p><button onClick={()=>void load()} className="mt-2 underline">Try again</button></div>}
+ <section className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">{cards.map((card)=><article key={card.label} className="rounded-md border border-[#e5e7eb] bg-white p-5 shadow-[0_1px_1px_rgba(15,23,42,.08)]"><div className="flex items-center justify-between"><h2 className="text-sm text-[#66788e]">{card.label}</h2><span className="grid h-11 w-11 place-items-center rounded-full text-white" style={{backgroundColor:card.color}}><card.icon className="h-5 w-5"/></span></div><p className="mt-4 text-3xl font-semibold text-[#13294b]">{loading?'—':card.value.toLocaleString()}</p><p className="mt-1 text-xs text-[#687990]">{loading?'Loading…':card.detail}</p></article>)}</section>
+ <section className="rounded-md border border-[#e5e7eb] bg-white p-5 shadow-[0_1px_1px_rgba(15,23,42,.08)]"><div className="mb-5 flex flex-wrap items-end justify-between gap-3"><div><h2 className="font-semibold">Stage Performance</h2><p className="mt-1 text-sm text-[#718096]">Applications grouped by their current stage</p></div><span className="text-xs text-[#718096]">{data?.applications.length??0} applications</span></div><div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6">{stages.map((stage)=><article key={stage.key} className="group rounded-md border border-[#e6e7e9] bg-white p-4 text-[#142b4e] transition-colors duration-150 hover:border-[#202528] hover:bg-[#202528] hover:text-white focus-within:border-[#202528] focus-within:bg-[#202528] focus-within:text-white"><div className="flex items-center justify-between"><span className="text-[#687990] transition-colors group-hover:text-white group-focus-within:text-white">{stage.label}</span><span className="h-9 w-9 rounded-xl" style={{backgroundColor:stage.color}}/><UserCheck className="hidden"/></div><p className="mt-5 text-2xl font-semibold">{loading?'—':counts[stage.key]}</p><div className="mt-3 h-1.5 rounded-full bg-[#e8edf4] transition-colors group-hover:bg-white/20 group-focus-within:bg-white/20"><div className="h-full rounded-full" style={{width:`${((counts[stage.key] ?? 0)/maxStage)*100}%`,backgroundColor:stage.color}}/></div><p className="mt-2 text-xs text-[#718096] transition-colors group-hover:text-white/70 group-focus-within:text-white/70">{data?.summary.applications.total?`${(((counts[stage.key] ?? 0)/data.summary.applications.total)*100).toFixed(1)}% of applications`:'No application data'}</p></article>)}</div></section>
+ <div className="grid gap-5 xl:grid-cols-[0.9fr_1.6fr]"><section className="rounded-md border border-[#e5e7eb] bg-white p-5 shadow-[0_1px_1px_rgba(15,23,42,.08)]"><div className="mb-4 flex items-center justify-between"><h2 className="font-semibold">Recent Applications</h2><Link href="/recruitment/applications" className="text-sm text-[#fb6120]">View all</Link></div>{loading?<p className="text-sm text-[#718096]">Loading applications…</p>:recent.length===0?<p className="rounded-md bg-[#f7f8fa] p-5 text-sm text-[#718096]">No applications yet.</p>:<ul className="space-y-3">{recent.map((app)=><li key={app.id} className="rounded-md border border-[#e8eaed] bg-[#f9fafb] p-3"><div className="flex items-start justify-between gap-3"><div className="flex min-w-0 items-center gap-3"><span className="grid h-10 w-10 shrink-0 place-items-center rounded-full bg-[#e7f1f4] text-sm font-semibold text-[#145568]">{app.candidate.firstName[0]}{app.candidate.lastName[0]}</span><div className="min-w-0"><strong className="block truncate text-sm">{app.candidate.firstName} {app.candidate.lastName}</strong><p className="truncate text-xs text-[#6f8095]">{app.candidate.currentTitle??app.jobOpening.title}</p></div></div><span className="shrink-0 rounded bg-[#f4e8f7] px-2 py-1 text-[10px] text-[#9742a3]">{app.stage.replaceAll('_',' ')}</span></div><div className="mt-3 flex justify-between border-t border-[#e8eaed] pt-2 text-xs text-[#687990]"><span>{app.jobOpening.title}</span><span>Applied {new Date(app.appliedAt).toLocaleDateString()}</span></div></li>)}</ul>}<Link href="/recruitment/applications" className="mt-4 flex items-center justify-center gap-2 rounded-md bg-[#fb6120] px-4 py-2.5 text-sm font-medium text-white hover:bg-[#e95313]">View Applications<ArrowUpRight className="h-4 w-4"/></Link></section>
+ <section className="overflow-hidden rounded-md border border-[#e5e7eb] bg-white shadow-[0_1px_1px_rgba(15,23,42,.08)]"><div className="flex items-center justify-between border-b border-[#e8eaed] px-5 py-4"><h2 className="font-semibold">Active Job Openings</h2><Link href="/recruitment/jobs" className="text-sm text-[#fb6120]">View all</Link></div>{loading?<p className="p-5 text-sm text-[#718096]">Loading jobs…</p>:!data?.jobs.length?<p className="p-5 text-sm text-[#718096]">No job openings yet.</p>:<div className="overflow-x-auto"><table className="w-full min-w-[700px] text-left text-sm"><thead className="bg-[#f1f2f4]"><tr>{['Job ID','Job Title','Location','Department','Applicants','Status'].map((x)=><th key={x} className="px-4 py-3">{x}</th>)}</tr></thead><tbody>{data.jobs.filter(j=>j.status==='ACTIVE').slice(0,5).map((job)=><tr key={job.id} className="border-t border-[#e8eaed]"><td className="px-4 py-3 text-[#687990]">{job.id.slice(0,8)}</td><td className="px-4 py-3 font-medium">{job.title}</td><td className="px-4 py-3">{job.location??'—'}</td><td className="px-4 py-3">{job.department?.name??'—'}</td><td className="px-4 py-3">{job.applications?.length??'—'}</td><td className="px-4 py-3"><span className="rounded bg-[#d9f8e7] px-2 py-1 text-xs text-[#008d4d]">Active</span></td></tr>)}</tbody></table></div>}</section></div>
+ <section className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">{[{href:'/recruitment/jobs',title:'Job postings',detail:'Create and publish job openings'},{href:'/recruitment/candidates',title:'Candidates',detail:'Manage candidate profiles and stages'},{href:'/recruitment/applications',title:'Applications',detail:'Review pipeline and stage history'},{href:'/recruitment/interviews',title:'Interviews',detail:'Schedule interviews and record feedback'}].map(item=><Link key={item.href} href={item.href} className="group rounded-md border border-[#e5e7eb] bg-white p-4 hover:border-[#fb6120]"><div className="flex justify-between"><strong>{item.title}</strong><ArrowUpRight className="h-4 w-4 text-[#fb6120] transition-transform group-hover:translate-x-0.5"/></div><p className="mt-1 text-sm text-[#718096]">{item.detail}</p></Link>)}</section>
+ </main>;
 }

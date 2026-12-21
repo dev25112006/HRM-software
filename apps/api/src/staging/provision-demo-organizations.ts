@@ -31,8 +31,10 @@ const HR_PERMISSIONS = [
   'vendors.view', 'vendors.manage', 'documents.self', 'documents.view', 'documents.upload', 'documents.review',
   'documents.requirements.manage', 'documents.sensitive.view',
   'training.self', 'training.manage', 'helpdesk.self', 'helpdesk.manage', 'helpdesk.internal', 'assets.self', 'assets.manage',
+  'lifecycle.view', 'lifecycle.manage', 'lifecycle.tasks.manage', 'lifecycle.templates.manage', 'lifecycle.offboarding.initiate',
+  'lifecycle.approve.manager', 'lifecycle.approve.hr', 'lifecycle.self',
 ] as const;
-const EMPLOYEE_PERMISSIONS = ['employees.view', 'attendance.view', 'attendance.checkin', 'attendance.checkout', 'leave.view', 'leave.request', 'documents.self', 'training.self', 'helpdesk.self', 'assets.self', 'ai.chat'] as const;
+const EMPLOYEE_PERMISSIONS = ['employees.view', 'attendance.view', 'attendance.checkin', 'attendance.checkout', 'leave.view', 'leave.request', 'documents.self', 'training.self', 'helpdesk.self', 'assets.self', 'lifecycle.self', 'ai.chat'] as const;
 const SEED_MARKER = 'staging.demo-organizations.v1';
 const CREDENTIALS_PATH = resolve(process.cwd(), '..', '..', '.staging-demo-credentials.json');
 
@@ -77,30 +79,49 @@ function createCredentialsFile(): CredentialFile {
     return credentials;
 }
 
+
 function restrictCredentialsFile() {
   try {
     chmodSync(CREDENTIALS_PATH, 0o600);
+
     if (process.platform === 'win32') {
       const script = [
-        "$acl = New-Object System.Security.AccessControl.FileSecurity",
-        '$acl.SetAccessRuleProtection($true, $false)',
-        "$identity = [System.Security.Principal.WindowsIdentity]::GetCurrent().User",
-        "$rule = New-Object System.Security.AccessControl.FileSystemAccessRule($identity, 'FullControl', 'Allow')",
-        '$acl.SetAccessRule($rule)',
-        'Set-Acl -LiteralPath $env:STAGING_CREDENTIALS_PATH -AclObject $acl',
-        'if ($?) { exit 0 } else { exit 1 }',
+        '$ErrorActionPreference = "Stop"',
+        '$acl = Get-Acl -LiteralPath $env:STAGING_CREDENTIALS_PATH',
+        '$identity = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value',
+        '$owner = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value',
+        '$rules = @($acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]))',
+        'if (-not $acl.AreAccessRulesProtected) { exit 1 }',
+        'if ($owner -ne $identity) { exit 1 }',
+        'if ($rules.Count -ne 1) { exit 1 }',
+        'if ($rules[0].IdentityReference.Value -ne $identity) { exit 1 }',
+        'if ($rules[0].AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow) { exit 1 }',
+        'if ($rules[0].IsInherited) { exit 1 }',
+        'if (($rules[0].FileSystemRights -band [System.Security.AccessControl.FileSystemRights]::FullControl) -ne [System.Security.AccessControl.FileSystemRights]::FullControl) { exit 1 }',
+        'exit 0',
       ].join('; ');
-      const acl = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
-        windowsHide: true,
-        encoding: 'utf8',
-        env: { ...process.env, STAGING_CREDENTIALS_PATH: CREDENTIALS_PATH },
-      });
-      if (acl.status !== 0 || acl.error) throw new Error('Could not restrict credentials file ACL');
+
+      const acl = spawnSync(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-Command', script],
+        {
+          windowsHide: true,
+          encoding: 'utf8',
+          env: { ...process.env, STAGING_CREDENTIALS_PATH: CREDENTIALS_PATH },
+        },
+      );
+
+      if (acl.status !== 0 || acl.error) {
+        throw new Error('Credentials file ACL verification failed');
+      }
     }
   } catch {
-    throw new StagingSafetyError('Could not apply restrictive permissions to the local credentials file.');
+    throw new StagingSafetyError(
+      'Could not verify restrictive permissions on the local credentials file.',
+    );
   }
 }
+
 
 function checkCredentials(credentials: CredentialFile) {
   for (const demo of DEMOS) for (const account of demo.accounts) {

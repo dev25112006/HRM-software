@@ -506,6 +506,22 @@ describe('Auth Service - Registration', () => {
       expect(result.planModules).toBeNull();
     });
 
+    it('returns effective subscription access metadata to organization members', async () => {
+      prisma.tenantSubscription.findUnique.mockResolvedValueOnce({
+        status: 'ACTIVE',
+        trialEndsAt: null,
+        endsAt: null,
+        suspensionReason: null,
+        plan: { key: 'enterprise', entitlements: { modules: ['employees'] } },
+      });
+
+      const result = await service.me(payload);
+
+      expect(result.subscriptionPlanKey).toBe('enterprise');
+      expect(result.subscriptionStatus).toBe('ACTIVE');
+      expect(result.subscriptionAccessRestricted).toBe(false);
+    });
+
     it('returns platform role permissions and no organization membership grants for platform sessions', async () => {
       const platformPermissions = ['platform.plans.manage', 'platform.tenants.view'];
       prisma.user.findUnique.mockResolvedValueOnce({

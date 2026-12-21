@@ -6,7 +6,7 @@ import { resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { hashPassword, verifyPassword } from '../auth/crypto';
 
-config({ path: resolve(__dirname, '..', '..', '.env.demo-subscriptions.local') });
+config({ path: resolve(__dirname, '..', '..', '.env.demo-subscriptions.local'), override: true });
 config({ path: resolve(__dirname, '..', '..', '..', '..', '.env') });
 
 const prisma = new PrismaClient();
@@ -43,7 +43,10 @@ function restrictCredentialFile() {
       const acl = spawnSync('icacls.exe', [CREDENTIALS_PATH], { windowsHide: true, encoding: 'utf8' });
       const principal = `${domain}\\${username}`;
       const entries = (acl.stdout ?? '').split(/\r?\n/).map((line) => line.trim()).filter((line) => /:\([A-Z,]+\)$/.test(line));
-      if (acl.status !== 0 || acl.error || entries.length !== 1 || entries[0] !== `${principal}:(F)`) throw new Error('Credential ACL is not restricted to the current user.');
+      // icacls prefixes the first ACL entry with the file path; compare the
+      // account at the end of that line instead of treating the path as part
+      // of the principal name.
+      if (acl.status !== 0 || acl.error || entries.length !== 1 || !entries[0]?.toLowerCase().endsWith(`${principal}:(f)`.toLowerCase())) throw new Error('Credential ACL is not restricted to the current user.');
     } else chmodSync(CREDENTIALS_PATH, 0o600);
   } catch {
     throw new BootstrapSafetyError('Could not restrict the local credentials file to the current user.');

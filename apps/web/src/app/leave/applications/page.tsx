@@ -4,8 +4,11 @@ import { useEffect, useState } from 'react';
 import { Badge } from '@/components/ui/Badge';
 import { Button } from '@/components/ui/Button';
 import * as L from '@/lib/leave';
+import { fetchMe } from '@/lib/auth';
+import { useRouter } from 'next/navigation';
 
 export default function MyApplicationsPage() {
+  const router = useRouter();
   const [items, setItems] = useState<L.LeaveApplication[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -15,7 +18,7 @@ export default function MyApplicationsPage() {
     setLoading(true);
     setError(null);
     try {
-      const res = await L.fetchApplications({ page: 1, pageSize: 50 });
+      const res = await L.fetchMyApplications({ page: 1, pageSize: 50 });
       setItems(res.data);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to load';
@@ -29,13 +32,16 @@ export default function MyApplicationsPage() {
     }
   };
 
-  useEffect(() => { load(); }, []);
+  useEffect(() => {
+    void fetchMe().then((user) => { if (user.permissions.includes('leave.request') && ['employee', 'org_admin', 'hr_manager'].includes(user.role ?? '')) void load(); else router.replace('/leave'); })
+      .catch(() => router.replace('/login'));
+  }, [router]);
 
   const cancel = async (id: string) => {
     if (!confirm('Cancel this leave application?')) return;
     setMessage(null);
     try {
-      await L.cancelApplication(id, 'Cancelled by employee');
+      await L.cancelApplication(id, 'Cancelled by the applicant');
       setMessage('Application cancelled.');
       load();
     } catch (err) {

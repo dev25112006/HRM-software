@@ -59,20 +59,6 @@ export function useAuth() {
       return;
     }
 
-    const roleRoutes: Record<string, string> = {
-      platform_admin: '/platform',
-      org_admin: '/dashboard',
-      hr_manager: '/hr/dashboard',
-      employee: '/employee/dashboard',
-    };
-
-    const destination = user.role
-      ? roleRoutes[user.role]
-      : undefined;
-
-    if (destination && window.location.pathname !== destination) {
-      router.replace(destination);
-    }
   }, [user, loading, router]);
 
   return {

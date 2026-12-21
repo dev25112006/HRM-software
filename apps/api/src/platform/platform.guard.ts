@@ -16,7 +16,9 @@ export class PlatformGuard implements CanActivate {
 
     const request = context.switchToHttp().getRequest();
     const user = request.user;
-    if (!user?.sub) throw new ForbiddenException('Insufficient permissions');
+    if (!user?.sub || user.orgId !== null || user.role !== 'platform_admin') {
+      throw new ForbiddenException('Insufficient permissions');
+    }
 
     const dbUser = await this.prisma.user.findUnique({
       where: { id: user.sub },

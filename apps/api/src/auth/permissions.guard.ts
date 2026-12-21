@@ -43,9 +43,10 @@ export class PermissionsGuard implements CanActivate {
     );
 
     if (!hasAllPermissions) {
-      throw new ForbiddenException(
-        `Missing permissions. Required: [${requiredPermissions.join(', ')}], Got: ${user.permissions.join(', ')}`,
-      );
+      // Do not echo the permission catalogue or the caller's grants in an API
+      // error. Authorization decisions stay server-side and the response is
+      // intentionally non-diagnostic.
+      throw new ForbiddenException('Insufficient permissions');
     }
 
     return true;
