@@ -6,9 +6,14 @@ import { ReportQueryDto } from './reports.dto';
 import { renderCsv, renderXlsx, Table } from '../common/tabular-files';
 import { renderBrandedDocumentPdf } from '../common/branded-document-pdf';
 import { OrganizationBrandingService } from '../documents/organization-branding.service';
+import { AttendanceSummaryService } from '../attendance/attendance-summary.service';
+import type { DailyAttendanceClassification } from '../attendance/attendance-summary';
+import { calculateProductiveMinutes } from '../attendance/attendance-calculation';
+import { LeaveService } from '../leave/leave.service';
 
 type Actor = JwtPayload;
 type Context = { organizationId: string; roleKey: string; permissions: string[] };
+type AttendanceReportHistory = { date: Date; status: string; lateMinutes: number; checkInAt: Date | null; checkOutAt: Date | null; invalidRecord: boolean; actualWorkMinutes: number | null; employeeProfile: { employeeId: string; designation: { name: string } | null; user: { id: string; firstName: string; lastName: string; avatarUrl: null } } };
 const PERMISSION: Record<string, string> = {
   workforce: 'employees.view', attendance: 'attendance.view', leave: 'leave.view', payroll: 'payroll.view',
   recruitment: 'recruitment.view.dashboard', documents: 'documents.view', vendors: 'vendors.view',
@@ -31,7 +36,7 @@ const REPORT_EXPORT_FIELDS: Record<string, Record<string, string | string[]>> = 
 
 @Injectable()
 export class ReportsService {
-  constructor(private readonly prisma: PrismaService, @Optional() private readonly organizationBranding?: OrganizationBrandingService) {}
+  constructor(private readonly prisma: PrismaService, @Optional() private readonly organizationBranding?: OrganizationBrandingService, @Optional() private readonly attendanceSummary?: AttendanceSummaryService, @Optional() private readonly leaveService?: LeaveService) {}
 
   private range(query: ReportQueryDto) {
     const from = query.from ? new Date(/^\d{4}-\d{2}-\d{2}$/.test(query.from) ? `${query.from}T00:00:00.000Z` : query.from) : new Date(Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth(), 1));
@@ -157,27 +162,45 @@ export class ReportsService {
 
   async attendance(actor: Actor, query: ReportQueryDto) {
     const { organizationId } = await this.authorize(actor, 'attendance'); const { from, to } = this.range(query);
-    if (query.status && !Object.values(AttendanceStatus).includes(query.status as AttendanceStatus)) throw new BadRequestException('Invalid attendance status filter');
-    const where: Prisma.AttendanceRecordWhereInput = { organizationId, date: { gte: from, lte: to }, ...(query.status ? { status: query.status as AttendanceStatus } : {}), employeeProfile: { deletedAt: null, ...(query.departmentId ? { departmentId: query.departmentId } : {}), ...(query.designationId ? { designationId: query.designationId } : {}) } };
-    const [grouped, days, departmentRows, statusDays, history] = await Promise.all([
-      this.prisma.attendanceRecord.groupBy({ by: ['status'], where, _count: { _all: true } }),
-      this.prisma.attendanceRecord.groupBy({ by: ['date'], where, _count: { _all: true }, orderBy: { date: 'asc' } }),
-      this.prisma.$queryRaw<Array<{ department: string; count: bigint }>>(Prisma.sql`
-        SELECT COALESCE(dep."name", 'Unassigned') AS department, COUNT(*)::bigint AS count
-        FROM "AttendanceRecord" ar JOIN "EmployeeProfile" ep ON ep."id" = ar."employeeProfileId" AND ep."organizationId" = ar."organizationId"
-        LEFT JOIN "Department" dep ON dep."id" = ep."departmentId" AND dep."organizationId" = ep."organizationId"
-        WHERE ar."organizationId" = ${organizationId} AND ar."date" >= ${from} AND ar."date" <= ${to} AND ep."deletedAt" IS NULL
-        ${query.departmentId ? Prisma.sql`AND ep."departmentId" = ${query.departmentId}` : Prisma.empty}
-        ${query.designationId ? Prisma.sql`AND ep."designationId" = ${query.designationId}` : Prisma.empty}
-        ${query.status ? Prisma.sql`AND ar."status"::text = ${query.status}` : Prisma.empty}
-         GROUP BY dep."name" ORDER BY department`),
-      this.prisma.attendanceRecord.groupBy({ by: ['date', 'status'], where, _count: { _all: true }, orderBy: { date: 'asc' } }),
-      this.prisma.attendanceRecord.findMany({ where, orderBy: { date: 'desc' }, skip: (query.page - 1) * query.limit, take: query.limit, select: { date: true, status: true, lateMinutes: true, checkInAt: true, checkOutAt: true, employeeProfile: { select: { employeeId: true, designation: { select: { name: true } }, user: { select: { id: true, firstName: true, lastName: true, avatarUrl: true } } } } } }),
+    if (query.status && !Object.values(AttendanceStatus).includes(query.status as AttendanceStatus) && query.status !== 'INCOMPLETE') throw new BadRequestException('Invalid attendance status filter');
+    const [summaries] = await Promise.all([
+      this.attendanceSummary?.summarizeRange(organizationId, from.toISOString().slice(0, 10), to.toISOString().slice(0, 10), { departmentId: query.departmentId, designationId: query.designationId }) ?? Promise.resolve([]),
     ]);
-    const counts = Object.fromEntries(grouped.map((row) => [row.status, row._count._all]));
-    const total = grouped.reduce((sum, row) => sum + row._count._all, 0);
-    const present = (counts[AttendanceStatus.PRESENT] ?? 0) + (counts[AttendanceStatus.LATE] ?? 0) + (counts[AttendanceStatus.HALF_DAY] ?? 0) + (counts[AttendanceStatus.EARLY_LEAVE] ?? 0);
-    return { totalRecords: total, present, absent: counts[AttendanceStatus.ABSENT] ?? 0, late: counts[AttendanceStatus.LATE] ?? 0, earlyDeparture: counts[AttendanceStatus.EARLY_LEAVE] ?? 0, attendancePercent: total ? Math.round((present / total) * 100) : 0, byStatus: grouped.map((r) => ({ status: r.status, count: r._count._all })), byDepartment: departmentRows.map((r) => ({ department: r.department, count: Number(r.count) })), trend: days.map((r) => ({ date: r.date.toISOString().slice(0, 10), count: r._count._all })), trendByStatus: statusDays.map((r) => ({ date: r.date.toISOString().slice(0, 10), status: r.status, count: r._count._all })), history, page: query.page, limit: query.limit };
+    const counts = { PRESENT: 0, LATE: 0, ABSENT: 0, ON_LEAVE: 0, INCOMPLETE: 0 };
+    const departmentCounts = new Map<string, number>();
+    const trendByStatus: Array<{ date: string; status: string; count: number }> = [];
+    const trend: Array<{ date: string; count: number }> = [];
+    const registered: AttendanceReportHistory[] = [];
+    let totalProductiveMinutes = 0;
+    const selected = (classification: DailyAttendanceClassification) => {
+      const visibleStatus = classification.status === 'APPROVED_LEAVE' ? 'ON_LEAVE' : classification.attendanceStatus ?? classification.status;
+      return classification.eligible && classification.status !== 'FUTURE' && (!query.status || visibleStatus === query.status || (query.status === 'PRESENT' && classification.status === 'PRESENT'));
+    };
+    for (const item of summaries) {
+      const daily = { PRESENT: 0, LATE: 0, ABSENT: 0, ON_LEAVE: 0, INCOMPLETE: 0 };
+      const dailyByStatus = new Map<string, number>();
+      for (const classification of item.classifications.filter(selected)) {
+        const bucket = classification.status === 'APPROVED_LEAVE' ? 'ON_LEAVE' : classification.status === 'INCOMPLETE' ? 'INCOMPLETE' : classification.status === 'ABSENT' ? 'ABSENT' : classification.status === 'LATE' ? 'LATE' : 'PRESENT';
+        totalProductiveMinutes += classification.productiveMinutes ?? 0;
+        daily[bucket] += 1;
+        const detailStatus = bucket === 'ON_LEAVE' ? 'ON_LEAVE' : classification.attendanceStatus ?? bucket;
+        dailyByStatus.set(detailStatus, (dailyByStatus.get(detailStatus) ?? 0) + 1);
+        registered.push({ date: new Date(`${item.date}T00:00:00.000Z`), status: detailStatus, lateMinutes: classification.lateMinutes ?? 0, checkInAt: classification.checkInAt ?? null, checkOutAt: classification.checkOutAt ?? null, invalidRecord: classification.invalidRecord, actualWorkMinutes: classification.productiveMinutes, employeeProfile: { employeeId: classification.employeeId ?? '', designation: classification.designationName ? { name: classification.designationName } : null, user: { id: classification.userId ?? '', firstName: classification.firstName ?? '', lastName: classification.lastName ?? '', avatarUrl: null } } });
+      }
+      for (const [status, count] of Object.entries(dailyByStatus)) if (count) trendByStatus.push({ date: item.date, status, count });
+      for (const [status, count] of Object.entries(daily)) counts[status as keyof typeof counts] += count;
+      trend.push({ date: item.date, count: Object.values(daily).reduce((sum, count) => sum + count, 0) });
+      for (const classification of item.classifications.filter(selected)) {
+        const department = classification.departmentName ?? 'Unassigned'; departmentCounts.set(department, (departmentCounts.get(department) ?? 0) + 1);
+      }
+    }
+    const dailyRegister = registered.sort((a, b) => b.date.getTime() - a.date.getTime());
+    const page = query.page ?? 1; const limit = query.limit ?? 25;
+    const history = dailyRegister.slice((page - 1) * limit, page * limit);
+    const total = Object.values(counts).reduce((sum, count) => sum + count, 0);
+    const present = counts.PRESENT;
+    const byStatus = Object.entries(counts).map(([status, count]) => ({ status, count }));
+    return { totalRecords: total, present, absent: counts.ABSENT, late: counts.LATE, incomplete: counts.INCOMPLETE, invalidRecords: summaries.reduce((sum, item) => sum + item.summary.invalidRecords, 0), totalProductiveMinutes, attendancePercent: total ? Math.round(((present + counts.LATE) / total) * 100) : 0, byStatus, byDepartment: [...departmentCounts].map(([department, count]) => ({ department, count })), trend, trendByStatus, history, page, limit };
   }
 
   async leave(actor: Actor, query: ReportQueryDto) {
@@ -187,7 +210,7 @@ export class ReportsService {
     const [byStatus, byType, balances, departmentRows, recentApplications, organization, monthlyByType] = await Promise.all([
       this.prisma.leaveApplication.groupBy({ by: ['status'], where, _count: { _all: true }, _sum: { daysRequested: true } }),
       this.prisma.leaveApplication.groupBy({ by: ['leaveTypeId'], where, _count: { _all: true }, _sum: { daysRequested: true } }),
-      this.prisma.leaveBalance.aggregate({ where: { organizationId, employeeProfile: { deletedAt: null, ...(query.departmentId ? { departmentId: query.departmentId } : {}), ...(query.designationId ? { designationId: query.designationId } : {}) } }, _sum: { availableDays: true, usedDays: true } }),
+      this.leaveService ? this.leaveService.calculateBalanceSummaryForReport(organizationId, { departmentId: query.departmentId, designationId: query.designationId }) : this.prisma.leaveBalance.aggregate({ where: { organizationId, employeeProfile: { deletedAt: null, ...(query.departmentId ? { departmentId: query.departmentId } : {}), ...(query.designationId ? { designationId: query.designationId } : {}) } }, _sum: { availableDays: true, usedDays: true } }),
       this.prisma.$queryRaw<Array<{ department: string; count: bigint; days: Prisma.Decimal }>>(Prisma.sql`
         SELECT COALESCE(dep."name", 'Unassigned') AS department, COUNT(*)::bigint AS count, COALESCE(SUM(la."daysRequested"), 0)::decimal AS days
         FROM "LeaveApplication" la JOIN "EmployeeProfile" ep ON ep."id" = la."employeeProfileId" AND ep."organizationId" = la."organizationId"
@@ -216,7 +239,7 @@ export class ReportsService {
     const total = byStatus.reduce((sum, row) => sum + row._count._all, 0);
     const leaveTypeIds = [...new Set([...byType.map((r) => r.leaveTypeId), ...monthlyByType.map((r) => r.leaveTypeId)])];
     const types = await this.prisma.leaveType.findMany({ where: { organizationId, id: { in: leaveTypeIds } }, select: { id: true, name: true } });
-    return { total, onLeaveToday: employeesOnApprovedLeave.length, byStatus: byStatus.map((r) => ({ status: r.status, count: r._count._all, days: r._sum.daysRequested })), byType: byType.map((r) => ({ type: types.find((t) => t.id === r.leaveTypeId)?.name ?? 'Unknown', count: r._count._all, days: r._sum.daysRequested })), byMonthAndType: monthlyByType.map((r) => ({ month: r.startDate.toISOString().slice(0, 7), type: types.find((t) => t.id === r.leaveTypeId)?.name ?? 'Unknown', count: r._count._all, days: r._sum.daysRequested })), byDepartment: departmentRows.map((r) => ({ department: r.department, count: Number(r.count), days: r.days })), recentApplications, balanceSummary: balances._sum };
+    return { total, onLeaveToday: employeesOnApprovedLeave.length, byStatus: byStatus.map((r) => ({ status: r.status, count: r._count._all, days: r._sum.daysRequested })), byType: byType.map((r) => ({ type: types.find((t) => t.id === r.leaveTypeId)?.name ?? 'Unknown', count: r._count._all, days: r._sum.daysRequested })), byMonthAndType: monthlyByType.map((r) => ({ month: r.startDate.toISOString().slice(0, 7), type: types.find((t) => t.id === r.leaveTypeId)?.name ?? 'Unknown', count: r._count._all, days: r._sum.daysRequested })), byDepartment: departmentRows.map((r) => ({ department: r.department, count: Number(r.count), days: r.days })), recentApplications, balanceSummary: this.leaveService ? balances : (balances as any)._sum };
   }
 
   async payroll(actor: Actor, query: ReportQueryDto) {
@@ -445,38 +468,45 @@ export class ReportsService {
       { OR: [{ employmentType: null }, { employmentType: profile.employmentType }] },
       { OR: [{ onboardingStage: null }, { onboardingStage: 'onboarding' }] },
     ];
-    const [attendance, leaveCounts, leaves, balances, docs, payroll, requiredTypes, personalAttendance] = await Promise.all([
+    const [attendance, leaveCounts, leaves, balances, docs, payroll, requiredTypes, personalAttendance, personalDailySummaries] = await Promise.all([
       this.prisma.attendanceRecord.groupBy({ by: ['status'], where: { organizationId: ctx.organizationId, employeeProfileId: profile.id, date: { gte: from, lte: to } }, _count: { _all: true } }),
       this.prisma.leaveApplication.groupBy({ by: ['status'], where: { organizationId: ctx.organizationId, employeeProfileId: profile.id, startDate: { gte: from, lte: to } }, _count: { _all: true } }),
       this.prisma.leaveApplication.findMany({ where: { organizationId: ctx.organizationId, employeeProfileId: profile.id, startDate: { gte: from, lte: to } }, orderBy: { startDate: 'desc' }, skip: ((query.page ?? 1) - 1) * Math.min(query.limit ?? 25, 100), take: Math.min(query.limit ?? 25, 100), select: { startDate: true, endDate: true, status: true, daysRequested: true, leaveType: { select: { name: true } } } }),
-      this.prisma.leaveBalance.findMany({ where: { organizationId: ctx.organizationId, employeeProfileId: profile.id, periodStart: { lte: to }, periodEnd: { gte: from } }, select: { availableDays: true, usedDays: true, leaveType: { select: { name: true } } } }),
+      this.leaveService ? this.leaveService.calculateBalanceSummaryForReport(ctx.organizationId, { employeeProfileId: profile.id }) : this.prisma.leaveBalance.findMany({ where: { organizationId: ctx.organizationId, employeeProfileId: profile.id, periodStart: { lte: to }, periodEnd: { gte: from } }, select: { availableDays: true, usedDays: true, leaveType: { select: { name: true } } } }),
       this.prisma.employeeDocument.findMany({ where: { organizationId: ctx.organizationId, employeeProfileId: profile.id }, select: { documentTypeId: true, documentType: { select: { name: true } }, currentVersionNumber: true, versions: { orderBy: { version: 'desc' }, take: 1, select: { version: true, status: true, expiryDate: true } } } }),
       ctx.permissions.includes('payroll.view') || ctx.roleKey === 'org_admin' ? this.prisma.payrollRecord.findMany({ where: { organizationId: ctx.organizationId, employeeProfileId: profile.id, payrollPeriod: { startDate: { gte: from, lte: to }, status: 'FINALIZED' } }, orderBy: { payrollPeriod: { startDate: 'desc' } }, skip: ((query.page ?? 1) - 1) * Math.min(query.limit ?? 25, 100), take: Math.min(query.limit ?? 25, 100), select: { currency: true, grossEarnings: true, netPay: true, payrollPeriod: { select: { startDate: true, endDate: true } } } }) : Promise.resolve(null),
       this.prisma.documentRequirement.findMany({ where: { organizationId: ctx.organizationId, isRequired: true, documentType: { isActive: true }, AND: requirementDimensions }, select: { documentTypeId: true } }),
       this.prisma.attendanceRecord.findMany({ where: { organizationId: ctx.organizationId, employeeProfileId: profile.id, date: { gte: from, lte: to } }, orderBy: { date: 'desc' }, skip: ((query.page ?? 1) - 1) * Math.min(query.limit ?? 25, 100), take: Math.min(query.limit ?? 25, 100), select: { date: true, status: true, lateMinutes: true, checkInAt: true, checkOutAt: true, actualWorkMinutes: true, breaks: { select: { startedAt: true, endedAt: true, durationMinutes: true } } } }),
+      this.attendanceSummary?.summarizeRange(ctx.organizationId, from.toISOString().slice(0, 10), to.toISOString().slice(0, 10), { employeeProfileId: profile.id }) ?? Promise.resolve([]),
     ]);
     const attendanceCounts = Object.fromEntries(attendance.map((r) => [r.status, r._count._all]));
     const requiredTypeIds = new Set(requiredTypes.map((r) => r.documentTypeId));
     const requiredDocs = docs.filter((d) => requiredTypeIds.has(d.documentTypeId));
     const approvedDocs = requiredDocs.filter((d) => d.versions[0]?.status === 'APPROVED' && (!d.versions[0].expiryDate || d.versions[0].expiryDate >= new Date())).length;
-    const present = (attendanceCounts.PRESENT ?? 0) + (attendanceCounts.LATE ?? 0) + (attendanceCounts.HALF_DAY ?? 0) + (attendanceCounts.EARLY_LEAVE ?? 0);
+    const present = personalDailySummaries.length
+      ? personalDailySummaries.reduce((sum, item) => sum + item.summary.present, 0)
+      : (attendanceCounts.PRESENT ?? 0) + (attendanceCounts.LATE ?? 0) + (attendanceCounts.HALF_DAY ?? 0) + (attendanceCounts.EARLY_LEAVE ?? 0);
+    const dailyLate = personalDailySummaries.reduce((sum, item) => sum + item.summary.late, 0);
+    const dailyAbsent = personalDailySummaries.length ? personalDailySummaries.reduce((sum, item) => sum + item.summary.absent, 0) : (attendanceCounts.ABSENT ?? 0);
+    const dailyTotal = personalDailySummaries.length ? personalDailySummaries.reduce((sum, item) => sum + item.summary.totalEmployees, 0) : attendance.reduce((sum, row) => sum + row._count._all, 0);
     const attendanceHistory = personalAttendance.map((row) => {
-      const attendanceSeconds = row.checkInAt && row.checkOutAt ? (row.checkOutAt.getTime() - row.checkInAt.getTime()) / 1000 : 0;
-      const breakSeconds = row.breaks.reduce((sum, item) => sum + (item.endedAt
-        ? (item.endedAt.getTime() - item.startedAt.getTime()) / 1000
-        : (item.durationMinutes ?? 0) * 60), 0);
+      let actualWorkMinutes: number | null = null; let invalidRecord = false;
+      if (row.checkInAt && row.checkOutAt) {
+        try { actualWorkMinutes = calculateProductiveMinutes(row.checkInAt, row.checkOutAt, row.breaks); }
+        catch { invalidRecord = true; }
+      }
       return {
         date: row.date,
         status: row.status,
         lateMinutes: row.lateMinutes,
         checkInAt: row.checkInAt,
         checkOutAt: row.checkOutAt,
-        actualWorkMinutes: row.actualWorkMinutes ?? (row.checkInAt && row.checkOutAt
-          ? Math.max(0, Math.floor((attendanceSeconds - breakSeconds) / 60))
-          : null),
+        actualWorkMinutes,
+        invalidRecord,
       };
     });
-    return { attendance: { total: attendance.reduce((sum, row) => sum + row._count._all, 0), present, absent: attendanceCounts.ABSENT ?? 0, late: attendanceCounts.LATE ?? 0, percent: attendance.length ? Math.round((present / attendance.reduce((sum, r) => sum + r._count._all, 0)) * 100) : 0, history: attendanceHistory }, leave: { byStatus: leaveCounts.map((r) => ({ status: r.status, count: r._count._all })), requests: leaves.map((r) => ({ startDate: r.startDate, endDate: r.endDate, status: r.status, days: r.daysRequested, type: r.leaveType.name })), balances: balances.map((r) => ({ type: r.leaveType.name, availableDays: r.availableDays, usedDays: r.usedDays })) }, documents: { hasRequirements: requiredTypeIds.size > 0, required: requiredTypeIds.size, approved: approvedDocs, percent: requiredTypeIds.size ? Math.floor((approvedDocs / requiredTypeIds.size) * 100) : 0, statuses: [...requiredTypeIds].map((typeId) => { const doc = docs.find((row) => row.documentTypeId === typeId); return { type: doc?.documentType.name ?? 'Required document', status: doc?.versions[0]?.status ?? 'NOT_UPLOADED' }; }) }, payroll: payroll?.map((r) => ({ currency: r.currency, grossEarnings: r.grossEarnings, netPay: r.netPay, period: r.payrollPeriod })) ?? null, range: { from, to } };
+    const personalBalances = Array.isArray(balances) ? balances.map((r) => ({ type: r.leaveType.name, availableDays: r.availableDays, usedDays: r.usedDays })) : (balances as { byLeaveType: Array<{ type: string; availableDays: number; usedDays: number }> }).byLeaveType;
+    return { attendance: { total: dailyTotal, present, absent: dailyAbsent, late: personalDailySummaries.length ? dailyLate : attendanceCounts.LATE ?? 0, percent: dailyTotal ? Math.round(((present + (personalDailySummaries.length ? dailyLate : attendanceCounts.LATE ?? 0)) / dailyTotal) * 100) : 0, history: attendanceHistory }, leave: { byStatus: leaveCounts.map((r) => ({ status: r.status, count: r._count._all })), requests: leaves.map((r) => ({ startDate: r.startDate, endDate: r.endDate, status: r.status, days: r.daysRequested, type: r.leaveType.name })), balances: personalBalances }, documents: { hasRequirements: requiredTypeIds.size > 0, required: requiredTypeIds.size, approved: approvedDocs, percent: requiredTypeIds.size ? Math.floor((approvedDocs / requiredTypeIds.size) * 100) : 0, statuses: [...requiredTypeIds].map((typeId) => { const doc = docs.find((row) => row.documentTypeId === typeId); return { type: doc?.documentType.name ?? 'Required document', status: doc?.versions[0]?.status ?? 'NOT_UPLOADED' }; }) }, payroll: payroll?.map((r) => ({ currency: r.currency, grossEarnings: r.grossEarnings, netPay: r.netPay, period: r.payrollPeriod })) ?? null, range: { from, to } };
   }
 
   async platform(actor: Actor, query: ReportQueryDto) {

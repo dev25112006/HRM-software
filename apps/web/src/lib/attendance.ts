@@ -13,6 +13,7 @@ export interface AttendanceRecord {
   status: AttendanceStatus;
   lateMinutes: number;
   actualWorkMinutes?: number | null;
+  invalidRecord?: boolean;
   source: string;
   notes?: string | null;
   employeeProfile?: {
@@ -33,6 +34,7 @@ export interface MyAttendanceRecord {
   checkOutAt: string | null;
   lateMinutes: number;
   actualWorkMinutes: number | null;
+  invalidRecord?: boolean;
   shift: { name: string; startTime: string; endTime: string } | null;
   breaks: Array<{ id: string; startedAt: string; endedAt: string | null; durationMinutes: number | null }>;
 }

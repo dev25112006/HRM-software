@@ -27,6 +27,7 @@ type AttendanceRow = {
   checkInAt: string | null;
   checkOutAt: string | null;
   actualWorkMinutes: number | null;
+  invalidRecord?: boolean;
 };
 type LeaveRequest = { startDate: string; endDate: string; status: string; days: number; type: string };
 type PayrollSummary = {
@@ -40,7 +41,7 @@ type PersonalReport = {
   leave: {
     byStatus: Array<{ status: string; count: number }>;
     requests: LeaveRequest[];
-    balances: Array<{ type: string; availableDays: number; usedDays: number }>;
+    balances: Array<{ type: string; availableDays: number; usedDays: number; pendingDays?: number }>;
   };
   payroll: PayrollSummary[] | null;
 };
@@ -270,7 +271,7 @@ function AttendanceTimeline({ rows }: { rows: AttendanceRow[] }) {
               </p>
             </div>
             <div className="text-right text-xs text-muted-foreground">
-              <p className="font-semibold tabular-nums text-foreground">{row.actualWorkMinutes === null ? 'In progress' : `${(row.actualWorkMinutes / 60).toFixed(1)} h`}</p>
+              <p className="font-semibold tabular-nums text-foreground">{row.invalidRecord ? 'Review required' : row.actualWorkMinutes === null ? 'In progress' : `${(row.actualWorkMinutes / 60).toFixed(1)} h`}</p>
               <p>{breakMinutes === null ? 'Break time —' : `Break ${breakMinutes} min`}</p>
             </div>
             <span className={`rounded-full px-2.5 py-1 text-xs font-medium capitalize ${statusTone}`}>{row.status.replaceAll('_', ' ').toLowerCase()}</span>
@@ -596,9 +597,9 @@ export default function EmployeeDashboard() {
   const otherDays = Math.max(0, tracked - (report?.attendance.present ?? 0) - (report?.attendance.absent ?? 0));
   const workHoursByDay = new Map<string, number>();
   for (const row of records) {
-    if (row.actualWorkMinutes !== null && row.actualWorkMinutes !== undefined) {
+    if (row.actualWorkMinutes !== null && row.actualWorkMinutes !== undefined && Number.isInteger(row.actualWorkMinutes) && row.actualWorkMinutes >= 0 && row.actualWorkMinutes <= 1440) {
       const key = row.date.slice(0, 10);
-      workHoursByDay.set(key, (workHoursByDay.get(key) ?? 0) + row.actualWorkMinutes / 60);
+      workHoursByDay.set(key, Math.max(workHoursByDay.get(key) ?? 0, row.actualWorkMinutes / 60));
     }
   }
   const completedHours = [...workHoursByDay.values()].reduce((sum, value) => sum + value, 0);
@@ -609,12 +610,12 @@ export default function EmployeeDashboard() {
   const weekStartKey = localDateKey(weekStart);
   const monthStartKey = `${todayKey.slice(0, 7)}-01`;
   const minutesInRange = (start: string) => records.reduce((sum, row) => (
-    row.date.slice(0, 10) >= start && row.date.slice(0, 10) <= todayKey && row.actualWorkMinutes !== null
+    row.date.slice(0, 10) >= start && row.date.slice(0, 10) <= todayKey && row.actualWorkMinutes !== null && Number.isInteger(row.actualWorkMinutes) && row.actualWorkMinutes >= 0 && row.actualWorkMinutes <= 1440
       ? sum + row.actualWorkMinutes
       : sum
   ), 0);
   const todayRecord = records.find((row) => row.date.slice(0, 10) === todayKey);
-  const todayWorkLabel = todayRecord?.actualWorkMinutes !== null && todayRecord?.actualWorkMinutes !== undefined
+  const todayWorkLabel = todayRecord?.invalidRecord ? 'Review required' : todayRecord?.actualWorkMinutes !== null && todayRecord?.actualWorkMinutes !== undefined
     ? `${(todayRecord.actualWorkMinutes / 60).toFixed(1)} h`
     : todayRecord?.checkInAt ? 'Live above' : '—';
   const weekWorkHours = minutesInRange(weekStartKey) / 60;
@@ -652,7 +653,7 @@ export default function EmployeeDashboard() {
   const lateDays = records.filter((row) => row.status === 'LATE').length;
   const sickLeaveDays = report?.leave.requests.filter((item) => item.status === 'APPROVED' && item.type.toLowerCase().includes('sick')).reduce((sum, item) => sum + item.days, 0) ?? null;
   const leaveTaken = report?.leave.balances.reduce((sum, item) => sum + Number(item.usedDays), 0) ?? null;
-  const leaveEntitlement = report?.leave.balances.reduce((sum, item) => sum + Number(item.usedDays) + Number(item.availableDays), 0) ?? null;
+  const leaveEntitlement = report?.leave.balances.reduce((sum, item) => sum + Number(item.usedDays) + Number(item.pendingDays ?? 0) + Number(item.availableDays), 0) ?? null;
   const greetingHour = new Date().getHours();
   const greeting = greetingHour < 12 ? 'Good morning' : greetingHour < 18 ? 'Good afternoon' : 'Good evening';
 

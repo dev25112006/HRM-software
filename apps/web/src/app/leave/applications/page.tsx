@@ -33,7 +33,7 @@ export default function MyApplicationsPage() {
   };
 
   useEffect(() => {
-    void fetchMe().then((user) => { if (user.role === 'employee') void load(); else router.replace('/leave'); })
+    void fetchMe().then((user) => { if (user.permissions.includes('leave.request') && ['employee', 'org_admin', 'hr_manager'].includes(user.role ?? '')) void load(); else router.replace('/leave'); })
       .catch(() => router.replace('/login'));
   }, [router]);
 
@@ -41,7 +41,7 @@ export default function MyApplicationsPage() {
     if (!confirm('Cancel this leave application?')) return;
     setMessage(null);
     try {
-      await L.cancelApplication(id, 'Cancelled by employee');
+      await L.cancelApplication(id, 'Cancelled by the applicant');
       setMessage('Application cancelled.');
       load();
     } catch (err) {

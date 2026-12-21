@@ -38,6 +38,15 @@ export default function LeaveBalancesPage() {
   const [amount, setAmount] = useState('');
 
   const [reason, setReason] = useState('');
+  const [grantReference, setGrantReference] = useState('');
+  const [reconcileTarget, setReconcileTarget] = useState<L.LeaveBalance | null>(null);
+  const [reconcilePolicies, setReconcilePolicies] = useState<L.LeavePolicy[]>([]);
+  const [reconcilePolicyId, setReconcilePolicyId] = useState('');
+  const [openingBalanceDays, setOpeningBalanceDays] = useState('');
+  const [reconcilePreview, setReconcilePreview] = useState<number | null>(null);
+  const [reconcileHistory, setReconcileHistory] = useState<Array<{ userId: string | null; createdAt: string; newValues: unknown }>>([]);
+  const [reconcileAlready, setReconcileAlready] = useState(false);
+  const [reconcileLedger, setReconcileLedger] = useState<Array<{ transactionType: string; days: number; reason: string | null; createdAt: string }>>([]);
 
   const [txType, setTxType] = useState('ADJUSTMENT');
   const [policyDepartmentId, setPolicyDepartmentId] = useState('');
@@ -121,16 +130,53 @@ export default function LeaveBalancesPage() {
 
     try {
 
-      await L.adjustBalance({ employeeId: targetEmployeeId, leaveTypeId: targetLeaveTypeId, amount: Number(amount), reason, transactionType: txType });
+      await L.adjustBalance({ employeeId: targetEmployeeId, leaveTypeId: targetLeaveTypeId, amount: Number(amount), reason, transactionType: txType, ...(txType === 'CARRY_FORWARD' ? { sourceReference: grantReference.trim() } : {}) });
 
       setMessage(initializing ? 'Initial leave allocation created.' : 'Balance adjusted.');
 
       setAdjusting(null); setInitializing(false); setAmount(''); setReason('');
+      setGrantReference('');
 
       load();
 
     } catch (err) { setError(err instanceof Error ? err.message : 'Adjustment failed'); }
 
+  };
+
+  const startReconciliation = async (balance: L.LeaveBalance) => {
+    setError(null);
+    try {
+      const review = await L.reviewBalanceReconciliation(balance.id);
+      setReconcileTarget(balance);
+      setReconcilePolicies(review.eligiblePolicies);
+      setReconcileHistory(review.reconciliationHistory);
+      setReconcileAlready(review.alreadyReconciled);
+      setReconcileLedger(((review.balance as unknown as { ledgerEntries?: typeof reconcileLedger }).ledgerEntries ?? []).map((entry) => ({ ...entry, days: Number(entry.days) })));
+      setReconcilePolicyId('');
+      setOpeningBalanceDays('');
+      setReconcilePreview(null);
+    } catch (err) { setError(err instanceof Error ? err.message : 'Could not review this balance.'); }
+  };
+
+  const submitReconciliation = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (!reconcileTarget || !reconcilePolicyId || openingBalanceDays === '') return;
+    setError(null);
+    try {
+      const result = await L.reconcileBalance({ balanceId: reconcileTarget.id, leavePolicyId: reconcilePolicyId, openingBalanceDays: Number(openingBalanceDays) });
+      setMessage(`Balance reconciled. Reviewed calculation: ${Number(result.calculation.availableDays).toFixed(2)} days available.`);
+      setReconcileTarget(null);
+      await load();
+    } catch (err) { setError(err instanceof Error ? err.message : 'Balance reconciliation failed.'); }
+  };
+
+  const previewReconciliation = async () => {
+    if (!reconcileTarget || !reconcilePolicyId || openingBalanceDays === '') return;
+    setError(null);
+    try {
+      const result = await L.previewBalanceReconciliation({ balanceId: reconcileTarget.id, leavePolicyId: reconcilePolicyId, openingBalanceDays: Number(openingBalanceDays) });
+      setReconcilePreview(result.calculation.availableDays);
+    } catch (err) { setError(err instanceof Error ? err.message : 'Could not calculate reconciliation preview.'); setReconcilePreview(null); }
   };
 
   if (loading) return <div className="px-4 py-8 text-sm text-slate-500">Loading…</div>;
@@ -139,7 +185,7 @@ export default function LeaveBalancesPage() {
 
     <div className="space-y-6">
 
-      <div><h1 className="text-2xl font-semibold tracking-tight text-slate-900">Leave balances</h1><p className="mt-1 text-sm text-slate-500">View and adjust employee leave balances.</p></div>
+      <div><h1 className="text-2xl font-semibold tracking-tight text-slate-900">Leave balances</h1><p className="mt-1 text-sm text-slate-500">View and adjust employee leave balances. Pending applications reserve days and reduce Available until approved, rejected, or cancelled.</p></div>
 
       {error && <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700">{error}</div>}
 
@@ -190,7 +236,7 @@ export default function LeaveBalancesPage() {
 
               <thead className="bg-slate-50 text-xs uppercase tracking-wider text-slate-500">
 
-                <tr><th className="px-4 py-3">Employee</th><th className="px-4 py-3">Leave type</th><th className="px-4 py-3">Available</th><th className="px-4 py-3">Used</th><th className="px-4 py-3">Pending</th><th className="px-4 py-3">Action</th></tr>
+                <tr><th className="px-4 py-3">Employee</th><th className="px-4 py-3">Leave type</th><th className="px-4 py-3">Entitlement</th><th className="px-4 py-3">Accrued</th><th className="px-4 py-3">Opening balance</th><th className="px-4 py-3">Carry-forward cohorts</th><th className="px-4 py-3">Adjustment</th><th className="px-4 py-3">Available</th><th className="px-4 py-3">Used</th><th className="px-4 py-3">Pending</th><th className="px-4 py-3">Action</th></tr>
 
               </thead>
 
@@ -200,17 +246,22 @@ export default function LeaveBalancesPage() {
 
                   <tr key={b.id} className="hover:bg-slate-50/60">
 
-                    <td className="px-4 py-3">{b.employeeProfile?.user ? `${b.employeeProfile.user.firstName} ${b.employeeProfile.user.lastName}` : b.employeeProfileId}</td>
+                    <td className="px-4 py-3">{b.employeeProfile?.user ? `${b.employeeProfile.user.firstName} ${b.employeeProfile.user.lastName}` : b.employeeProfile?.employeeId ?? 'Employee'}</td>
 
                     <td className="px-4 py-3">{b.leaveType?.name ?? b.leaveTypeId}</td>
+                    <td className="px-4 py-3">{Number(b.annualEntitlementDays ?? b.entitlementDays).toFixed(1)}</td>
+                    <td className="px-4 py-3">{Number(b.accruedDays).toFixed(1)}</td>
+                    <td className="px-4 py-3">{Number(b.openingBalanceDays ?? 0).toFixed(2)}</td>
+                    <td className="px-4 py-3">{b.carryForwardLots?.length ? b.carryForwardLots.map((lot, index) => <span className="block text-xs" key={`${lot.expiresAt}-${index}`}>{Number(lot.remainingDays).toFixed(2)} / {Number(lot.grantDays).toFixed(2)} days · expires {lot.expiresAt.slice(0, 10)}</span>) : <>{Number(b.carryForwardDays ?? 0).toFixed(1)}{b.carryForwardExpiresAt && <span className="block text-xs text-slate-500">legacy expiry {b.carryForwardExpiresAt.slice(0, 10)}</span>}</>}</td>
+                    <td className="px-4 py-3">{Number(b.adjustmentDays).toFixed(1)}</td>
 
-                    <td className="px-4 py-3">{Number(b.availableDays).toFixed(1)}</td>
+                    <td className="px-4 py-3">{b.availableDays === null || b.balanceValid === false ? <span className="text-xs text-red-700" title={b.balanceIssue ?? 'This balance requires correction.'}>{b.balanceIssue ?? 'Review required'}</span> : Number(b.availableDays).toFixed(1)}</td>
 
                     <td className="px-4 py-3">{Number(b.usedDays).toFixed(1)}</td>
 
                     <td className="px-4 py-3">{Number(b.pendingDays).toFixed(1)}</td>
 
-                    <td className="px-4 py-3"><Button variant="outline" size="sm" onClick={() => setAdjusting(b)}>Adjust</Button></td>
+                    <td className="px-4 py-3 space-y-1"><Button variant="outline" size="sm" onClick={() => setAdjusting(b)}>Adjust</Button>{canManage && <Button variant="outline" size="sm" onClick={() => void startReconciliation(b)}>{b.leavePolicyId ? 'Reconciliation history' : 'Reconcile'}</Button>}</td>
 
                   </tr>
 
@@ -241,8 +292,13 @@ export default function LeaveBalancesPage() {
             <select value={txType} onChange={(e) => setTxType(e.target.value)} className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm">
 
               <option value="ADJUSTMENT">Adjustment</option>
+              <option value="ACCRUAL">Accrual</option>
+              {!initializing && <><option value="CARRY_FORWARD">Carry forward</option><option value="EXPIRY">Expire carry-forward days</option></>}
 
             </select>
+            {txType === 'CARRY_FORWARD' && <p className="text-xs text-slate-500">Adds days within the effective policy cap and expiry. The policy must explicitly allow carry-forward.</p>}
+            {txType === 'CARRY_FORWARD' && <label className="block text-sm">Unique grant reference<input required maxLength={120} value={grantReference} onChange={(event) => setGrantReference(event.target.value)} placeholder="For example, FY2026-CF-employee-code" className="mt-1 w-full rounded-lg border border-slate-200 px-3 py-2 text-sm"/><span className="mt-1 block text-xs text-slate-500">Retries with the same reference are rejected to prevent duplicate grants.</span></label>}
+            {txType === 'EXPIRY' && <p className="text-xs text-slate-500">Enter a negative amount after the recorded carry-forward expiry date.</p>}
 
             <textarea placeholder="Reason (required)" value={reason} onChange={(e) => setReason(e.target.value)} rows={3} className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm" required />
 
@@ -259,6 +315,8 @@ export default function LeaveBalancesPage() {
         </div>
 
       )}
+
+      {reconcileTarget && <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"><form onSubmit={submitReconciliation} className="w-full max-w-lg space-y-4 rounded-xl bg-white p-6 shadow-xl"><h2 className="text-lg font-semibold">{reconcileAlready ? 'Reconciliation history' : 'Review legacy balance'}</h2><p className="text-sm text-slate-600">Existing entitlement {Number(reconcileTarget.entitlementDays).toFixed(2)}, accrued {Number(reconcileTarget.accruedDays).toFixed(2)}, used {Number(reconcileTarget.usedDays).toFixed(2)}, pending {Number(reconcileTarget.pendingDays).toFixed(2)}, carry-forward {Number(reconcileTarget.carryForwardDays ?? 0).toFixed(2)}. Historical activity is preserved.</p>{reconcileLedger.length > 0 && <section className="max-h-32 overflow-y-auto rounded border p-2 text-xs"><b>Historical leave activity</b>{reconcileLedger.map((entry, index) => <p key={`${entry.createdAt}-${index}`}>{new Date(entry.createdAt).toLocaleDateString()} · {entry.transactionType} · {Number(entry.days).toFixed(2)} days · {entry.reason ?? 'No reason recorded'}</p>)}</section>}{reconcileHistory.length > 0 && <section className="rounded border p-2 text-xs"><b>Reconciliation history</b>{reconcileHistory.map((entry) => <p key={entry.createdAt}>{new Date(entry.createdAt).toLocaleString()} · reviewer {entry.userId ?? 'removed'} · {JSON.stringify(entry.newValues)}</p>)}</section>}{!reconcileAlready && <><label className="block text-sm">Policy version<select required value={reconcilePolicyId} onChange={(event) => { setReconcilePolicyId(event.target.value); setReconcilePreview(null); }} className="mt-1 w-full rounded-lg border p-2"><option value="">Select the policy effective for this balance period</option>{reconcilePolicies.map((policy) => <option key={policy.id} value={policy.id}>{policy.effectiveFrom.slice(0, 10)} · {policy.accrualFrequency} · {Number(policy.annualEntitlementDays).toFixed(2)} days/year</option>)}</select></label><label className="block text-sm">Confirmed opening balance (days)<input required type="number" min="0" max="9999.99" step="0.01" value={openingBalanceDays} onChange={(event) => { setOpeningBalanceDays(event.target.value); setReconcilePreview(null); }} className="mt-1 w-full rounded-lg border p-2"/></label><Button type="button" variant="outline" disabled={!reconcilePolicyId || openingBalanceDays === ''} onClick={() => void previewReconciliation()}>Calculate review preview</Button>{reconcilePreview !== null && <p className="rounded bg-slate-50 p-3 text-sm">Authoritative preview: {reconcilePreview.toFixed(2)} days available.</p>}<p className="text-xs text-amber-800">Existing carry-forward without a recorded expiry will block confirmation. No policy or expiry is assigned automatically. Confirmation is audited and cannot be repeated.</p><Button type="submit" disabled={reconcilePreview === null}>Confirm reconciliation</Button></>}<Button type="button" variant="outline" onClick={() => setReconcileTarget(null)}>Close</Button></form></div>}
 
     </div>
 

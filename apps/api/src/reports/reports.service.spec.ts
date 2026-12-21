@@ -28,10 +28,11 @@ describe('ReportsService access boundaries', () => {
   };
   let service: ReportsService;
   const branding = { resolve: jest.fn().mockResolvedValue({ organizationId: 'org-own', name: 'Example Org', addressLines: ['1 Example Road'], email: 'hr@example.test' }) };
+  const attendanceSummary = { summarizeRange: jest.fn().mockResolvedValue([]) };
   beforeEach(() => {
     jest.clearAllMocks();
     prisma.tenantSubscription.findUnique.mockResolvedValue(null);
-    service = new ReportsService(prisma as unknown as PrismaService, branding as never);
+    service = new ReportsService(prisma as unknown as PrismaService, branding as never, attendanceSummary as never);
   });
 
   it('denies management reports to employees before aggregation', async () => {
@@ -161,6 +162,23 @@ describe('ReportsService access boundaries', () => {
     (prisma as unknown as { $queryRaw: jest.Mock }).$queryRaw = platformQuery;
     await expect(service.platform(actor, {})).rejects.toBeInstanceOf(ForbiddenException);
     expect(platformQuery).not.toHaveBeenCalled();
+  });
+
+  it('uses the shared daily workforce classifications for attendance report totals', async () => {
+    prisma.attendanceRecord.findMany.mockResolvedValue([]);
+    attendanceSummary.summarizeRange.mockResolvedValue([{
+      date: '2026-12-14',
+      summary: { totalEmployees: 7, present: 3, late: 1, absent: 2, onLeave: 1, incomplete: 0, notScheduled: 0, future: 0, invalidRecords: 0, totalRecords: 6, totalProductiveMinutes: 1260 },
+      classifications: [
+        ...Array.from({ length: 3 }, (_, index) => ({ employeeProfileId: `p${index}`, departmentId: 'd1', departmentName: 'HR', status: 'PRESENT', attendanceStatus: 'PRESENT', eligible: true, productiveMinutes: 420, invalidRecord: false })),
+        { employeeProfileId: 'l', departmentId: 'd1', departmentName: 'HR', status: 'LATE', attendanceStatus: 'LATE', eligible: true, productiveMinutes: 420, invalidRecord: false },
+        ...Array.from({ length: 2 }, (_, index) => ({ employeeProfileId: `a${index}`, departmentId: 'd1', departmentName: 'HR', status: 'ABSENT', eligible: true, productiveMinutes: null, invalidRecord: false })),
+        { employeeProfileId: 'leave', departmentId: 'd1', departmentName: 'HR', status: 'APPROVED_LEAVE', eligible: true, productiveMinutes: null, invalidRecord: false },
+      ],
+    }] as never);
+    const result = await service.attendance({ ...actor, role: 'org_admin' }, { from: '2026-12-14', to: '2026-12-14', page: 1, limit: 25 } as never);
+    expect(attendanceSummary.summarizeRange).toHaveBeenCalledWith('org-own', '2026-12-14', '2026-12-14', { departmentId: undefined, designationId: undefined });
+    expect(result).toMatchObject({ totalRecords: 7, present: 3, late: 1, absent: 2, attendancePercent: 57, byDepartment: [{ department: 'HR', count: 7 }] });
   });
 
   it('derives the personal profile from the session user and active organization', async () => {

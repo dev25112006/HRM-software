@@ -11,19 +11,20 @@ export default function LeavePage() {
   const [applications, setApplications] = useState<L.LeaveApplication[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [role, setRole] = useState<string | null>(null);
+  const [canRequest, setCanRequest] = useState(false);
 
   useEffect(() => {
     (async () => {
       try {
         const { fetchMe } = await import('@/lib/auth');
         const currentUser = await fetchMe();
-        setRole(currentUser.role);
+        const hasLeaveRequest = currentUser.permissions.includes('leave.request') && ['employee', 'org_admin', 'hr_manager'].includes(currentUser.role ?? '');
+        setCanRequest(hasLeaveRequest);
         const [bals, apps] = await Promise.all([
           // The API scopes this query to the authenticated employee unless the
           // caller has organization-wide balance-management permission.
-          L.fetchBalances({ pageSize: 50 }),
-          L.fetchApplications({ page: 1, pageSize: 5 }),
+          hasLeaveRequest ? L.fetchMyBalances() : L.fetchBalances({ pageSize: 50 }),
+          hasLeaveRequest ? L.fetchMyApplications({ page: 1, pageSize: 5 }) : L.fetchApplications({ page: 1, pageSize: 5 }),
         ]);
         setBalances(bals.data);
         setApplications(apps.data);
@@ -43,12 +44,13 @@ export default function LeavePage() {
   const totals = balances.reduce(
     (acc, b) => {
       acc.entitlement += Number(b.entitlementDays || 0);
-      acc.available += Number(b.availableDays || 0);
+      if (b.availableDays === null || b.balanceValid === false) { acc.invalid += 1; return acc; }
+      acc.available += Number(b.availableDays);
       acc.used += Number(b.usedDays || 0);
       acc.pending += Number(b.pendingDays || 0);
       return acc;
     },
-    { entitlement: 0, available: 0, used: 0, pending: 0 },
+    { entitlement: 0, available: 0, used: 0, pending: 0, invalid: 0 },
   );
 
   if (loading) return <div className="px-4 py-8 text-sm text-muted-foreground">Loading leave…</div>;
@@ -80,6 +82,7 @@ export default function LeavePage() {
           </div>
         ))}
       </div>
+      {totals.invalid > 0 && <p className="rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900" role="status">{totals.invalid} balance(s) need policy configuration or reconciliation. Unavailable balances are excluded from the totals.</p>}
 
       <div className="grid gap-6 lg:grid-cols-2">
         <div className="rounded-2xl border border-border bg-card p-5 shadow-card">
@@ -92,7 +95,7 @@ export default function LeavePage() {
                 <div key={b.id} className="flex items-center justify-between rounded-lg border border-border px-3 py-2">
                   <div>
                     <p className="text-sm font-medium text-foreground">{b.leaveType?.name ?? b.leaveTypeId}</p>
-                    <p className="text-xs text-muted-foreground">Available {Number(b.availableDays).toFixed(1)} / Used {Number(b.usedDays).toFixed(1)}</p>
+                    <p className="text-xs text-muted-foreground">{b.availableDays === null || b.balanceValid === false ? b.balanceIssue ?? 'Policy configuration required' : `Available ${Number(b.availableDays).toFixed(1)} / Used ${Number(b.usedDays).toFixed(1)}`}</p>
                   </div>
                   <Badge variant="default">{Number(b.pendingDays).toFixed(1)} pending</Badge>
                 </div>
@@ -104,7 +107,7 @@ export default function LeavePage() {
         <div className="rounded-2xl border border-border bg-card p-5 shadow-card">
           <div className="mb-4 flex items-center justify-between">
             <h2 className="text-base font-semibold text-foreground">Recent applications</h2>
-            {role === 'employee' && <Link href="/leave/applications" className="text-xs font-medium text-primary hover:underline">View all</Link>}
+            {canRequest && <Link href="/leave/applications" className="text-xs font-medium text-primary hover:underline">View all</Link>}
           </div>
           {applications.length === 0 ? (
             <p className="text-sm text-muted-foreground">No applications found.</p>
@@ -123,7 +126,7 @@ export default function LeavePage() {
       </div>
 
       <div className="flex flex-wrap gap-3">
-        {role === 'employee' && <><Link href="/leave/apply"><Button>Apply for leave</Button></Link>
+        {canRequest && <><Link href="/leave/apply"><Button>Apply for leave</Button></Link>
         <Link href="/leave/applications"><Button variant="outline">My applications</Button></Link></>}
         <Link href="/leave/approvals"><Button variant="outline">Approvals</Button></Link>
         <Link href="/leave/types"><Button variant="outline">Leave types</Button></Link>

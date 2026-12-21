@@ -285,6 +285,9 @@ model Organization {
   auditLogs                  AuditLog[]
   sessions                   Session[]
   leaveTypes                 LeaveType[]
+  leavePolicies              LeavePolicy[]
+  leaveCarryForwardLots      LeaveCarryForwardLot[]
+  leaveApplicationConsumptions LeaveApplicationConsumption[]
   departmentLeavePolicies   DepartmentLeavePolicy[]
   leaveBalances              LeaveBalance[]
   leaveApplications          LeaveApplication[]
@@ -405,6 +408,11 @@ model User {
   reviewedLeaveApplications        LeaveApplication[]           @relation("LeaveReviewedBy")
   leaveApprovals                   LeaveApproval[]              @relation("LeaveApprover")
   leaveBalanceLedgerEntries        LeaveBalanceLedger[]         @relation("LeaveBalanceLedgerCreatedBy")
+  leaveCarryForwardLotsGranted     LeaveCarryForwardLot[]        @relation("LeaveCarryForwardGrantAuthor")
+  leaveBalancesReconciled           LeaveBalance[]                 @relation("LeaveBalanceReconciler")
+  leavePoliciesAuthored            LeavePolicy[]                @relation("LeavePolicyAuthor")
+  leaveConsumptionsApproved         LeaveApplicationConsumption[] @relation("LeaveConsumptionApprovedBy")
+  leaveConsumptionsRestored          LeaveApplicationConsumption[] @relation("LeaveConsumptionRestoredBy")
   sentOrganizationInvitations      OrganizationInvitation[]     @relation("OrganizationInvitationsSent")
   primaryProvisioningRequests      ProvisioningRequest[]        @relation("ProvisioningPrimaryAdmin")
   attendanceCorrections            AttendanceRecord[]           @relation("AttendanceCorrectedBy")
@@ -735,6 +743,8 @@ model EmployeeProfile {
   attendanceRecords         AttendanceRecord[]
   attendanceBreaks          AttendanceBreak[]
   leaveBalances             LeaveBalance[]
+  leaveCarryForwardLots     LeaveCarryForwardLot[]
+  leaveApplicationConsumptions LeaveApplicationConsumption[]
   leaveApplications         LeaveApplication[]
   leaveBalanceLedgerEntries LeaveBalanceLedger[]
   headedDepartments         Department[]               @relation("DepartmentHead")
@@ -2053,6 +2063,39 @@ enum LeaveTransactionType {
   EXPIRY
 }
 
+enum LeaveConsumptionType {
+  BASE_BALANCE
+  CARRY_FORWARD
+}
+
+enum LeaveDayCountingMode {
+  CALENDAR_DAYS
+  BUSINESS_DAYS
+}
+
+enum LeaveAccrualFrequency {
+  NONE
+  ANNUAL
+  MONTHLY
+}
+
+enum LeaveProrationRule {
+  NONE
+  DAILY
+  MONTHLY
+}
+
+enum LeaveRoundingRule {
+  DOWN
+  NEAREST
+  UP
+}
+
+enum LeaveEffectiveDateRule {
+  ON_EFFECTIVE_DATE
+  NEXT_MONTH
+}
+
 enum LeaveApprovalStatus {
   PENDING
   APPROVED
@@ -2181,12 +2224,53 @@ model LeaveType {
   departmentPolicies   DepartmentLeavePolicy[]
   applications         LeaveApplication[]
   balanceLedgerEntries LeaveBalanceLedger[]
+  policies             LeavePolicy[]
+  carryForwardLots     LeaveCarryForwardLot[]
 
   @@unique([organizationId, code])
   @@unique([id, organizationId])
   @@index([organizationId, isActive])
   @@index([deletedAt])
   @@index([name(ops: raw("gin_trgm_ops"))], type: Gin, map: "LeaveType_global_search_name_trgm_idx")
+}
+
+model LeavePolicy {
+  id                       String                @id @default(uuid())
+  organizationId           String
+  organization             Organization          @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  leaveTypeId              String
+  leaveType                LeaveType             @relation(fields: [leaveTypeId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  effectiveFrom            DateTime              @db.Date
+  annualEntitlementDays    Decimal               @db.Decimal(6, 2)
+  accrualFrequency         LeaveAccrualFrequency
+  monthlyAccrualPostingDay Int?
+  annualAccrualMonth       Int?
+  annualAccrualDay         Int?
+  joinerProrationRule      LeaveProrationRule?
+  exitProrationRule        LeaveProrationRule?
+  prorationRounding        LeaveRoundingRule?
+  effectiveDateRule        LeaveEffectiveDateRule?
+  carryForwardEligible     Boolean
+  carryForwardCapDays      Decimal               @db.Decimal(6, 2)
+  carryForwardExpiryMonths Int?
+  dayCountingMode          LeaveDayCountingMode
+  countWeekends            Boolean
+  countWeeklyOffs          Boolean
+  countHolidays            Boolean
+  weeklyOffDays            Int[]
+  partialDayAllowed        Boolean
+  createdById              String?
+  createdBy                User?                 @relation("LeavePolicyAuthor", fields: [createdById], references: [id], onDelete: SetNull)
+  createdAt                DateTime              @default(now())
+  applications             LeaveApplication[]
+  balances                 LeaveBalance[]
+  carryForwardLots         LeaveCarryForwardLot[]
+  consumptions             LeaveApplicationConsumption[]
+
+  @@unique([organizationId, leaveTypeId, effectiveFrom])
+  @@unique([id, organizationId])
+  @@index([organizationId, effectiveFrom])
+  @@index([organizationId, leaveTypeId, effectiveFrom])
 }
 
 model DepartmentLeavePolicy {
@@ -2214,23 +2298,93 @@ model LeaveBalance {
   employeeProfile   EmployeeProfile @relation(fields: [employeeProfileId, organizationId], references: [id, organizationId], onDelete: Cascade)
   leaveTypeId       String
   leaveType         LeaveType       @relation(fields: [leaveTypeId, organizationId], references: [id, organizationId], onDelete: Restrict)
+  leavePolicyId     String?
+  leavePolicy       LeavePolicy?    @relation(fields: [leavePolicyId, organizationId], references: [id, organizationId], onDelete: Restrict)
+  reconciledAt      DateTime?
+  reconciledById    String?
+  reconciledBy      User?           @relation("LeaveBalanceReconciler", fields: [reconciledById], references: [id], onDelete: SetNull)
   periodStart       DateTime        @db.Date
   periodEnd         DateTime        @db.Date
   entitlementDays   Decimal         @default(0) @db.Decimal(6, 2)
   accruedDays       Decimal         @default(0) @db.Decimal(6, 2)
+  carryForwardDays  Decimal         @default(0) @db.Decimal(6, 2)
+  carryForwardConsumedDays Decimal  @default(0) @db.Decimal(6, 2)
+  carryForwardExpiresAt DateTime?   @db.Date
   usedDays          Decimal         @default(0) @db.Decimal(6, 2)
   pendingDays       Decimal         @default(0) @db.Decimal(6, 2)
   adjustmentDays    Decimal         @default(0) @db.Decimal(6, 2)
+  openingBalanceDays Decimal        @default(0) @db.Decimal(6, 2)
   availableDays     Decimal         @default(0) @db.Decimal(6, 2)
   createdAt         DateTime        @default(now())
   updatedAt         DateTime        @updatedAt
 
   ledgerEntries LeaveBalanceLedger[]
+  carryForwardLots LeaveCarryForwardLot[]
+  consumptions LeaveApplicationConsumption[]
 
   @@unique([organizationId, employeeProfileId, leaveTypeId, periodStart, periodEnd])
   @@unique([id, organizationId])
   @@index([organizationId, employeeProfileId])
   @@index([leaveTypeId])
+}
+
+model LeaveCarryForwardLot {
+  id                String          @id @default(uuid())
+  organizationId    String
+  organization      Organization    @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  employeeProfileId String
+  employeeProfile   EmployeeProfile @relation(fields: [employeeProfileId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  leaveTypeId       String
+  leaveType         LeaveType       @relation(fields: [leaveTypeId, organizationId], references: [id, organizationId], onDelete: Restrict)
+  leavePolicyId     String
+  leavePolicy       LeavePolicy     @relation(fields: [leavePolicyId, organizationId], references: [id, organizationId], onDelete: Restrict)
+  leaveBalanceId    String
+  leaveBalance      LeaveBalance    @relation(fields: [leaveBalanceId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  grantDays         Decimal         @db.Decimal(6, 2)
+  remainingDays     Decimal         @db.Decimal(6, 2)
+  grantDate         DateTime        @db.Date
+  expiresAt         DateTime        @db.Date
+  sourceReference   String
+  createdById       String?
+  createdBy         User?           @relation("LeaveCarryForwardGrantAuthor", fields: [createdById], references: [id], onDelete: SetNull)
+  createdAt         DateTime        @default(now())
+  updatedAt         DateTime        @updatedAt
+  consumptions      LeaveApplicationConsumption[]
+
+  @@unique([organizationId, sourceReference])
+  @@unique([id, organizationId])
+  @@index([organizationId, employeeProfileId, leaveTypeId, expiresAt, id])
+  @@index([organizationId, leaveBalanceId])
+}
+
+model LeaveApplicationConsumption {
+  id                 String               @id @default(uuid())
+  organizationId     String
+  organization       Organization         @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  employeeProfileId  String
+  employeeProfile    EmployeeProfile      @relation(fields: [employeeProfileId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  leaveApplicationId String
+  leaveApplication   LeaveApplication     @relation(fields: [leaveApplicationId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  leaveBalanceId     String
+  leaveBalance       LeaveBalance         @relation(fields: [leaveBalanceId, organizationId], references: [id, organizationId], onDelete: Restrict)
+  leavePolicyId      String
+  leavePolicy        LeavePolicy          @relation(fields: [leavePolicyId, organizationId], references: [id, organizationId], onDelete: Restrict)
+  carryForwardLotId  String?
+  carryForwardLot    LeaveCarryForwardLot? @relation(fields: [carryForwardLotId, organizationId], references: [id, organizationId], onDelete: Restrict)
+  type               LeaveConsumptionType
+  allocationKey      String
+  days               Decimal              @db.Decimal(6, 2)
+  consumedById       String
+  consumedBy         User                 @relation("LeaveConsumptionApprovedBy", fields: [consumedById], references: [id], onDelete: Restrict)
+  consumedAt         DateTime             @default(now())
+  restoredById       String?
+  restoredBy         User?                @relation("LeaveConsumptionRestoredBy", fields: [restoredById], references: [id], onDelete: SetNull)
+  restoredAt         DateTime?
+
+  @@unique([organizationId, leaveApplicationId, allocationKey])
+  @@index([organizationId, leaveApplicationId, restoredAt])
+  @@index([organizationId, leaveBalanceId])
+  @@index([organizationId, carryForwardLotId])
 }
 
 model LeaveBalanceLedger {
@@ -2266,6 +2420,8 @@ model LeaveApplication {
   employeeProfile    EmployeeProfile    @relation(fields: [employeeProfileId, organizationId], references: [id, organizationId], onDelete: Cascade)
   leaveTypeId        String
   leaveType          LeaveType          @relation(fields: [leaveTypeId, organizationId], references: [id, organizationId], onDelete: Restrict)
+  leavePolicyId      String?
+  leavePolicy        LeavePolicy?       @relation(fields: [leavePolicyId, organizationId], references: [id, organizationId], onDelete: Restrict)
   startDate          DateTime           @db.Date
   endDate            DateTime           @db.Date
   halfDayPeriod      LeaveHalfDayPeriod @default(FULL_DAY)
@@ -2285,7 +2441,9 @@ model LeaveApplication {
   approvals            LeaveApproval[]
   attachments          LeaveAttachment[]
   balanceLedgerEntries LeaveBalanceLedger[]
+  consumptions         LeaveApplicationConsumption[]
 
+  @@unique([id, organizationId])
   @@index([organizationId, employeeProfileId, startDate])
   @@index([organizationId, status])
   @@index([leaveTypeId])

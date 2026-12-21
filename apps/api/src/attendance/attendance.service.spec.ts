@@ -524,6 +524,20 @@ describe('AttendanceService', () => {
     expect(prisma.attendanceRecord.create).not.toHaveBeenCalled();
   });
 
+  it('treats a duplicate clock-in request as idempotent', async () => {
+    const existing = { id: 'existing-att-1', checkInAt: new Date('2026-12-21T08:00:00Z'), checkOutAt: null, status: 'PRESENT' };
+    prisma.attendanceRecord.findUnique.mockResolvedValue(existing);
+    await expect(service.checkIn(user, { employeeId: 'emp-1' } as any)).resolves.toEqual(existing);
+    expect(prisma.attendanceRecord.create).not.toHaveBeenCalled();
+  });
+
+  it('rejects starting another workday while a prior one-row daily session is still open', async () => {
+    prisma.attendanceRecord.findUnique.mockResolvedValue(null);
+    prisma.attendanceRecord.findFirst.mockResolvedValue({ id: 'open-yesterday', checkInAt: new Date('2026-12-20T08:00:00Z'), checkOutAt: null });
+    await expect(service.checkIn(user, { employeeId: 'emp-1', date: '2026-12-21' } as any)).rejects.toThrow('One attendance session per employee and work date is supported');
+    expect(prisma.attendanceRecord.create).not.toHaveBeenCalled();
+  });
+
   it('rejects check-in for employee not in tenant', async () => {
     prisma.employeeProfile.findFirst.mockResolvedValue(null);
     await expect(service.checkIn(user, { employeeId: 'other-emp' } as any)).rejects.toThrow(
@@ -558,6 +572,7 @@ describe('AttendanceService', () => {
   });
 
   it('handles overnight shift (crosses midnight) for check-out status', async () => {
+    jest.useFakeTimers().setSystemTime(new Date('2024-01-02T06:00:00Z'));
     prisma.attendanceRecord.findFirst.mockResolvedValue({
       id: 'att-1',
       checkInAt: new Date('2024-01-01T22:00:00Z'),

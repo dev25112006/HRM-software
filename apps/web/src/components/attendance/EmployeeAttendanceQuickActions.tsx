@@ -11,6 +11,7 @@ type Today = {
   calculatedAt: string;
   elapsedSeconds: number;
   productiveSeconds: number;
+  invalidRecord?: boolean;
   record: {
     checkInAt: string | null;
     checkOutAt: string | null;
@@ -78,10 +79,10 @@ export function EmployeeAttendanceQuickActions({ centerOnMobile = false, role, c
 
   const ageSeconds = today ? Math.max(0, Math.floor((now - new Date(today.calculatedAt).getTime()) / 1000)) : 0;
   const isPunchedOut = Boolean(today?.record?.checkOutAt);
-  const elapsed = today ? today.elapsedSeconds + (isPunchedOut ? 0 : ageSeconds) : 0;
+  const elapsed = today && !today.invalidRecord ? today.elapsedSeconds + (isPunchedOut ? 0 : ageSeconds) : 0;
   const remaining = today?.activeBreak ? Math.max(0, today.activeBreak.remainingSeconds - ageSeconds) : 0;
-  const productive = today ? today.productiveSeconds + (!isPunchedOut && !today.activeBreak ? ageSeconds : 0) : 0;
-  const punchMode = !today?.record?.checkInAt ? 'check-in' : today.record.checkOutAt ? null : 'check-out';
+  const productive = today && !today.invalidRecord ? today.productiveSeconds + (!isPunchedOut && !today.activeBreak ? ageSeconds : 0) : 0;
+  const punchMode = today?.invalidRecord ? null : !today?.record?.checkInAt ? 'check-in' : today.record.checkOutAt ? null : 'check-out';
   const breakAllowed = Boolean(
     today
     && !today.activeBreak
@@ -91,7 +92,8 @@ export function EmployeeAttendanceQuickActions({ centerOnMobile = false, role, c
     && today.breakPolicy.remainingTodayMinutes > 0,
   );
   const statusMessage = !today ? 'Loading attendance status…'
-    : today.status === 'ON_BREAK' ? 'You are on break.'
+    : today.invalidRecord ? 'Attendance needs correction. Contact your HR team.'
+      : today.status === 'ON_BREAK' ? 'You are on break.'
       : today.status === 'YOU_ARE_LATE' ? 'You are late.'
         : today.status === 'ON_DUTY' ? 'You are on duty.'
           : today.status === 'PUNCHED_OUT' ? 'Your workday is complete.'
@@ -148,11 +150,11 @@ export function EmployeeAttendanceQuickActions({ centerOnMobile = false, role, c
           ? <div className={`mt-5 grid grid-cols-2 gap-3 ${centerOnMobile ? 'text-center sm:text-left' : ''}`}>
             <div className="rounded-xl bg-muted/60 p-3">
               <div className="flex items-center gap-2 text-xs text-muted-foreground"><Clock3 className="h-3.5 w-3.5" aria-hidden="true" />Total elapsed</div>
-              <p className="mt-2 text-xl font-semibold tabular-nums tracking-tight">{formatDuration(elapsed)}</p>
+              <p className="mt-2 text-xl font-semibold tabular-nums tracking-tight">{today?.invalidRecord ? 'Review required' : formatDuration(elapsed)}</p>
             </div>
             <div className="rounded-xl bg-success/10 p-3">
               <div className="flex items-center gap-2 text-xs text-muted-foreground"><Activity className="h-3.5 w-3.5 text-success" aria-hidden="true" />Productive time</div>
-              <p className="mt-2 text-xl font-semibold tabular-nums tracking-tight">{formatDuration(productive)}</p>
+              <p className="mt-2 text-xl font-semibold tabular-nums tracking-tight">{today?.invalidRecord ? 'Review required' : formatDuration(productive)}</p>
             </div>
           </div>
           : <div className="my-5 rounded-xl border border-dashed border-border bg-muted/20 p-5 text-center text-sm text-muted-foreground">

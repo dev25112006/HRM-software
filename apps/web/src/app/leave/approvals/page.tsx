@@ -77,7 +77,7 @@ export default function ApprovalsPage() {
               <div key={p.id} className="rounded-xl border border-slate-200 bg-white p-5 shadow-card">
                 <div className="flex flex-wrap items-start justify-between gap-3">
                   <div>
-                    <p className="text-base font-semibold text-slate-900">{a.employeeProfile?.user ? `${a.employeeProfile.user.firstName} ${a.employeeProfile.user.lastName}` : a.employeeProfileId}</p>
+                    <p className="text-base font-semibold text-slate-900">{a.employeeProfile?.user ? `${a.employeeProfile.user.firstName} ${a.employeeProfile.user.lastName}` : a.employeeProfile?.employeeId ?? 'Employee'}</p>
                     <p className="text-sm text-slate-500">{a.leaveType?.name ?? a.leaveTypeId}</p>
                   </div>
                   <Badge variant="warning">Level {p.level}</Badge>
@@ -85,6 +85,8 @@ export default function ApprovalsPage() {
                 <div className="mt-3 grid gap-2 text-sm text-slate-700 sm:grid-cols-2">
                   <div><span className="font-medium">Dates:</span> {a.startDate.slice(0, 10)} → {a.endDate.slice(0, 10)}</div>
                   <div><span className="font-medium">Days:</span> {Number(a.daysRequested)}</div>
+                  {a.leavePolicy && <div className="sm:col-span-2 rounded-lg bg-slate-50 p-3"><span className="font-medium">Policy effective {a.leavePolicy.effectiveFrom?.slice(0, 10)}:</span> {a.leavePolicy.dayCountingMode?.toLowerCase().replace('_', ' ')}; weekends {a.leavePolicy.countWeekends ? 'count' : 'excluded'}; configured weekly offs {a.leavePolicy.countWeeklyOffs ? 'count' : 'excluded'}; holidays {a.leavePolicy.countHolidays ? 'count' : 'excluded'}; {a.leavePolicy.partialDayAllowed ? 'half-day allowed' : 'half-day not allowed'}; carry-forward {a.leavePolicy.carryForwardEligible ? `cap ${a.leavePolicy.carryForwardCapDays} days, expires in ${a.leavePolicy.carryForwardExpiryMonths} months` : 'disabled'}.</div>}
+                  {a.leaveType?.paid && <div className="sm:col-span-2" role={a.balance?.balanceValid === false ? 'alert' : undefined}>{a.balance?.balanceValid ? `Balance after pending reservations: ${Number(a.balance.availableDays).toFixed(2)} available; ${Number(a.balance.usedDays).toFixed(2)} used; ${Number(a.balance.pendingDays).toFixed(2)} pending.` : a.balance?.balanceIssue ?? 'Balance is unavailable; verify the allocation before approval.'}</div>}
                   <div className="sm:col-span-2"><span className="font-medium">Reason:</span> {a.reason}</div>
                 </div>
                 <div className="mt-4 flex gap-2">

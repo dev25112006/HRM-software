@@ -4,6 +4,8 @@ import { EmployeesModule } from '../employees/employees.module';
 import { DocumentsModule } from '../documents/documents.module';
 import { ReportsController } from './reports.controller';
 import { ReportsService } from './reports.service';
+import { AttendanceSummaryService } from '../attendance/attendance-summary.service';
+import { LeaveModule } from '../leave/leave.module';
 
-@Module({ imports: [EmployeesModule, DocumentsModule], controllers: [ReportsController], providers: [ReportsService, PlatformGuard] })
+@Module({ imports: [EmployeesModule, DocumentsModule, LeaveModule], controllers: [ReportsController], providers: [ReportsService, PlatformGuard, AttendanceSummaryService] })
 export class ReportsModule {}
