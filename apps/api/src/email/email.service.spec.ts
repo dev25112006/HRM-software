@@ -72,14 +72,16 @@ describe('EmailService', () => {
 
       const result = await service.getConfiguration(admin);
       expect(result).toMatchObject({
-        source: 'SMTP_ENV',
+        source: 'UNCONFIGURED',
+        provider: 'UNCONFIGURED',
+        configured: false,
         diagnostics: {
-          smtpHostConfigured: true,
-          smtpPortConfigured: true,
-          usernameConfigured: true,
-          passwordConfigured: true,
-          senderConfigured: true,
-          tlsMode: 'starttls',
+          smtpHostConfigured: false,
+          smtpPortConfigured: false,
+          usernameConfigured: false,
+          passwordConfigured: false,
+          senderConfigured: false,
+          tlsMode: 'not_configured',
         },
       });
       expect(JSON.stringify(result)).not.toContain('smtp-password-secret');
@@ -239,6 +241,71 @@ describe('EmailService', () => {
       }));
       expect(JSON.stringify(fetchSpy.mock.calls)).not.toContain('unused-smtp-secret');
     } finally { fetchSpy.mockRestore(); }
+  });
+
+  it('uses only the explicit system Resend sender for reset mail without an eligible tenant', async () => {
+    const keys = ['SYSTEM_RESEND_API_KEY', 'SYSTEM_RESEND_FROM_EMAIL', 'SYSTEM_RESEND_FROM_NAME', 'SMTP_HOST', 'SMTP_USER', 'SMTP_PASSWORD', 'SMTP_FROM_EMAIL'] as const;
+    const previous = Object.fromEntries(keys.map((name) => [name, process.env[name]]));
+    process.env.SYSTEM_RESEND_API_KEY = 'system-resend-secret';
+    process.env.SYSTEM_RESEND_FROM_EMAIL = 'accounts@example.test';
+    process.env.SYSTEM_RESEND_FROM_NAME = 'Example Accounts';
+    process.env.SMTP_HOST = 'smtp.gmail.com';
+    process.env.SMTP_USER = 'personal@gmail.com';
+    process.env.SMTP_PASSWORD = 'smtp-secret';
+    process.env.SMTP_FROM_EMAIL = 'personal@gmail.com';
+    const fetchSpy = jest.spyOn(global, 'fetch').mockResolvedValue(new Response(JSON.stringify({ id: 're_system_1' }), { status: 200 }));
+    try {
+      const accepted = await (service as any).deliver(null, 'recipient@example.test', { subject: 'Reset', text: 'reset', html: '' }, 'password-reset:test', true);
+      expect(accepted).toEqual({ provider: 'RESEND', providerMessageId: 're_system_1' });
+      expect(fetchSpy).toHaveBeenCalledWith('https://api.resend.com/emails', expect.objectContaining({
+        headers: expect.objectContaining({ authorization: 'Bearer system-resend-secret', 'Idempotency-Key': 'password-reset:test' }),
+      }));
+      expect(JSON.parse(fetchSpy.mock.calls[0]![1]!.body as string)).toMatchObject({ from: '"Example Accounts" <accounts@example.test>', to: ['recipient@example.test'] });
+      expect(JSON.stringify(fetchSpy.mock.calls)).not.toContain('personal@gmail.com');
+    } finally {
+      fetchSpy.mockRestore();
+      for (const name of keys) {
+        if (previous[name] === undefined) delete process.env[name];
+        else process.env[name] = previous[name];
+      }
+    }
+  });
+
+  it('does not fall back to global SMTP or HTTP for a reset when the system sender is missing or personal', async () => {
+    const keys = ['SYSTEM_RESEND_API_KEY', 'SYSTEM_RESEND_FROM_EMAIL', 'SMTP_HOST', 'SMTP_USER', 'SMTP_PASSWORD', 'SMTP_FROM_EMAIL', 'EMAIL_PROVIDER_URL', 'EMAIL_PROVIDER_API_KEY'] as const;
+    const previous = Object.fromEntries(keys.map((name) => [name, process.env[name]]));
+    process.env.SMTP_HOST = 'smtp.gmail.com'; process.env.SMTP_USER = 'personal@gmail.com'; process.env.SMTP_PASSWORD = 'smtp-secret'; process.env.SMTP_FROM_EMAIL = 'personal@gmail.com';
+    process.env.EMAIL_PROVIDER_URL = 'https://mailer.example.test/send'; process.env.EMAIL_PROVIDER_API_KEY = 'global-http-secret';
+    delete process.env.SYSTEM_RESEND_API_KEY; delete process.env.SYSTEM_RESEND_FROM_EMAIL;
+    try {
+      await expect((service as any).deliver(null, 'recipient@example.test', { subject: 'Reset', text: 'reset', html: '' }, 'password-reset:no-sender', true)).rejects.toThrow('EMAIL_SYSTEM_RESET_SENDER_NOT_CONFIGURED');
+      process.env.SYSTEM_RESEND_API_KEY = 'system-resend-secret'; process.env.SYSTEM_RESEND_FROM_EMAIL = 'personal@gmail.com';
+      await expect((service as any).deliver(null, 'recipient@example.test', { subject: 'Reset', text: 'reset', html: '' }, 'password-reset:invalid-sender', true)).rejects.toThrow('EMAIL_SYSTEM_RESET_SENDER_INVALID');
+    } finally {
+      for (const name of keys) {
+        if (previous[name] === undefined) delete process.env[name];
+        else process.env[name] = previous[name];
+      }
+    }
+  });
+
+  it('does not use a global personal sender for a tenant invitation whose organization has no email configuration', async () => {
+    const keys = ['SMTP_HOST', 'SMTP_USER', 'SMTP_PASSWORD', 'SMTP_FROM_EMAIL', 'EMAIL_PROVIDER_URL', 'EMAIL_PROVIDER_API_KEY'] as const;
+    const previous = Object.fromEntries(keys.map((name) => [name, process.env[name]]));
+    process.env.SMTP_HOST = 'smtp.gmail.com'; process.env.SMTP_USER = 'personal@gmail.com'; process.env.SMTP_PASSWORD = 'smtp-secret'; process.env.SMTP_FROM_EMAIL = 'personal@gmail.com';
+    process.env.EMAIL_PROVIDER_URL = 'https://mailer.example.test/send'; process.env.EMAIL_PROVIDER_API_KEY = 'global-http-secret';
+    prisma.emailConfiguration.findUnique.mockResolvedValue(null);
+    const fetchSpy = jest.spyOn(global, 'fetch');
+    try {
+      await expect((service as any).deliver('org-1', 'employee@example.test', { subject: 'Invite', text: 'invite', html: '' }, 'invite:no-tenant-config')).rejects.toThrow('EMAIL_TRANSPORT_NOT_CONFIGURED');
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      fetchSpy.mockRestore();
+      for (const name of keys) {
+        if (previous[name] === undefined) delete process.env[name];
+        else process.env[name] = previous[name];
+      }
+    }
   });
 
   it('verifies the same organization Resend API key and sender domain used for delivery', async () => {

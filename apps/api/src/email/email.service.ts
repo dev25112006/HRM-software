@@ -201,10 +201,9 @@ export class EmailService implements OnModuleInit, OnModuleDestroy {
     return client.emailNotification.upsert({ where: { idempotencyKey: input.idempotencyKey }, create: { organizationId: input.organizationId ?? null, recipient: input.recipient.trim().toLowerCase(), category: input.category, templateKey: input.templateKey, subject: rendered.subject.slice(0, 255), relatedEntityType: input.relatedEntityType, relatedEntityId: input.relatedEntityId, idempotencyKey: input.idempotencyKey, encryptedPayload: payload }, update: {} });
   }
 
-  private async organizationConfig(organizationId?: string | null) {
-    if (organizationId) {
-      const stored = await this.organizationEmailConfiguration(this.prisma, organizationId);
-      if (stored) {
+  private async tenantConfig(organizationId: string) {
+    const stored = await this.organizationEmailConfiguration(this.prisma, organizationId);
+    if (stored) {
         const settings = this.notificationSettings(stored.notificationSettings);
         const transport = settings.__emailTransport as OrganizationTransportSetting | undefined;
         const from = stored.senderName ? `"${stored.senderName.replace(/["\\r\\n]/g, '')}" <${stored.senderEmail}>` : stored.senderEmail;
@@ -213,7 +212,23 @@ export class EmailService implements OnModuleInit, OnModuleDestroy {
           return { provider: 'RESEND' as const, apiKey: this.decryptSecret(transport.encryptedApiKey), from, senderEmail: stored.senderEmail };
         }
         return { provider: 'SMTP' as const, host: stored.host, port: stored.port, secure: stored.secure, auth: stored.username ? { user: stored.username, pass: stored.encryptedPassword ? this.decryptSecret(stored.encryptedPassword) : '' } : undefined, from };
-      }
+    }
+    return null;
+  }
+
+  private systemResetConfig() {
+    const apiKey = process.env.SYSTEM_RESEND_API_KEY?.trim();
+    const senderEmail = process.env.SYSTEM_RESEND_FROM_EMAIL?.trim().toLowerCase();
+    const senderName = process.env.SYSTEM_RESEND_FROM_NAME?.trim().replace(/[\r\n]/g, '').slice(0, 120);
+    if (!apiKey || !senderEmail) throw new Error('EMAIL_SYSTEM_RESET_SENDER_NOT_CONFIGURED');
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(senderEmail) || ['gmail.com', 'googlemail.com'].includes(senderEmail.split('@').pop()!)) throw new Error('EMAIL_SYSTEM_RESET_SENDER_INVALID');
+    const from = senderName ? `"${senderName.replace(/"/g, '')}" <${senderEmail}>` : senderEmail;
+    return { provider: 'RESEND' as const, apiKey, from, senderEmail };
+  }
+
+  private async organizationConfig(organizationId?: string | null) {
+    if (organizationId) {
+      return this.tenantConfig(organizationId);
     }
     const smtp = this.smtpConfig();
     return smtp ? { provider: 'SMTP' as const, ...smtp } : null;
@@ -308,7 +323,7 @@ export class EmailService implements OnModuleInit, OnModuleDestroy {
     if (!errorCode && normalizedCode) errorCode = `${error instanceof TypeError ? 'EMAIL_PROVIDER_NETWORK' : 'SMTP'}_${normalizedCode}${smtpResponseCode ? `_${smtpResponseCode}` : ''}`;
     errorCode ??= 'EMAIL_DELIVERY_FAILED';
     const responseText = this.safeProviderText(rawDiagnosticText);
-    const permanent = errorCode === 'EMAIL_TRANSPORT_NOT_CONFIGURED'
+    const permanent = ['EMAIL_TRANSPORT_NOT_CONFIGURED', 'EMAIL_SYSTEM_RESET_SENDER_NOT_CONFIGURED', 'EMAIL_SYSTEM_RESET_SENDER_INVALID'].includes(errorCode)
       || (providerStatus !== undefined && providerStatus >= 400 && providerStatus < 500 && providerStatus !== 408 && providerStatus !== 429)
       || (smtpResponseCode !== undefined && smtpResponseCode >= 500)
       || tlsFailure
@@ -318,6 +333,8 @@ export class EmailService implements OnModuleInit, OnModuleDestroy {
 
   private providerMessage(details: ReturnType<EmailService['deliveryFailure']>) {
     if (details.errorCode === 'EMAIL_TRANSPORT_NOT_CONFIGURED') return 'No organization email provider is configured. Save verified sender settings and provider credentials.';
+    if (details.errorCode === 'EMAIL_SYSTEM_RESET_SENDER_NOT_CONFIGURED') return 'Password-reset email needs an organization sender or the approved system Resend sender. Configure SYSTEM_RESEND_API_KEY and SYSTEM_RESEND_FROM_EMAIL.';
+    if (details.errorCode === 'EMAIL_SYSTEM_RESET_SENDER_INVALID') return 'The approved system password-reset sender is invalid. Use an address on an organization-controlled domain.';
     if (details.errorCode === 'RESEND_API_KEY_NOT_CONFIGURED') return 'The Resend API key is missing. Save a valid organization API key.';
     const provider = (details as typeof details & { provider?: string }).provider;
     const providerLabel = provider === 'RESEND' ? 'Resend' : provider ?? 'Email provider';
@@ -353,27 +370,23 @@ export class EmailService implements OnModuleInit, OnModuleDestroy {
     const storedSettings = this.notificationSettings(organization?.notificationSettings);
     const organizationTransport = storedSettings.__emailTransport as OrganizationTransportSetting | undefined;
     const selectedProvider = organization ? organizationTransport?.provider ?? 'SMTP' : undefined;
-    const smtp = this.smtpConfig();
-    const providerUrlConfigured = Boolean(process.env.EMAIL_PROVIDER_URL?.trim());
-    const providerKeyConfigured = Boolean(process.env.EMAIL_PROVIDER_API_KEY?.trim());
-    const provider = providerUrlConfigured && providerKeyConfigured;
-    const smtpHostConfigured = Boolean(organization ? organization.host?.trim() : process.env.SMTP_HOST?.trim());
-    const smtpPortConfigured = Boolean(organization ? organization.port : process.env.SMTP_PORT?.trim());
-    const usernameConfigured = Boolean(organization ? organization.username : process.env.SMTP_USER?.trim());
-    const passwordConfigured = Boolean(organization ? organization.encryptedPassword : process.env.SMTP_PASSWORD?.trim());
-    const senderConfigured = Boolean(organization?.senderEmail?.trim() || process.env.SMTP_FROM_EMAIL?.trim());
+    const smtpHostConfigured = Boolean(organization?.host?.trim());
+    const smtpPortConfigured = Boolean(organization?.port);
+    const usernameConfigured = Boolean(organization?.username);
+    const passwordConfigured = Boolean(organization?.encryptedPassword);
+    const senderConfigured = Boolean(organization?.senderEmail?.trim());
     const tlsMode = organization
       ? organization.secure ? 'implicit_tls' : 'starttls'
-      : smtp ? smtp.secure ? 'implicit_tls' : 'starttls' : 'not_configured';
+      : 'not_configured';
     const settings = this.notificationSettings(organization?.notificationSettings);
-    const source = organization ? 'ORGANIZATION' : smtp ? 'SMTP_ENV' : provider ? 'HTTP_PROVIDER_ENV' : 'UNCONFIGURED';
+    const source = organization ? 'ORGANIZATION' : 'UNCONFIGURED';
     const configured = organization
       ? selectedProvider === 'RESEND' ? Boolean(organizationTransport?.encryptedApiKey && organization.senderEmail?.trim()) : Boolean(organization.host?.trim() && organization.senderEmail?.trim())
-      : Boolean(smtp || provider);
+      : false;
     return {
       source,
       configured,
-      provider: selectedProvider ?? (smtp ? 'SMTP' : provider ? 'HTTP_PROVIDER' : 'UNCONFIGURED'),
+      provider: selectedProvider ?? 'UNCONFIGURED',
       diagnostics: {
         transport: source,
         smtpHostConfigured,
@@ -382,12 +395,12 @@ export class EmailService implements OnModuleInit, OnModuleDestroy {
         passwordConfigured,
         senderConfigured,
         tlsMode,
-        providerUrlConfigured,
-        providerKeyConfigured,
+        providerUrlConfigured: false,
+        providerKeyConfigured: false,
         resendApiKeyConfigured: Boolean(organizationTransport?.provider === 'RESEND' && organizationTransport.encryptedApiKey),
         appUrlConfigured: Boolean(process.env.APP_URL?.trim() || process.env.PUBLIC_APP_URL?.trim()),
       },
-      smtp: organization ? { fromEmail: organization.senderEmail, fromName: organization.senderName, passwordConfigured: Boolean(organization.encryptedPassword) } : smtp ? { fromEmail: process.env.SMTP_FROM_EMAIL, fromName: process.env.SMTP_FROM_NAME ?? null, passwordConfigured: Boolean(process.env.SMTP_PASSWORD) } : null,
+      smtp: organization && selectedProvider !== 'RESEND' ? { fromEmail: organization.senderEmail, fromName: organization.senderName, passwordConfigured: Boolean(organization.encryptedPassword) } : null,
       resend: organization && selectedProvider === 'RESEND' ? { fromEmail: organization.senderEmail, fromName: organization.senderName, apiKeyConfigured: Boolean(organizationTransport?.encryptedApiKey) } : null,
       notificationSettings: { employeeWelcome: true, accountAccess: true, interviewNotifications: true, payslipNotifications: true, ...Object.fromEntries(['employeeWelcome', 'accountAccess', 'interviewNotifications', 'payslipNotifications'].filter((key) => typeof settings[key] === 'boolean').map((key) => [key, settings[key]])) },
       delivery: 'Provider acceptance is recorded as SENT; inbox delivery and bounce status require provider feedback.',
@@ -569,8 +582,10 @@ export class EmailService implements OnModuleInit, OnModuleDestroy {
     return { queued: true };
   }
 
-  private async deliver(organizationId: string | null, recipient: string, payload: RenderedEmail, idempotencyKey = `email-${randomUUID()}`): Promise<{ provider: string; providerMessageId?: string }> {
-    const config = await this.organizationConfig(organizationId);
+  private async deliver(organizationId: string | null, recipient: string, payload: RenderedEmail, idempotencyKey = `email-${randomUUID()}`, systemResetOnly = false): Promise<{ provider: string; providerMessageId?: string }> {
+    const config = systemResetOnly
+      ? organizationId ? (await this.tenantConfig(organizationId) ?? this.systemResetConfig()) : this.systemResetConfig()
+      : await this.organizationConfig(organizationId);
     if (config) {
       if (config.provider === 'RESEND') {
         const response = await fetch('https://api.resend.com/emails', {
@@ -590,7 +605,8 @@ export class EmailService implements OnModuleInit, OnModuleDestroy {
       return { provider: 'SMTP', providerMessageId: info.messageId?.slice(0, 255) };
     }
     const endpoint = process.env.EMAIL_PROVIDER_URL; const key = process.env.EMAIL_PROVIDER_API_KEY;
-    if (!endpoint || !key) throw new Error('EMAIL_TRANSPORT_NOT_CONFIGURED');
+    if (organizationId && !config) throw new Error('EMAIL_TRANSPORT_NOT_CONFIGURED');
+    if (!endpoint || !key) throw new Error(systemResetOnly ? 'EMAIL_SYSTEM_RESET_SENDER_NOT_CONFIGURED' : 'EMAIL_TRANSPORT_NOT_CONFIGURED');
     const response = await fetch(endpoint, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${key}`, 'Idempotency-Key': idempotencyKey }, body: JSON.stringify({ to: recipient, subject: payload.subject, text: payload.text, html: payload.html }), signal: AbortSignal.timeout(15000) });
     if (!response.ok) {
       const responseText = (await response.text()).slice(0, 2048);
@@ -693,7 +709,7 @@ export class EmailService implements OnModuleInit, OnModuleDestroy {
         const item = await this.claimNext();
         if (!item) break;
         let status: EmailNotificationStatus = EmailNotificationStatus.SENT; let errorCode: string | null = null; let providerResult: { provider: string; providerMessageId?: string } | undefined; let failureDetails: ReturnType<EmailService['deliveryFailure']> | undefined;
-        try { providerResult = await this.deliver(item.organizationId, item.recipient, this.decrypt(item.encryptedPayload), item.idempotencyKey); }
+        try { providerResult = await this.deliver(item.organizationId, item.recipient, this.decrypt(item.encryptedPayload), item.idempotencyKey, ['password_reset', 'password_reset_confirmation'].includes(item.templateKey)); }
         catch (error) {
           const diagnostic = this.deliveryFailure(error);
           (diagnostic as typeof diagnostic & { provider?: string }).provider = error && typeof error === 'object' && typeof (error as Record<string, unknown>).provider === 'string' ? String((error as Record<string, unknown>).provider) : item.organizationId ? 'ORGANIZATION' : process.env.EMAIL_PROVIDER_URL ? 'HTTP' : 'SMTP';

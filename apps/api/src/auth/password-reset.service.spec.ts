@@ -58,6 +58,27 @@ describe('AuthService password reset', () => {
     expect(insert.values).not.toContain(token);
   });
 
+  it.each([
+    ['one eligible organization', [{ organizationId: 'org-1' }], 'org-1'],
+    ['multiple eligible organizations with potentially different senders', [{ organizationId: 'org-1' }, { organizationId: 'org-2' }], undefined],
+    ['no eligible organization', [], undefined],
+    ['only disabled or deleted organizations', [], undefined],
+  ])('resolves the reset sender safely for %s', async (_caseName, memberships, expectedOrganizationId) => {
+    prisma.user.findUnique.mockResolvedValue({ ...user, memberships });
+    const tx = { $executeRaw: jest.fn(), auditLog: { create: jest.fn() } };
+    prisma.$transaction.mockImplementation((work: (client: typeof tx) => Promise<unknown>) => work(tx));
+
+    await expect(service.requestPasswordReset(user.email)).resolves.toEqual({ accepted: true });
+
+    const query = prisma.user.findUnique.mock.calls[0][0];
+    expect(query.select.memberships.where).toMatchObject({
+      isActive: true,
+      accountAccessStatus: 'ACTIVE',
+      organization: { is: { status: 'ACTIVE', deletedAt: null } },
+    });
+    expect(email.enqueue.mock.calls[0][1].organizationId).toBe(expectedOrganizationId);
+  });
+
   it('consumes a valid token, changes the password, and revokes sessions', async () => {
     const tx = { $queryRaw: jest.fn().mockResolvedValue([{ id: 'reset-1', userId: user.id }]), $executeRaw: jest.fn(), user: { findFirst: jest.fn().mockResolvedValue({ id: user.id, email: user.email, firstName: 'Jane', lastName: 'Doe', memberships: [{ organizationId: 'org-1' }] }), update: jest.fn() }, session: { updateMany: jest.fn() }, auditLog: { create: jest.fn() } };
     prisma.$transaction.mockImplementation((work: (client: typeof tx) => Promise<unknown>) => work(tx));
@@ -67,6 +88,7 @@ describe('AuthService password reset', () => {
     expect(verifyPassword('a-long-secure-password', tx.user.update.mock.calls[0][0].data.passwordHash)).toBe(true);
     expect(tx.session.updateMany).toHaveBeenCalledWith(expect.objectContaining({ where: { userId: user.id, revokedAt: null } }));
     expect(email.enqueue).toHaveBeenCalledWith(tx, expect.objectContaining({ organizationId: 'org-1', templateKey: 'password_reset_confirmation' }));
+    expect(tx.user.findFirst.mock.calls[0][0].select.memberships.where).toMatchObject({ isActive: true, accountAccessStatus: 'ACTIVE', organization: { is: { status: 'ACTIVE', deletedAt: null } } });
   });
 
   it('rejects reused, missing, and expired tokens without changing a password', async () => {

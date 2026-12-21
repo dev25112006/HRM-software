@@ -44,7 +44,7 @@ export class AuthService {
 
   async requestPasswordReset(email: string, meta: { ipAddress?: string; userAgent?: string } = {}) {
     const normalizedEmail = email.trim().toLowerCase();
-    const user = await this.prisma.user.findUnique({ where: { email: normalizedEmail }, select: { id: true, email: true, isActive: true, deletedAt: true, passwordHash: true, memberships: { where: { isActive: true }, select: { organizationId: true }, take: 2 } } });
+    const user = await this.prisma.user.findUnique({ where: { email: normalizedEmail }, select: { id: true, email: true, isActive: true, deletedAt: true, passwordHash: true, memberships: { where: { isActive: true, accountAccessStatus: 'ACTIVE', organization: { is: { status: 'ACTIVE', deletedAt: null } } }, select: { organizationId: true }, take: 2 } } });
     if (!user || !user.isActive || user.deletedAt || !user.passwordHash) {
       return { accepted: true };
     }
@@ -83,7 +83,7 @@ export class AuthService {
       const rows = await tx.$queryRaw<Array<{ id: string; userId: string }>>(Prisma.sql`UPDATE "PasswordResetToken" SET "usedAt" = NOW() WHERE "tokenHash" = ${tokenHash} AND "usedAt" IS NULL AND "expiresAt" > NOW() RETURNING "id", "userId"`);
       const reset = rows[0];
       if (!reset) throw new BadRequestException('RESET_TOKEN_INVALID_OR_EXPIRED');
-      const activeUser = await tx.user.findFirst({ where: { id: reset.userId, isActive: true, deletedAt: null }, select: { id: true, email: true, firstName: true, lastName: true, memberships: { where: { isActive: true }, select: { organizationId: true }, take: 2 } } });
+      const activeUser = await tx.user.findFirst({ where: { id: reset.userId, isActive: true, deletedAt: null }, select: { id: true, email: true, firstName: true, lastName: true, memberships: { where: { isActive: true, accountAccessStatus: 'ACTIVE', organization: { is: { status: 'ACTIVE', deletedAt: null } } }, select: { organizationId: true }, take: 2 } } });
       if (!activeUser) throw new BadRequestException('RESET_TOKEN_INVALID_OR_EXPIRED');
       await tx.user.update({ where: { id: reset.userId }, data: { passwordHash: hashPassword(password) } });
       await tx.session.updateMany({ where: { userId: reset.userId, revokedAt: null }, data: { revokedAt: new Date() } });
