@@ -22,7 +22,9 @@ describe('ReportsService access boundaries', () => {
     leaveBalance: { findMany: jest.fn() },
     employeeDocument: { findMany: jest.fn() },
     documentRequirement: { findMany: jest.fn() },
-    payrollRecord: { findMany: jest.fn() },
+    payrollRecord: { findMany: jest.fn(), groupBy: jest.fn() },
+    payrollPeriod: { groupBy: jest.fn(), findMany: jest.fn() },
+    $queryRaw: jest.fn(),
     vendor: { count: jest.fn(), groupBy: jest.fn(), findMany: jest.fn() },
     vendorPurchase: { count: jest.fn(), aggregate: jest.fn(), groupBy: jest.fn().mockResolvedValue([]) },
   };
@@ -72,6 +74,57 @@ describe('ReportsService access boundaries', () => {
     expect(prisma.designation.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({ organizationId: 'org-own', departmentId: 'department-own' }) }));
     expect(result.years).toContain(2020);
     expect(result.weekStartsOn).toBe('monday');
+  });
+
+  it('minimizes workforce report identity fields and keeps breakdowns human-readable', async () => {
+    prisma.organizationMembership.findFirst.mockResolvedValue({ role: { key: 'org_admin', permissions: [] } });
+    prisma.employeeProfile.count.mockResolvedValue(1);
+    prisma.employeeProfile.groupBy.mockImplementation(async (args: { by?: string[] }) => args.by?.[0] === 'employmentStatus'
+      ? [{ employmentStatus: 'ACTIVE', _count: { _all: 1 } }]
+      : args.by?.[0] === 'departmentId' ? [{ departmentId: 'department-secret', _count: { _all: 1 } }]
+        : args.by?.[0] === 'designationId' ? [{ designationId: 'designation-secret', _count: { _all: 1 } }] : []);
+    prisma.employeeProfile.findMany.mockResolvedValue([{ employeeId: 'EMP-1', hireDate: new Date('2026-01-04T00:00:00.000Z'), user: { firstName: 'Asha', lastName: 'Rao' }, department: { name: 'People' }, designation: { name: 'HR' } }]);
+    prisma.department.findMany.mockResolvedValue([{ id: 'department-secret', name: 'People' }]);
+    prisma.designation.findMany.mockResolvedValue([{ id: 'designation-secret', name: 'HR' }]);
+    prisma.employmentRecord.count.mockResolvedValue(0);
+
+    const result = await service.workforce({ ...actor, role: 'org_admin' }, { page: 1, limit: 25 } as never);
+
+    expect(prisma.employeeProfile.findMany).toHaveBeenCalledWith(expect.objectContaining({ select: expect.objectContaining({ user: { select: { firstName: true, lastName: true } } }) }));
+    expect(JSON.stringify(result)).not.toContain('private@example.test');
+    expect(JSON.stringify(result)).not.toContain('department-secret');
+    expect(JSON.stringify(result)).not.toContain('designation-secret');
+    expect(result.byDepartment).toEqual([{ name: 'People', count: 1 }]);
+  });
+
+  it('keeps finalized payroll report totals separate by currency instead of summing incomparable amounts', async () => {
+    prisma.organizationMembership.findFirst.mockResolvedValue({ role: { key: 'org_admin', permissions: [] } });
+    prisma.payrollPeriod.groupBy.mockResolvedValue([]);
+    prisma.payrollRecord.groupBy.mockImplementation(async (args: { by?: string[] }) => args.by?.[0] === 'currency'
+      ? [
+        { currency: 'INR', _count: { _all: 1 }, _sum: { grossEarnings: 10000, totalDeductions: 1000, netPay: 9000 } },
+        { currency: 'USD', _count: { _all: 1 }, _sum: { grossEarnings: 500, totalDeductions: 50, netPay: 450 } },
+      ]
+      : [
+        { payrollPeriodId: 'period-1', currency: 'INR', _count: { _all: 1 }, _sum: { grossEarnings: 10000, netPay: 9000 } },
+        { payrollPeriodId: 'period-1', currency: 'USD', _count: { _all: 1 }, _sum: { grossEarnings: 500, netPay: 450 } },
+      ]);
+    prisma.payrollPeriod.findMany.mockResolvedValue([{ id: 'period-1', startDate: new Date('2026-01-01T00:00:00Z') }]);
+    prisma.$queryRaw.mockResolvedValue([
+      { department: 'People', currency: 'INR', count: 1n, grossEarnings: 10000, deductions: 1000, netPay: 9000 },
+      { department: 'People', currency: 'USD', count: 1n, grossEarnings: 500, deductions: 50, netPay: 450 },
+    ]);
+
+    const result = await service.payroll({ ...actor, role: 'org_admin' }, { page: 1, limit: 25 } as never);
+
+    expect(result.totals.processedRecords).toBe(2);
+    expect(result.totals.byCurrency).toEqual([
+      { currency: 'INR', processedRecords: 1, grossEarnings: 10000, deductions: 1000, netPay: 9000 },
+      { currency: 'USD', processedRecords: 1, grossEarnings: 500, deductions: 50, netPay: 450 },
+    ]);
+    expect(result.totals).not.toHaveProperty('grossEarnings');
+    expect(result.byMonth.map((row) => row.currency)).toEqual(['INR', 'USD']);
+    expect(result.byDepartment.map((row) => row.currency)).toEqual(['INR', 'USD']);
   });
 
   it.each(['projects', 'assets', 'helpdesk', 'training', 'onboarding'] as const)('denies employee access to the %s organization report before querying data', async (section) => {
@@ -222,6 +275,7 @@ describe('ReportsService access boundaries', () => {
       expect(table.headers).toContain('Selected filters');
       expect(table.rows.some((row) => row.includes('Example Org'))).toBe(true);
       expect(table.rows.some((row) => row.includes('Asha'))).toBe(true);
+      expect(result.body.toString('utf8')).not.toContain('department-1');
     } else if (format === 'xlsx') {
       const table = parseXlsx(result.body);
       expect(table.headers).toContain('Selected filters');
@@ -232,7 +286,9 @@ describe('ReportsService access boundaries', () => {
       expect(result.body.toString('latin1')).toContain('Example Org');
       expect(result.body.toString('latin1')).toContain('PEOPLE PILOT HRM');
       expect(result.body.toString('latin1')).toContain('Generated by');
-      expect(result.body.toString('latin1')).toContain('employee@example.test');
+      expect(result.body.toString('latin1')).not.toContain('{"');
+      expect(result.body.toString('latin1')).not.toContain('employee@example.test');
+      expect(result.body.toString('latin1')).toContain('Organization administrator');
       expect(result.contentType).toBe('application/pdf');
       expect(branding.resolve).toHaveBeenCalledWith('org-own');
     }

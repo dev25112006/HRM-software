@@ -13,7 +13,14 @@ import { LeaveService } from '../leave/leave.service';
 
 type Actor = JwtPayload;
 type Context = { organizationId: string; roleKey: string; permissions: string[] };
-type AttendanceReportHistory = { date: Date; status: string; lateMinutes: number; checkInAt: Date | null; checkOutAt: Date | null; invalidRecord: boolean; actualWorkMinutes: number | null; employeeProfile: { employeeId: string; designation: { name: string } | null; user: { id: string; firstName: string; lastName: string; avatarUrl: null } } };
+type AttendanceReportHistory = { date: Date; status: string; lateMinutes: number; checkInAt: Date | null; checkOutAt: Date | null; invalidRecord: boolean; actualWorkMinutes: number | null; employeeProfile: { employeeId: string; designation: { name: string } | null; user: { firstName: string; lastName: string } } };
+const reportCell = (value: unknown): string => {
+  if (value == null) return '';
+  if (value instanceof Date) return value.toISOString();
+  if (Array.isArray(value)) return value.map(reportCell).join('; ');
+  if (typeof value === 'object') return Object.entries(value as Record<string, unknown>).map(([key, child]) => `${key}: ${reportCell(child)}`).join('; ');
+  return String(value);
+};
 const PERMISSION: Record<string, string> = {
   workforce: 'employees.view', attendance: 'attendance.view', leave: 'leave.view', payroll: 'payroll.view',
   recruitment: 'recruitment.view.dashboard', documents: 'documents.view', vendors: 'vendors.view',
@@ -144,8 +151,8 @@ export class ReportsService {
       this.prisma.employeeProfile.groupBy({ by: ['designationId'], where: base, _count: { _all: true } }),
       this.prisma.employeeProfile.groupBy({ by: ['employmentType'], where: base, _count: { _all: true } }),
       this.prisma.employeeProfile.groupBy({ by: ['hireDate'], where: { ...base, hireDate: { gte: from, lte: to } }, _count: { _all: true }, orderBy: { hireDate: 'asc' } }),
-      this.prisma.employeeProfile.findMany({ where: { ...base, hireDate: { gte: from, lte: to } }, orderBy: [{ hireDate: 'desc' }, { createdAt: 'desc' }], take: 8, select: { employeeId: true, hireDate: true, user: { select: { id: true, firstName: true, lastName: true, avatarUrl: true } }, department: { select: { name: true } }, designation: { select: { name: true } } } }),
-      this.prisma.employeeProfile.findMany({ where: base, orderBy: [{ employeeId: 'asc' }], skip: (query.page - 1) * query.limit, take: query.limit, select: { employeeId: true, hireDate: true, employmentType: true, employmentStatus: true, user: { select: { firstName: true, lastName: true, email: true } }, department: { select: { name: true } }, designation: { select: { name: true } } } }),
+      this.prisma.employeeProfile.findMany({ where: { ...base, hireDate: { gte: from, lte: to } }, orderBy: [{ hireDate: 'desc' }, { createdAt: 'desc' }], take: 8, select: { employeeId: true, hireDate: true, user: { select: { firstName: true, lastName: true } }, department: { select: { name: true } }, designation: { select: { name: true } } } }),
+      this.prisma.employeeProfile.findMany({ where: base, orderBy: [{ employeeId: 'asc' }], skip: (query.page - 1) * query.limit, take: query.limit, select: { employeeId: true, hireDate: true, employmentType: true, employmentStatus: true, user: { select: { firstName: true, lastName: true } }, department: { select: { name: true } }, designation: { select: { name: true } } } }),
       this.prisma.employmentRecord.count({ where: { organizationId, effectiveTo: { gte: from, lte: to }, employeeProfile: { deletedAt: null, ...(query.departmentId ? { departmentId: query.departmentId } : {}), ...(query.designationId ? { designationId: query.designationId } : {}) } } }),
     ]);
     const departmentIds = byDepartmentIds.flatMap((row) => row.departmentId ? [row.departmentId] : []);
@@ -157,7 +164,7 @@ export class ReportsService {
     const monthCounts = new Map<string, number>();
     for (const row of hireDays) { const month = row.hireDate.toISOString().slice(0, 7); monthCounts.set(month, (monthCounts.get(month) ?? 0) + row._count._all); }
     const total = byStatus.reduce((sum, row) => sum + row._count._all, 0);
-    return { total, active, inactive, joiners, recentJoiners, rows, page: query.page, limit: query.limit, exits, byStatus: byStatus.map((r) => ({ status: r.employmentStatus, count: r._count._all })), byDepartment: byDepartmentIds.map((r) => ({ departmentId: r.departmentId, name: departments.find((d) => d.id === r.departmentId)?.name ?? 'Unassigned', count: r._count._all })), byDesignation: byDesignationIds.map((r) => ({ designationId: r.designationId, name: designations.find((d) => d.id === r.designationId)?.name ?? 'Unassigned', count: r._count._all })), byEmploymentType: byType.map((r) => ({ type: r.employmentType, count: r._count._all })), joinersByMonth: [...monthCounts].map(([month, count]) => ({ month, count })) };
+    return { total, active, inactive, joiners, recentJoiners, rows, page: query.page, limit: query.limit, exits, byStatus: byStatus.map((r) => ({ status: r.employmentStatus, count: r._count._all })), byDepartment: byDepartmentIds.map((r) => ({ name: departments.find((d) => d.id === r.departmentId)?.name ?? 'Unassigned', count: r._count._all })), byDesignation: byDesignationIds.map((r) => ({ name: designations.find((d) => d.id === r.designationId)?.name ?? 'Unassigned', count: r._count._all })), byEmploymentType: byType.map((r) => ({ type: r.employmentType, count: r._count._all })), joinersByMonth: [...monthCounts].map(([month, count]) => ({ month, count })) };
   }
 
   async attendance(actor: Actor, query: ReportQueryDto) {
@@ -185,7 +192,7 @@ export class ReportsService {
         daily[bucket] += 1;
         const detailStatus = bucket === 'ON_LEAVE' ? 'ON_LEAVE' : classification.attendanceStatus ?? bucket;
         dailyByStatus.set(detailStatus, (dailyByStatus.get(detailStatus) ?? 0) + 1);
-        registered.push({ date: new Date(`${item.date}T00:00:00.000Z`), status: detailStatus, lateMinutes: classification.lateMinutes ?? 0, checkInAt: classification.checkInAt ?? null, checkOutAt: classification.checkOutAt ?? null, invalidRecord: classification.invalidRecord, actualWorkMinutes: classification.productiveMinutes, employeeProfile: { employeeId: classification.employeeId ?? '', designation: classification.designationName ? { name: classification.designationName } : null, user: { id: classification.userId ?? '', firstName: classification.firstName ?? '', lastName: classification.lastName ?? '', avatarUrl: null } } });
+        registered.push({ date: new Date(`${item.date}T00:00:00.000Z`), status: detailStatus, lateMinutes: classification.lateMinutes ?? 0, checkInAt: classification.checkInAt ?? null, checkOutAt: classification.checkOutAt ?? null, invalidRecord: classification.invalidRecord, actualWorkMinutes: classification.productiveMinutes, employeeProfile: { employeeId: classification.employeeId ?? '', designation: classification.designationName ? { name: classification.designationName } : null, user: { firstName: classification.firstName ?? '', lastName: classification.lastName ?? '' } } });
       }
       for (const [status, count] of Object.entries(dailyByStatus)) if (count) trendByStatus.push({ date: item.date, status, count });
       for (const [status, count] of Object.entries(daily)) counts[status as keyof typeof counts] += count;
@@ -247,14 +254,14 @@ export class ReportsService {
     if (query.status && !['DRAFT', 'CALCULATED', 'REVIEWED', 'APPROVED', 'FINALIZED'].includes(query.status)) throw new BadRequestException('Invalid payroll status filter');
     const periodFilter: Prisma.PayrollPeriodWhereInput = { organizationId, startDate: { gte: from, lte: to }, ...(query.status ? { status: query.status as Prisma.EnumPayrollPeriodStatusFilter['equals'] } : {}) };
     const recordFilter: Prisma.PayrollRecordWhereInput = { organizationId, payrollPeriod: { startDate: { gte: from, lte: to }, status: 'FINALIZED' }, employeeProfile: { deletedAt: null, ...(query.departmentId ? { departmentId: query.departmentId } : {}), ...(query.designationId ? { designationId: query.designationId } : {}) } };
-    const [periods, totals, monthly, departmentTotals] = await Promise.all([
+    const [periods, currencyTotals, monthly, departmentTotals] = await Promise.all([
       this.prisma.payrollPeriod.groupBy({ by: ['status'], where: periodFilter, _count: { _all: true } }),
-      this.prisma.payrollRecord.aggregate({ where: recordFilter, _sum: { grossEarnings: true, totalDeductions: true, netPay: true }, _count: { _all: true } }),
-      this.prisma.payrollRecord.groupBy({ by: ['payrollPeriodId'], where: recordFilter, _sum: { grossEarnings: true, netPay: true }, _count: { _all: true } }),
-      this.prisma.$queryRaw<Array<{ department: string; count: bigint; grossEarnings: Prisma.Decimal; deductions: Prisma.Decimal; netPay: Prisma.Decimal }>>(Prisma.sql`
+      this.prisma.payrollRecord.groupBy({ by: ['currency'], where: recordFilter, _sum: { grossEarnings: true, totalDeductions: true, netPay: true }, _count: { _all: true } }),
+      this.prisma.payrollRecord.groupBy({ by: ['payrollPeriodId', 'currency'], where: recordFilter, _sum: { grossEarnings: true, netPay: true }, _count: { _all: true } }),
+      this.prisma.$queryRaw<Array<{ department: string; currency: string; count: bigint; grossEarnings: Prisma.Decimal; deductions: Prisma.Decimal; netPay: Prisma.Decimal }>>(Prisma.sql`
         SELECT COALESCE(dep."name", 'Unassigned') AS department, COUNT(pr."id")::bigint AS count,
           COALESCE(SUM(pr."grossEarnings"), 0)::decimal AS "grossEarnings", COALESCE(SUM(pr."totalDeductions"), 0)::decimal AS deductions,
-          COALESCE(SUM(pr."netPay"), 0)::decimal AS "netPay"
+          COALESCE(SUM(pr."netPay"), 0)::decimal AS "netPay", pr."currency"
         FROM "PayrollRecord" pr JOIN "PayrollPeriod" pp ON pp."id" = pr."payrollPeriodId" AND pp."organizationId" = pr."organizationId"
         JOIN "EmployeeProfile" ep ON ep."id" = pr."employeeProfileId" AND ep."organizationId" = pr."organizationId"
         LEFT JOIN "Department" dep ON dep."id" = ep."departmentId" AND dep."organizationId" = ep."organizationId"
@@ -262,10 +269,12 @@ export class ReportsService {
           AND pp."startDate" >= ${from} AND pp."startDate" <= ${to}
         ${query.departmentId ? Prisma.sql`AND ep."departmentId" = ${query.departmentId}` : Prisma.empty}
         ${query.designationId ? Prisma.sql`AND ep."designationId" = ${query.designationId}` : Prisma.empty}
-        GROUP BY dep."name" ORDER BY department`),
+        GROUP BY dep."name", pr."currency" ORDER BY department, pr."currency"`),
     ]);
     const periodRows = await this.prisma.payrollPeriod.findMany({ where: { id: { in: monthly.map((r) => r.payrollPeriodId) } }, select: { id: true, startDate: true } });
-    return { totals: { processedRecords: totals._count._all, grossEarnings: totals._sum.grossEarnings, deductions: totals._sum.totalDeductions, netPay: totals._sum.netPay }, byStatus: periods.map((r) => ({ status: r.status, count: r._count._all })), byMonth: monthly.map((r) => ({ month: periodRows.find((p) => p.id === r.payrollPeriodId)?.startDate.toISOString().slice(0, 7) ?? 'Unknown', count: r._count._all, grossEarnings: r._sum.grossEarnings, netPay: r._sum.netPay })), byDepartment: departmentTotals.map((r) => ({ ...r, count: Number(r.count) })), note: 'Only finalized payroll totals are included.' };
+    const byCurrency = currencyTotals.map((row) => ({ currency: row.currency, processedRecords: row._count._all, grossEarnings: row._sum.grossEarnings, deductions: row._sum.totalDeductions, netPay: row._sum.netPay }));
+    const totals = { processedRecords: currencyTotals.reduce((sum, row) => sum + row._count._all, 0), byCurrency, ...(byCurrency.length === 1 ? byCurrency[0] : {}) };
+    return { totals, byStatus: periods.map((r) => ({ status: r.status, count: r._count._all })), byMonth: monthly.map((r) => ({ month: periodRows.find((p) => p.id === r.payrollPeriodId)?.startDate.toISOString().slice(0, 7) ?? 'Unknown', currency: r.currency, count: r._count._all, grossEarnings: r._sum.grossEarnings, netPay: r._sum.netPay })), byDepartment: departmentTotals.map((r) => ({ ...r, count: Number(r.count) })), note: 'Only finalized payroll totals are included; amounts are kept separate by currency.' };
   }
 
   async recruitment(actor: Actor, query: ReportQueryDto) {
@@ -358,7 +367,7 @@ export class ReportsService {
     const [byStatus, byCategory, rows, created, purchaseGroups] = await Promise.all([
       this.prisma.vendor.groupBy({ by: ['status'], where, _count: { _all: true } }),
       this.prisma.vendor.groupBy({ by: ['category'], where, _count: { _all: true }, orderBy: { category: 'asc' } }),
-      this.prisma.vendor.findMany({ where: { ...where, createdAt: { gte: from, lte: to } }, orderBy: { createdAt: 'desc' }, skip: (query.page - 1) * query.limit, take: query.limit, select: { id: true, vendorCode: true, vendorName: true, category: true, status: true, createdAt: true } }),
+      this.prisma.vendor.findMany({ where: { ...where, createdAt: { gte: from, lte: to } }, orderBy: { createdAt: 'desc' }, skip: (query.page - 1) * query.limit, take: query.limit, select: { vendorCode: true, vendorName: true, category: true, status: true, createdAt: true } }),
       this.prisma.vendor.groupBy({ by: ['createdAt'], where: { ...where, createdAt: { gte: from, lte: to } }, _count: { _all: true }, orderBy: { createdAt: 'asc' } }),
       this.prisma.vendorPurchase.groupBy({ by: ['vendorId'], where: purchaseWhere, _sum: { totalAmount: true }, _count: { _all: true } }),
     ]);
@@ -378,7 +387,7 @@ export class ReportsService {
     const [byStatus, taskStatuses, rows, overdue] = await Promise.all([
       this.prisma.project.groupBy({ by: ['status'], where: projectWhere, _count: { _all: true } }),
       this.prisma.projectTask.groupBy({ by: ['status'], where: taskWhere, _count: { _all: true } }),
-      this.prisma.projectTask.findMany({ where: taskWhere, orderBy: { updatedAt: 'desc' }, skip: (query.page - 1) * query.limit, take: query.limit, select: { id: true, title: true, status: true, priority: true, createdAt: true, dueDate: true, project: { select: { name: true } }, assignees: { take: 3, select: { user: { select: { firstName: true, lastName: true } } } } } }),
+      this.prisma.projectTask.findMany({ where: taskWhere, orderBy: { updatedAt: 'desc' }, skip: (query.page - 1) * query.limit, take: query.limit, select: { title: true, status: true, priority: true, createdAt: true, dueDate: true, project: { select: { name: true } }, assignees: { take: 3, select: { user: { select: { firstName: true, lastName: true } } } } } }),
       this.prisma.projectTask.count({ where: { ...taskWhere, dueDate: { lt: new Date() }, status: { not: 'COMPLETED' } } }),
     ]);
     const projects = byStatus.reduce((sum, row) => sum + row._count._all, 0);
@@ -393,7 +402,7 @@ export class ReportsService {
     const [byStatus, byCategory, rows, assignments] = await Promise.all([
       this.prisma.hrAsset.groupBy({ by: ['status'], where, _count: { _all: true } }),
       this.prisma.hrAsset.groupBy({ by: ['category'], where, _count: { _all: true }, orderBy: { category: 'asc' } }),
-      this.prisma.hrAsset.findMany({ where: { ...where, createdAt: { gte: from, lte: to } }, orderBy: { createdAt: 'desc' }, skip: (query.page - 1) * query.limit, take: query.limit, select: { id: true, name: true, tagNumber: true, category: true, status: true, createdAt: true, assignments: { where: { returnedAt: null }, take: 1, select: { assignedAt: true, employeeProfile: { select: { employeeId: true, user: { select: { firstName: true, lastName: true } } } } } } } }),
+      this.prisma.hrAsset.findMany({ where: { ...where, createdAt: { gte: from, lte: to } }, orderBy: { createdAt: 'desc' }, skip: (query.page - 1) * query.limit, take: query.limit, select: { name: true, tagNumber: true, category: true, status: true, createdAt: true, assignments: { where: { returnedAt: null }, take: 1, select: { assignedAt: true, employeeProfile: { select: { employeeId: true, user: { select: { firstName: true, lastName: true } } } } } } } }),
       this.prisma.hrAssetAssignment.groupBy({ by: ['status'], where: { organizationId, assignedAt: { gte: from, lte: to } }, _count: { _all: true } }),
     ]);
     const total = byStatus.reduce((sum, row) => sum + row._count._all, 0);
@@ -406,7 +415,7 @@ export class ReportsService {
     const [byStatus, byPriority, byCategory, rows, resolution, createdDates] = await Promise.all([
       this.prisma.supportTicket.groupBy({ by: ['status'], where, _count: { _all: true } }),
       this.prisma.supportTicket.groupBy({ by: ['priority'], where, _count: { _all: true } }), this.prisma.supportTicket.groupBy({ by: ['category'], where, _count: { _all: true } }),
-      this.prisma.supportTicket.findMany({ where, orderBy: { createdAt: 'desc' }, skip: (query.page - 1) * query.limit, take: query.limit, select: { id: true, subject: true, category: true, priority: true, status: true, createdAt: true, resolvedAt: true, department: { select: { name: true } }, employeeProfile: { select: { employeeId: true, user: { select: { firstName: true, lastName: true } } } } } }),
+      this.prisma.supportTicket.findMany({ where, orderBy: { createdAt: 'desc' }, skip: (query.page - 1) * query.limit, take: query.limit, select: { subject: true, category: true, priority: true, status: true, createdAt: true, resolvedAt: true, department: { select: { name: true } }, employeeProfile: { select: { employeeId: true, user: { select: { firstName: true, lastName: true } } } } } }),
       this.prisma.$queryRaw<Array<{ averageHours: number | null }>>(Prisma.sql`
         SELECT AVG(EXTRACT(EPOCH FROM (st."resolvedAt" - st."createdAt")) / 3600)::float8 AS "averageHours"
         FROM "SupportTicket" st JOIN "EmployeeProfile" ep ON ep."id" = st."employeeProfileId" AND ep."organizationId" = st."organizationId" AND ep."deletedAt" IS NULL
@@ -430,7 +439,7 @@ export class ReportsService {
     const [programs, activePrograms, byStatus, rows, byDepartment] = await Promise.all([
       this.prisma.trainingProgram.count({ where: { organizationId, archivedAt: null } }), this.prisma.trainingProgram.count({ where: { organizationId, archivedAt: null, isPublished: true } }),
       this.prisma.trainingEnrollment.groupBy({ by: ['status'], where, _count: { _all: true } }),
-      this.prisma.trainingEnrollment.findMany({ where, orderBy: { createdAt: 'desc' }, skip: (query.page - 1) * query.limit, take: query.limit, select: { id: true, status: true, createdAt: true, startedAt: true, completedAt: true, program: { select: { title: true, category: true } }, employeeProfile: { select: { employeeId: true, department: { select: { name: true } }, user: { select: { firstName: true, lastName: true } } } } } }),
+      this.prisma.trainingEnrollment.findMany({ where, orderBy: { createdAt: 'desc' }, skip: (query.page - 1) * query.limit, take: query.limit, select: { status: true, createdAt: true, startedAt: true, completedAt: true, program: { select: { title: true, category: true } }, employeeProfile: { select: { employeeId: true, department: { select: { name: true } }, user: { select: { firstName: true, lastName: true } } } } } }),
       this.prisma.trainingEnrollment.groupBy({ by: ['employeeProfileId'], where, _count: { _all: true } }),
     ]);
     const totalEnrollments = byStatus.reduce((sum, row) => sum + row._count._all, 0);
@@ -447,7 +456,7 @@ export class ReportsService {
     const where: Prisma.EmployeeLifecycleCaseWhereInput = { organizationId, type: 'ONBOARDING', effectiveDate: { gte: from, lte: to }, employeeProfile: { deletedAt: null, ...(query.departmentId ? { departmentId: query.departmentId } : {}), ...(query.designationId ? { designationId: query.designationId } : {}) }, status: query.status ? query.status as never : { not: 'CANCELLED' } };
     const [byStatus, rows, pendingTasks, taskTotal, completedTasks, requiredTasksByStatus] = await Promise.all([
       this.prisma.employeeLifecycleCase.groupBy({ by: ['status'], where, _count: { _all: true } }),
-      this.prisma.employeeLifecycleCase.findMany({ where, orderBy: { effectiveDate: 'desc' }, skip: (query.page - 1) * query.limit, take: query.limit, select: { id: true, title: true, status: true, effectiveDate: true, completedAt: true, employeeProfile: { select: { employeeId: true, department: { select: { name: true } }, user: { select: { firstName: true, lastName: true } } } }, tasks: { where: { required: true }, select: { status: true, dueAt: true } } } }),
+      this.prisma.employeeLifecycleCase.findMany({ where, orderBy: { effectiveDate: 'desc' }, skip: (query.page - 1) * query.limit, take: query.limit, select: { title: true, status: true, effectiveDate: true, completedAt: true, employeeProfile: { select: { employeeId: true, department: { select: { name: true } }, user: { select: { firstName: true, lastName: true } } } }, tasks: { where: { required: true }, select: { status: true, dueAt: true } } } }),
       this.prisma.employeeLifecycleTask.count({ where: { organizationId, lifecycleCase: { is: where }, required: true, status: { not: 'COMPLETED' } } }),
       this.prisma.employeeLifecycleTask.count({ where: { organizationId, lifecycleCase: { is: where }, required: true } }),
       this.prisma.employeeLifecycleTask.count({ where: { organizationId, lifecycleCase: { is: where }, required: true, status: 'COMPLETED' } }),
@@ -573,7 +582,7 @@ export class ReportsService {
       } else rows.push([prefix, value instanceof Date ? value.toISOString() : String(value ?? '')]);
     };
     flatten(reportData);
-    const filters = [query.reportId && `Report: ${reportTitle}`, query.from && `From: ${query.from}`, query.to && `To: ${query.to}`, query.departmentId && `Department: ${query.departmentId}`, query.designationId && `Designation: ${query.designationId}`, query.employmentType && `Employment type: ${query.employmentType}`, query.status && `Status: ${query.status}`, query.priority && `Priority: ${query.priority}`, section === 'platform' && query.organizationId && `Organization ID: ${query.organizationId}`, section === 'platform' && query.planId && `Plan ID: ${query.planId}`].filter(Boolean).join('; ') || 'None';
+    const filters = [query.reportId && `Report: ${reportTitle}`, query.from && `From: ${query.from}`, query.to && `To: ${query.to}`, query.departmentId && 'Department filter: applied', query.designationId && 'Designation filter: applied', query.employmentType && `Employment type: ${query.employmentType}`, query.status && `Status: ${query.status}`, query.priority && `Priority: ${query.priority}`, section === 'platform' && query.organizationId && 'Organization filter: applied', section === 'platform' && query.planId && 'Plan filter: applied'].filter(Boolean).join('; ') || 'None';
     const table: Table = {
       headers: ['Report', 'Organization', 'Generated at', 'Selected filters', 'Metric / record', 'Value'],
       rows: rows.length ? rows.map(([metric, value]) => [reportTitle, organizationName, generatedAt.toISOString(), filters, metric ?? '', value ?? '']) : [[reportTitle, organizationName, generatedAt.toISOString(), filters, 'Result', '(no records)']],
@@ -583,7 +592,7 @@ export class ReportsService {
     if (format === 'pdf') {
       const brandingOrganizationId = actor.orgId ?? (section === 'platform' && actor.role === 'platform_admin' ? query.organizationId : undefined);
       const branding = brandingOrganizationId && this.organizationBranding ? await this.organizationBranding.resolve(brandingOrganizationId) : undefined;
-      const pdfCell = (value: unknown): string => value instanceof Date ? value.toISOString().slice(0, 10) : value && typeof value === 'object' ? JSON.stringify(value) : String(value ?? '');
+      const pdfCell = reportCell;
       const pdfSections: Array<{ title: string; headers: string[]; rows: string[][] }> = [];
       const summaryRows: string[][] = [];
       const detailEntries: Array<[string, unknown[]]> = [];
@@ -617,7 +626,7 @@ export class ReportsService {
             ['Brand', 'People Pilot HRM'], ['Organization', branding?.name ?? organizationName],
             ...((branding?.addressLines ?? []).map((line, index) => [index === 0 ? 'Address' : 'Address (continued)', line] as [string, string])),
             ['Report category', section], ['Reporting period', `${query.from ?? 'Start of available records'} – ${query.to ?? 'Generated date'}`],
-            ['Generated at', generatedAt.toISOString()], ['Generated by', actor.email], ['Selected filters', filters],
+            ['Generated at', generatedAt.toISOString()], ['Generated by', actor.role === 'org_admin' ? 'Organization administrator' : 'Authorized report user'], ['Selected filters', filters],
           ],
           sections: pdfSections,
         }),
