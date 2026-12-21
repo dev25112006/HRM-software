@@ -14,7 +14,7 @@ describe('AuthService password reset', () => {
     appUrl: process.env.PUBLIC_APP_URL,
     nodeEnv: process.env.NODE_ENV,
   };
-  const user = { id: 'user-1', email: 'jane@example.test', isActive: true, deletedAt: null, passwordHash: 'old-hash' };
+  const user = { id: 'user-1', email: 'jane@example.test', isActive: true, deletedAt: null, passwordHash: 'old-hash', memberships: [{ organizationId: 'org-1' }] };
 
   beforeEach(() => {
     prisma = { user: { findUnique: jest.fn(), update: jest.fn() }, session: { updateMany: jest.fn() }, auditLog: { create: jest.fn() }, $queryRaw: jest.fn(), $executeRaw: jest.fn(), $transaction: jest.fn() };
@@ -45,12 +45,13 @@ describe('AuthService password reset', () => {
     const tx = { $executeRaw: jest.fn(), auditLog: { create: jest.fn() } };
     prisma.$transaction.mockImplementation((work: (client: typeof tx) => Promise<unknown>) => work(tx));
     await expect(service.requestPasswordReset(' Jane@Example.Test ')).resolves.toEqual({ accepted: true });
-    const message = email.enqueue.mock.calls[0][1] as { templateKey: string; idempotencyKey: string; data: { resetUrl: string } };
+    const message = email.enqueue.mock.calls[0][1] as { organizationId?: string; templateKey: string; idempotencyKey: string; data: { resetUrl: string } };
     const resetUrl = new URL(message.data.resetUrl);
     const token = new URLSearchParams(resetUrl.hash.slice(1)).get('token')!;
     expect(resetUrl.searchParams.has('token')).toBe(false);
     expect(token).toMatch(/^[a-f0-9]{64}$/);
     expect(message.templateKey).toBe('password_reset');
+    expect(message.organizationId).toBe('org-1');
     expect(message.idempotencyKey).toMatch(/^password-reset:/);
     const insert = tx.$executeRaw.mock.calls[1][0] as { values: unknown[] };
     expect(insert.values).toContain(sha256(token));
@@ -58,14 +59,14 @@ describe('AuthService password reset', () => {
   });
 
   it('consumes a valid token, changes the password, and revokes sessions', async () => {
-    const tx = { $queryRaw: jest.fn().mockResolvedValue([{ id: 'reset-1', userId: user.id }]), $executeRaw: jest.fn(), user: { findFirst: jest.fn().mockResolvedValue({ id: user.id, email: user.email, firstName: 'Jane', lastName: 'Doe' }), update: jest.fn() }, session: { updateMany: jest.fn() }, auditLog: { create: jest.fn() } };
+    const tx = { $queryRaw: jest.fn().mockResolvedValue([{ id: 'reset-1', userId: user.id }]), $executeRaw: jest.fn(), user: { findFirst: jest.fn().mockResolvedValue({ id: user.id, email: user.email, firstName: 'Jane', lastName: 'Doe', memberships: [{ organizationId: 'org-1' }] }), update: jest.fn() }, session: { updateMany: jest.fn() }, auditLog: { create: jest.fn() } };
     prisma.$transaction.mockImplementation((work: (client: typeof tx) => Promise<unknown>) => work(tx));
     await expect(service.resetPassword('a'.repeat(64), 'a-long-secure-password', 'a-long-secure-password')).resolves.toEqual({ reset: true });
     expect(tx.$queryRaw.mock.calls[0][0].values).toContain(sha256('a'.repeat(64)));
     expect(tx.user.update.mock.calls[0][0].data.passwordHash).not.toBe('a-long-secure-password');
     expect(verifyPassword('a-long-secure-password', tx.user.update.mock.calls[0][0].data.passwordHash)).toBe(true);
     expect(tx.session.updateMany).toHaveBeenCalledWith(expect.objectContaining({ where: { userId: user.id, revokedAt: null } }));
-    expect(email.enqueue).toHaveBeenCalledWith(tx, expect.objectContaining({ templateKey: 'password_reset_confirmation' }));
+    expect(email.enqueue).toHaveBeenCalledWith(tx, expect.objectContaining({ organizationId: 'org-1', templateKey: 'password_reset_confirmation' }));
   });
 
   it('rejects reused, missing, and expired tokens without changing a password', async () => {

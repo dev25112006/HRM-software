@@ -5,6 +5,7 @@ import { AuthenticatedRequest } from '../auth/auth.types';
 import { EmailService } from './email.service';
 
 class SaveEmailConfigurationDto {
+  @IsOptional() @IsIn(['SMTP', 'RESEND']) provider?: 'SMTP' | 'RESEND';
   // Legacy fields remain accepted for already-integrated clients. The product
   // UI submits only senderEmail and appPassword for Google SMTP.
   @IsOptional() @IsString() @MaxLength(255) host?: string;
@@ -13,6 +14,7 @@ class SaveEmailConfigurationDto {
   @IsOptional() @IsString() @MaxLength(255) username?: string;
   @IsOptional() @IsString() @MaxLength(1024) password?: string;
   @IsOptional() @IsString() @MaxLength(1024) appPassword?: string;
+  @IsOptional() @IsString() @MaxLength(1024) resendApiKey?: string;
   @IsEmail() @MaxLength(254) senderEmail!: string;
   @IsOptional() @IsString() @MaxLength(120) senderName?: string;
 }

@@ -199,6 +199,89 @@ describe('EmailService', () => {
     expect(JSON.stringify(result)).not.toContain('abcdefghijklmnop');
   });
 
+  it('encrypts organization Resend API keys and never includes them in configuration responses', async () => {
+    prisma.emailConfiguration.upsert.mockResolvedValue({ id: 'config-resend' });
+    prisma.auditLog.create.mockResolvedValue({});
+    prisma.emailConfiguration.findUnique.mockResolvedValueOnce({ notificationSettings: { accountAccess: false } }).mockResolvedValueOnce({
+      id: 'config-resend', host: 'smtp.gmail.com', port: 587, secure: false, username: 'people@example.test', encryptedPassword: null,
+      senderEmail: 'people@example.test', senderName: 'People Team', notificationSettings: { accountAccess: false, __emailTransport: { provider: 'RESEND', encryptedApiKey: 'ciphertext' } },
+    });
+
+    const result = await service.saveConfiguration(admin, { provider: 'RESEND', senderEmail: 'People@Example.test', senderName: 'People Team', resendApiKey: 'resend-api-secret' });
+    const savedSettings = prisma.emailConfiguration.upsert.mock.calls[0][0].create.notificationSettings;
+
+    expect(savedSettings.accountAccess).toBe(false);
+    expect(savedSettings.__emailTransport.provider).toBe('RESEND');
+    expect(savedSettings.__emailTransport.encryptedApiKey).not.toBe('resend-api-secret');
+    expect((service as any).decryptSecret(savedSettings.__emailTransport.encryptedApiKey)).toBe('resend-api-secret');
+    expect(result).toMatchObject({ provider: 'RESEND', configured: true, resend: { apiKeyConfigured: true } });
+    expect(result.notificationSettings.accountAccess).toBe(false);
+    expect(JSON.stringify(result)).not.toContain('resend-api-secret');
+    expect(JSON.stringify(result)).not.toContain(savedSettings.__emailTransport.encryptedApiKey);
+  });
+
+  it('uses tenant Resend HTTPS configuration for queued delivery without falling back to SMTP', async () => {
+    const apiKey = 'resend-tenant-secret';
+    const encryptedApiKey = (service as any).encryptSecret(apiKey);
+    prisma.emailConfiguration.findUnique.mockResolvedValue({
+      host: 'smtp.gmail.com', port: 587, secure: false, username: 'people@example.test', encryptedPassword: 'unused-smtp-secret',
+      senderEmail: 'people@example.test', senderName: 'People Team',
+      notificationSettings: { __emailTransport: { provider: 'RESEND', encryptedApiKey } },
+    });
+    const fetchSpy = jest.spyOn(global, 'fetch').mockResolvedValue(new Response(JSON.stringify({ id: 're_accepted_1' }), { status: 200 }));
+    try {
+      const accepted = await (service as any).deliver('org-1', 'recipient@example.test', { subject: 'Invitation', text: 'Account invitation', html: '<p>Invite</p>' }, 'invitation:org-1:user-1');
+      expect(accepted).toEqual({ provider: 'RESEND', providerMessageId: 're_accepted_1' });
+      expect(fetchSpy).toHaveBeenCalledWith('https://api.resend.com/emails', expect.objectContaining({
+        method: 'POST',
+        headers: expect.objectContaining({ authorization: `Bearer ${apiKey}`, 'Idempotency-Key': 'invitation:org-1:user-1' }),
+        body: JSON.stringify({ from: '"People Team" <people@example.test>', to: ['recipient@example.test'], subject: 'Invitation', text: 'Account invitation', html: '<p>Invite</p>' }),
+      }));
+      expect(JSON.stringify(fetchSpy.mock.calls)).not.toContain('unused-smtp-secret');
+    } finally { fetchSpy.mockRestore(); }
+  });
+
+  it('verifies the same organization Resend API key and sender domain used for delivery', async () => {
+    const apiKey = 'resend-tenant-secret';
+    const encryptedApiKey = (service as any).encryptSecret(apiKey);
+    prisma.emailConfiguration.findUnique.mockResolvedValue({ senderEmail: 'people@example.test', senderName: 'People Team', notificationSettings: { __emailTransport: { provider: 'RESEND', encryptedApiKey } } });
+    const fetchSpy = jest.spyOn(global, 'fetch').mockResolvedValue(new Response(JSON.stringify({ data: [{ name: 'example.test', status: 'verified', capabilities: { sending: 'enabled' } }] }), { status: 200 }));
+    try {
+      await expect(service.verifyConnection(admin)).resolves.toMatchObject({ verified: true });
+      expect(fetchSpy).toHaveBeenCalledWith('https://api.resend.com/domains?limit=100', expect.objectContaining({ headers: { authorization: `Bearer ${apiKey}` } }));
+    } finally { fetchSpy.mockRestore(); }
+  });
+
+  it('reports an unverified Resend sender domain without sending a message', async () => {
+    const encryptedApiKey = (service as any).encryptSecret('resend-tenant-secret');
+    prisma.emailConfiguration.findUnique.mockResolvedValue({ senderEmail: 'people@example.test', notificationSettings: { __emailTransport: { provider: 'RESEND', encryptedApiKey } } });
+    const fetchSpy = jest.spyOn(global, 'fetch').mockResolvedValue(new Response(JSON.stringify({ data: [{ name: 'example.test', status: 'not_started', capabilities: { sending: 'disabled' } }] }), { status: 200 }));
+    try {
+      await expect(service.verifyConnection(admin)).resolves.toMatchObject({ verified: false, diagnostic: { code: 'RESEND_SENDER_DOMAIN_UNVERIFIED' } });
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+    } finally { fetchSpy.mockRestore(); }
+  });
+
+  it('does not queue a Resend test message when API authentication or sender verification fails', async () => {
+    jest.spyOn(service as any, 'organizationConfig').mockResolvedValue({ provider: 'RESEND', apiKey: 'resend-key', from: 'People <people@example.test>', senderEmail: 'people@example.test' });
+    jest.spyOn(service, 'verifyConnection').mockResolvedValue({ verified: false, diagnostic: { code: 'RESEND_SENDER_DOMAIN_UNVERIFIED', message: 'Verify sender domain.' } } as any);
+
+    await expect(service.sendTest(admin, 'controlled@example.test')).rejects.toThrow('Verify sender domain.');
+    expect(prisma.emailNotification.upsert).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [401, { name: 'invalid_api_key', message: 'Invalid API key' }, true, 'Resend API authentication failed.'],
+    [422, { name: 'validation_error', message: 'Invalid recipient email' }, true, 'Resend rejected the recipient address.'],
+    [429, { name: 'rate_limit_exceeded', message: 'Rate limit reached' }, false, 'Resend rate limit reached.'],
+    [503, { name: 'application_error', message: 'Temporarily unavailable' }, false, 'Resend is temporarily unavailable.'],
+  ])('classifies Resend HTTP %s as permanent=%s and produces a safe actionable message', async (status, body, permanent, message) => {
+    const details = await (service as any).resendFailure(new Response(JSON.stringify(body), { status }));
+    expect(details.permanent).toBe(permanent);
+    expect((service as any).providerMessage(details)).toContain(message);
+    expect(JSON.stringify(details)).not.toContain('resend-key');
+  });
+
   it('rejects email administration for employee users', async () => {
     await expect(service.getConfiguration({ sub: 'employee', orgId: 'org-1', role: 'employee' } as any)).rejects.toThrow(ForbiddenException);
   });
@@ -345,7 +428,7 @@ describe('EmailService', () => {
     await service.processQueue();
 
     expect(prisma.emailNotification.update).toHaveBeenCalledWith(expect.objectContaining({ where: { id: 'mail-1' }, data: expect.objectContaining({ status: 'FAILED', failureReason: 'EMAIL_TRANSPORT_NOT_CONFIGURED' }) }));
-    expect(prisma.emailDeliveryAttempt.create).toHaveBeenCalledWith({ data: { emailNotificationId: 'mail-1', status: 'FAILED', errorCode: 'EMAIL_TRANSPORT_NOT_CONFIGURED' } });
+    expect(prisma.emailDeliveryAttempt.create).toHaveBeenCalledWith({ data: expect.objectContaining({ emailNotificationId: 'mail-1', status: 'FAILED', errorCode: 'EMAIL_TRANSPORT_NOT_CONFIGURED', provider: 'ORGANIZATION', failureMessage: 'No organization email provider is configured. Save verified sender settings and provider credentials.' }) });
     expect(prisma.emailNotification.update.mock.calls[0][0].data.encryptedPayload).toBeUndefined();
   });
 

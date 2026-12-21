@@ -1147,7 +1147,10 @@ model EmailNotification {
   nextAttemptAt       DateTime                @default(now())
   lockedAt            DateTime?
   sentAt              DateTime?
+  provider            String?                 @db.VarChar(32)
+  providerMessageId   String?                 @db.VarChar(255)
   failureReason       String?                 @db.VarChar(120)
+  failureMessage      String?                 @db.VarChar(500)
   createdAt           DateTime                @default(now())
   updatedAt           DateTime                @updatedAt
   deliveryAttempts    EmailDeliveryAttempt[]
@@ -1182,6 +1185,11 @@ model EmailDeliveryAttempt {
   emailNotification    EmailNotification @relation(fields: [emailNotificationId], references: [id], onDelete: Cascade)
   status               EmailNotificationStatus
   errorCode            String?           @db.VarChar(120)
+  provider             String?           @db.VarChar(32)
+  providerStatus       Int?
+  providerCode         String?           @db.VarChar(120)
+  providerMessageId    String?           @db.VarChar(255)
+  failureMessage       String?           @db.VarChar(500)
   attemptedAt          DateTime          @default(now())
 
   @@index([emailNotificationId, attemptedAt])

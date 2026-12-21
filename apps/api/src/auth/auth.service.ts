@@ -44,7 +44,7 @@ export class AuthService {
 
   async requestPasswordReset(email: string, meta: { ipAddress?: string; userAgent?: string } = {}) {
     const normalizedEmail = email.trim().toLowerCase();
-    const user = await this.prisma.user.findUnique({ where: { email: normalizedEmail }, select: { id: true, email: true, isActive: true, deletedAt: true, passwordHash: true } });
+    const user = await this.prisma.user.findUnique({ where: { email: normalizedEmail }, select: { id: true, email: true, isActive: true, deletedAt: true, passwordHash: true, memberships: { where: { isActive: true }, select: { organizationId: true }, take: 2 } } });
     if (!user || !user.isActive || user.deletedAt || !user.passwordHash) {
       return { accepted: true };
     }
@@ -59,7 +59,8 @@ export class AuthService {
       await tx.auditLog.create({ data: { userId: user.id, action: 'auth.password_reset.requested', entityType: 'User', entityId: user.id, ipAddress: meta.ipAddress, userAgent: meta.userAgent } });
       if (this.email) {
         const resetUrl = `${this.appUrl('/reset-password')}#token=${encodeURIComponent(rawToken)}`;
-        await this.email.enqueue(tx, { recipient: user.email, category: 'ACCOUNT_ACCESS', templateKey: 'password_reset', idempotencyKey: `password-reset:${tokenId}`, data: { employeeName: user.email, loginEmail: user.email, resetUrl } });
+        const organizationId = user.memberships?.length === 1 ? user.memberships[0]!.organizationId : undefined;
+        await this.email.enqueue(tx, { organizationId, recipient: user.email, category: 'ACCOUNT_ACCESS', templateKey: 'password_reset', idempotencyKey: `password-reset:${tokenId}`, data: { employeeName: user.email, loginEmail: user.email, resetUrl } });
       }
     });
     return { accepted: true };
@@ -82,13 +83,16 @@ export class AuthService {
       const rows = await tx.$queryRaw<Array<{ id: string; userId: string }>>(Prisma.sql`UPDATE "PasswordResetToken" SET "usedAt" = NOW() WHERE "tokenHash" = ${tokenHash} AND "usedAt" IS NULL AND "expiresAt" > NOW() RETURNING "id", "userId"`);
       const reset = rows[0];
       if (!reset) throw new BadRequestException('RESET_TOKEN_INVALID_OR_EXPIRED');
-      const activeUser = await tx.user.findFirst({ where: { id: reset.userId, isActive: true, deletedAt: null }, select: { id: true, email: true, firstName: true, lastName: true } });
+      const activeUser = await tx.user.findFirst({ where: { id: reset.userId, isActive: true, deletedAt: null }, select: { id: true, email: true, firstName: true, lastName: true, memberships: { where: { isActive: true }, select: { organizationId: true }, take: 2 } } });
       if (!activeUser) throw new BadRequestException('RESET_TOKEN_INVALID_OR_EXPIRED');
       await tx.user.update({ where: { id: reset.userId }, data: { passwordHash: hashPassword(password) } });
       await tx.session.updateMany({ where: { userId: reset.userId, revokedAt: null }, data: { revokedAt: new Date() } });
       await tx.$executeRaw(Prisma.sql`UPDATE "PasswordResetToken" SET "usedAt" = NOW() WHERE "userId" = ${reset.userId} AND "usedAt" IS NULL`);
       await tx.auditLog.create({ data: { userId: reset.userId, action: 'auth.password_reset.completed', entityType: 'User', entityId: reset.userId, ipAddress: meta.ipAddress, userAgent: meta.userAgent } });
-      if (this.email) await this.email.enqueue(tx, { recipient: activeUser.email, category: 'ACCOUNT_ACCESS', templateKey: 'password_reset_confirmation', idempotencyKey: `password-reset-confirmed:${reset.id}`, data: { employeeName: `${activeUser.firstName} ${activeUser.lastName}`, loginEmail: activeUser.email } });
+      if (this.email) {
+        const organizationId = activeUser.memberships?.length === 1 ? activeUser.memberships[0]!.organizationId : undefined;
+        await this.email.enqueue(tx, { organizationId, recipient: activeUser.email, category: 'ACCOUNT_ACCESS', templateKey: 'password_reset_confirmation', idempotencyKey: `password-reset-confirmed:${reset.id}`, data: { employeeName: `${activeUser.firstName} ${activeUser.lastName}`, loginEmail: activeUser.email } });
+      }
     });
     return { reset: true };
   }
