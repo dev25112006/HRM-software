@@ -1,5 +1,5 @@
 import { BadRequestException, ConflictException, ForbiddenException, HttpException, Injectable, Logger, NotFoundException } from '@nestjs/common';
-import { Prisma, VendorStatus } from '@prisma/client';
+import { Prisma, VendorPaymentStatus, VendorStatus } from '@prisma/client';
 import { randomBytes } from 'node:crypto';
 import { PrismaService } from '../prisma/prisma.service';
 import { AuthenticatedRequest } from '../auth/auth.types';
@@ -83,7 +83,7 @@ export class VendorsService {
             paymentTerms: dto.paymentTerms, description: dto.description,
             invoiceDetails: dto.invoiceDetails ?? dto.description ?? null,
             paymentDetails: dto.paymentDetails ?? dto.notes ?? null,
-            paymentStatus: dto.paymentStatus, status: dto.status, rating: dto.rating, notes: dto.notes,
+            paymentStatus: dto.paymentStatus ?? VendorPaymentStatus.DUE, status: dto.status, rating: dto.rating, notes: dto.notes,
             createdById: actor.sub,
           } });
           await tx.auditLog.create({ data: { organizationId, userId: actor.sub, action: 'vendor.create', entityType: 'Vendor', entityId: vendor.id, newValues: { vendorName: vendor.vendorName, category: vendor.category, status: vendor.status, paymentStatus: vendor.paymentStatus, vendorCode: vendor.vendorCode } } });
@@ -147,7 +147,7 @@ export class VendorsService {
       this.prisma.vendorPurchase.findFirst({ where: { organizationId, vendorId: id, status: 'VALID' }, orderBy: { purchaseDate: 'desc' } }),
       this.prisma.vendorPurchase.findMany({ where: { organizationId, vendorId: id }, orderBy: [{ purchaseDate: 'desc' }, { createdAt: 'desc' }], take: 100 }),
     ]);
-    return { ...vendor, audit, purchaseCount, totalSpend: spend._sum.totalAmount?.toString() ?? '0.00', firstPurchaseDate: firstPurchase?.purchaseDate ?? null, lastPurchaseDate: lastPurchase?.purchaseDate ?? null, purchases };
+    return { ...vendor, audit, purchaseCount, totalSpend: spend._sum.totalAmount?.toString() ?? '0.00', firstPurchaseDate: firstPurchase?.purchaseDate ?? null, lastPurchaseDate: lastPurchase?.purchaseDate ?? null, purchases: purchases.map((purchase) => ({ ...purchase, outstandingAmount: purchase.amountPaid == null ? null : new Prisma.Decimal(purchase.totalAmount).minus(purchase.amountPaid).toFixed(2) })) };
   }
 
   async createPurchase(actor: Actor, dto: CreateVendorPurchaseDto) {
@@ -155,15 +155,21 @@ export class VendorsService {
     const vendor = await this.prisma.vendor.findFirst({ where: { id: dto.vendorId, organizationId, archivedAt: null } });
     if (!vendor) throw new NotFoundException('Active vendor not found in your organization');
     const totalAmount = new Prisma.Decimal(dto.totalPrice).toDecimalPlaces(2);
+    const requestedPaid = dto.amountPaid === undefined ? null : new Prisma.Decimal(dto.amountPaid).toDecimalPlaces(2);
+    const amountPaid = dto.paymentStatus === 'Paid' ? totalAmount : requestedPaid ?? new Prisma.Decimal(0);
+    if (amountPaid.gt(totalAmount)) throw new BadRequestException('Paid amount cannot exceed the total price');
+    if (dto.paymentStatus === 'Paid' && requestedPaid && !requestedPaid.equals(totalAmount)) throw new BadRequestException('A paid purchase must have paid amount equal to the total price');
+    if (['Unpaid', 'Due'].includes(dto.paymentStatus) && amountPaid.gt(0)) throw new BadRequestException('Unpaid or due purchases cannot have a paid amount');
+    if (dto.paymentStatus === 'Partially Paid' && (!amountPaid.gt(0) || !amountPaid.lt(totalAmount))) throw new BadRequestException('A partially paid purchase requires a paid amount greater than zero and less than the total price');
     return this.prisma.$transaction(async (tx) => {
       const purchase = await tx.vendorPurchase.create({ data: {
         organizationId, vendorId: vendor.id, purchaseDate: new Date(dto.purchaseDate), description: dto.description.trim(),
         quantity: new Prisma.Decimal(1), unitPrice: totalAmount, totalAmount,
-        subdescription: dto.subdescription?.trim() || null, paymentStatus: dto.paymentStatus,
+        subdescription: dto.subdescription?.trim() || null, paymentStatus: dto.paymentStatus, amountPaid,
         dueDate: dto.dueDate ? new Date(dto.dueDate) : null, createdById: actor.sub,
       } });
       await tx.auditLog.create({ data: { organizationId, userId: actor.sub, action: 'vendor.purchase.create', entityType: 'VendorPurchase', entityId: purchase.id, newValues: { vendorId: vendor.id, description: purchase.description, totalAmount: totalAmount.toString(), purchaseDate: purchase.purchaseDate.toISOString() } } });
-      return purchase;
+      return { ...purchase, outstandingAmount: purchase.amountPaid == null ? null : new Prisma.Decimal(purchase.totalAmount).minus(purchase.amountPaid).toFixed(2) };
     });
   }
 
@@ -171,7 +177,7 @@ export class VendorsService {
     const { organizationId } = await this.authorize(actor);
     const purchase = await this.prisma.vendorPurchase.findFirst({ where: { id, organizationId }, include: { vendor: { select: { id: true, vendorName: true, category: true } } } });
     if (!purchase) throw new NotFoundException('Purchase not found');
-    return purchase;
+    return { ...purchase, outstandingAmount: purchase.amountPaid == null ? null : new Prisma.Decimal(purchase.totalAmount).minus(purchase.amountPaid).toFixed(2) };
   }
 
   async update(actor: Actor, id: string, dto: UpdateVendorDto) {

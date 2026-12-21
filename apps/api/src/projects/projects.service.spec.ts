@@ -74,6 +74,12 @@ describe('ProjectsService tenancy and access', () => {
     }));
   });
 
+  it('rejects whitespace-only project names at the service boundary', async () => {
+    const prisma = { organizationMembership: { findFirst: jest.fn().mockResolvedValue({ role: { key: 'org_admin' } }) } };
+    const service = new ProjectsService(prisma as never, {} as never);
+    await expect(service.create({ ...actor, role: 'org_admin', permissions: ['projects.manage'] }, { name: '   ' })).rejects.toMatchObject({ message: expect.stringContaining('Project name') });
+  });
+
   it('rejects assigning a manager outside the tenant when updating a project', async () => {
     const project = { id: 'project-a', organizationId: 'org-a', managerId: 'former-manager', members: [{ userId: 'member-a' }], startDate: null, deadline: null };
     const prisma: any = {

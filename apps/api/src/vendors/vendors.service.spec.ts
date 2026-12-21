@@ -33,6 +33,7 @@ describe('VendorsService', () => {
     tx.vendor.create.mockResolvedValue(vendor);
     await expect(service.create(actor, { vendorName: ' Acme ', category: ' IT ', contactPerson: 'Alex', email: 'ALEX@acme.test' })).resolves.toEqual(vendor);
     expect(tx.vendor.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ organizationId: 'org-a', email: 'alex@acme.test', createdById: 'user-1' }) }));
+    expect(tx.vendor.create.mock.calls[0][0].data.paymentStatus).toBe('DUE');
     expect(tx.auditLog.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ organizationId: 'org-a', action: 'vendor.create' }) }));
     expect(tx.vendor.create.mock.calls[0][0].data.vendorCode).toMatch(/^VND-[A-F0-9]{12}$/);
   });
@@ -160,7 +161,21 @@ describe('VendorsService', () => {
     await service.createPurchase(actor, { vendorId: 'vendor-1', purchaseDate: '2026-12-10', description: ' Paper ', totalPrice: 25, paymentStatus: 'Paid' });
     expect(tx.vendorPurchase.create).toHaveBeenCalledWith({ data: expect.objectContaining({ organizationId: 'org-a', vendorId: 'vendor-1', description: 'Paper', createdById: 'user-1' }) });
     expect(tx.vendorPurchase.create.mock.calls[0][0].data.totalAmount.toString()).toBe('25');
+    expect(tx.vendorPurchase.create.mock.calls[0][0].data.amountPaid.toString()).toBe('25');
     expect(tx.auditLog.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ organizationId: 'org-a', entityType: 'VendorPurchase', action: 'vendor.purchase.create' }) }));
+  });
+
+  it('validates partial payment and returns the exact outstanding amount', async () => {
+    prisma.vendor.findFirst.mockResolvedValue({ id: 'vendor-1', organizationId: 'org-a', archivedAt: null });
+    tx.vendorPurchase.create.mockResolvedValue({ id: 'purchase-1', purchaseDate: new Date('2026-12-10T00:00:00Z'), description: 'Paper', totalAmount: new Prisma.Decimal('100.00'), amountPaid: new Prisma.Decimal('35.25') });
+    await expect(service.createPurchase(actor, { vendorId: 'vendor-1', purchaseDate: '2026-12-10', description: 'Paper', totalPrice: 100, paymentStatus: 'Partially Paid', amountPaid: 35.25 })).resolves.toMatchObject({ outstandingAmount: '64.75' });
+    expect(tx.vendorPurchase.create.mock.calls[0][0].data.amountPaid.toString()).toBe('35.25');
+  });
+
+  it('rejects payment amounts above the purchase total', async () => {
+    prisma.vendor.findFirst.mockResolvedValue({ id: 'vendor-1', organizationId: 'org-a', archivedAt: null });
+    await expect(service.createPurchase(actor, { vendorId: 'vendor-1', purchaseDate: '2026-12-10', description: 'Paper', totalPrice: 100, paymentStatus: 'Partially Paid', amountPaid: 100.01 })).rejects.toMatchObject({ message: expect.stringContaining('cannot exceed') });
+    expect(tx.vendorPurchase.create).not.toHaveBeenCalled();
   });
 
   it('rejects purchase creation for a vendor outside the active tenant', async () => {

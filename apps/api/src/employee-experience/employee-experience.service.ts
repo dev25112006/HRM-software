@@ -1,9 +1,10 @@
-﻿import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException, Injectable, Logger, NotFoundException, Optional } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { randomUUID } from 'node:crypto';
 import { JwtPayload } from '../auth/crypto';
 import { PrismaService } from '../prisma/prisma.service';
 import { DocumentStorage } from '../documents/document-storage';
+import { NotificationsService } from '../notifications/notifications.service';
 import { AssetRequestDto, AssignAssetDto, BulkAssetAssignmentDto, CreateAssetDto, CreateSupportTicketDto, ResolveAssetRequestDto, ReturnAssetDto, TicketCommentDto, TicketManagementDto, TrainingAssignmentDto, TrainingProgramDto, UpdateAssetDto, UpdateTrainingProgramDto } from './employee-experience.dto';
 import { UploadedFile } from '../common/uploaded-file';
 import { parseCsv } from '../common/tabular-files';
@@ -12,7 +13,8 @@ type Db = PrismaService | Prisma.TransactionClient;
 
 @Injectable()
 export class EmployeeExperienceService {
-  constructor(private readonly prisma: PrismaService, private readonly storage: DocumentStorage) {}
+  private readonly logger = new Logger(EmployeeExperienceService.name);
+  constructor(private readonly prisma: PrismaService, private readonly storage: DocumentStorage, @Optional() private readonly notifications?: NotificationsService) {}
 
   private query<T>(db: Db, sql: Prisma.Sql) { return db.$queryRaw<T[]>(sql); }
   private execute(db: Db, sql: Prisma.Sql) { return db.$executeRaw(sql); }
@@ -168,10 +170,18 @@ export class EmployeeExperienceService {
   }
 
   async createTicket(user: JwtPayload, input: CreateSupportTicketDto) {
-    this.permission(user, 'helpdesk.self'); const orgId = this.organization(user); const employeeId = await this.employeeProfile(user); const id = randomUUID();
+    this.ticketAccessPermission(user); const orgId = this.organization(user); const employeeId = await this.employeeProfile(user); const id = randomUUID();
     const department = await this.query<{ id: string }>(this.prisma, Prisma.sql`SELECT "id" FROM "Department" WHERE "id" = ${input.departmentId} AND "organizationId" = ${orgId} AND "deletedAt" IS NULL AND "isActive" = TRUE`);
     if (!department[0]) throw new NotFoundException('Department not found in this organization');
     const rows = await this.query(this.prisma, Prisma.sql`INSERT INTO "SupportTicket" ("id", "organizationId", "employeeProfileId", "departmentId", "category", "subject", "description", "priority", "status", "createdAt", "updatedAt") VALUES (${id}, ${orgId}, ${employeeId}, ${input.departmentId}, ${input.category}, ${input.subject.trim()}, ${input.description.trim()}, ${input.priority ?? 'NORMAL'}, 'OPEN', NOW(), NOW()) RETURNING "id", "category", "subject", "departmentId", "priority", "status", "createdAt"`);
+    if (this.notifications) {
+      try {
+        const managers = await this.query<{ userId: string }>(this.prisma, Prisma.sql`SELECT DISTINCT m."userId" FROM "OrganizationMembership" m JOIN "User" u ON u."id" = m."userId" AND u."isActive" = TRUE AND u."deletedAt" IS NULL JOIN "Role" r ON r."id" = m."roleId" AND r."organizationId" = m."organizationId" JOIN "RolePermission" rp ON rp."roleId" = r."id" JOIN "Permission" p ON p."id" = rp."permissionId" WHERE m."organizationId" = ${orgId} AND m."isActive" = TRUE AND m."accountAccessStatus" = 'ACTIVE' AND p."key" = 'helpdesk.manage' AND m."userId" <> ${user.sub}`);
+        await this.notifications.createForRecipients(managers.map(({ userId }) => ({ organizationId: orgId, recipientUserId: userId, eventKey: `helpdesk:${id}:created`, eventType: 'HELPDESK_TICKET_CREATED', title: 'New helpdesk ticket', message: `A new ${input.category.toLowerCase()} ticket was submitted.`, relatedEntityType: 'SupportTicket', relatedEntityId: id })));
+      } catch (error) {
+        this.logger.warn(`Helpdesk ticket notification failed (organizationId=${orgId}, ticketId=${id}, error=${error instanceof Error ? error.name : 'unknown'})`);
+      }
+    }
     return rows[0];
   }
 

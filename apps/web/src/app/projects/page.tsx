@@ -18,7 +18,7 @@ const priorities = ['LOW', 'MEDIUM', 'HIGH', 'URGENT', 'CRITICAL'];
 const statusNames: Record<string, string> = { PLANNING: 'Planning', ACTIVE: 'In progress', ON_HOLD: 'On hold', COMPLETED: 'Completed', CANCELLED: 'Cancelled' };
 const statusTone: Record<string, string> = { PLANNING: 'bg-violet-100 text-violet-800 dark:bg-violet-950/50 dark:text-violet-200', ACTIVE: 'bg-sky-100 text-sky-800 dark:bg-sky-950/50 dark:text-sky-200', ON_HOLD: 'bg-amber-100 text-amber-800 dark:bg-amber-950/50 dark:text-amber-200', COMPLETED: 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-200', CANCELLED: 'bg-rose-100 text-rose-800 dark:bg-rose-950/50 dark:text-rose-200' };
 const priorityTone: Record<string, string> = { LOW: 'text-slate-600 dark:text-slate-300', MEDIUM: 'text-sky-700 dark:text-sky-300', HIGH: 'text-orange-700 dark:text-orange-300', URGENT: 'text-rose-700 dark:text-rose-300', CRITICAL: 'text-rose-700 dark:text-rose-300' };
-async function read<T>(response: Response): Promise<T> { const body = await response.json().catch(() => null); if (!response.ok) throw new Error(typeof body?.message === 'string' ? body.message : 'The request could not be completed.'); return body as T; }
+async function read<T>(response: Response): Promise<T> { const body = await response.json().catch(() => null); if (!response.ok) { const raw = typeof body === 'object' && body !== null && 'message' in body ? (body as { message?: unknown }).message : null; const message = typeof raw === 'string' ? raw : Array.isArray(raw) ? raw.map((item) => typeof item === 'string' ? item : item && typeof item === 'object' && 'constraints' in item ? Object.values((item as { constraints?: Record<string, string> }).constraints ?? {}).join(', ') : '').filter(Boolean).join('; ') : ''; throw new Error(message || 'The request could not be completed.'); } return body as T; }
 const shortDate = (value: string | null | undefined) => value ? new Date(value).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' }) : 'No deadline';
 
 export default function ProjectsPage() {
@@ -73,7 +73,9 @@ export default function ProjectsPage() {
   const save = async (event: FormEvent) => {
     event.preventDefault(); setSaving(true); setError('');
     try {
-      const payload = { ...form, tags: form.tags.split(',').map((tag) => tag.trim()).filter(Boolean), memberIds: form.memberIds };
+      if (form.name.trim().length < 2) throw new Error('Project name must contain at least 2 characters.');
+      if (form.startDate && form.deadline && form.startDate > form.deadline) throw new Error('Project start date must be on or before its deadline.');
+      const payload = { ...form, name: form.name.trim(), code: form.code.trim() || undefined, description: form.description.trim() || undefined, managerId: form.managerId || undefined, startDate: form.startDate || undefined, deadline: form.deadline || undefined, category: form.category.trim() || undefined, tags: form.tags.split(',').map((tag) => tag.trim()).filter(Boolean), memberIds: form.memberIds };
       await read(await apiFetch(editing ? `/projects/${editing.id}` : '/projects', { method: editing ? 'PATCH' : 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) }));
       setModal(false); setNotice(editing ? 'Project details saved.' : 'Project created.'); await load();
     } catch (cause) { setError(cause instanceof Error ? cause.message : 'Project could not be saved.'); }

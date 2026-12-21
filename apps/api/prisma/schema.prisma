@@ -1562,6 +1562,8 @@ model VendorPurchase {
   quantity         Decimal      @db.Decimal(12, 3)
   unitPrice        Decimal      @db.Decimal(14, 2)
   totalAmount      Decimal      @db.Decimal(14, 2)
+  // Nullable for legacy records where a partial payment cannot be derived safely.
+  amountPaid       Decimal?     @db.Decimal(14, 2)
   subdescription   String?
   paymentStatus    String?
   dueDate          DateTime?

@@ -116,6 +116,17 @@ describe('EmployeeExperienceService authorization and tenant scope', () => {
     expect(validationQuery.sql).toContain('"organizationId"');
   });
 
+  it.each(['org_admin', 'hr_manager'])('%s can create a ticket for their own profile with a tenant department', async (role) => {
+    const manager = { ...employee, role, permissions: ['helpdesk.manage'] };
+    const notifications = { createForRecipients: jest.fn().mockResolvedValue(undefined) };
+    service = new EmployeeExperienceService(prisma as unknown as PrismaService, {} as DocumentStorage, notifications as never);
+    prisma.$queryRaw.mockResolvedValueOnce([{ id: 'profile-manager' }]).mockResolvedValueOnce([{ id: 'dept-a' }]).mockResolvedValueOnce([{ id: 'ticket-a', subject: 'Need support' }]).mockResolvedValueOnce([{ userId: 'other-manager' }]);
+    await expect(service.createTicket(manager, { category: 'HR', departmentId: 'dept-a', subject: 'Need support', description: 'Please help with my request.' } as any)).resolves.toMatchObject({ id: 'ticket-a' });
+    const insert = prisma.$queryRaw.mock.calls[2][0] as Prisma.Sql;
+    expect(insert.values).toEqual(expect.arrayContaining(['org-a', 'profile-manager', 'dept-a']));
+    expect(notifications.createForRecipients).toHaveBeenCalledWith([expect.objectContaining({ organizationId: 'org-a', recipientUserId: 'other-manager', eventType: 'HELPDESK_TICKET_CREATED', eventKey: expect.stringMatching(/^helpdesk:.+:created$/) })]);
+  });
+
   it('returns not found when the authenticated employee has no active tenant profile', async () => {
     await expect(service.myTraining(employee)).rejects.toBeInstanceOf(NotFoundException);
     expect(prisma.$queryRaw).toHaveBeenCalledTimes(1);
