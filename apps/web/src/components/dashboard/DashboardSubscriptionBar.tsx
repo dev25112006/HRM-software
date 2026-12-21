@@ -145,8 +145,8 @@ const [isMenuOpen, setIsMenuOpen] = useState(false);
       </div>
     </div>
     {expired && (
-      <div role="dialog" aria-modal="true" aria-labelledby="subscription-expired-title" className="fixed inset-0 z-[100] flex items-center justify-center bg-slate-950/55 p-4 backdrop-blur-sm">
-        <section className="w-full max-w-lg rounded-2xl border border-slate-200 bg-white p-6 shadow-2xl dark:border-slate-700 dark:bg-slate-900">
+      <div role="dialog" aria-modal="true" aria-labelledby="subscription-expired-title" className="fixed inset-0 z-[100] flex items-start justify-center overflow-y-auto overscroll-contain bg-slate-950/55 px-4 py-4 backdrop-blur-sm sm:items-center">
+        <section className="my-auto max-h-[calc(100dvh_-_2rem)] w-full min-w-0 max-w-lg overflow-y-auto overscroll-contain rounded-2xl border border-slate-200 bg-white p-6 shadow-2xl dark:border-slate-700 dark:bg-slate-900">
           <h2 id="subscription-expired-title" className="text-xl font-bold text-slate-900 dark:text-white">Subscription expired</h2>
           <p className="mt-3 text-sm text-slate-600 dark:text-slate-300">Your {planName ?? 'organization'} plan expired{expiresAt ? ` on ${expiresAt.toLocaleDateString()}` : ''}. Organization features are restricted until the subscription is renewed or extended.</p>
           <div className="mt-6 flex flex-wrap justify-end gap-3">

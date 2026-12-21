@@ -868,7 +868,7 @@ export default function PayrollPage() {
         </section>
       ) : null}
       {salaryModalOpen && permissions.includes('payroll.manage.salary') && (
-        <div role="dialog" aria-modal="true" aria-labelledby="salary-modal-title" className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
+        <div role="dialog" aria-modal="true" aria-labelledby="salary-modal-title" className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto overscroll-contain bg-black/60 px-4 py-4 sm:items-center">
           <form onSubmit={(event) => {
             event.preventDefault();
             void submitRequest('/payroll/salary-assignments', 'POST', {
@@ -881,7 +881,7 @@ export default function PayrollPage() {
               setAssignmentStart(localDateInputValue());
               setSalaryModalOpen(false);
             });
-          }} className="w-full max-w-lg rounded-2xl border border-border bg-card p-5 shadow-xl">
+          }} className={`my-auto max-h-[calc(100dvh_-_2rem)] w-full min-w-0 max-w-lg overflow-y-auto overscroll-contain rounded-2xl border border-border bg-card p-5 shadow-xl`}>
             <div className="flex items-start justify-between gap-3">
               <div><p className="text-xs font-semibold uppercase tracking-widest text-primary">Salary setup</p><h2 id="salary-modal-title" className="mt-1 text-lg font-semibold">Add employee salary</h2></div>
               <button type="button" aria-label="Close salary dialog" onClick={() => setSalaryModalOpen(false)} className="rounded-lg p-2 text-muted-foreground hover:bg-muted">×</button>
@@ -908,8 +908,8 @@ export default function PayrollPage() {
           </form>
         </div>
       )}
-      {salaryDetailEmployeeId && <div role="dialog" aria-modal="true" aria-labelledby="salary-detail-title" className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4" onMouseDown={(event) => { if (event.target === event.currentTarget) { setSalaryDetailEmployeeId(''); setSalaryDetail(null); } }}>
-        <section className="max-h-[90vh] w-full max-w-3xl overflow-y-auto rounded-xl border border-border bg-card shadow-2xl">
+      {salaryDetailEmployeeId && <div role="dialog" aria-modal="true" aria-labelledby="salary-detail-title" className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto overscroll-contain bg-black/60 px-4 py-4 sm:items-center" onMouseDown={(event) => { if (event.target === event.currentTarget) { setSalaryDetailEmployeeId(''); setSalaryDetail(null); } }}>
+        <section className="max-h-[calc(100dvh_-_2rem)] w-full min-w-0 max-w-3xl overflow-y-auto overscroll-contain rounded-xl border border-border bg-card shadow-2xl">
           <header className="flex items-center justify-between border-b border-border px-6 py-4"><div><p className="text-xs text-muted-foreground">Payroll / Employee Salary</p><h2 id="salary-detail-title" className="mt-1 text-xl font-semibold">Employee Salary Details</h2></div><button type="button" aria-label="Close salary details" onClick={() => { setSalaryDetailEmployeeId(''); setSalaryDetail(null); }} className="rounded-md border border-border px-3 py-1">Close</button></header>
           {salaryDetailLoading ? <p className="p-6 text-sm text-muted-foreground">Loading salary details</p> : salaryDetail ? (() => { const employee = employees.find((item) => item.id === salaryDetailEmployeeId); const assignment = salaryDetail.assignments[0]; return <div className="space-y-5 p-6">
             <div className="flex items-center gap-4">{employee?.user.avatarUrl ? <PrivateImage src={resolveAvatarUrl(employee.user.avatarUrl) ?? ''} alt="" className="h-14 w-14 rounded-full object-cover"/> : <div className="grid h-14 w-14 place-items-center rounded-full bg-primary/10 font-semibold text-primary">{employee?.user.firstName?.[0]}{employee?.user.lastName?.[0]}</div>}<div><h3 className="text-lg font-semibold">{employee?.user.firstName} {employee?.user.lastName}</h3><p className="text-sm text-muted-foreground">{employee?.employeeId} - {employee?.designation?.name ?? '?'} - {employee?.department?.name ?? '?'}</p><p className="text-xs text-muted-foreground">Joined {employee?.hireDate ? formatPayrollDate(employee.hireDate) : '?'}</p></div></div>
