@@ -12,6 +12,7 @@ import {
   StreamableFile,
   UploadedFile,
   UseInterceptors,
+  UseGuards,
   Header,
 } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
@@ -28,6 +29,8 @@ import { CreateDepartmentDto, UpdateDepartmentDto } from './department.dto';
 import { Permissions } from '../auth/decorators/permissions.decorator';
 import { Public } from '../auth/decorators/public.decorator';
 import { IsString, Matches, MinLength } from 'class-validator';
+import { PlatformGuard } from '../platform/platform.guard';
+import { PlatformPermissions } from '../platform/platform.decorator';
 
 class ChangePasswordDto {
   @IsString() currentPassword!: string;
@@ -71,11 +74,15 @@ export class SettingsController {
   }
 
   @Get('platform')
+  @UseGuards(PlatformGuard)
+  @PlatformPermissions('platform.tenants.view')
   async getPlatformSettings(@Req() req: AuthenticatedRequest) {
     return this.settingsService.getPlatformSettings(req.user?.role ?? null, this.getUserId(req));
   }
 
   @Patch('platform')
+  @UseGuards(PlatformGuard)
+  @PlatformPermissions('platform.tenants.manage')
   async updatePlatformSettings(
     @Body() dto: PlatformSettingsDto,
     @Req() req: AuthenticatedRequest,

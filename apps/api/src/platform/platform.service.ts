@@ -750,7 +750,14 @@ export class PlatformService {
   }
 
   async getPlatformMe(user: JwtPayload) {
-    const dbUser = await this.assertAccess(user, 'platform.tenants.view');
+    if (!user.sub || user.orgId !== null) throw new ForbiddenException('Insufficient permissions');
+    const dbUser = await this.prisma.user.findUnique({
+      where: { id: user.sub },
+      include: { platformRole: { include: { permissions: { include: { permission: true } } } } },
+    });
+    if (!dbUser?.isActive || !dbUser.platformRole || dbUser.platformRole.scope !== 'PLATFORM') {
+      throw new ForbiddenException('Insufficient permissions');
+    }
     return {
       id: dbUser.id,
       email: dbUser.email,

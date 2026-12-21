@@ -30,6 +30,7 @@ import {
 } from '@/lib/employee-lifecycle-access';
 import { EngagementAccessProvider } from '@/lib/engagement-access-context';
 import { DashboardFooter } from './DashboardFooter';
+import { canOpenApplicationRoute } from '@/lib/route-access';
 
 export type { AuthUser };
 
@@ -171,7 +172,8 @@ export function AppShell({
     engagementRoute &&
     (user.role === 'platform_admin' || !user.organization),
   );
-  const routeIsDenied = routeDenied || lifecyclePermissionDenied || lifecyclePlanDenied || engagementPlanDenied || engagementRoleDenied;
+  const applicationRouteDenied = Boolean(user && !canOpenApplicationRoute(pathname, user.role, user.permissions));
+  const routeIsDenied = routeDenied || applicationRouteDenied || lifecyclePermissionDenied || lifecyclePlanDenied || engagementPlanDenied || engagementRoleDenied;
 
   useEffect(() => {
     if (!user?.organization?.id || user.role === 'platform_admin') {

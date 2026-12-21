@@ -124,7 +124,6 @@ export class PlatformController {
   // ---------------- PLATFORM PROFILE ----------------
 
   @Get('me')
-  @PlatformPermissions('platform.tenants.view')
   getPlatformMe(@Req() req: AuthenticatedRequest) {
     return this.service.getPlatformMe(req.user as JwtPayload);
   }

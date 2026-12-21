@@ -6,6 +6,7 @@ import { RolesGuard } from '../auth/roles.guard';
 import { PermissionsGuard } from '../auth/permissions.guard';
 import { SelfOnlyGuard } from '../auth/self-only.guard';
 import { DocumentsModule } from '../documents/documents.module';
+import { PlatformGuard } from '../platform/platform.guard';
 
 @Module({ imports: [DocumentsModule],
   controllers: [SettingsController],
@@ -15,6 +16,7 @@ import { DocumentsModule } from '../documents/documents.module';
     RolesGuard,
     PermissionsGuard,
     SelfOnlyGuard,
+    PlatformGuard,
   ],
   exports: [SettingsService],
 })
