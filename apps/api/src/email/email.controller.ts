@@ -7,18 +7,16 @@ import { Public } from '../auth/decorators/public.decorator';
 import { EmailService } from './email.service';
 
 class SaveEmailConfigurationDto {
-  @IsOptional() @IsIn(['SMTP', 'RESEND']) provider?: 'SMTP' | 'RESEND';
-  // Legacy fields remain accepted for already-integrated clients. The product
-  // UI submits only senderEmail and appPassword for Google SMTP.
+  @IsOptional() @IsIn(['SMTP']) provider?: 'SMTP';
   @IsOptional() @IsString() @MaxLength(255) host?: string;
   @IsOptional() @IsInt() @Min(1) @Max(65535) port?: number;
   @IsOptional() @IsBoolean() secure?: boolean;
   @IsOptional() @IsString() @MaxLength(255) username?: string;
   @IsOptional() @IsString() @MaxLength(1024) password?: string;
   @IsOptional() @IsString() @MaxLength(1024) appPassword?: string;
-  @IsOptional() @IsString() @MaxLength(1024) resendApiKey?: string;
   @IsEmail() @MaxLength(254) senderEmail!: string;
   @IsOptional() @IsString() @MaxLength(120) senderName?: string;
+  @IsOptional() @IsEmail() @MaxLength(254) replyTo?: string;
 }
 
 class EmailNotificationSettingsDto {
