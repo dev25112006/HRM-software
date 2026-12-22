@@ -15,6 +15,7 @@ import Link from 'next/link';
 import { useLocale } from '@/components/providers/LocaleProvider';
 
 type StoredNotification = { id: string; title: string; message: string; eventType: string; createdAt: string; readAt: string | null; relatedEntityType?: string | null; relatedEntityId?: string | null };
+type SetupProgress = { completionPercent: number; complete: boolean };
 const API = process.env.NEXT_PUBLIC_API_BASE_URL?.replace(/\/$/, '') ?? 'http://localhost:4000';
 
 export function Topbar({
@@ -39,6 +40,7 @@ export function Topbar({
   const [notificationError, setNotificationError] = useState('');
   const [hasOrganizationLogo, setHasOrganizationLogo] = useState(false);
   const [organizationName, setOrganizationName] = useState(user?.organization?.name ?? '');
+  const [setupProgress, setSetupProgress] = useState<SetupProgress | null>(null);
   useEffect(() => {
     const openSearch = (event: KeyboardEvent) => {
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
@@ -52,6 +54,7 @@ export function Topbar({
   useEffect(() => {
     let active = true;
     setOrganizationName(user?.organization?.name ?? '');
+    setSetupProgress(null);
     if (!user?.organization?.id) { setHasOrganizationLogo(false); return; }
     void apiFetch('/settings/organization/logo').then((response) => { if (active) setHasOrganizationLogo(response.ok); }).catch(() => { if (active) setHasOrganizationLogo(false); });
     void apiFetch('/settings/organization').then(async (response) => {
@@ -59,10 +62,13 @@ export function Topbar({
       const settings = await response.json() as { companyName?: string };
       if (active && typeof settings.companyName === 'string' && settings.companyName.trim()) setOrganizationName(settings.companyName.trim());
     }).catch(() => undefined);
+    if (user?.role === 'org_admin') void apiFetch('/settings/setup-wizard').then(async (response) => {
+      if (response.ok && active) setSetupProgress(await response.json() as SetupProgress);
+    }).catch(() => undefined);
     const updateLogo = (event: Event) => setHasOrganizationLogo(Boolean((event as CustomEvent<string | null>).detail));
     window.addEventListener('company-logo-updated', updateLogo);
     return () => { active = false; window.removeEventListener('company-logo-updated', updateLogo); };
-  }, [user?.organization?.id, user?.organization?.name]);
+  }, [user?.organization?.id, user?.organization?.name, user?.role]);
   const loadNotifications = useCallback(async () => {
     if (!user?.organization) { setNotificationsLoading(false); return; }
     setNotificationsLoading(true);
@@ -136,6 +142,7 @@ export function Topbar({
         </button>
 
         <div className="ml-auto flex items-center gap-2 sm:ml-0">
+          {user?.role === 'org_admin' && setupProgress && !setupProgress.complete && <Link href="/setup" className="inline-flex rounded-lg border border-primary/30 bg-primary/5 px-2 py-2 text-[11px] font-semibold text-primary hover:bg-primary/10 sm:px-3 sm:text-xs">Setup <span className="ml-1 text-muted-foreground">{setupProgress.completionPercent}%</span></Link>}
           <span className="hidden text-xs font-medium text-muted-foreground lg:inline">{today}</span>
           <button
             type="button"

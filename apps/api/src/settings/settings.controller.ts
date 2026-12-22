@@ -31,6 +31,14 @@ import { Public } from '../auth/decorators/public.decorator';
 import { IsString, Matches, MinLength } from 'class-validator';
 import { PlatformGuard } from '../platform/platform.guard';
 import { PlatformPermissions } from '../platform/platform.decorator';
+import { IsBoolean, IsInt, IsOptional, Max, Min } from 'class-validator';
+
+class SetupWizardUpdateDto {
+  @IsOptional() @IsInt() @Min(1) @Max(10) currentStep?: number;
+  @IsOptional() @IsInt() @Min(1) @Max(10) skipStep?: number;
+  @IsOptional() @IsInt() @Min(1) @Max(10) reviewStep?: number;
+  @IsOptional() @IsBoolean() dismiss?: boolean;
+}
 
 class ChangePasswordDto {
   @IsString() currentPassword!: string;
@@ -106,6 +114,20 @@ export class SettingsController {
       userId,
       req.user?.role ?? null,
     );
+  }
+
+  @Get('setup-wizard')
+  getSetupWizard(@Req() req: AuthenticatedRequest) {
+    const organizationId = req.user?.orgId;
+    if (!organizationId) throw new ForbiddenException('Organization ID required');
+    return this.settingsService.getSetupWizard(organizationId, this.getUserId(req), req.user?.role ?? null);
+  }
+
+  @Patch('setup-wizard')
+  updateSetupWizard(@Body() dto: SetupWizardUpdateDto, @Req() req: AuthenticatedRequest) {
+    const organizationId = req.user?.orgId;
+    if (!organizationId) throw new ForbiddenException('Organization ID required');
+    return this.settingsService.updateSetupWizard(organizationId, this.getUserId(req), req.user?.role ?? null, dto);
   }
 
   @Get('organization/languages')

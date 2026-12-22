@@ -95,7 +95,7 @@ describe('EmployeesService', () => {
       organizationMembership: { count: jest.fn().mockResolvedValue(1), create: jest.fn().mockResolvedValue({}), findUnique: jest.fn().mockResolvedValue(null), findMany: jest.fn().mockResolvedValue([]) },
       organization: { findUnique: jest.fn().mockResolvedValue({ name: 'Acme Workspace' }), findFirst: jest.fn().mockResolvedValue({ settings: {} }) },
       employmentRecord: { create: jest.fn(), findFirst: jest.fn(), update: jest.fn() },
-      branch: { findFirst: jest.fn() },
+      branch: { findFirst: jest.fn(), findMany: jest.fn().mockResolvedValue([]), update: jest.fn() },
       department: { findFirst: jest.fn() },
       designation: { findFirst: jest.fn() },
       auditLog: { create: jest.fn().mockResolvedValue({}) },
@@ -117,6 +117,7 @@ describe('EmployeesService', () => {
     prisma.employmentRecord.findFirst.mockResolvedValue(null);
     prisma.employmentRecord.update.mockResolvedValue({});
     prisma.employeeProfile.update.mockResolvedValue({ id: 'emp-1', employeeId: 'EMP-0001' });
+    prisma.branch.update.mockImplementation(({ data }: any) => Promise.resolve({ id: 'branch-1', name: data.name ?? 'Head Office', ...data }));
 
     const module: TestingModule = await Test.createTestingModule({
       providers: [
@@ -131,6 +132,25 @@ describe('EmployeesService', () => {
     service = module.get<EmployeesService>(EmployeesService);
     diagnosticLog = jest.spyOn(Logger.prototype, 'log').mockImplementation(() => undefined);
     diagnosticError = jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
+  });
+
+  it('updates location address and contact fields only after tenant-scoped lookup', async () => {
+    prisma.branch.findFirst.mockResolvedValueOnce({ id: 'branch-1' }).mockResolvedValueOnce(null);
+    await expect(service.updateBranch(user, 'branch-1', { address: '  10 Market Road ', city: ' Pune ', country: 'India', email: ' LOCATION@EXAMPLE.TEST ' } as any)).resolves.toMatchObject({ id: 'branch-1', address: '10 Market Road', city: 'Pune', country: 'India', email: 'location@example.test' });
+    expect(prisma.branch.findFirst).toHaveBeenNthCalledWith(1, { where: { id: 'branch-1', organizationId: 'org-1', deletedAt: null }, select: { id: true } });
+    expect(prisma.branch.update).toHaveBeenCalledWith(expect.objectContaining({ where: { id: 'branch-1' }, data: expect.objectContaining({ address: '10 Market Road', email: 'location@example.test' }) }));
+    expect(prisma.auditLog.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ action: 'employee.branch.update', organizationId: 'org-1' }) }));
+  });
+
+  it('rejects a location update before changing an ID outside the organization', async () => {
+    prisma.branch.findFirst.mockResolvedValueOnce(null);
+    await expect(service.updateBranch(user, 'branch-foreign', { name: 'Other office' } as any)).rejects.toThrow('Location not found in this organization');
+    expect(prisma.branch.update).not.toHaveBeenCalled();
+  });
+
+  it('lists detailed location records only for the authenticated organization management route', async () => {
+    await expect(service.listBranchDetails(user)).resolves.toEqual([]);
+    expect(prisma.branch.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: { organizationId: 'org-1', deletedAt: null }, select: expect.objectContaining({ address: true, email: true }) }));
   });
 
   afterEach(() => jest.restoreAllMocks());

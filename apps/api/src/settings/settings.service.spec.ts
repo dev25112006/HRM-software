@@ -6,7 +6,7 @@ import { hashPassword } from '../auth/crypto';
 describe('SettingsService role boundaries', () => {
   let prisma: {
     organizationMembership: { findFirst: jest.Mock };
-    organization: { update: jest.Mock };
+    organization: { update: jest.Mock; findFirst: jest.Mock };
     platformSetting: { findUnique: jest.Mock; upsert: jest.Mock };
     role: { findFirst: jest.Mock; findMany: jest.Mock };
     permission: { findMany: jest.Mock };
@@ -29,7 +29,7 @@ describe('SettingsService role boundaries', () => {
     jest.clearAllMocks();
     prisma = {
       organizationMembership: { findFirst: jest.fn() },
-      organization: { update: jest.fn() },
+      organization: { update: jest.fn(), findFirst: jest.fn() },
       platformSetting: { findUnique: jest.fn(), upsert: jest.fn() },
       role: { findFirst: jest.fn(), findMany: jest.fn() },
       permission: { findMany: jest.fn() },
@@ -97,6 +97,30 @@ describe('SettingsService role boundaries', () => {
 
     prisma.organizationMembership.findFirst.mockResolvedValue({ role: { key: 'org_admin', permissions: [] }, organization: { id: 'org-us', name: 'US Org', settings: { companyCountry: 'United States' } } });
     await expect(service.getOrganizationSettings('org-us', 'admin-us', 'org_admin')).resolves.toMatchObject({ currency: 'USD', timezone: 'UTC' });
+  });
+
+  it('returns tenant-scoped setup readiness without treating skipped steps as completed', async () => {
+    prisma.organizationMembership.findFirst.mockResolvedValue({ role: { key: 'org_admin', permissions: [] }, organization: { id: 'org-a', name: 'Acme', settings: { companyAddress: 'Address', companyCountry: 'India', timezone: 'Asia/Kolkata', currency: 'INR', __setupWizard: { currentStep: 3, skippedSteps: [2], reviewedSteps: [], updatedAt: '2026-12-22T00:00:00.000Z' } } } });
+    prisma.organization.findFirst.mockResolvedValue({ id: 'org-a', name: 'Acme', email: 'admin@example.test', settings: { companyAddress: 'Address', companyCountry: 'India', timezone: 'Asia/Kolkata', currency: 'INR', __setupWizard: { currentStep: 3, skippedSteps: [2], reviewedSteps: [], updatedAt: '2026-12-22T00:00:00.000Z' } }, _count: { branches: 0, departments: 0, designations: 0, shifts: 0, holidays: 0, leaveTypes: 0, employeeProfiles: 0, documentTypes: 0, policies: 0, memberships: 1 }, emailConfiguration: null });
+    prisma.tenantSubscription.findUnique.mockResolvedValue({ entitlements: { modules: ['dashboard', 'employees'] }, plan: { entitlements: { modules: ['dashboard', 'employees'] } } });
+    const setup = await service.getSetupWizard('org-a', 'admin-a', 'org_admin');
+    expect(setup).toMatchObject({ organizationId: 'org-a', currentStep: 3, skippedSteps: [2], complete: false, payrollEntitled: false });
+    expect(setup.completedSteps).not.toContain(2);
+    expect(prisma.organization.findFirst).toHaveBeenCalledWith(expect.objectContaining({ where: { id: 'org-a', deletedAt: null } }));
+  });
+
+  it('persists setup navigation and skipped steps only for an organization administrator', async () => {
+    const settings = { __setupWizard: { currentStep: 1, skippedSteps: [], reviewedSteps: [], updatedAt: null, completedAt: null } };
+    prisma.organizationMembership.findFirst.mockResolvedValue({ role: { key: 'org_admin', permissions: [] }, organization: { id: 'org-a', name: 'Acme', settings } });
+    prisma.organization.findFirst.mockResolvedValue({ id: 'org-a', name: 'Acme', settings, _count: { branches: 0, departments: 0, designations: 0, shifts: 0, holidays: 0, leaveTypes: 0, employeeProfiles: 0, documentTypes: 0, policies: 0, memberships: 1 }, emailConfiguration: null });
+    prisma.tenantSubscription.findUnique.mockResolvedValue(null);
+    prisma.organization.update.mockResolvedValue({});
+    prisma.auditLog.create.mockResolvedValue({});
+    await service.updateSetupWizard('org-a', 'admin-a', 'org_admin', { currentStep: 2, skipStep: 1 });
+    expect(prisma.organization.update).toHaveBeenCalledWith(expect.objectContaining({ where: { id: 'org-a' }, data: { settings: expect.objectContaining({ __setupWizard: expect.objectContaining({ currentStep: 2, skippedSteps: [1] }) }) } }));
+    expect(prisma.auditLog.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ organizationId: 'org-a', action: 'setup_wizard.progress.update' }) }));
+    prisma.organizationMembership.findFirst.mockResolvedValue({ role: { key: 'hr_manager', permissions: [{ permission: { key: 'settings.hr.manage' } }] }, organization: { id: 'org-a', name: 'Acme', settings } });
+    await expect(service.updateSetupWizard('org-a', 'hr-user', 'hr_manager', { currentStep: 1 })).rejects.toBeInstanceOf(ForbiddenException);
   });
 
   it('limits HR manager writes to a field backed by the assigned permission', async () => {

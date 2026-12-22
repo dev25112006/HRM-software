@@ -23,7 +23,7 @@ import { UpdateStatusDto } from './dto/update-status.dto';
 import { EmployeeArchiveDto } from './dto/employee-archive.dto';
 import { QueryEmployeesDto } from './dto/query-employees.dto';
 import { UpdateOwnProfileDto } from './dto/update-own-profile.dto';
-import { CreateBranchDto, CreateDesignationDto } from './dto/employee-profile-details.dto';
+import { CreateBranchDto, CreateDesignationDto, UpdateBranchDto } from './dto/employee-profile-details.dto';
 import { CreateEmployeeProfileOptionDto } from './dto/employee-profile-option.dto';
 import { Permissions } from '../auth/decorators/permissions.decorator';
 
@@ -89,6 +89,18 @@ export class EmployeesController {
   @Permissions('employees.create')
   createBranch(@Req() req: AuthenticatedRequest, @Body() dto: CreateBranchDto) {
     return this.service.createBranch(req.user as JwtPayload, dto);
+  }
+
+  @Get('branches/management')
+  @Permissions('employees.update')
+  listBranchDetails(@Req() req: AuthenticatedRequest) {
+    return this.service.listBranchDetails(req.user as JwtPayload);
+  }
+
+  @Patch('branches/:id')
+  @Permissions('employees.update')
+  updateBranch(@Req() req: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string, @Body() dto: UpdateBranchDto) {
+    return this.service.updateBranch(req.user as JwtPayload, id, dto);
   }
 
   @Post('designations')

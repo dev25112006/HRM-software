@@ -18,6 +18,16 @@ import { UploadedFile } from '../common/uploaded-file';
 
 export const PROFILE_PHOTO_MAX_BYTES = 5 * 1024 * 1024;
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+const SETUP_STEP_COUNT = 10;
+
+type SetupWizardProgress = {
+  currentStep: number;
+  skippedSteps: number[];
+  reviewedSteps: number[];
+  dismissed: boolean;
+  updatedAt: string;
+  completedAt: string | null;
+};
 
 function matchesImageSignature(file: UploadedFile): boolean {
   if (file.mimetype === 'image/png') return file.buffer.length >= PNG_SIGNATURE.length && file.buffer.subarray(0, PNG_SIGNATURE.length).equals(PNG_SIGNATURE);
@@ -382,6 +392,116 @@ export class SettingsService {
     }
 
     return {};
+  }
+
+  async getSetupWizard(organizationId: string, userId: string, role: string | null) {
+    if (role === 'platform_admin') throw new ForbiddenException('Organization setup is available to organization administrators');
+    const membership = await this.getAuthorizedMembership(organizationId, userId);
+    if (membership.role?.key !== 'org_admin') throw new ForbiddenException('Only organization administrators can manage setup readiness');
+
+    const organization = await this.prisma.organization.findFirst({
+      where: { id: organizationId, deletedAt: null },
+      select: {
+        id: true, name: true, email: true, settings: true,
+        _count: { select: { branches: true, departments: true, designations: true, shifts: true, holidays: true, leaveTypes: true, employeeProfiles: true, documentTypes: true, policies: true, memberships: true } },
+        emailConfiguration: { select: { notificationSettings: true } },
+      },
+    });
+    if (!organization) throw new NotFoundException('Organization not found');
+    const settings = this.getSettingsObject(organization.settings);
+    const emailConfig = organization.emailConfiguration?.notificationSettings;
+    const emailSettings = emailConfig && typeof emailConfig === 'object' && !Array.isArray(emailConfig)
+      ? emailConfig as Record<string, unknown> : {};
+    const emailReadiness = emailSettings.__emailReadiness && typeof emailSettings.__emailReadiness === 'object' && !Array.isArray(emailSettings.__emailReadiness)
+      ? emailSettings.__emailReadiness as Record<string, unknown> : {};
+    const subscription = await this.prisma.tenantSubscription.findUnique({ where: { organizationId }, select: { entitlements: true, plan: { select: { entitlements: true } } } });
+    const entitlement = subscription?.entitlements ?? subscription?.plan?.entitlements;
+    const modules = entitlement && typeof entitlement === 'object' && !Array.isArray(entitlement) && 'modules' in entitlement ? entitlement.modules : [];
+    const payrollEntitled = Array.isArray(modules) && modules.some((module) => typeof module === 'string' && ['payroll', 'payroll-management'].includes(module));
+    const isIndia = typeof settings.companyCountry === 'string' && ['india', 'भारत'].includes(settings.companyCountry.trim().toLowerCase());
+    const companyComplete = Boolean(organization.name.trim() && settings.companyAddress && settings.companyCountry && settings.timezone && settings.currency && (!isIndia || settings.timezone === 'Asia/Kolkata'));
+    const emailReady = Boolean(emailReadiness.connectionVerifiedAt && emailReadiness.testAcceptedAt && emailReadiness.testDeliveredAt && emailReadiness.senderDomainVerified === true && emailReadiness.spfVerified === true && emailReadiness.dkimVerified === true && emailReadiness.dmarcStatus === 'record_found');
+    const complete = [
+      companyComplete,
+      organization._count.branches > 0 && organization._count.departments > 0,
+      organization._count.shifts > 0 && organization._count.holidays > 0,
+      organization._count.leaveTypes > 0,
+      !payrollEntitled || (settings.payrollPaymentDay !== undefined && settings.payrollConfiguration === true),
+      emailReady,
+      false,
+      false,
+      organization._count.documentTypes > 0 && organization._count.policies > 0,
+      false,
+    ];
+    const stored = settings.__setupWizard && typeof settings.__setupWizard === 'object' && !Array.isArray(settings.__setupWizard)
+      ? settings.__setupWizard as Partial<SetupWizardProgress> : {};
+    const reviewedSteps = Array.isArray(stored.reviewedSteps) ? stored.reviewedSteps.filter((step): step is number => Number.isInteger(step) && step >= 1 && step <= SETUP_STEP_COUNT) : [];
+    complete[6] = organization._count.employeeProfiles > 0 || reviewedSteps.includes(7);
+    complete[7] = organization._count.memberships > 1 || reviewedSteps.includes(8);
+    complete[9] = complete.slice(0, 9).every(Boolean);
+    const completedSteps = complete.flatMap((isComplete, index) => isComplete ? [index + 1] : []);
+    const skippedSteps = Array.isArray(stored.skippedSteps) ? stored.skippedSteps.filter((step): step is number => Number.isInteger(step) && step >= 1 && step <= SETUP_STEP_COUNT) : [];
+    const currentStep = Number.isInteger(stored.currentStep) && stored.currentStep! >= 1 && stored.currentStep! <= SETUP_STEP_COUNT ? stored.currentStep! : 1;
+    const allComplete = completedSteps.length === SETUP_STEP_COUNT;
+    return {
+      organizationId: organization.id,
+      currentStep: allComplete ? SETUP_STEP_COUNT : currentStep,
+      completedSteps,
+      skippedSteps,
+      reviewedSteps,
+      dismissed: stored.dismissed === true,
+      completionPercent: Math.round(completedSteps.length / SETUP_STEP_COUNT * 100),
+      complete: allComplete,
+      updatedAt: typeof stored.updatedAt === 'string' ? stored.updatedAt : null,
+      items: [
+        { step: 1, title: 'Company details', complete: complete[0], href: '/settings#business-settings', missing: complete[0] ? [] : ['Company name, address, country, timezone and currency'] },
+        { step: 2, title: 'Locations and departments', complete: complete[1], href: '/settings/locations', missing: complete[1] ? [] : ['At least one location and one department'] },
+        { step: 3, title: 'Shifts and holidays', complete: complete[2], href: '/attendance/shifts', missing: complete[2] ? [] : ['At least one shift and one holiday'] },
+        { step: 4, title: 'Leave configuration', complete: complete[3], href: '/leave/types', missing: complete[3] ? [] : ['At least one leave type'] },
+        { step: 5, title: 'Payroll and statutory setup', complete: complete[4], href: '/payroll', missing: complete[4] ? [] : ['Payroll payment day and statutory setup where entitled'] },
+        { step: 6, title: 'Email test', complete: complete[5], href: '/settings/email', missing: complete[5] ? [] : ['Verified sender, domain checks, successful connection, accepted and delivered test'] },
+        { step: 7, title: 'Import employees', complete: complete[6], href: '/employees', missing: complete[6] ? [] : ['Import employees or review the existing employee roster'] },
+        { step: 8, title: 'Invites and roles', complete: complete[7], href: '/settings/roles', missing: complete[7] ? [] : ['Review role access and add another organization member'] },
+        { step: 9, title: 'Documents and policies', complete: complete[8], href: '/documents', missing: complete[8] ? [] : ['Configure at least one document type and one company policy'] },
+        { step: 10, title: 'Go-live check', complete: complete[9], href: '/setup', missing: complete[9] ? [] : ['Resolve all required setup items'] },
+      ],
+      counts: organization._count,
+      payrollEntitled,
+    };
+  }
+
+  async updateSetupWizard(organizationId: string, userId: string, role: string | null, input: { currentStep?: number; skipStep?: number; reviewStep?: number; dismiss?: boolean }) {
+    if (role === 'platform_admin') throw new ForbiddenException('Organization setup is available to organization administrators');
+    const membership = await this.getAuthorizedMembership(organizationId, userId);
+    if (membership.role?.key !== 'org_admin') throw new ForbiddenException('Only organization administrators can manage setup readiness');
+    if (input.currentStep !== undefined && (!Number.isInteger(input.currentStep) || input.currentStep < 1 || input.currentStep > SETUP_STEP_COUNT)) throw new BadRequestException('Choose a setup step from 1 to 10');
+    for (const step of [input.skipStep, input.reviewStep]) if (step !== undefined && (!Number.isInteger(step) || step < 1 || step > SETUP_STEP_COUNT)) throw new BadRequestException('Choose a setup step from 1 to 10');
+    if (input.reviewStep !== undefined && ![7, 8].includes(input.reviewStep)) throw new BadRequestException('Only employee roster and role review can be confirmed manually');
+    const settings = this.getSettingsObject(membership.organization.settings);
+    const existing = settings.__setupWizard && typeof settings.__setupWizard === 'object' && !Array.isArray(settings.__setupWizard)
+      ? settings.__setupWizard as Partial<SetupWizardProgress> : {};
+    const skippedSteps = new Set(Array.isArray(existing.skippedSteps) ? existing.skippedSteps.filter(Number.isInteger) as number[] : []);
+    const reviewedSteps = new Set(Array.isArray(existing.reviewedSteps) ? existing.reviewedSteps.filter(Number.isInteger) as number[] : []);
+    if (input.skipStep !== undefined) skippedSteps.add(input.skipStep);
+    if (input.reviewStep !== undefined) { reviewedSteps.add(input.reviewStep); skippedSteps.delete(input.reviewStep); }
+    const next: SetupWizardProgress = {
+      currentStep: input.currentStep ?? existing.currentStep ?? 1,
+      skippedSteps: [...skippedSteps].filter((step) => step >= 1 && step <= SETUP_STEP_COUNT).sort((a, b) => a - b),
+      reviewedSteps: [...reviewedSteps].filter((step) => step >= 1 && step <= SETUP_STEP_COUNT).sort((a, b) => a - b),
+      dismissed: input.dismiss ?? existing.dismissed === true,
+      updatedAt: new Date().toISOString(),
+      completedAt: existing.completedAt ?? null,
+    };
+    await this.prisma.$transaction(async (tx) => {
+      await tx.organization.update({ where: { id: organizationId }, data: { settings: { ...settings, __setupWizard: next } as Prisma.InputJsonValue } });
+      await tx.auditLog.create({ data: { organizationId, userId, action: 'setup_wizard.progress.update', entityType: 'Organization', entityId: organizationId, newValues: { currentStep: next.currentStep, skippedSteps: next.skippedSteps, reviewedSteps: next.reviewedSteps } } });
+    });
+    const result = await this.getSetupWizard(organizationId, userId, role);
+    if (result.complete && !next.completedAt) {
+      next.completedAt = new Date().toISOString();
+      await this.prisma.organization.update({ where: { id: organizationId }, data: { settings: { ...settings, __setupWizard: next } as Prisma.InputJsonValue } });
+    }
+    return result;
   }
 
   async getOrganizationSettings(

@@ -306,6 +306,15 @@ export function AppShell({
 
         setUser(me);
         window.dispatchEvent(new CustomEvent('auth-user-locale', { detail: me.locale ?? 'en' }));
+        if (me.role === 'org_admin' && me.organization?.id && pathname === '/dashboard') {
+          try {
+            const response = await apiFetch('/settings/setup-wizard', { cache: 'no-store' });
+            if (response.ok) {
+              const setup = await response.json() as { complete?: boolean; dismissed?: boolean };
+              if (!cancelled && !setup.complete && !setup.dismissed) router.replace('/setup');
+            }
+          } catch { /* Setup availability must not block access to the application. */ }
+        }
 
       } catch (error) {
         if (cancelled) return;

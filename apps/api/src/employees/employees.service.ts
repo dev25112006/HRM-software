@@ -28,6 +28,7 @@ import {
   EmployeeProfileDetailsDto,
   CreateBranchDto,
   CreateDesignationDto,
+  UpdateBranchDto,
 } from "./dto/employee-profile-details.dto";
 import { CreateEmployeeProfileOptionDto } from "./dto/employee-profile-option.dto";
 import { CommerceService } from "../commerce/commerce.service";
@@ -2200,6 +2201,11 @@ export class EmployeesService {
     });
   }
 
+  async listBranchDetails(user: JwtPayload) {
+    const organizationId = this.getOrgId(user);
+    return this.prisma.branch.findMany({ where: { organizationId, deletedAt: null }, orderBy: { name: 'asc' }, select: { id: true, name: true, address: true, city: true, country: true, phone: true, email: true, isActive: true } });
+  }
+
   async listDesignations(user: JwtPayload) {
     const orgId = this.getOrgId(user);
     return this.prisma.designation.findMany({
@@ -2228,10 +2234,13 @@ export class EmployeesService {
         data: {
           organizationId,
           name,
+          address: dto.address?.trim() || null,
           city: dto.city?.trim() || null,
           country: dto.country?.trim() || null,
+          phone: dto.phone?.trim() || null,
+          email: dto.email?.trim().toLowerCase() || null,
         },
-        select: { id: true, name: true, city: true, country: true },
+        select: { id: true, name: true, address: true, city: true, country: true, phone: true, email: true },
       });
       await tx.auditLog.create({
         data: {
@@ -2245,6 +2254,28 @@ export class EmployeesService {
       });
       return branch;
     });
+  }
+
+  async updateBranch(user: JwtPayload, id: string, dto: UpdateBranchDto) {
+    const organizationId = this.getOrgId(user);
+    const current = await this.prisma.branch.findFirst({ where: { id, organizationId, deletedAt: null }, select: { id: true } });
+    if (!current) throw new NotFoundException('Location not found in this organization');
+    const name = dto.name?.normalize('NFKC').trim().replace(/\s+/g, ' ');
+    if (name) {
+      const duplicate = await this.prisma.branch.findFirst({ where: { organizationId, deletedAt: null, id: { not: id }, name: { equals: name, mode: 'insensitive' } }, select: { id: true } });
+      if (duplicate) throw new ConflictException('A location with this name already exists');
+    }
+    const updated = await this.prisma.branch.update({ where: { id }, data: {
+      name: name || undefined,
+      address: dto.address === undefined ? undefined : dto.address?.trim() || null,
+      city: dto.city === undefined ? undefined : dto.city?.trim() || null,
+      country: dto.country === undefined ? undefined : dto.country?.trim() || null,
+      phone: dto.phone === undefined ? undefined : dto.phone?.trim() || null,
+      email: dto.email === undefined ? undefined : dto.email?.trim().toLowerCase() || null,
+      isActive: dto.isActive,
+    }, select: { id: true, name: true, address: true, city: true, country: true, phone: true, email: true, isActive: true } });
+    await this.prisma.auditLog.create({ data: { userId: user.sub, organizationId, action: 'employee.branch.update', entityType: 'Branch', entityId: id, newValues: { changedFields: Object.keys(dto).sort() } } });
+    return updated;
   }
 
   async createDesignation(user: JwtPayload, dto: CreateDesignationDto) {

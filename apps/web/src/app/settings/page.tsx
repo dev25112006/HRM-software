@@ -25,7 +25,7 @@ const settingsGroups: { name: string; accent: string; entries: SettingsEntry[] }
     { name: 'Notifications', scope: 'organization', permission: 'settings.hr.manage' }, { name: 'Connected Apps', scope: 'organization', permission: ['employees.view', 'attendance.view', 'leave.view', 'reports.view'] },
   ] },
   { name: 'Website Settings', accent: 'bg-sky-50 text-sky-700 dark:bg-sky-950/30 dark:text-sky-300', entries: [
-    { name: 'Business Settings', scope: 'organization', permission: 'settings.organization.view' }, { name: 'SEO Settings', scope: 'organization', permission: 'settings.hr.manage' },
+    { name: 'Business Settings', anchor: 'business-settings', scope: 'organization', permission: 'settings.organization.view' }, { name: 'SEO Settings', scope: 'organization', permission: 'settings.hr.manage' },
     { name: 'Localization', scope: 'organization', permission: 'settings.hr.manage' }, { name: 'Prefixes', scope: 'organization', permission: 'settings.hr.manage' },
     { name: 'Preferences', scope: 'organization', permission: 'settings.hr.manage' }, { name: 'Appearance', scope: 'personal' },
     { name: 'Language', scope: 'organization', permission: 'settings.hr.manage' }, { name: 'Authentication Settings', scope: 'organization', permission: 'settings.hr.manage' },
