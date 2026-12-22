@@ -498,6 +498,43 @@ describe('PlatformService', () => {
     expect(prisma.tenantSubscription.upsert).not.toHaveBeenCalled();
   });
 
+  it('only accepts a current positive recurring INR catalog price when assigning an active subscription', async () => {
+    prisma.user.findUnique.mockResolvedValue({ id: 'platform-user', isActive: true, platformRole: { scope: 'PLATFORM', permissions: [{ permission: { key: 'platform.tenants.manage' } }] } });
+    prisma.organization.findFirst.mockResolvedValue({ id: 'org-1' });
+    prisma.subscriptionPlan.findFirst.mockResolvedValue({ id: 'plan-1', key: 'professional', entitlements: { maxUsers: 15, maxEmployees: 15, perUserMonthlyFeeMinor: 4900 } });
+    prisma.planPrice.findFirst.mockResolvedValue(null);
+
+    await expect(service.assignSubscription(platformUser, 'org-1', { planKey: 'professional', priceId: 'one-time-usd-price', status: 'ACTIVE' })).rejects.toThrow('Select an active price for the chosen plan');
+    expect(prisma.planPrice.findFirst).toHaveBeenCalledWith({ where: { id: 'one-time-usd-price', planId: 'plan-1', isActive: true, amountMinor: { gt: 0 }, currency: 'INR', billingInterval: { in: ['MONTHLY', 'YEARLY'] } } });
+    expect(prisma.tenantSubscription.upsert).not.toHaveBeenCalled();
+  });
+
+  it('does not allow status-only activation without a valid recurring price', async () => {
+    prisma.user.findUnique.mockResolvedValue({ id: 'platform-user', isActive: true, platformRole: { scope: 'PLATFORM', permissions: [{ permission: { key: 'platform.tenants.manage' } }] } });
+    prisma.tenantSubscription.findUnique.mockResolvedValue({ id: 'sub-1', status: 'SUSPENDED', plan: { name: 'Professional', entitlements: { maxUsers: 15, maxEmployees: 15 } }, price: null, endsAt: null });
+
+    await expect(service.updateSubscriptionStatus(platformUser, 'org-1', 'ACTIVE')).rejects.toThrow('A valid INR monthly or yearly plan price is required');
+    expect(prisma.tenantSubscription.update).not.toHaveBeenCalled();
+    expect(prisma.auditLog.create).not.toHaveBeenCalled();
+  });
+
+  it('rechecks seat and employee limits on status-only activation', async () => {
+    prisma.user.findUnique.mockResolvedValue({ id: 'platform-user', isActive: true, platformRole: { scope: 'PLATFORM', permissions: [{ permission: { key: 'platform.tenants.manage' } }] } });
+    prisma.tenantSubscription.findUnique.mockResolvedValue({ id: 'sub-1', status: 'SUSPENDED', plan: { name: 'Professional', entitlements: { maxUsers: 15, maxEmployees: 15 } }, price: { amountMinor: 50000, currency: 'INR', billingInterval: 'MONTHLY' }, endsAt: null });
+    jest.spyOn((service as any).planEntitlementService, 'countBillableUsers').mockResolvedValue(16);
+
+    await expect(service.updateSubscriptionStatus(platformUser, 'org-1', 'ACTIVE')).rejects.toThrow('has 16 registered users and the plan allows 15');
+    expect(prisma.tenantSubscription.update).not.toHaveBeenCalled();
+  });
+
+  it('blocks status-only reactivation after the stored renewal date', async () => {
+    prisma.user.findUnique.mockResolvedValue({ id: 'platform-user', isActive: true, platformRole: { scope: 'PLATFORM', permissions: [{ permission: { key: 'platform.tenants.manage' } }] } });
+    prisma.tenantSubscription.findUnique.mockResolvedValue({ id: 'sub-1', status: 'PAST_DUE', plan: { name: 'Professional', entitlements: { maxUsers: 15, maxEmployees: 15 } }, price: { amountMinor: 50000, currency: 'INR', billingInterval: 'MONTHLY' }, endsAt: new Date(Date.now() - 1000) });
+
+    await expect(service.updateSubscriptionStatus(platformUser, 'org-1', 'ACTIVE')).rejects.toThrow('Complete a verified renewal before activating it');
+    expect(prisma.tenantSubscription.update).not.toHaveBeenCalled();
+  });
+
   it('creates a platform invitation and returns a token in non-production', async () => {
     const platformUser = { sub: 'platform-user', permissions: [] };
     prisma.user.findUnique.mockResolvedValue({ id: 'platform-user', isActive: true, platformRole: { scope: 'PLATFORM', permissions: [{ permission: { key: 'platform.users.manage' } }] } });

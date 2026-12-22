@@ -679,7 +679,7 @@ export class PlatformService {
     if (!plan || !['professional', 'enterprise'].includes(plan.key.toLowerCase())) throw new NotFoundException('Professional or Enterprise subscription plan not found');
     const status = dto.status ?? 'TRIAL';
     const price = dto.priceId
-      ? await this.prisma.planPrice.findFirst({ where: { id: dto.priceId, planId: plan.id, isActive: true } })
+      ? await this.prisma.planPrice.findFirst({ where: { id: dto.priceId, planId: plan.id, isActive: true, amountMinor: { gt: 0 }, currency: 'INR', billingInterval: { in: ['MONTHLY', 'YEARLY'] } } })
       : null;
     if (dto.priceId && !price) throw new BadRequestException('Select an active price for the chosen plan');
     if (status === 'ACTIVE' && !price) throw new BadRequestException('Select an active plan price before activating a subscription');
@@ -740,13 +740,30 @@ export class PlatformService {
     await this.assertAccess(user, 'platform.tenants.manage');
     const allowed = Object.values(SubscriptionStatus);
     if (!allowed.includes(status as SubscriptionStatus)) throw new BadRequestException('Invalid subscription status');
-    const existing = await this.prisma.tenantSubscription.findUnique({ where: { organizationId } });
-    if (!existing) throw new NotFoundException('Subscription not found');
-    const updated = await this.prisma.tenantSubscription.update({ where: { organizationId }, data: { status: status as SubscriptionStatus } });
-    await this.prisma.auditLog.create({
-      data: { userId: user.sub, organizationId, action: 'platform.subscription.status.update', entityType: 'TenantSubscription', entityId: updated.id, oldValues: { status: existing.status } as Prisma.InputJsonValue, newValues: { status: updated.status } as Prisma.InputJsonValue },
+    return this.prisma.$transaction(async (tx) => {
+      const existing = await tx.tenantSubscription.findUnique({ where: { organizationId }, include: { plan: true, price: true } });
+      if (!existing) throw new NotFoundException('Subscription not found');
+      if (status === SubscriptionStatus.ACTIVE) {
+        if (!existing.price || existing.price.amountMinor <= 0 || existing.price.currency !== 'INR' || !['MONTHLY', 'YEARLY'].includes(existing.price.billingInterval)) {
+          throw new BadRequestException('A valid INR monthly or yearly plan price is required before activating this subscription.');
+        }
+        if (existing.endsAt && existing.endsAt <= new Date()) {
+          throw new BadRequestException('This subscription has reached its renewal date. Complete a verified renewal before activating it.');
+        }
+        const entitlements = existing.entitlements ?? existing.plan.entitlements;
+        const registeredUsers = await this.planEntitlementService.countBillableUsers(tx, organizationId);
+        const userLimit = getConfiguredUserLimit(entitlements);
+        if (userLimit !== null && registeredUsers > userLimit) throw new BadRequestException(`Cannot activate ${existing.plan.name}: this workspace has ${registeredUsers} registered users and the plan allows ${userLimit}.`);
+        const employeeCount = await this.planEntitlementService.countBillableEmployees(tx, organizationId);
+        const employeeLimit = getConfiguredEmployeeLimit(entitlements);
+        if (employeeLimit !== null && employeeCount > employeeLimit) throw new BadRequestException(`Cannot activate ${existing.plan.name}: this workspace has ${employeeCount} employees and the plan allows ${employeeLimit}.`);
+      }
+      const updated = await tx.tenantSubscription.update({ where: { organizationId }, data: { status: status as SubscriptionStatus } });
+      await tx.auditLog.create({
+        data: { userId: user.sub, organizationId, action: 'platform.subscription.status.update', entityType: 'TenantSubscription', entityId: updated.id, oldValues: { status: existing.status } as Prisma.InputJsonValue, newValues: { status: updated.status } as Prisma.InputJsonValue },
+      });
+      return updated;
     });
-    return updated;
   }
 
   async getPlatformMe(user: JwtPayload) {
