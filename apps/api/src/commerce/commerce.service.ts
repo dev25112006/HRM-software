@@ -6,6 +6,7 @@ import { ProvisioningService } from '../provisioning/provisioning.service';
 import { randomToken, sha256 } from '../auth/crypto';
 import { getSubscriptionLifecycle } from '../auth/subscription-lifecycle';
 import { PayuFields, payuCommandHash, payuRequestHash, payuResponseHash, safelyMatchesPayuHash } from './payu-hash';
+import { isPlan2SalesEnabled } from './approved-pricing';
 import { assertSellablePlan, validatePlanEntitlements } from '../platform/plan-configuration';
 import { calculateBillingTotalMinor, getConfiguredEmployeeLimit, getConfiguredUserLimit, getPerUserMonthlyFeeMinor } from '../platform/subscription-billing';
 import { findLatestPlanChange, parseScheduledDowngrade } from '../platform/scheduled-plan-change';
@@ -299,6 +300,7 @@ export class CommerceService implements OnModuleInit, OnModuleDestroy {
   async createOrder(input: NewOrder, idempotencyKey: string) {
     const key = idempotencyKey.trim();
     if (key.length < 8 || key.length > 120) throw new BadRequestException('INVALID_IDEMPOTENCY_KEY');
+    if (input.planKey.trim().toLowerCase() === 'enterprise' && !isPlan2SalesEnabled()) throw new ForbiddenException('PLAN_2_SALES_PENDING_OWNER_CLEARANCE');
     if (input.productSlug !== 'hrm' || !['professional', 'enterprise'].includes(input.planKey.toLowerCase()) || !['MONTHLY', 'YEARLY'].includes(input.interval) || input.currency.toUpperCase() !== 'INR') throw new BadRequestException('Only monthly or yearly INR Professional and Enterprise subscriptions are available');
     const existing = await this.prisma.commerceOrder.findUnique({ where: { idempotencyKey: key } });
     const requestHash = createHash('sha256').update(JSON.stringify({ ...input, ownerEmail: input.ownerEmail.trim().toLowerCase(), currency: input.currency.toUpperCase() })).digest('hex');
@@ -347,6 +349,7 @@ export class CommerceService implements OnModuleInit, OnModuleDestroy {
     input: { planKey: string; priceId: string; interval: 'MONTHLY' | 'YEARLY'; action: SubscriptionCheckoutAction },
     suppliedIdempotencyKey?: string,
   ) {
+    if (input.planKey.trim().toLowerCase() === 'enterprise' && !isPlan2SalesEnabled()) throw new ForbiddenException('PLAN_2_SALES_PENDING_OWNER_CLEARANCE');
     if (!user.orgId || !['org_admin', 'hr_manager'].includes(user.role ?? '') || !user.permissions.includes('subscriptions.billing.manage')) {
       throw new ForbiddenException('SUBSCRIPTION_BILLING_PERMISSION_REQUIRED');
     }
@@ -660,6 +663,8 @@ export class CommerceService implements OnModuleInit, OnModuleDestroy {
     if (!order) throw new NotFoundException('ORDER_NOT_FOUND');
     if (createHash('sha256').update(accessToken).digest('hex') !== order.accessTokenHash) throw new UnauthorizedException();
     if (order.status !== CommerceOrderStatus.PENDING_PAYMENT) throw new ConflictException('ORDER_NOT_PAYABLE');
+    const planSnapshot = order.planSnapshot as { planKey?: string } | null;
+    if (planSnapshot?.planKey?.toLowerCase() === 'enterprise' && !isPlan2SalesEnabled()) throw new ForbiddenException('PLAN_2_SALES_PENDING_OWNER_CLEARANCE');
     const mode = process.env.PAYMENT_PROVIDER_MODE ?? 'sandbox';
     if (order.organizationId && mode !== 'payu') throw new BadRequestException('PAYU_REQUIRED_FOR_SUBSCRIPTION_PAYMENT');
     if (mode === 'disabled') throw new BadRequestException('PAYMENT_PROVIDER_DISABLED');
@@ -906,6 +911,7 @@ export class CommerceService implements OnModuleInit, OnModuleDestroy {
     }
     const catalogPrice = await tx.planPrice.findUnique({ where: { id: snapshot.priceId } });
     const targetPlanRecord = await tx.subscriptionPlan.findUnique({ where: { id: snapshot.planId } });
+    if (targetPlanRecord?.key?.toLowerCase() === 'enterprise' && !isPlan2SalesEnabled()) throw new ConflictException('PLAN_2_SALES_PENDING_OWNER_CLEARANCE');
     if (!catalogPrice || catalogPrice.planId !== snapshot.planId || catalogPrice.amountMinor !== snapshot.catalogAmountMinor ||
       catalogPrice.currency !== snapshot.currency || catalogPrice.billingInterval !== snapshot.billingInterval ||
       !targetPlanRecord || getPerUserMonthlyFeeMinor(targetPlanRecord.entitlements) !== snapshot.perUserMonthlyFeeMinor ||

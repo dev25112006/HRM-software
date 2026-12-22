@@ -11,8 +11,18 @@ describe('CommerceService payment webhook', () => {
   const originalSecret = process.env.PAYMENT_WEBHOOK_SECRET;
   const originalOrderSecret = process.env.ORDER_ACCESS_SECRET;
   const originalProviderMode = process.env.PAYMENT_PROVIDER_MODE;
+  const originalPlan2Sales = process.env.PLAN_2_SALES_ENABLED;
+
+  it('rejects Plan 2 orders and stale payment sessions while owner clearance gate is closed', async () => {
+    delete process.env.PLAN_2_SALES_ENABLED;
+    await expect(service.createOrder({ productSlug: 'hrm', planKey: 'enterprise', interval: 'YEARLY', currency: 'INR', organizationName: 'Test org', organizationSlug: 'test-org', ownerName: 'Test owner', ownerEmail: 'owner@example.test' }, 'idempotency-key-1')).rejects.toThrow('PLAN_2_SALES_PENDING_OWNER_CLEARANCE');
+    const accessToken = 'a'.repeat(40);
+    prisma.commerceOrder.findUnique.mockResolvedValue({ id: 'order-1', accessTokenHash: createHash('sha256').update(accessToken).digest('hex'), status: CommerceOrderStatus.PENDING_PAYMENT, planSnapshot: { planKey: 'enterprise' } });
+    await expect(service.createPaymentSession('order-1', accessToken)).rejects.toThrow('PLAN_2_SALES_PENDING_OWNER_CLEARANCE');
+  });
 
   beforeEach(() => {
+    process.env.PLAN_2_SALES_ENABLED = 'true';
     process.env.PAYMENT_WEBHOOK_SECRET = secret;
     process.env.ORDER_ACCESS_SECRET = secret;
     prisma = { commercePayment: { findUnique: jest.fn() }, commerceOrder: { findUnique: jest.fn() }, commerceOutbox: { findUnique: jest.fn(), update: jest.fn() }, subscriptionPlan: { findFirst: jest.fn() }, user: { findUnique: jest.fn() }, commerceCustomer: { upsert: jest.fn() }, $transaction: jest.fn(), $queryRaw: jest.fn().mockResolvedValue([]) };
@@ -23,6 +33,7 @@ describe('CommerceService payment webhook', () => {
     if (originalSecret === undefined) delete process.env.PAYMENT_WEBHOOK_SECRET; else process.env.PAYMENT_WEBHOOK_SECRET = originalSecret;
     if (originalOrderSecret === undefined) delete process.env.ORDER_ACCESS_SECRET; else process.env.ORDER_ACCESS_SECRET = originalOrderSecret;
     if (originalProviderMode === undefined) delete process.env.PAYMENT_PROVIDER_MODE; else process.env.PAYMENT_PROVIDER_MODE = originalProviderMode;
+    if (originalPlan2Sales === undefined) delete process.env.PLAN_2_SALES_ENABLED; else process.env.PLAN_2_SALES_ENABLED = originalPlan2Sales;
   });
 
   function signed(event: Record<string, unknown>, at = Math.floor(Date.now() / 1000)) {

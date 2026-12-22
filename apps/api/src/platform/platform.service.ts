@@ -6,6 +6,7 @@ import { PlanEntitlementService } from './plan-entitlement.service';
 import { assertSellablePlan, validatePlanEntitlements } from './plan-configuration';
 import { findLatestPlanChange, parseScheduledDowngrade } from './scheduled-plan-change';
 import { CommerceService } from '../commerce/commerce.service';
+import { isPlan2SalesEnabled } from '../commerce/approved-pricing';
 import { CreateManualWorkspaceDto, CreateProvisionedAdminDto } from './dto/manual-provisioning.dto';
 import { ProvisioningService } from '../provisioning/provisioning.service';
 import { AuthService } from '../auth/auth.service';
@@ -677,6 +678,7 @@ export class PlatformService {
     if (!organization) throw new NotFoundException('Organization not found');
     const plan = await this.prisma.subscriptionPlan.findFirst({ where: { key: dto.planKey, isActive: true } });
     if (!plan || !['professional', 'enterprise'].includes(plan.key.toLowerCase())) throw new NotFoundException('Professional or Enterprise subscription plan not found');
+    if (plan.key.toLowerCase() === 'enterprise' && !isPlan2SalesEnabled()) throw new ForbiddenException('PLAN_2_SALES_PENDING_OWNER_CLEARANCE');
     const status = dto.status ?? 'TRIAL';
     const price = dto.priceId
       ? await this.prisma.planPrice.findFirst({ where: { id: dto.priceId, planId: plan.id, isActive: true, amountMinor: { gt: 0 }, currency: 'INR', billingInterval: { in: ['MONTHLY', 'YEARLY'] } } })
@@ -743,6 +745,7 @@ export class PlatformService {
     return this.prisma.$transaction(async (tx) => {
       const existing = await tx.tenantSubscription.findUnique({ where: { organizationId }, include: { plan: true, price: true } });
       if (!existing) throw new NotFoundException('Subscription not found');
+      if (status === SubscriptionStatus.ACTIVE && existing.plan.key.toLowerCase() === 'enterprise' && !isPlan2SalesEnabled()) throw new ForbiddenException('PLAN_2_SALES_PENDING_OWNER_CLEARANCE');
       if (status === SubscriptionStatus.ACTIVE) {
         if (!existing.price || existing.price.amountMinor <= 0 || existing.price.currency !== 'INR' || !['MONTHLY', 'YEARLY'].includes(existing.price.billingInterval)) {
           throw new BadRequestException('A valid INR monthly or yearly plan price is required before activating this subscription.');
