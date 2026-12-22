@@ -384,7 +384,8 @@ export class EmailService implements OnModuleInit, OnModuleDestroy {
     const provider = (details as typeof details & { provider?: string }).provider;
     const providerLabel = provider === 'RESEND' ? 'Resend' : provider ?? 'Email provider';
     if (provider === 'SMTP' && (details.errorCode.includes('AUTH') || details.smtpResponseCode === 535)) return 'SMTP authentication failed. Check the saved SMTP username and password.';
-    if (details.errorCode.includes('AUTH') || details.providerStatus === 401 || details.providerStatus === 403) return provider === 'SMTP' ? 'SMTP authentication failed. Check the saved SMTP username and password.' : 'Resend API authentication failed. Check the saved API key and its permissions.';
+    if (details.errorCode.includes('AUTH') || details.providerStatus === 401) return provider === 'SMTP' ? 'SMTP authentication failed. Check the saved SMTP username and password.' : 'Resend API authentication failed. Check the saved API key and its permissions.';
+    if (provider === 'RESEND' && details.providerStatus === 403) return details.responseText || 'Resend denied this request. Check sending permissions, domain verification, and sandbox recipient restrictions.';
     if (details.errorCode.includes('SENDER_DOMAIN_UNVERIFIED') || /domain.*verified|verified.*domain|sender.*domain/i.test(details.responseText ?? '')) return 'Resend rejected the sender. Verify the sender domain in Resend and use an address on that domain.';
     if (details.providerStatus === 429) return `${providerLabel} rate limit reached. The message will be retried automatically.`;
     if (details.providerStatus && details.providerStatus >= 500) return `${providerLabel} is temporarily unavailable. The message will be retried automatically.`;
@@ -474,6 +475,10 @@ export class EmailService implements OnModuleInit, OnModuleDestroy {
         const result = await response.json() as { data?: Array<{ name?: string; status?: string; capabilities?: { sending?: string }; records?: Array<{ record?: string; status?: string; name?: string; type?: string; value?: string; ttl?: string; priority?: number }> }> };
         const senderDomain = config.senderEmail.split('@').pop()?.toLowerCase();
         const domain = result.data?.find((entry) => entry.name?.toLowerCase() === senderDomain);
+        if (config.senderEmail.toLowerCase() === 'onboarding@resend.dev') {
+          await this.persistReadiness(actor.orgId!, { connectionVerifiedAt: new Date().toISOString(), provider: 'RESEND', senderDomain: 'resend.dev', senderDomainVerified: false, spfVerified: false, dkimVerified: false, dmarcStatus: 'not_checked' });
+          return { verified: true, message: 'Resend API key authenticated. The saved sender is Resend sandbox mode; sending is limited to the explicitly allowlisted Resend account email. This does not verify production domain readiness.', apiKeyAuthenticated: true, sandbox: true, domainVerified: false };
+        }
         const dnsRecords = (domain?.records ?? []).filter((record) => ['SPF', 'DKIM'].includes(record.record?.toUpperCase() ?? '')).map((record) => ({ record: record.record ?? 'unknown', name: record.name ?? '', type: record.type ?? '', value: record.value ?? '', status: record.status ?? 'unknown', ttl: record.ttl ?? null, priority: typeof record.priority === 'number' ? record.priority : null }));
         await this.persistReadiness(actor.orgId!, { connectionVerifiedAt: new Date().toISOString(), provider: 'RESEND', senderDomain, senderDomainVerified: Boolean(domain?.status?.toLowerCase() === 'verified' && domain.capabilities?.sending?.toLowerCase() !== 'disabled'), dnsRecords });
         if (!domain || domain.status?.toLowerCase() !== 'verified' || domain.capabilities?.sending?.toLowerCase() === 'disabled') {
@@ -518,9 +523,10 @@ export class EmailService implements OnModuleInit, OnModuleDestroy {
     const requestKey = suppliedIdempotencyKey.trim();
     if (requestKey.length < 8 || requestKey.length > 120) throw new BadRequestException('Email test idempotency key is invalid.');
     const normalizedRecipient = recipient.trim().toLowerCase();
+    const configuredTestRecipients = (process.env.EMAIL_TEST_RECIPIENT_ALLOWLIST ?? '').split(',').map((value) => value.trim().toLowerCase()).filter(Boolean);
     const allowedRecipients = new Set([
       actor.email?.trim().toLowerCase(),
-      ...(process.env.EMAIL_TEST_RECIPIENT_ALLOWLIST ?? '').split(',').map((value) => value.trim().toLowerCase()),
+      ...configuredTestRecipients,
     ].filter((value): value is string => Boolean(value)));
     if (!allowedRecipients.has(normalizedRecipient)) throw new ForbiddenException('Test messages may only be sent to the signed-in administrator or an explicitly authorized QA mailbox.');
     const idempotencyKey = `email-test:${createHash('sha256').update(`${actor.orgId}:${requestKey}`).digest('hex')}`;
@@ -532,8 +538,12 @@ export class EmailService implements OnModuleInit, OnModuleDestroy {
     }
     const effectiveConfig = await this.organizationConfig(actor.orgId);
     if (!effectiveConfig) throw new ServiceUnavailableException('Configure an email provider before sending a test message.');
-    const verification = await this.verifyConnection(actor);
-    if (!verification.verified) throw new BadRequestException(verification.diagnostic?.message || 'Email provider configuration could not be verified.');
+    const sandbox = effectiveConfig.provider === 'RESEND' && effectiveConfig.senderEmail.toLowerCase() === 'onboarding@resend.dev';
+    if (sandbox && !configuredTestRecipients.includes(normalizedRecipient)) throw new ForbiddenException('Resend sandbox tests may only use the explicitly configured verified Resend account email in EMAIL_TEST_RECIPIENT_ALLOWLIST.');
+    if (!sandbox) {
+      const verification = await this.verifyConnection(actor);
+      if (!verification.verified) throw new BadRequestException(verification.diagnostic?.message || 'Email provider configuration could not be verified.');
+    }
     const org = await this.prisma.organization.findUnique({ where: { id: actor.orgId! }, select: { name: true } });
     const id = randomUUID();
     const payload = this.render('account_access', { companyName: org?.name || 'People Pilot', employeeName: 'Administrator', loginEmail: normalizedRecipient, activationUrl: this.appUrl('/login'), loginUrl: this.appUrl('/login') });

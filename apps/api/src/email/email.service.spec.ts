@@ -389,6 +389,7 @@ describe('EmailService', () => {
 
   it.each([
     [401, { name: 'invalid_api_key', message: 'Invalid API key' }, true, 'Resend API authentication failed.'],
+    [403, { name: 'validation_error', message: 'Sandbox mode only allows the verified account recipient.' }, true, 'Sandbox mode only allows the verified account recipient.'],
     [422, { name: 'validation_error', message: 'Invalid recipient email' }, true, 'Resend rejected the recipient address.'],
     [429, { name: 'rate_limit_exceeded', message: 'Rate limit reached' }, false, 'Resend rate limit reached.'],
     [503, { name: 'application_error', message: 'Temporarily unavailable' }, false, 'Resend is temporarily unavailable.'],
