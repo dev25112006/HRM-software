@@ -1,5 +1,6 @@
 import { ForbiddenException } from '@nestjs/common';
-import { Prisma } from '@prisma/client';
+import { EmailNotificationStatus, Prisma } from '@prisma/client';
+import { createHmac } from 'node:crypto';
 import { EmailService } from './email.service';
 
 describe('EmailService', () => {
@@ -8,14 +9,14 @@ describe('EmailService', () => {
   const prisma: any = {
     organization: { findFirst: jest.fn().mockResolvedValue(null), update: jest.fn() },
     emailConfiguration: { findUnique: jest.fn().mockResolvedValue(null), upsert: jest.fn(), update: jest.fn() },
-    emailNotification: { upsert: jest.fn(), findMany: jest.fn(), findFirst: jest.fn(), updateMany: jest.fn(), update: jest.fn() },
+    emailNotification: { upsert: jest.fn(), create: jest.fn(), findUnique: jest.fn().mockResolvedValue(null), findMany: jest.fn(), findFirst: jest.fn(), updateMany: jest.fn(), update: jest.fn() },
     organizationInvitation: { findFirst: jest.fn() },
     emailDeliveryAttempt: { create: jest.fn() },
     auditLog: { create: jest.fn() },
     $queryRaw: jest.fn().mockResolvedValue([{ ready: true }]),
     $transaction: jest.fn((work: (client: unknown) => unknown) => typeof work === 'function' ? work(prisma) : Promise.all(work as unknown as Promise<unknown>[])),
   };
-  const admin = { sub: 'user-1', orgId: 'org-1', role: 'org_admin' } as any;
+  const admin = { sub: 'user-1', email: 'controlled@example.test', orgId: 'org-1', role: 'org_admin' } as any;
   beforeEach(() => {
     process.env.FILE_STORAGE_ENCRYPTION_KEY = key;
     process.env.PUBLIC_APP_URL = 'https://app.example.test';
@@ -147,24 +148,40 @@ describe('EmailService', () => {
     expect(client.emailNotification.upsert).toHaveBeenCalled();
   });
 
-  it('queues SYSTEM_TEST messages even when account-access invitations are disabled', async () => {
+  it('sends the test message immediately and records provider acceptance', async () => {
     prisma.organization.findUnique = jest.fn().mockResolvedValue({ name: 'Acme' });
-    prisma.emailConfiguration.findUnique.mockResolvedValue({ notificationSettings: { accountAccess: false } });
-    prisma.emailNotification.upsert.mockResolvedValue({ id: 'test-mail-1' });
+    prisma.emailNotification.create.mockResolvedValue({ id: 'test-mail-1' });
+    jest.spyOn(service as any, 'organizationConfig').mockResolvedValue({ provider: 'RESEND', apiKey: 'test-key', from: 'HR <hr@example.test>', senderEmail: 'hr@example.test' });
+    jest.spyOn(service, 'verifyConnection').mockResolvedValue({ verified: true, message: 'verified' } as any);
+    jest.spyOn(service as any, 'deliver').mockResolvedValue({ provider: 'RESEND', providerMessageId: 're-msg-1' });
 
-    await expect(service.sendTest(admin, 'controlled@example.test')).resolves.toMatchObject({ queued: true });
+    await expect(service.sendTest(admin, 'controlled@example.test', 'test-request-0001')).resolves.toMatchObject({ accepted: true, delivered: false, status: 'ACCEPTED', providerMessageId: 're-msg-1' });
 
-    expect(prisma.emailNotification.upsert).toHaveBeenCalledWith(expect.objectContaining({
-      create: expect.objectContaining({ category: 'SYSTEM_TEST', recipient: 'controlled@example.test' }),
+    expect(prisma.emailNotification.create).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ category: 'SYSTEM_TEST', recipient: 'controlled@example.test', status: 'PROCESSING' }),
     }));
+    expect(prisma.emailNotification.update).toHaveBeenCalledWith(expect.objectContaining({ where: { idempotencyKey: expect.stringMatching(/^email-test:/) }, data: expect.objectContaining({ status: 'SENT', providerMessageId: 're-msg-1' }) }));
+    expect(prisma.emailDeliveryAttempt.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ emailNotificationId: 'test-mail-1', providerMessageId: 're-msg-1' }) }));
   });
 
-  it('does not report a suppressed test message as queued', async () => {
-    prisma.organization.findUnique = jest.fn().mockResolvedValue({ name: 'Acme' });
-    jest.spyOn(service, 'enqueue').mockResolvedValueOnce(null);
+  it('does not send a test email to an unapproved recipient', async () => {
+    await expect(service.sendTest(admin, 'other@example.test', 'test-request-0002')).rejects.toThrow('explicitly authorized QA mailbox');
+    expect(prisma.emailNotification.create).not.toHaveBeenCalled();
+  });
 
-    await expect(service.sendTest(admin, 'controlled@example.test')).rejects.toThrow('not added to the email queue');
-    expect(prisma.auditLog.create).not.toHaveBeenCalled();
+  it('blocks customer invitation enqueue until production email readiness passes', async () => {
+    const previous = process.env.NODE_ENV;
+    process.env.NODE_ENV = 'production';
+    prisma.emailConfiguration.findUnique.mockResolvedValue({ notificationSettings: { __emailReadiness: { connectionVerifiedAt: null, testAcceptedAt: null } } });
+    try {
+      await expect(service.enqueue(prisma, { organizationId: 'org-1', recipient: 'employee@example.test', category: 'ACCOUNT_ACCESS', templateKey: 'account_access', idempotencyKey: 'invite-readiness:1', data: { companyName: 'Acme' } })).rejects.toMatchObject({ response: expect.objectContaining({ code: 'EMAIL_READINESS_REQUIRED' }) });
+      expect(prisma.emailNotification.upsert).not.toHaveBeenCalled();
+    } finally { if (previous === undefined) delete process.env.NODE_ENV; else process.env.NODE_ENV = previous; }
+  });
+
+  it('blocks password-reset delivery without a verified organization configuration', async () => {
+    await expect(service.enqueue(prisma, { recipient: 'controlled@example.test', category: 'ACCOUNT_ACCESS', templateKey: 'password_reset', idempotencyKey: 'password-reset:global-1', data: { employeeName: 'Employee', loginEmail: 'controlled@example.test', resetUrl: 'https://app.example.test/reset' } })).rejects.toMatchObject({ response: expect.objectContaining({ code: 'EMAIL_READINESS_REQUIRED' }) });
+    expect(prisma.emailNotification.upsert).not.toHaveBeenCalled();
   });
 
   it('never returns the SMTP password and encrypts it when configuration is saved', async () => {
@@ -178,6 +195,38 @@ describe('EmailService', () => {
     expect(result.smtp).not.toHaveProperty('password');
     expect(JSON.stringify(result)).not.toContain('secret-password');
     expect(prisma.auditLog.create).toHaveBeenCalled();
+  });
+
+  it('rejects personal Gmail sender identities in production', async () => {
+    const previous = process.env.NODE_ENV;
+    process.env.NODE_ENV = 'production';
+    try {
+      await expect(service.saveConfiguration(admin, { provider: 'RESEND', resendApiKey: 'test-key', senderEmail: 'person@gmail.com' })).rejects.toThrow('Personal mailbox senders are not permitted');
+      expect(prisma.emailConfiguration.upsert).not.toHaveBeenCalled();
+    } finally { if (previous === undefined) delete process.env.NODE_ENV; else process.env.NODE_ENV = previous; }
+  });
+
+  it('verifies and idempotently records a Resend delivered webhook', async () => {
+    const secret = Buffer.from('webhook-signing-secret-for-tests').toString('base64');
+    process.env.RESEND_WEBHOOK_SECRET = `whsec_${secret}`;
+    const eventId = 'evt-email-delivered-1';
+    const timestamp = String(Math.floor(Date.now() / 1000));
+    const rawBody = Buffer.from(JSON.stringify({ type: 'email.delivered', data: { email_id: 're-msg-1' } }));
+    const signature = `v1,${createHmac('sha256', Buffer.from(secret, 'base64')).update(eventId).update('.').update(timestamp).update('.').update(rawBody).digest('base64')}`;
+    prisma.emailNotification.findFirst.mockResolvedValue({ id: 'notification-1', organizationId: 'org-1', category: 'SYSTEM_TEST', relatedEntityType: 'EmailTest' });
+    prisma.emailNotification.updateMany.mockResolvedValue({ count: 1 });
+
+    await expect(service.processResendWebhook(rawBody, eventId, timestamp, signature)).resolves.toMatchObject({ received: true, matched: true, updated: true, status: EmailNotificationStatus.DELIVERED });
+    expect(prisma.emailNotification.findFirst).toHaveBeenCalledWith({ where: { provider: 'RESEND', providerMessageId: 're-msg-1' }, select: { id: true, organizationId: true, category: true, relatedEntityType: true } });
+    expect(prisma.emailDeliveryAttempt.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ status: EmailNotificationStatus.DELIVERED, providerCode: 'email.delivered' }) }));
+  });
+
+  it('rejects invalid Resend webhook signatures before database writes', async () => {
+    const secret = Buffer.from('webhook-signing-secret-for-tests').toString('base64');
+    process.env.RESEND_WEBHOOK_SECRET = `whsec_${secret}`;
+    const timestamp = String(Math.floor(Date.now() / 1000));
+    await expect(service.processResendWebhook(Buffer.from('{"type":"email.delivered","data":{"email_id":"re-msg-1"}}'), 'evt-invalid', timestamp, 'v1,invalid')).rejects.toThrow('Email webhook signature is invalid');
+    expect(prisma.emailNotification.findFirst).not.toHaveBeenCalled();
   });
 
   it('configures Google SMTP from the sender email and App Password without exposing transport fields', async () => {
@@ -312,7 +361,8 @@ describe('EmailService', () => {
     const apiKey = 'resend-tenant-secret';
     const encryptedApiKey = (service as any).encryptSecret(apiKey);
     prisma.emailConfiguration.findUnique.mockResolvedValue({ senderEmail: 'people@example.test', senderName: 'People Team', notificationSettings: { __emailTransport: { provider: 'RESEND', encryptedApiKey } } });
-    const fetchSpy = jest.spyOn(global, 'fetch').mockResolvedValue(new Response(JSON.stringify({ data: [{ name: 'example.test', status: 'verified', capabilities: { sending: 'enabled' } }] }), { status: 200 }));
+    const fetchSpy = jest.spyOn(global, 'fetch').mockResolvedValue(new Response(JSON.stringify({ data: [{ name: 'example.test', status: 'verified', capabilities: { sending: 'enabled' }, records: [{ record: 'SPF', status: 'verified' }, { record: 'DKIM', status: 'verified' }] }] }), { status: 200 }));
+    jest.spyOn(service as any, 'checkDmarc').mockResolvedValue('record_found');
     try {
       await expect(service.verifyConnection(admin)).resolves.toMatchObject({ verified: true });
       expect(fetchSpy).toHaveBeenCalledWith('https://api.resend.com/domains?limit=100', expect.objectContaining({ headers: { authorization: `Bearer ${apiKey}` } }));
@@ -333,7 +383,7 @@ describe('EmailService', () => {
     jest.spyOn(service as any, 'organizationConfig').mockResolvedValue({ provider: 'RESEND', apiKey: 'resend-key', from: 'People <people@example.test>', senderEmail: 'people@example.test' });
     jest.spyOn(service, 'verifyConnection').mockResolvedValue({ verified: false, diagnostic: { code: 'RESEND_SENDER_DOMAIN_UNVERIFIED', message: 'Verify sender domain.' } } as any);
 
-    await expect(service.sendTest(admin, 'controlled@example.test')).rejects.toThrow('Verify sender domain.');
+    await expect(service.sendTest(admin, 'controlled@example.test', 'test-request-0003')).rejects.toThrow('Verify sender domain.');
     expect(prisma.emailNotification.upsert).not.toHaveBeenCalled();
   });
 

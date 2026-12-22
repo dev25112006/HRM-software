@@ -745,7 +745,7 @@ export class PlatformService {
     return this.prisma.$transaction(async (tx) => {
       const existing = await tx.tenantSubscription.findUnique({ where: { organizationId }, include: { plan: true, price: true } });
       if (!existing) throw new NotFoundException('Subscription not found');
-      if (status === SubscriptionStatus.ACTIVE && existing.plan.key.toLowerCase() === 'enterprise' && !isPlan2SalesEnabled()) throw new ForbiddenException('PLAN_2_SALES_PENDING_OWNER_CLEARANCE');
+      if (status === SubscriptionStatus.ACTIVE && existing.plan?.key?.toLowerCase() === 'enterprise' && !isPlan2SalesEnabled()) throw new ForbiddenException('PLAN_2_SALES_PENDING_OWNER_CLEARANCE');
       if (status === SubscriptionStatus.ACTIVE) {
         if (!existing.price || existing.price.amountMinor <= 0 || existing.price.currency !== 'INR' || !['MONTHLY', 'YEARLY'].includes(existing.price.billingInterval)) {
           throw new BadRequestException('A valid INR monthly or yearly plan price is required before activating this subscription.');

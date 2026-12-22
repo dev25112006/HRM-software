@@ -27,7 +27,7 @@ This matrix describes the shipped role baseline. Tenant role grants are stored p
 ## Action and enforcement rules
 
 - `org_admin` has tenant organization administration authority in services that explicitly recognize that role. Tenant scope still comes from the authenticated active membership; platform permissions are removed from tenant sessions.
-- HR Manager is not a blanket administrator. Each API action must be backed by the corresponding tenant permission and service-level scope check. The shipped HR seed includes vendor viewing but not vendor writes; a tenant may grant `vendors.manage` deliberately.
+- HR Manager is not a blanket administrator. Each API action must be backed by the corresponding tenant permission and service-level scope check. The shipped HR role may view vendors but cannot write them, even if an old role record still contains a stale `vendors.manage` grant. Custom tenant roles can be granted vendor administration deliberately.
 - Employee permissions are self-service. Services must bind private records to the authenticated employee and reject cross-employee reads or writes.
 - Create/update/archive/deactivate/delete/import/export/approve operations must use the action-specific API permission and tenant predicate. A visible link is not authorization.
 - Archive preserves history. Deactivation prevents future use. Permanent deletion is allowed only where the domain supports it and dependencies permit it.
@@ -36,7 +36,7 @@ This matrix describes the shipped role baseline. Tenant role grants are stored p
 
 ## Permission keys in the shipped HR and Employee baselines
 
-HR Manager keys are defined in `apps/api/src/dev/seed-demo-accounts.ts` and `apps/api/src/dev/seed-subscription-demos.ts`. They include employee, attendance, leave, recruitment, payroll, vendor viewing, document, training, helpdesk, asset, lifecycle, engagement, and report grants. `projects.view/manage` is included in the enterprise demo HR baseline. The test-role seed is kept aligned.
+HR Manager keys are defined in `apps/api/src/dev/seed-demo-accounts.ts`, `apps/api/src/dev/seed-subscription-demos.ts`, and `apps/api/src/staging/provision-demo-organizations.ts`. They include employee, attendance, leave, recruitment, payroll, vendor viewing, document, training, helpdesk, asset, lifecycle, engagement, and report grants. `projects.view/manage` is included in the enterprise demo HR baseline. The test-role seed is kept aligned.
 
 Employee grants are limited to employee self-service: attendance view/check-in/check-out, leave view/request, own documents, training, helpdesk, assets, lifecycle, engagement, allowed project visibility, and AI chat. No subscription, vendor administration, organization settings, payroll administration, or role management grants are included.
 

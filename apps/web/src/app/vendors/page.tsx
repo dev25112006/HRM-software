@@ -48,7 +48,7 @@ export default function VendorsPage() {
   const [purchaseForm, setPurchaseForm] = useState({ purchaseDate: new Date().toISOString().slice(0, 10), description: '', subdescription: '', totalPrice: '', paymentStatus: 'Unpaid', amountPaid: '', dueDate: '' });
   const [purchaseError, setPurchaseError] = useState('');
   const limit = 5;
-  const canManage = user?.role === 'org_admin' || Boolean(user?.permissions.includes('vendors.manage'));
+  const canManage = user?.role === 'org_admin' || (user?.role !== 'hr_manager' && Boolean(user?.permissions.includes('vendors.manage')));
   const canView = canManage || Boolean(user?.permissions.includes('vendors.view'));
 
   const queryString = useMemo(() => {

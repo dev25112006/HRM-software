@@ -1,7 +1,9 @@
-import { BadRequestException, Body, Controller, DefaultValuePipe, Get, ParseEnumPipe, ParseIntPipe, Post, Query, Param, Req, Put } from '@nestjs/common';
+import { BadRequestException, Body, Controller, DefaultValuePipe, Get, Headers, ParseEnumPipe, ParseIntPipe, Post, Query, Param, Req, Put, UnauthorizedException } from '@nestjs/common';
+import type { Request } from 'express';
 import { IsBoolean, IsEmail, IsIn, IsInt, IsOptional, IsString, Max, MaxLength, Min, MinLength } from 'class-validator';
 import { EmailNotificationStatus } from '@prisma/client';
 import { AuthenticatedRequest } from '../auth/auth.types';
+import { Public } from '../auth/decorators/public.decorator';
 import { EmailService } from './email.service';
 
 class SaveEmailConfigurationDto {
@@ -41,9 +43,14 @@ export class EmailController {
   @Put('configuration') saveConfiguration(@Req() req: AuthenticatedRequest, @Body() dto: SaveEmailConfigurationDto) { return this.email.saveConfiguration(req.user!, dto); }
   @Put('notification-settings') updateNotificationSettings(@Req() req: AuthenticatedRequest, @Body() dto: EmailNotificationSettingsDto) { return this.email.updateNotificationSettings(req.user!, Object.fromEntries(Object.entries(dto).filter((entry): entry is [string, boolean] => typeof entry[1] === 'boolean'))); }
   @Post('verify') verify(@Req() req: AuthenticatedRequest) { return this.email.verifyConnection(req.user!); }
-  @Post('test') test(@Req() req: AuthenticatedRequest, @Query('recipient') recipient?: string) {
+  @Post('test') test(@Req() req: AuthenticatedRequest, @Query('recipient') recipient?: string, @Headers('idempotency-key') idempotencyKey?: string) {
     if (!recipient) throw new BadRequestException('Provide a test recipient email');
-    return this.email.sendTest(req.user!, recipient);
+    if (!idempotencyKey) throw new BadRequestException('Idempotency-Key is required');
+    return this.email.sendTest(req.user!, recipient, idempotencyKey);
+  }
+  @Public() @Post('webhooks/resend') resendWebhook(@Req() req: Request & { rawBody?: Buffer }, @Headers('svix-id') eventId?: string, @Headers('svix-timestamp') timestamp?: string, @Headers('svix-signature') signature?: string) {
+    if (!req.rawBody || !eventId || !timestamp || !signature) throw new UnauthorizedException('INVALID_EMAIL_WEBHOOK');
+    return this.email.processResendWebhook(req.rawBody, eventId, timestamp, signature);
   }
   @Get('templates/preview') templatePreview(@Req() req: AuthenticatedRequest, @Query('template') template: Parameters<EmailService['preview']>[1]) { return this.email.preview(req.user!, template); }
   @Get('templates') templates(@Req() req: AuthenticatedRequest) { return this.email.getOrganizationTemplates(req.user!); }

@@ -44,4 +44,4 @@ if (!deployCommit || reviewedCommit !== deployCommit) {
 
 // Prisma applies only migrations that are pending in its ledger. No database
 // reset, push, resolve, or migration-history mutation is performed here.
-process.exit(runPrisma('deploy'));
+process.exit(runPrisma('deploy').status);

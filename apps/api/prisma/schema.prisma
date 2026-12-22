@@ -204,6 +204,9 @@ enum EmailNotificationStatus {
   PROCESSING
   RETRYING
   SENT
+  DELIVERED
+  BOUNCED
+  COMPLAINED
   FAILED
   CANCELLED
 }

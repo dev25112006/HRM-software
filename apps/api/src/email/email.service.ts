@@ -1,6 +1,6 @@
-import { BadRequestException, ForbiddenException, Injectable, Logger, OnModuleDestroy, OnModuleInit, ServiceUnavailableException } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException, Injectable, Logger, OnModuleDestroy, OnModuleInit, ServiceUnavailableException } from '@nestjs/common';
 import { EmailNotificationStatus, Prisma } from '@prisma/client';
-import { createCipheriv, createDecipheriv, randomBytes, randomUUID } from 'node:crypto';
+import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import nodemailer, { type Transporter } from 'nodemailer';
 import { PrismaService } from '../prisma/prisma.service';
 import { JwtPayload } from '../auth/crypto';
@@ -12,6 +12,7 @@ type QueuedEmail = { organizationId?: string | null; recipient: string; category
 type RenderedEmail = { subject: string; text: string; html: string };
 type OrganizationEmailTemplate = { templateKey: EmailTemplate; name: string; subject: string; body: string; enabled: boolean };
 type OrganizationTransportSetting = { provider: 'SMTP' | 'RESEND'; encryptedApiKey?: string };
+type EmailReadiness = { connectionVerifiedAt?: string; testAcceptedAt?: string; testDeliveredAt?: string; provider?: string; senderDomain?: string; senderDomainVerified?: boolean; spfVerified?: boolean; dkimVerified?: boolean; dmarcStatus?: 'record_found' | 'missing' | 'invalid' | 'not_checked'; providerMessageId?: string; dnsRecords?: Array<{ record: string; name: string; type: string; value: string; status: string; ttl: string | null; priority: number | null }> };
 const EDITABLE_TEMPLATES: Array<{ key: EmailTemplate; name: string; variables: string[] }> = [
   { key: 'employee_welcome', name: 'Welcome Email', variables: ['companyName', 'employeeName', 'employeeId', 'loginEmail', 'loginUrl', 'supportEmail'] },
   { key: 'interview_invitation', name: 'Interview Invitation', variables: ['companyName', 'candidateName', 'jobTitle', 'interviewDate', 'interviewTime', 'timeZone', 'mode', 'meetingUrl', 'location', 'interviewer', 'instructions', 'loginUrl', 'supportEmail'] },
@@ -189,6 +190,10 @@ export class EmailService implements OnModuleInit, OnModuleDestroy {
                 : undefined;
       if (prefKey && prefs[prefKey] === false) return null;
     }
+    if (['account_access', 'employee_welcome', 'password_reset', 'password_reset_confirmation'].includes(input.templateKey)) {
+      if (!input.organizationId) throw new ServiceUnavailableException({ code: 'EMAIL_READINESS_REQUIRED', message: 'Customer account email dispatch requires a verified organization email configuration.' });
+      await this.assertDispatchReady(client, input.organizationId);
+    }
     const organizationTemplate = input.organizationId
       ? input.organizationSettings !== undefined
         ? this.organizationTemplateFromSettings(input.organizationSettings, input.templateKey)
@@ -238,11 +243,50 @@ export class EmailService implements OnModuleInit, OnModuleDestroy {
     return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
   }
 
+  private async persistReadiness(organizationId: string, patch: Partial<EmailReadiness>) {
+    const stored = await this.organizationEmailConfiguration(this.prisma, organizationId);
+    if (!stored) return;
+    const settings = this.notificationSettings(stored.notificationSettings);
+    const current = settings.__emailReadiness && typeof settings.__emailReadiness === 'object' && !Array.isArray(settings.__emailReadiness)
+      ? settings.__emailReadiness as EmailReadiness : {};
+    await this.prisma.emailConfiguration.update({ where: { organizationId }, data: { notificationSettings: { ...settings, __emailReadiness: { ...current, ...patch } } } });
+  }
+
+  private async assertDispatchReady(client: QueueClient, organizationId: string) {
+    if (process.env.NODE_ENV === 'test') return;
+    const config = await this.organizationEmailConfiguration(client, organizationId);
+    const settings = this.notificationSettings(config?.notificationSettings);
+    const readiness = settings.__emailReadiness && typeof settings.__emailReadiness === 'object' && !Array.isArray(settings.__emailReadiness)
+      ? settings.__emailReadiness as EmailReadiness : {};
+    const missing: string[] = [];
+    if (!config) missing.push('provider configuration');
+    if (!readiness.connectionVerifiedAt) missing.push('successful Test Connection');
+    if (!readiness.testAcceptedAt) missing.push('accepted Send Test');
+    if (!readiness.testDeliveredAt) missing.push('provider-confirmed test delivery');
+    if (!readiness.senderDomainVerified) missing.push('provider-verified sender domain');
+    if (!readiness.spfVerified) missing.push('provider-verified SPF');
+    if (!readiness.dkimVerified) missing.push('provider-verified DKIM');
+    if (readiness.dmarcStatus !== 'record_found') missing.push('valid DMARC DNS record');
+    if (missing.length) throw new ServiceUnavailableException({ code: 'EMAIL_READINESS_REQUIRED', message: `Customer email dispatch is blocked. Complete: ${missing.join(', ')}.`, missing });
+  }
+
+  private async checkDmarc(domain: string): Promise<EmailReadiness['dmarcStatus']> {
+    try {
+      const { resolveTxt } = await import('node:dns/promises');
+      const rows = await resolveTxt(`_dmarc.${domain}`);
+      const records = rows.map((row) => row.join('').replace(/\s/g, '').toLowerCase()).filter((row) => row.startsWith('v=dmarc1;'));
+      return records.some((row) => /(?:^|;)p=(?:none|quarantine|reject)(?:;|$)/.test(row)) ? 'record_found' : 'invalid';
+    } catch { return 'missing'; }
+  }
+
   async saveConfiguration(actor: JwtPayload, input: { provider?: 'SMTP' | 'RESEND'; host?: string; port?: number; secure?: boolean; username?: string; password?: string; appPassword?: string; resendApiKey?: string; senderEmail: string; senderName?: string; notificationSettings?: Record<string, boolean> }) {
     this.assertAdmin(actor);
     const previous = await this.prisma.emailConfiguration.findUnique({ where: { organizationId: actor.orgId! } });
     const provider = input.provider ?? 'SMTP';
     const senderEmail = input.senderEmail.trim().toLowerCase();
+    const senderDomain = senderEmail.split('@').pop() ?? '';
+    const personalDomains = new Set(['gmail.com', 'googlemail.com', 'yahoo.com', 'yahoo.co.uk', 'outlook.com', 'hotmail.com', 'live.com', 'icloud.com', 'me.com']);
+    if (process.env.NODE_ENV === 'production' && personalDomains.has(senderDomain)) throw new BadRequestException('Personal mailbox senders are not permitted for production customer email. Configure an organization-domain sender.');
     const usesLegacySmtp = Boolean(input.host && input.port !== undefined && input.secure !== undefined);
     const host = usesLegacySmtp ? input.host!.trim() : 'smtp.gmail.com';
     const port = usesLegacySmtp ? input.port! : 587;
@@ -268,6 +312,7 @@ export class EmailService implements OnModuleInit, OnModuleDestroy {
       ...previousSettings,
       ...(input.notificationSettings ?? {}),
       __emailTransport: { provider, ...(encryptedResendApiKey ? { encryptedApiKey: encryptedResendApiKey } : {}) },
+      __emailReadiness: { connectionVerifiedAt: null, testAcceptedAt: null, provider, senderDomain, senderDomainVerified: false, spfVerified: false, dkimVerified: false, dmarcStatus: 'not_checked' },
     };
     const data = { host, port, secure, username, encryptedPassword: appPassword ? this.encryptSecret(appPassword) : previous?.encryptedPassword ?? null, senderEmail, senderName: input.senderName?.trim() || null, notificationSettings };
     const saved = await this.prisma.$transaction(async (tx) => {
@@ -379,6 +424,7 @@ export class EmailService implements OnModuleInit, OnModuleDestroy {
       ? organization.secure ? 'implicit_tls' : 'starttls'
       : 'not_configured';
     const settings = this.notificationSettings(organization?.notificationSettings);
+    const readiness = settings.__emailReadiness && typeof settings.__emailReadiness === 'object' && !Array.isArray(settings.__emailReadiness) ? settings.__emailReadiness as EmailReadiness : null;
     const source = organization ? 'ORGANIZATION' : 'UNCONFIGURED';
     const configured = organization
       ? selectedProvider === 'RESEND' ? Boolean(organizationTransport?.encryptedApiKey && organization.senderEmail?.trim()) : Boolean(organization.host?.trim() && organization.senderEmail?.trim())
@@ -403,6 +449,7 @@ export class EmailService implements OnModuleInit, OnModuleDestroy {
       smtp: organization && selectedProvider !== 'RESEND' ? { fromEmail: organization.senderEmail, fromName: organization.senderName, passwordConfigured: Boolean(organization.encryptedPassword) } : null,
       resend: organization && selectedProvider === 'RESEND' ? { fromEmail: organization.senderEmail, fromName: organization.senderName, apiKeyConfigured: Boolean(organizationTransport?.encryptedApiKey) } : null,
       notificationSettings: { employeeWelcome: true, accountAccess: true, interviewNotifications: true, payslipNotifications: true, ...Object.fromEntries(['employeeWelcome', 'accountAccess', 'interviewNotifications', 'payslipNotifications'].filter((key) => typeof settings[key] === 'boolean').map((key) => [key, settings[key]])) },
+      readiness: readiness ? { provider: readiness.provider ?? null, senderDomain: readiness.senderDomain ?? null, connectionVerifiedAt: readiness.connectionVerifiedAt ?? null, testAcceptedAt: readiness.testAcceptedAt ?? null, testDeliveredAt: readiness.testDeliveredAt ?? null, senderDomainVerified: readiness.senderDomainVerified === true, spf: readiness.spfVerified ? 'provider_verified' : 'pending', dkim: readiness.dkimVerified ? 'provider_verified' : 'pending', dmarc: readiness.dmarcStatus ?? 'not_checked', providerMessageId: readiness.providerMessageId ?? null, dnsRecords: readiness.dnsRecords ?? [], readyForInvitations: Boolean(readiness.connectionVerifiedAt && readiness.testAcceptedAt && readiness.testDeliveredAt && readiness.senderDomainVerified && readiness.spfVerified && readiness.dkimVerified && readiness.dmarcStatus === 'record_found') } : null,
       delivery: 'Provider acceptance is recorded as SENT; inbox delivery and bounce status require provider feedback.',
     };
   }
@@ -424,13 +471,21 @@ export class EmailService implements OnModuleInit, OnModuleDestroy {
           const details = await this.resendFailure(response);
           return { verified: false, diagnostic: { code: details.errorCode, message: this.providerMessage(details) } };
         }
-        const result = await response.json() as { data?: Array<{ name?: string; status?: string; capabilities?: { sending?: string } }> };
+        const result = await response.json() as { data?: Array<{ name?: string; status?: string; capabilities?: { sending?: string }; records?: Array<{ record?: string; status?: string; name?: string; type?: string; value?: string; ttl?: string; priority?: number }> }> };
         const senderDomain = config.senderEmail.split('@').pop()?.toLowerCase();
         const domain = result.data?.find((entry) => entry.name?.toLowerCase() === senderDomain);
+        const dnsRecords = (domain?.records ?? []).filter((record) => ['SPF', 'DKIM'].includes(record.record?.toUpperCase() ?? '')).map((record) => ({ record: record.record ?? 'unknown', name: record.name ?? '', type: record.type ?? '', value: record.value ?? '', status: record.status ?? 'unknown', ttl: record.ttl ?? null, priority: typeof record.priority === 'number' ? record.priority : null }));
+        await this.persistReadiness(actor.orgId!, { connectionVerifiedAt: new Date().toISOString(), provider: 'RESEND', senderDomain, senderDomainVerified: Boolean(domain?.status?.toLowerCase() === 'verified' && domain.capabilities?.sending?.toLowerCase() !== 'disabled'), dnsRecords });
         if (!domain || domain.status?.toLowerCase() !== 'verified' || domain.capabilities?.sending?.toLowerCase() === 'disabled') {
           return { verified: false, diagnostic: { code: 'RESEND_SENDER_DOMAIN_UNVERIFIED', message: 'Resend API authentication succeeded, but the sender domain is not verified for sending. Verify the domain in Resend and use an address on that domain.' } };
         }
-        return { verified: true, message: 'Resend API authentication and sender-domain verification succeeded. Send a controlled test message to check message acceptance.' };
+        const spfVerified = Boolean(domain.records?.some((record) => record.record?.toUpperCase() === 'SPF' && record.status?.toLowerCase() === 'verified'));
+        const dkimVerified = Boolean(domain.records?.some((record) => record.record?.toUpperCase() === 'DKIM' && record.status?.toLowerCase() === 'verified'));
+        const dmarcStatus = senderDomain ? await this.checkDmarc(senderDomain) : 'missing';
+        await this.persistReadiness(actor.orgId!, { spfVerified, dkimVerified, dmarcStatus });
+        if (!spfVerified || !dkimVerified) return { verified: false, diagnostic: { code: 'RESEND_DNS_AUTHENTICATION_INCOMPLETE', message: 'Resend credentials are valid, but provider verification for SPF and DKIM is incomplete. Publish the exact records shown in Resend and verify again.' }, domainAuthentication: { senderDomain, spf: spfVerified ? 'provider_verified' : 'pending', dkim: dkimVerified ? 'provider_verified' : 'pending', dmarc: dmarcStatus === 'record_found' ? 'DNS_record_found' : dmarcStatus } };
+        if (dmarcStatus !== 'record_found') return { verified: false, diagnostic: { code: 'DMARC_DNS_RECORD_INCOMPLETE', message: 'SPF and DKIM are verified by Resend, but no valid DMARC policy record was found at _dmarc for the sender domain.' }, domainAuthentication: { senderDomain, spf: 'provider_verified', dkim: 'provider_verified', dmarc: dmarcStatus } };
+        return { verified: true, message: 'Provider credentials, sender domain, SPF, and DKIM are verified. A valid DMARC DNS policy record is present. Send a controlled test message to check provider acceptance.', domainAuthentication: { senderDomain, spf: 'provider_verified', dkim: 'provider_verified', dmarc: 'DNS_record_found' } };
       } catch (error) {
         const details = this.deliveryFailure(error);
         return { verified: false, diagnostic: { code: details.errorCode, message: this.providerMessage(details) } };
@@ -450,7 +505,7 @@ export class EmailService implements OnModuleInit, OnModuleDestroy {
       throw new ServiceUnavailableException('SMTP or an HTTP email provider is not configured on the API server or organization');
     }
     const transport = nodemailer.createTransport({ host: config.host, port: config.port, secure: config.secure, auth: config.auth, connectionTimeout: 10000, greetingTimeout: 10000, socketTimeout: 15000 });
-    try { await transport.verify(); return { verified: true, message: 'SMTP connection and authentication verified. This does not confirm inbox delivery.' }; }
+    try { await transport.verify(); await this.persistReadiness(actor.orgId!, { connectionVerifiedAt: new Date().toISOString(), provider: 'SMTP', senderDomain: /<([^>]+)>/.exec(config.from)?.[1]?.split('@').pop()?.toLowerCase() ?? config.from.split('@').pop()?.toLowerCase(), senderDomainVerified: false, spfVerified: false, dkimVerified: false, dmarcStatus: 'not_checked' }); return { verified: true, message: 'SMTP connection and authentication verified. Production customer-email readiness still requires verified domain authentication and an accepted test message.' }; }
     catch (error) {
       const diagnostic = this.deliveryFailure(error);
       return { verified: false, diagnostic: { code: diagnostic.errorCode, errorName: diagnostic.errorName, smtpResponseCode: diagnostic.smtpResponseCode, command: diagnostic.command, message: diagnostic.responseText } };
@@ -458,22 +513,101 @@ export class EmailService implements OnModuleInit, OnModuleDestroy {
     finally { transport.close(); }
   }
 
-  async sendTest(actor: JwtPayload, recipient: string) {
+  async sendTest(actor: JwtPayload, recipient: string, suppliedIdempotencyKey: string) {
     this.assertAdmin(actor);
+    const requestKey = suppliedIdempotencyKey.trim();
+    if (requestKey.length < 8 || requestKey.length > 120) throw new BadRequestException('Email test idempotency key is invalid.');
+    const normalizedRecipient = recipient.trim().toLowerCase();
+    const allowedRecipients = new Set([
+      actor.email?.trim().toLowerCase(),
+      ...(process.env.EMAIL_TEST_RECIPIENT_ALLOWLIST ?? '').split(',').map((value) => value.trim().toLowerCase()),
+    ].filter((value): value is string => Boolean(value)));
+    if (!allowedRecipients.has(normalizedRecipient)) throw new ForbiddenException('Test messages may only be sent to the signed-in administrator or an explicitly authorized QA mailbox.');
+    const idempotencyKey = `email-test:${createHash('sha256').update(`${actor.orgId}:${requestKey}`).digest('hex')}`;
+    const prior = await this.prisma.emailNotification.findUnique({ where: { idempotencyKey } });
+    if (prior) {
+      if (prior.recipient !== normalizedRecipient || prior.category !== 'SYSTEM_TEST') throw new BadRequestException('Email test idempotency key was already used for another request.');
+      if (prior.status === EmailNotificationStatus.SENT) return { accepted: true, delivered: false, id: prior.relatedEntityId, provider: prior.provider, providerMessageId: prior.providerMessageId, status: 'ACCEPTED', duplicate: true };
+      throw new ConflictException('This email test request was already processed or is still in progress. Use a new idempotency key to retry.');
+    }
     const effectiveConfig = await this.organizationConfig(actor.orgId);
     if (!effectiveConfig) throw new ServiceUnavailableException('Configure an email provider before sending a test message.');
-    if (effectiveConfig.provider === 'RESEND') {
-      const verification = await this.verifyConnection(actor);
-      if (!verification.verified) throw new BadRequestException(verification.diagnostic?.message || 'Resend configuration could not be verified.');
-    }
+    const verification = await this.verifyConnection(actor);
+    if (!verification.verified) throw new BadRequestException(verification.diagnostic?.message || 'Email provider configuration could not be verified.');
     const org = await this.prisma.organization.findUnique({ where: { id: actor.orgId! }, select: { name: true } });
     const id = randomUUID();
-    await this.prisma.$transaction(async (tx) => {
-      const queued = await this.enqueue(tx, { organizationId: actor.orgId!, recipient, category: 'SYSTEM_TEST', templateKey: 'account_access', idempotencyKey: `email-test:${id}`, data: { companyName: org?.name || 'People Pilot', employeeName: 'Administrator', loginEmail: recipient, activationUrl: this.appUrl('/login'), loginUrl: this.appUrl('/login') }, relatedEntityType: 'EmailTest', relatedEntityId: id });
-      if (!queued) throw new ServiceUnavailableException('The test message was not added to the email queue');
-      await tx.auditLog.create({ data: { userId: actor.sub, organizationId: actor.orgId, action: 'email.test.queued', entityType: 'EmailTest', entityId: id } });
+    const payload = this.render('account_access', { companyName: org?.name || 'People Pilot', employeeName: 'Administrator', loginEmail: normalizedRecipient, activationUrl: this.appUrl('/login'), loginUrl: this.appUrl('/login') });
+    const now = new Date();
+    const notification = await this.prisma.emailNotification.create({ data: { organizationId: actor.orgId!, recipient: normalizedRecipient, category: 'SYSTEM_TEST', templateKey: 'account_access', subject: payload.subject.slice(0, 255), relatedEntityType: 'EmailTest', relatedEntityId: id, idempotencyKey, encryptedPayload: '', status: EmailNotificationStatus.PROCESSING, attempts: 1, maxAttempts: 1, nextAttemptAt: now, lockedAt: now } });
+    try {
+      const providerResult = await this.deliver(actor.orgId!, normalizedRecipient, payload, idempotencyKey);
+      await this.prisma.$transaction([
+        this.prisma.emailNotification.update({ where: { idempotencyKey }, data: { status: EmailNotificationStatus.SENT, provider: providerResult.provider, providerMessageId: providerResult.providerMessageId, sentAt: new Date(), lockedAt: null } }),
+        this.prisma.emailDeliveryAttempt.create({ data: { emailNotificationId: notification.id, status: EmailNotificationStatus.SENT, provider: providerResult.provider, providerMessageId: providerResult.providerMessageId } }),
+        this.prisma.auditLog.create({ data: { userId: actor.sub, organizationId: actor.orgId, action: 'email.test.accepted', entityType: 'EmailTest', entityId: id, newValues: { provider: providerResult.provider, providerMessageId: providerResult.providerMessageId ?? null } } }),
+      ]);
+      await this.persistReadiness(actor.orgId!, { testAcceptedAt: new Date().toISOString(), provider: providerResult.provider, providerMessageId: providerResult.providerMessageId });
+      return { accepted: true, delivered: false, id, provider: providerResult.provider, providerMessageId: providerResult.providerMessageId ?? null, status: 'ACCEPTED' };
+    } catch (error) {
+      const details = this.deliveryFailure(error);
+      const provider = error && typeof error === 'object' && typeof (error as Record<string, unknown>).provider === 'string' ? String((error as Record<string, unknown>).provider) : effectiveConfig.provider;
+      const message = this.providerMessage(details).slice(0, 500);
+      await this.prisma.$transaction([
+        this.prisma.emailNotification.update({ where: { idempotencyKey }, data: { status: EmailNotificationStatus.FAILED, provider, failureReason: details.errorCode, failureMessage: message, lockedAt: null } }),
+        this.prisma.emailDeliveryAttempt.create({ data: { emailNotificationId: notification.id, status: EmailNotificationStatus.FAILED, errorCode: details.errorCode, provider, providerStatus: details.providerStatus ?? details.smtpResponseCode, providerCode: details.providerCode, failureMessage: message } }),
+        this.prisma.auditLog.create({ data: { userId: actor.sub, organizationId: actor.orgId, action: 'email.test.failed', entityType: 'EmailTest', entityId: id, newValues: { provider, errorCode: details.errorCode, retryable: !details.permanent } } }),
+      ]);
+      throw new ServiceUnavailableException({ code: details.errorCode, message, provider, retryable: !details.permanent });
+    }
+  }
+
+  async processResendWebhook(rawBody: Buffer, eventId: string, timestamp: string, signature: string) {
+    const encodedSecret = process.env.RESEND_WEBHOOK_SECRET?.trim();
+    if (!encodedSecret?.startsWith('whsec_')) throw new ServiceUnavailableException('Resend webhook signing secret is not configured');
+    const timestampSeconds = Number(timestamp);
+    if (!Number.isInteger(timestampSeconds) || Math.abs(Date.now() / 1000 - timestampSeconds) > 300) throw new BadRequestException('Email webhook timestamp is invalid or expired');
+    const secret = Buffer.from(encodedSecret.slice('whsec_'.length), 'base64');
+    if (secret.length < 16) throw new ServiceUnavailableException('Resend webhook signing secret is invalid');
+    const expected = createHmac('sha256', secret).update(eventId).update('.').update(timestamp).update('.').update(rawBody).digest();
+    const valid = signature.split(/\s+/).some((part) => {
+      const [version, value] = part.split(',', 2);
+      if (version !== 'v1' || !value) return false;
+      const received = Buffer.from(value, 'base64');
+      return received.length === expected.length && timingSafeEqual(received, expected);
     });
-    return { queued: true, id };
+    if (!valid) throw new ForbiddenException('Email webhook signature is invalid');
+
+    let event: { type?: unknown; data?: unknown };
+    try { event = JSON.parse(rawBody.toString('utf8')) as { type?: unknown; data?: unknown }; }
+    catch { throw new BadRequestException('Email webhook body is invalid'); }
+    if (typeof event.type !== 'string' || !event.data || typeof event.data !== 'object' || Array.isArray(event.data)) throw new BadRequestException('Email webhook event is invalid');
+    const eventType = event.type;
+    const data = event.data as Record<string, unknown>;
+    const providerMessageId = typeof data.email_id === 'string' ? data.email_id : typeof data.id === 'string' ? data.id : undefined;
+    if (!providerMessageId) throw new BadRequestException('Email webhook has no provider message ID');
+    const targetStatus: EmailNotificationStatus | undefined = eventType === 'email.delivered' ? EmailNotificationStatus.DELIVERED
+      : eventType === 'email.bounced' ? EmailNotificationStatus.BOUNCED
+        : eventType === 'email.complained' ? EmailNotificationStatus.COMPLAINED
+          : eventType === 'email.failed' ? EmailNotificationStatus.FAILED : undefined;
+    if (!targetStatus) return { received: true, ignored: true };
+    const notification = await this.prisma.emailNotification.findFirst({ where: { provider: 'RESEND', providerMessageId }, select: { id: true, organizationId: true, category: true, relatedEntityType: true } });
+    if (!notification) return { received: true, matched: false };
+    const allowedPreviousStatuses = targetStatus === EmailNotificationStatus.DELIVERED
+      ? [EmailNotificationStatus.SENT]
+      : [EmailNotificationStatus.SENT, EmailNotificationStatus.DELIVERED];
+    const accepted = await this.prisma.$transaction(async (tx) => {
+      const changed = await tx.emailNotification.updateMany({
+        where: { id: notification.id, status: { in: allowedPreviousStatuses } },
+        data: { status: targetStatus, ...(targetStatus === EmailNotificationStatus.FAILED || targetStatus === EmailNotificationStatus.BOUNCED || targetStatus === EmailNotificationStatus.COMPLAINED ? { failureReason: eventType.toUpperCase().replaceAll('.', '_'), failureMessage: typeof data.reason === 'string' ? data.reason.slice(0, 500) : eventType } : {}) },
+      });
+      if (changed.count !== 1) return false;
+      await tx.emailDeliveryAttempt.create({ data: { emailNotificationId: notification.id, status: targetStatus, provider: 'RESEND', providerCode: eventType, providerMessageId } });
+      return true;
+    });
+    if (accepted && targetStatus === EmailNotificationStatus.DELIVERED && notification.category === 'SYSTEM_TEST' && notification.relatedEntityType === 'EmailTest' && notification.organizationId) {
+      await this.persistReadiness(notification.organizationId, { testDeliveredAt: new Date().toISOString() });
+    }
+    return { received: true, matched: true, updated: accepted, status: accepted ? targetStatus : 'DUPLICATE_OR_STALE' };
   }
 
   preview(actor: JwtPayload, template: EmailTemplate) {

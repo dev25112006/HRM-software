@@ -76,7 +76,7 @@ describe('VendorsService', () => {
     expect(prisma.vendor.findMany).not.toHaveBeenCalled();
   });
 
-  it('allows HR managers with persisted vendor permissions to use tenant-scoped vendor operations', async () => {
+  it('allows HR managers to view tenant-scoped vendors even when stale admin grants remain', async () => {
     prisma.organizationMembership.findFirst.mockResolvedValue({ role: { key: 'hr_manager', permissions: [{ permission: { key: 'vendors.view' } }, { permission: { key: 'vendors.manage' } }] } });
     prisma.vendor.findMany.mockResolvedValue([]);
     prisma.vendor.count.mockResolvedValue(0);
@@ -87,8 +87,8 @@ describe('VendorsService', () => {
     expect(prisma.vendor.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({ organizationId: 'org-a' }) }));
   });
 
-  it('does not allow HR managers to perform vendor writes without vendors.manage', async () => {
-    prisma.organizationMembership.findFirst.mockResolvedValue({ role: { key: 'hr_manager', permissions: [{ permission: { key: 'vendors.view' } }] } });
+  it('does not allow HR managers to perform vendor writes even when a stale vendors.manage grant remains', async () => {
+    prisma.organizationMembership.findFirst.mockResolvedValue({ role: { key: 'hr_manager', permissions: [{ permission: { key: 'vendors.view' } }, { permission: { key: 'vendors.manage' } }] } });
 
     await expect(service.create({ ...actor, role: 'hr_manager' }, { vendorName: 'Acme', category: 'IT', contactPerson: 'Alex' })).rejects.toBeInstanceOf(ForbiddenException);
     expect(prisma.vendor.create).not.toHaveBeenCalled();

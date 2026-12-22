@@ -60,7 +60,13 @@ export class AuthService {
       if (this.email) {
         const resetUrl = `${this.appUrl('/reset-password')}#token=${encodeURIComponent(rawToken)}`;
         const organizationId = user.memberships?.length === 1 ? user.memberships[0]!.organizationId : undefined;
-        await this.email.enqueue(tx, { organizationId, recipient: user.email, category: 'ACCOUNT_ACCESS', templateKey: 'password_reset', idempotencyKey: `password-reset:${tokenId}`, data: { employeeName: user.email, loginEmail: user.email, resetUrl } });
+        try {
+          await this.email.enqueue(tx, { organizationId, recipient: user.email, category: 'ACCOUNT_ACCESS', templateKey: 'password_reset', idempotencyKey: `password-reset:${tokenId}`, data: { employeeName: user.email, loginEmail: user.email, resetUrl } });
+        } catch (error) {
+          const code = error && typeof error === 'object' && 'response' in error && (error as { response?: { code?: string } }).response?.code
+            ? (error as { response: { code: string } }).response.code : 'EMAIL_DISPATCH_BLOCKED';
+          this.logger.warn(JSON.stringify({ event: 'auth.password_reset.email_blocked', organizationId: organizationId ?? null, code }));
+        }
       }
     });
     return { accepted: true };

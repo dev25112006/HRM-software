@@ -28,7 +28,7 @@ const HR_PERMISSIONS = [
   'recruitment.view.job-openings', 'recruitment.manage.job-openings', 'recruitment.view.candidates', 'recruitment.manage.candidates',
   'recruitment.view.applications', 'recruitment.manage.applications', 'recruitment.view.interviews', 'recruitment.manage.interviews',
   'recruitment.view.offers', 'payroll.view', 'payroll.manage.salary', 'payroll.manage.periods', 'payroll.calculate', 'payroll.review',
-  'vendors.view', 'vendors.manage', 'documents.self', 'documents.view', 'documents.upload', 'documents.review',
+  'vendors.view', 'documents.self', 'documents.view', 'documents.upload', 'documents.review',
   'documents.requirements.manage', 'documents.sensitive.view',
   'training.self', 'training.manage', 'helpdesk.self', 'helpdesk.manage', 'helpdesk.internal', 'assets.self', 'assets.manage',
   'lifecycle.view', 'lifecycle.manage', 'lifecycle.tasks.manage', 'lifecycle.templates.manage', 'lifecycle.offboarding.initiate',

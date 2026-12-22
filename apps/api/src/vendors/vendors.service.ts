@@ -45,6 +45,7 @@ export class VendorsService {
     const roleKey = membership.role?.key;
     if (roleKey === 'org_admin') return { organizationId: actor.orgId, roleKey };
     const permissions = membership.role?.permissions.map(({ permission }) => permission.key) ?? [];
+    if (write && roleKey === 'hr_manager') throw new ForbiddenException('HR Managers may view vendors but cannot administer them');
     const permission = write ? 'vendors.manage' : 'vendors.view';
     if (permissions.includes(permission) || (!write && permissions.includes('vendors.manage'))) return { organizationId: actor.orgId, roleKey };
     throw new ForbiddenException(`Missing ${permission} permission`);
