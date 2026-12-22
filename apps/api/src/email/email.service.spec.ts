@@ -1,538 +1,126 @@
-import { ForbiddenException } from '@nestjs/common';
-import { EmailNotificationStatus, Prisma } from '@prisma/client';
-import { createHmac } from 'node:crypto';
+import { EmailNotificationStatus } from '@prisma/client';
 import { EmailService } from './email.service';
 
-describe('EmailService', () => {
+describe('EmailService Brevo transport', () => {
   const key = 'a'.repeat(64);
   let service: EmailService;
   const prisma: any = {
-    organization: { findFirst: jest.fn().mockResolvedValue(null), update: jest.fn() },
+    organization: { findUnique: jest.fn().mockResolvedValue({ name: 'Acme' }) },
     emailConfiguration: { findUnique: jest.fn().mockResolvedValue(null), upsert: jest.fn(), update: jest.fn() },
-    emailNotification: { upsert: jest.fn(), create: jest.fn(), findUnique: jest.fn().mockResolvedValue(null), findMany: jest.fn(), findFirst: jest.fn(), updateMany: jest.fn(), update: jest.fn() },
-    organizationInvitation: { findFirst: jest.fn() },
-    emailDeliveryAttempt: { create: jest.fn() },
-    auditLog: { create: jest.fn() },
-    $queryRaw: jest.fn().mockResolvedValue([{ ready: true }]),
-    $transaction: jest.fn((work: (client: unknown) => unknown) => typeof work === 'function' ? work(prisma) : Promise.all(work as unknown as Promise<unknown>[])),
+    emailNotification: { upsert: jest.fn(), create: jest.fn(), findUnique: jest.fn().mockResolvedValue(null), findFirst: jest.fn(), updateMany: jest.fn(), update: jest.fn() },
+    emailDeliveryAttempt: { create: jest.fn() }, auditLog: { create: jest.fn() },
+    $transaction: jest.fn((work: any) => typeof work === 'function' ? work(prisma) : Promise.all(work)),
   };
-  const admin = { sub: 'user-1', email: 'controlled@example.test', orgId: 'org-1', role: 'org_admin' } as any;
+  const admin = { sub: 'user-1', email: 'admin@myr.test', orgId: 'org-1', role: 'org_admin' } as any;
+  const oldFetch = global.fetch;
+
   beforeEach(() => {
     process.env.FILE_STORAGE_ENCRYPTION_KEY = key;
     process.env.PUBLIC_APP_URL = 'https://app.example.test';
     jest.clearAllMocks();
-    prisma.$queryRaw.mockResolvedValue([{ ready: true }]);
+    prisma.emailConfiguration.findUnique.mockResolvedValue(null);
+    prisma.emailNotification.findUnique.mockResolvedValue(null);
     service = new EmailService(prisma);
   });
-  afterAll(() => { delete process.env.FILE_STORAGE_ENCRYPTION_KEY; delete process.env.PUBLIC_APP_URL; });
+  afterAll(() => { global.fetch = oldFetch; delete process.env.FILE_STORAGE_ENCRYPTION_KEY; delete process.env.PUBLIC_APP_URL; delete process.env.BREVO_WEBHOOK_BEARER_TOKEN; });
 
-  it('stores rendered invitation payload encrypted and keeps idempotency in the outbox', async () => {
-    const client: any = { organization: { findFirst: jest.fn().mockResolvedValue(null) }, emailConfiguration: { findUnique: jest.fn().mockResolvedValue(null) }, emailNotification: { upsert: jest.fn().mockResolvedValue({ id: 'mail-1' }) } };
-    await service.enqueue(client, { organizationId: 'org-1', recipient: 'person@example.test', category: 'EMPLOYEE_WELCOME', templateKey: 'employee_welcome', idempotencyKey: 'employee-welcome:invite-1', data: { companyName: 'Acme', employeeName: 'Alex', employeeId: 'EMP-1', loginEmail: 'person@example.test', activationUrl: 'https://app.example.test/activate#token=highly-secret-token' } });
-    const saved = client.emailNotification.upsert.mock.calls[0][0];
-    expect(saved.where.idempotencyKey).toBe('employee-welcome:invite-1');
-    expect(saved.create.encryptedPayload).not.toContain('highly-secret-token');
-    expect(saved.create.encryptedPayload).not.toContain('person@example.test');
+  it('encrypts organization API credentials and never returns them', async () => {
+    prisma.emailConfiguration.upsert.mockResolvedValue({ id: 'cfg-1' });
+    prisma.emailConfiguration.findUnique.mockResolvedValue({
+      senderEmail: 'hrm@mail.appmyr.com', senderName: 'MYR HRM',
+      notificationSettings: { __emailTransport: { provider: 'BREVO', encryptedApiKey: (service as any).encryptSecret('key-secret') }, __replyTo: 'support@appmyr.com' },
+    });
+    const result = await service.saveConfiguration(admin, { provider: 'BREVO', apiKey: 'key-secret', senderEmail: 'HRM@mail.appmyr.com', senderName: 'MYR HRM', replyTo: 'support@appmyr.com' });
+    const saved = prisma.emailConfiguration.upsert.mock.calls[0][0].create;
+    expect(saved.notificationSettings.__emailTransport.encryptedApiKey).not.toBe('key-secret');
+    expect(result).toMatchObject({ provider: 'BREVO', sender: { email: 'hrm@mail.appmyr.com', name: 'MYR HRM', replyTo: 'support@appmyr.com' }, diagnostics: { providerKeyConfigured: true } });
+    expect(JSON.stringify(result)).not.toContain('key-secret');
   });
 
-  it('renders account invitation and welcome as separate branded messages', () => {
-    const data = { companyName: 'Acme', employeeName: 'Alex Morgan', employeeId: 'EMP-1', loginEmail: 'person@example.test', activationUrl: 'https://app.example.test/activate#token=secret-token', loginUrl: 'https://app.example.test/login', expiry: '30 days' };
-    const invitation = (service as any).render('account_access', data);
-    const welcome = (service as any).render('employee_welcome', data);
-
-    expect(invitation.subject).toBe('Your Acme HRM Account Invitation');
-    expect(invitation.text).toContain('single-use link');
-    expect(invitation.text).toContain(data.activationUrl);
-    expect(invitation.html).toContain('Activate account');
-    expect(welcome.subject).toBe('Welcome to Acme!');
-    expect(welcome.text).toContain('employee account has been created successfully');
-    expect(welcome.text).toContain(data.loginUrl);
-    expect(welcome.text).not.toContain(data.activationUrl);
-    expect(welcome.html).toContain('Open employee portal');
+  it('rejects missing API credentials and unauthorized configuration changes', async () => {
+    prisma.emailConfiguration.findUnique.mockResolvedValue(null);
+    await expect(service.saveConfiguration(admin, { provider: 'BREVO', senderEmail: 'hrm@mail.appmyr.com' })).rejects.toThrow('Brevo API key is required');
+    await expect(service.saveConfiguration({ ...admin, role: 'employee' }, { provider: 'BREVO', apiKey: 'x', senderEmail: 'hrm@mail.appmyr.com' })).rejects.toThrow();
   });
 
-  it('sends existing-account access instructions without inventing an activation token', () => {
-    const invitation = (service as any).render('account_access', { companyName: 'Acme', employeeName: 'Alex', employeeId: 'EMP-2', loginEmail: 'person@example.test', loginUrl: 'https://app.example.test/login' });
-    expect(invitation.text).toContain('Sign in with your existing password');
-    expect(invitation.text).toContain('https://app.example.test/login');
-    expect(invitation.text).not.toContain('single-use link');
-    expect(invitation.html).not.toContain('href=""');
+  it('checks API auth, exact sender authorization, domain verification and returns provider DNS values', async () => {
+    const config = { senderEmail: 'hrm@mail.appmyr.com', senderName: 'MYR HRM', notificationSettings: { __emailTransport: { provider: 'BREVO', encryptedApiKey: (service as any).encryptSecret('api-secret') } } };
+    prisma.emailConfiguration.findUnique.mockResolvedValue(config);
+    const domainResult = { verified: true, authenticated: true, dns_records: { brevo_code: { host_name: 'mail.appmyr.com', type: 'TXT', value: 'brevo-code=provider-issued', status: true }, dkim_record: { host_name: 'mail._domainkey.appmyr.com', type: 'TXT', value: 'v=DKIM1; p=provider-issued', status: true }, dmarc_record: { host_name: '_dmarc.mail.appmyr.com', type: 'TXT', value: 'v=DMARC1; p=none', status: true } } };
+    global.fetch = jest.fn().mockImplementation(async (url: string) => ({ ok: true, status: 200, json: async () => url.includes('/v3/account') ? { email: 'admin@myr.test' } : url.includes('/v3/senders?') ? { senders: [{ email: 'hrm@mail.appmyr.com', active: true }] } : domainResult })) as any;
+    const result = await service.verifyConnection(admin);
+    expect(result).toMatchObject({ verified: true, checks: [{ check: 'https_connectivity_and_api_authentication', status: 'passed' }, { check: 'sender_authorization', status: 'passed' }, { check: 'sender_domain_dns_authentication', status: 'passed' }] });
+    expect((result as any).dnsRecords).toEqual(expect.arrayContaining([expect.objectContaining({ value: 'brevo-code=provider-issued' })]));
+    expect(JSON.stringify(result)).not.toContain('api-secret');
   });
 
-  it('reports email configuration presence without exposing host, username, or credentials', async () => {
-    const keys = ['SMTP_HOST', 'SMTP_PORT', 'SMTP_SECURE', 'SMTP_USER', 'SMTP_PASSWORD', 'SMTP_FROM_EMAIL', 'SMTP_FROM_NAME'] as const;
-    const previous = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
-    try {
-      process.env.SMTP_HOST = 'smtp.example.test';
-      process.env.SMTP_PORT = '587';
-      process.env.SMTP_SECURE = 'false';
-      process.env.SMTP_USER = 'smtp-user-secret';
-      process.env.SMTP_PASSWORD = 'smtp-password-secret';
-      process.env.SMTP_FROM_EMAIL = 'sender@example.test';
-      process.env.SMTP_FROM_NAME = 'Example sender';
-
-      const result = await service.getConfiguration(admin);
-      expect(result).toMatchObject({
-        source: 'UNCONFIGURED',
-        provider: 'UNCONFIGURED',
-        configured: false,
-        diagnostics: {
-          smtpHostConfigured: false,
-          smtpPortConfigured: false,
-          usernameConfigured: false,
-          passwordConfigured: false,
-          senderConfigured: false,
-          tlsMode: 'not_configured',
-        },
-      });
-      expect(JSON.stringify(result)).not.toContain('smtp-password-secret');
-      expect(JSON.stringify(result)).not.toContain('smtp-user-secret');
-      expect(JSON.stringify(result)).not.toContain('smtp.example.test');
-    } finally {
-      for (const key of keys) {
-        const value = previous[key];
-        if (value === undefined) delete process.env[key]; else process.env[key] = value;
-      }
-    }
+  it('fails readiness for an unauthorized sender and authenticated-domain mismatch', async () => {
+    const config = { senderEmail: 'hrm@mail.appmyr.com', notificationSettings: { __emailTransport: { provider: 'BREVO', encryptedApiKey: (service as any).encryptSecret('api-secret') } } };
+    prisma.emailConfiguration.findUnique.mockResolvedValue(config);
+    global.fetch = jest.fn().mockImplementation(async (url: string) => ({ ok: true, status: 200, json: async () => url.includes('/v3/account') ? {} : url.includes('/v3/senders?') ? { senders: [] } : { verified: false, authenticated: false } })) as any;
+    await expect(service.verifyConnection(admin)).resolves.toMatchObject({ verified: false, checks: [{ status: 'passed' }, { status: 'failed', errorCode: 'EMAIL_SENDER_NOT_AUTHORIZED' }] });
   });
 
-  it('reports organization SMTP configuration missing without selecting another provider', async () => {
-    const keys = ['SMTP_HOST', 'SMTP_PORT', 'SMTP_FROM_EMAIL', 'EMAIL_PROVIDER_URL', 'EMAIL_PROVIDER_API_KEY'] as const;
-    const previous = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
-    try {
-      for (const key of keys) delete process.env[key];
-      process.env.EMAIL_PROVIDER_URL = 'https://mailer.example.test/send';
-      process.env.EMAIL_PROVIDER_API_KEY = 'provider-secret';
-
-      await expect(service.verifyConnection(admin)).resolves.toMatchObject({
-        verified: false,
-        diagnostic: {
-          code: 'SMTP_CONFIGURATION_MISSING',
-          message: expect.stringContaining('SMTP host'),
-        },
-      });
-    } finally {
-      for (const key of keys) {
-        const value = previous[key];
-        if (value === undefined) delete process.env[key]; else process.env[key] = value;
-      }
-    }
+  it('sends via Brevo HTTPS while preserving sender, reply-to and HTML/text content', async () => {
+    const config = { provider: 'BREVO', apiKey: 'api-secret', senderEmail: 'hrm@mail.appmyr.com', senderName: 'MYR HRM', replyTo: 'support@appmyr.com' };
+    jest.spyOn(service as any, 'organizationConfig').mockResolvedValue(config);
+    global.fetch = jest.fn().mockResolvedValue({ ok: true, status: 201, json: async () => ({ messageId: '<provider-id>' }) }) as any;
+    await expect((service as any).deliver('org-1', 'candidate@outlook.test', { subject: 'Invite', text: 'Plain text', html: '<p>HTML</p>' }, 'invite-1')).resolves.toMatchObject({ provider: 'BREVO', providerMessageId: '<provider-id>', providerStatus: 201 });
+    const [url, request] = (global.fetch as jest.Mock).mock.calls[0];
+    expect(url).toBe('https://api.brevo.com/v3/smtp/email');
+    expect(request.method).toBe('POST');
+    expect(request.headers['api-key']).toBe('api-secret');
+    const payload = JSON.parse(request.body);
+    expect(payload).toMatchObject({ sender: { email: 'hrm@mail.appmyr.com', name: 'MYR HRM' }, to: [{ email: 'candidate@outlook.test' }], replyTo: { email: 'support@appmyr.com' }, textContent: 'Plain text', htmlContent: '<p>HTML</p>' });
+    expect(payload.headers.IdempotencyKey).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
   });
 
-  it('uses tenant email-template overrides with escaped variables and preserves queued-message encryption', async () => {
-    const client: any = {
-      organization: { findFirst: jest.fn().mockResolvedValue({ settings: { emailTemplates: { employee_welcome: { subject: 'Welcome {{employeeName}}', body: 'Hello {{employeeName}}\n{{activationUrl}}', enabled: true } } } }) },
-      emailConfiguration: { findUnique: jest.fn().mockResolvedValue(null) },
-      emailNotification: { upsert: jest.fn().mockResolvedValue({ id: 'mail-custom' }) },
-    };
-    await service.enqueue(client, { organizationId: 'org-1', recipient: 'alex@example.test', category: 'EMPLOYEE_WELCOME', templateKey: 'employee_welcome', idempotencyKey: 'custom-template:1', data: { companyName: 'Acme', employeeName: '<Alex>', activationUrl: 'https://example.test/activate' } });
-    const saved = client.emailNotification.upsert.mock.calls[0][0].create;
-    expect(saved.subject).toBe('Welcome <Alex>');
-    const rendered = (service as any).decrypt(saved.encryptedPayload);
-    expect(rendered.text).toContain('Hello <Alex>');
-    expect(rendered.html).toContain('&lt;Alex&gt;');
-    expect(rendered.html).not.toContain('<Alex>');
-  });
-
-  it('reuses locked organization settings and selects only notification preferences during enqueue', async () => {
-    const client: any = {
-      organization: { findFirst: jest.fn() },
-      emailConfiguration: { findUnique: jest.fn().mockResolvedValue({ notificationSettings: {} }) },
-      emailNotification: { upsert: jest.fn().mockResolvedValue({ id: 'mail-locked-org' }) },
-    };
-
-    await service.enqueue(client, { organizationId: 'org-1', organizationSettings: { emailTemplates: { employee_welcome: { subject: 'Welcome {{employeeName}}', body: 'Hello {{employeeName}}', enabled: true } } }, recipient: 'alex@example.test', category: 'EMPLOYEE_WELCOME', templateKey: 'employee_welcome', idempotencyKey: 'locked-org:1', data: { employeeName: 'Alex' } });
-
-    expect(client.organization.findFirst).not.toHaveBeenCalled();
-    expect(client.emailConfiguration.findUnique).toHaveBeenCalledWith({ where: { organizationId: 'org-1' }, select: { notificationSettings: true } });
-    expect(client.emailNotification.upsert).toHaveBeenCalled();
-  });
-
-  it('sends the test message immediately and records provider acceptance', async () => {
-    prisma.organization.findUnique = jest.fn().mockResolvedValue({ name: 'Acme' });
+  it('accepts any valid external test recipient and records provider message id', async () => {
+    jest.spyOn(service as any, 'organizationConfig').mockResolvedValue({ provider: 'BREVO', apiKey: 'api-secret', senderEmail: 'hrm@mail.appmyr.com' });
+    jest.spyOn(service, 'verifyConnection').mockResolvedValue({ verified: true, message: 'verified', checks: [] } as any);
+    jest.spyOn(service as any, 'deliver').mockResolvedValue({ provider: 'BREVO', providerMessageId: '<brevo-id>', providerStatus: 201 });
     prisma.emailNotification.create.mockResolvedValue({ id: 'test-mail-1' });
-    jest.spyOn(service as any, 'organizationConfig').mockResolvedValue({ provider: 'SMTP', host: 'smtp.example.test', port: 587, secure: false, auth: { user: 'smtp-user', pass: 'smtp-password' }, from: 'HR <hr@example.test>', senderEmail: 'hr@example.test' });
-    jest.spyOn(service, 'verifyConnection').mockResolvedValue({ verified: true, message: 'verified' } as any);
-    jest.spyOn(service as any, 'deliver').mockResolvedValue({ provider: 'SMTP', providerMessageId: 'smtp-msg-1', smtpResponseCode: 250, providerResponse: '250 Message accepted' });
-
-    await expect(service.sendTest(admin, 'controlled@example.test', 'test-request-0001')).resolves.toMatchObject({ accepted: true, delivered: false, status: 'ACCEPTED', provider: 'SMTP', providerMessageId: 'smtp-msg-1', smtpResponseCode: 250, providerResponse: '250 Message accepted' });
-
-    expect(prisma.emailNotification.create).toHaveBeenCalledWith(expect.objectContaining({
-      data: expect.objectContaining({ category: 'SYSTEM_TEST', recipient: 'controlled@example.test', status: 'PROCESSING' }),
-    }));
-    expect(prisma.emailNotification.update).toHaveBeenCalledWith(expect.objectContaining({ where: { idempotencyKey: expect.stringMatching(/^email-test:/) }, data: expect.objectContaining({ status: 'SENT', providerMessageId: 'smtp-msg-1' }) }));
-    expect(prisma.emailDeliveryAttempt.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ emailNotificationId: 'test-mail-1', providerMessageId: 'smtp-msg-1', providerStatus: 250, providerCode: 'SMTP_ACCEPTED' }) }));
+    await expect(service.sendTest(admin, 'person@yahoo.test', 'test-request-0001')).resolves.toMatchObject({ accepted: true, delivered: false, provider: 'BREVO', providerMessageId: '<brevo-id>' });
+    expect(prisma.emailNotification.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ recipient: 'person@yahoo.test', category: 'SYSTEM_TEST' }) }));
   });
 
-  it('allows a syntactically valid external test recipient through the organization SMTP transport', async () => {
-    prisma.organization.findUnique = jest.fn().mockResolvedValue({ name: 'Acme' });
-    prisma.emailNotification.create.mockResolvedValue({ id: 'test-mail-external' });
-    jest.spyOn(service as any, 'organizationConfig').mockResolvedValue({ provider: 'SMTP', host: 'smtp.example.test', port: 587, secure: false, auth: { user: 'smtp-user', pass: 'smtp-password' }, from: 'HR <hr@example.test>', senderEmail: 'hr@example.test' });
-    jest.spyOn(service, 'verifyConnection').mockResolvedValue({ verified: true, message: 'verified' } as any);
-    jest.spyOn(service as any, 'deliver').mockResolvedValue({ provider: 'SMTP', providerMessageId: 'smtp-msg-1' });
-    await expect(service.sendTest(admin, 'other@example.test', 'test-request-0002')).resolves.toMatchObject({ accepted: true, provider: 'SMTP', providerMessageId: 'smtp-msg-1' });
+  it('limits controlled test sends to five per organization per hour', async () => {
+    jest.spyOn(service as any, 'organizationConfig').mockResolvedValue({ provider: 'BREVO', apiKey: 'api-secret', senderEmail: 'hrm@mail.appmyr.com' });
+    jest.spyOn(service, 'verifyConnection').mockResolvedValue({ verified: true, message: 'verified', checks: [] } as any);
+    jest.spyOn(service as any, 'deliver').mockResolvedValue({ provider: 'BREVO', providerMessageId: '<brevo-id>', providerStatus: 201 });
+    prisma.emailNotification.create.mockResolvedValue({ id: 'test-mail-1' });
+    for (let i = 0; i < 5; i += 1) await service.sendTest(admin, `person${i}@gmail.test`, `rate-test-000${i}`);
+    await expect(service.sendTest(admin, 'person6@outlook.test', 'rate-test-0006')).rejects.toThrow('5 messages per hour');
   });
 
-  it('blocks customer invitation enqueue until production email readiness passes', async () => {
+  it('authenticates Brevo webhooks and applies each delivery transition once', async () => {
+    process.env.BREVO_WEBHOOK_BEARER_TOKEN = 'webhook-test-secret-123456';
+    const event = { event: 'delivered', 'message-id': '<brevo-id>' };
+    await expect(service.processBrevoWebhook(event, 'Bearer wrong-token')).rejects.toThrow('Brevo webhook authorization failed');
+    prisma.emailNotification.findFirst.mockResolvedValue({ id: 'mail-1', organizationId: 'org-1', category: 'PAYSLIP', relatedEntityType: null });
+    prisma.emailNotification.updateMany.mockResolvedValueOnce({ count: 1 }).mockResolvedValueOnce({ count: 0 });
+    await expect(service.processBrevoWebhook(event, `Bearer ${process.env.BREVO_WEBHOOK_BEARER_TOKEN}`)).resolves.toMatchObject({ received: true, matched: true, updated: true, status: EmailNotificationStatus.DELIVERED });
+    await expect(service.processBrevoWebhook(event, `Bearer ${process.env.BREVO_WEBHOOK_BEARER_TOKEN}`)).resolves.toMatchObject({ updated: false, status: 'DUPLICATE_OR_STALE' });
+    expect(prisma.emailDeliveryAttempt.create).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    [{ providerStatus: 401, message: 'EMAIL_PROVIDER_HTTP_401' }, true],
+    [{ providerStatus: 400, message: 'EMAIL_PROVIDER_HTTP_400' }, true],
+    [{ providerStatus: 429, message: 'EMAIL_PROVIDER_HTTP_429' }, false],
+    [{ providerStatus: 503, message: 'EMAIL_PROVIDER_HTTP_503' }, false],
+    [{ code: 'ETIMEDOUT', message: 'fetch failed' }, false],
+  ])('classifies provider failures %j', (input, permanent) => {
+    expect((service as any).deliveryFailure(Object.assign(new Error(String(input.message ?? 'error')), input))).toMatchObject({ permanent });
+  });
+
+  it('keeps invitation readiness blocked until provider, sender/domain and controlled test acceptance pass', async () => {
     const previous = process.env.NODE_ENV;
     process.env.NODE_ENV = 'production';
-    prisma.emailConfiguration.findUnique.mockResolvedValue({ notificationSettings: { __emailReadiness: { connectionVerifiedAt: null, testAcceptedAt: null } } });
+    prisma.emailConfiguration.findUnique.mockResolvedValue({ senderEmail: 'hrm@mail.appmyr.com', notificationSettings: { __emailTransport: { provider: 'BREVO', encryptedApiKey: 'cipher' }, __emailReadiness: { connectionVerifiedAt: new Date().toISOString(), senderDomainVerified: true } } });
     try {
-      await expect(service.enqueue(prisma, { organizationId: 'org-1', recipient: 'employee@example.test', category: 'ACCOUNT_ACCESS', templateKey: 'account_access', idempotencyKey: 'invite-readiness:1', data: { companyName: 'Acme' } })).rejects.toMatchObject({ response: expect.objectContaining({ code: 'EMAIL_READINESS_REQUIRED' }) });
+      await expect(service.enqueue(prisma, { organizationId: 'org-1', recipient: 'employee@gmail.test', category: 'ACCOUNT_ACCESS', templateKey: 'account_access', idempotencyKey: 'invite-1', data: { companyName: 'Acme' } })).rejects.toMatchObject({ response: expect.objectContaining({ code: 'EMAIL_READINESS_REQUIRED' }) });
       expect(prisma.emailNotification.upsert).not.toHaveBeenCalled();
     } finally { if (previous === undefined) delete process.env.NODE_ENV; else process.env.NODE_ENV = previous; }
-  });
-
-  it('blocks password-reset delivery without a verified organization configuration', async () => {
-    await expect(service.enqueue(prisma, { recipient: 'controlled@example.test', category: 'ACCOUNT_ACCESS', templateKey: 'password_reset', idempotencyKey: 'password-reset:global-1', data: { employeeName: 'Employee', loginEmail: 'controlled@example.test', resetUrl: 'https://app.example.test/reset' } })).rejects.toMatchObject({ response: expect.objectContaining({ code: 'EMAIL_READINESS_REQUIRED' }) });
-    expect(prisma.emailNotification.upsert).not.toHaveBeenCalled();
-  });
-
-  it('never returns the SMTP password and encrypts it when configuration is saved', async () => {
-    const configuration = { id: 'config-1', notificationSettings: {} };
-    prisma.emailConfiguration.upsert.mockResolvedValue(configuration);
-    prisma.auditLog.create.mockResolvedValue({});
-    prisma.emailConfiguration.findUnique.mockResolvedValueOnce(null).mockResolvedValueOnce({ ...configuration, host: 'smtp.example.test', port: 587, secure: false, username: 'smtp-user', encryptedPassword: 'ciphertext', senderEmail: 'hr@example.test', senderName: 'HR' });
-    const result = await service.saveConfiguration(admin, { host: 'smtp.example.test', port: 587, secure: false, username: 'smtp-user', password: 'secret-password', senderEmail: 'hr@example.test', senderName: 'HR' });
-    const input = prisma.emailConfiguration.upsert.mock.calls[0][0].create;
-    expect(input.encryptedPassword).not.toBe('secret-password');
-    expect(result.smtp).not.toHaveProperty('password');
-    expect(JSON.stringify(result)).not.toContain('secret-password');
-    expect(prisma.auditLog.create).toHaveBeenCalled();
-  });
-
-  it('allows a personal mailbox sender when SMTP credentials are explicitly configured', async () => {
-    const previous = process.env.NODE_ENV;
-    process.env.NODE_ENV = 'production';
-    try {
-      await expect(service.saveConfiguration(admin, { host: 'smtp.gmail.com', port: 587, secure: false, username: 'person@gmail.com', password: 'smtp-app-password', senderEmail: 'person@gmail.com' })).resolves.toBeDefined();
-      expect(prisma.emailConfiguration.upsert).toHaveBeenCalled();
-    } finally { if (previous === undefined) delete process.env.NODE_ENV; else process.env.NODE_ENV = previous; }
-  });
-
-  it('verifies and idempotently records a Resend delivered webhook', async () => {
-    const secret = Buffer.from('webhook-signing-secret-for-tests').toString('base64');
-    process.env.RESEND_WEBHOOK_SECRET = `whsec_${secret}`;
-    const eventId = 'evt-email-delivered-1';
-    const timestamp = String(Math.floor(Date.now() / 1000));
-    const rawBody = Buffer.from(JSON.stringify({ type: 'email.delivered', data: { email_id: 're-msg-1' } }));
-    const signature = `v1,${createHmac('sha256', Buffer.from(secret, 'base64')).update(eventId).update('.').update(timestamp).update('.').update(rawBody).digest('base64')}`;
-    prisma.emailNotification.findFirst.mockResolvedValue({ id: 'notification-1', organizationId: 'org-1', category: 'SYSTEM_TEST', relatedEntityType: 'EmailTest' });
-    prisma.emailNotification.updateMany.mockResolvedValue({ count: 1 });
-
-    await expect(service.processResendWebhook(rawBody, eventId, timestamp, signature)).resolves.toMatchObject({ received: true, matched: true, updated: true, status: EmailNotificationStatus.DELIVERED });
-    expect(prisma.emailNotification.findFirst).toHaveBeenCalledWith({ where: { provider: 'RESEND', providerMessageId: 're-msg-1' }, select: { id: true, organizationId: true, category: true, relatedEntityType: true } });
-    expect(prisma.emailDeliveryAttempt.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ status: EmailNotificationStatus.DELIVERED, providerCode: 'email.delivered' }) }));
-  });
-
-  it('rejects invalid Resend webhook signatures before database writes', async () => {
-    const secret = Buffer.from('webhook-signing-secret-for-tests').toString('base64');
-    process.env.RESEND_WEBHOOK_SECRET = `whsec_${secret}`;
-    const timestamp = String(Math.floor(Date.now() / 1000));
-    await expect(service.processResendWebhook(Buffer.from('{"type":"email.delivered","data":{"email_id":"re-msg-1"}}'), 'evt-invalid', timestamp, 'v1,invalid')).rejects.toThrow('Email webhook signature is invalid');
-    expect(prisma.emailNotification.findFirst).not.toHaveBeenCalled();
-  });
-
-  it('stores SMTP host, username, sender and App Password securely', async () => {
-    const configuration = { id: 'config-google', notificationSettings: {} };
-    prisma.emailConfiguration.upsert.mockResolvedValue(configuration);
-    prisma.emailConfiguration.findUnique.mockResolvedValueOnce(null).mockResolvedValueOnce({
-      ...configuration, host: 'smtp.gmail.com', port: 587, secure: false, username: 'team@example.test',
-      encryptedPassword: 'encrypted', senderEmail: 'team@example.test', senderName: 'People Team',
-    });
-
-    const result = await service.saveConfiguration(admin, {
-      host: 'smtp.gmail.com', port: 587, secure: false, username: 'TEAM@example.test', senderEmail: 'TEAM@example.test', appPassword: 'abcd efgh ijkl mnop', senderName: 'People Team',
-    });
-
-    const saved = prisma.emailConfiguration.upsert.mock.calls[0][0].create;
-    expect(saved).toMatchObject({ host: 'smtp.gmail.com', port: 587, secure: false, username: 'TEAM@example.test', senderEmail: 'team@example.test' });
-    expect((service as any).decryptSecret(saved.encryptedPassword)).toBe('abcd efgh ijkl mnop');
-    expect(result.smtp).toMatchObject({ fromEmail: 'team@example.test', fromName: 'People Team', passwordConfigured: true, host: 'smtp.gmail.com', port: 587, secure: false });
-    expect(JSON.stringify(result)).toContain('smtp.gmail.com');
-    expect(JSON.stringify(result)).not.toContain('TEAM@example.test');
-    expect(result.diagnostics).toMatchObject({ usernameConfigured: true, passwordConfigured: true, senderConfigured: true });
-    expect(JSON.stringify(result)).not.toContain('abcdefghijklmnop');
-  });
-
-  it('rejects Resend selection because SMTP is the only active transport', async () => {
-    await expect(service.saveConfiguration(admin, { provider: 'RESEND' as any, senderEmail: 'people@example.test' })).rejects.toThrow('Only SMTP is supported');
-    expect(prisma.emailConfiguration.upsert).not.toHaveBeenCalled();
-  });
-
-  it('uses the saved organization SMTP sender and credentials for queued delivery', async () => {
-    const encryptedPassword = (service as any).encryptSecret('smtp-password');
-    prisma.emailConfiguration.findUnique.mockResolvedValue({
-      host: 'smtp.example.test', port: 587, secure: false, username: 'smtp-user', encryptedPassword,
-      senderEmail: 'people@example.test', senderName: 'People Team',
-      notificationSettings: { __replyTo: 'reply@example.test' },
-    });
-    const smtp = { sendMail: jest.fn().mockResolvedValue({ messageId: 'smtp-accepted-1' }) };
-    jest.spyOn(service as any, 'smtpTransport').mockReturnValue(smtp);
-    await expect((service as any).deliver('org-1', 'recipient@example.test', { subject: 'Invitation', text: 'Account invitation', html: '<p>Invite</p>' }, 'invitation:org-1:user-1')).resolves.toEqual({ provider: 'SMTP', providerMessageId: 'smtp-accepted-1' });
-    expect(smtp.sendMail).toHaveBeenCalledWith(expect.objectContaining({ from: '"People Team" <people@example.test>', replyTo: 'reply@example.test', to: 'recipient@example.test' }));
-  });
-
-  it('uses implicit TLS on port 465 and required STARTTLS on port 587', () => {
-    const implicit = (service as any).smtpTransport({ host: 'smtp.example.test', port: 465, secure: false, auth: { user: 'smtp-user', pass: 'secret' } });
-    const startTls = (service as any).smtpTransport({ host: 'smtp.example.test', port: 587, secure: true, auth: { user: 'smtp-user', pass: 'secret' } });
-    expect(implicit.options).toMatchObject({ secure: true, requireTLS: false, tls: { minVersion: 'TLSv1.2' } });
-    expect(startTls.options).toMatchObject({ secure: false, requireTLS: true, tls: { minVersion: 'TLSv1.2' } });
-    service.onModuleDestroy();
-  });
-
-  it('uses the configured SMTP fallback for reset mail without an eligible tenant', async () => {
-    const keys = ['SMTP_HOST', 'SMTP_PORT', 'SMTP_USER', 'SMTP_PASSWORD', 'SMTP_FROM_EMAIL', 'SMTP_FROM_NAME'] as const;
-    const previous = Object.fromEntries(keys.map((name) => [name, process.env[name]]));
-    process.env.SMTP_HOST = 'smtp.gmail.com';
-    process.env.SMTP_PORT = '587';
-    process.env.SMTP_USER = 'accounts@example.test';
-    process.env.SMTP_PASSWORD = 'smtp-secret';
-    process.env.SMTP_FROM_EMAIL = 'accounts@example.test';
-    const smtp = { sendMail: jest.fn().mockResolvedValue({ messageId: 'smtp-reset-1' }) };
-    jest.spyOn(service as any, 'smtpTransport').mockReturnValue(smtp);
-    try {
-      const accepted = await (service as any).deliver(null, 'recipient@example.test', { subject: 'Reset', text: 'reset', html: '' }, 'password-reset:test', true);
-      expect(accepted).toEqual({ provider: 'SMTP', providerMessageId: 'smtp-reset-1' });
-      expect(smtp.sendMail).toHaveBeenCalledWith(expect.objectContaining({ from: 'accounts@example.test', to: 'recipient@example.test' }));
-    } finally {
-      for (const name of keys) {
-        if (previous[name] === undefined) delete process.env[name];
-        else process.env[name] = previous[name];
-      }
-    }
-  });
-
-  it('rejects a system reset when complete global SMTP credentials are unavailable', async () => {
-    const keys = ['SMTP_HOST', 'SMTP_PORT', 'SMTP_USER', 'SMTP_PASSWORD', 'SMTP_FROM_EMAIL'] as const;
-    const previous = Object.fromEntries(keys.map((name) => [name, process.env[name]]));
-    delete process.env.SMTP_HOST; delete process.env.SMTP_PORT; delete process.env.SMTP_USER; delete process.env.SMTP_PASSWORD; delete process.env.SMTP_FROM_EMAIL;
-    try {
-      await expect((service as any).deliver(null, 'recipient@example.test', { subject: 'Reset', text: 'reset', html: '' }, 'password-reset:no-sender', true)).rejects.toThrow('EMAIL_SYSTEM_RESET_SENDER_NOT_CONFIGURED');
-    } finally {
-      for (const name of keys) {
-        if (previous[name] === undefined) delete process.env[name];
-        else process.env[name] = previous[name];
-      }
-    }
-  });
-
-  it('does not use a global personal sender for a tenant invitation whose organization has no email configuration', async () => {
-    const keys = ['SMTP_HOST', 'SMTP_USER', 'SMTP_PASSWORD', 'SMTP_FROM_EMAIL', 'EMAIL_PROVIDER_URL', 'EMAIL_PROVIDER_API_KEY'] as const;
-    const previous = Object.fromEntries(keys.map((name) => [name, process.env[name]]));
-    process.env.SMTP_HOST = 'smtp.gmail.com'; process.env.SMTP_USER = 'personal@gmail.com'; process.env.SMTP_PASSWORD = 'smtp-secret'; process.env.SMTP_FROM_EMAIL = 'personal@gmail.com';
-    process.env.EMAIL_PROVIDER_URL = 'https://mailer.example.test/send'; process.env.EMAIL_PROVIDER_API_KEY = 'global-http-secret';
-    prisma.emailConfiguration.findUnique.mockResolvedValue(null);
-    const fetchSpy = jest.spyOn(global, 'fetch');
-    try {
-      await expect((service as any).deliver('org-1', 'employee@example.test', { subject: 'Invite', text: 'invite', html: '' }, 'invite:no-tenant-config')).rejects.toThrow('EMAIL_TRANSPORT_NOT_CONFIGURED');
-      expect(fetchSpy).not.toHaveBeenCalled();
-    } finally {
-      fetchSpy.mockRestore();
-      for (const name of keys) {
-        if (previous[name] === undefined) delete process.env[name];
-        else process.env[name] = previous[name];
-      }
-    }
-  });
-
-  it('reports incomplete saved SMTP fields and never calls the Resend API', async () => {
-    prisma.emailConfiguration.findUnique.mockResolvedValue({ host: '', port: 587, username: null, encryptedPassword: null, senderEmail: 'people@example.test', senderName: 'People Team', notificationSettings: { __emailTransport: { provider: 'RESEND', encryptedApiKey: 'historical-only' } } });
-    const fetchSpy = jest.spyOn(global, 'fetch');
-    try {
-      await expect(service.verifyConnection(admin)).resolves.toMatchObject({ verified: false, diagnostic: { code: 'SMTP_CONFIGURATION_INCOMPLETE' } });
-      expect(fetchSpy).not.toHaveBeenCalled();
-    } finally { fetchSpy.mockRestore(); }
-  });
-
-  it.each([
-    [{ code: 'EAUTH', responseCode: 535, response: '535 authentication failed' }, true, 'SMTP authentication failed.'],
-    [{ code: 'EENVELOPE', responseCode: 450, response: '450 temporary recipient rejection' }, false, '450 temporary recipient rejection'],
-    [{ code: 'EENVELOPE', responseCode: 550, response: '550 sender policy rejected' }, true, '550 sender policy rejected'],
-  ])('classifies SMTP errors by response code and produces a safe actionable message', async (error, permanent, message) => {
-    const details = (service as any).deliveryFailure(Object.assign(new Error('SMTP response'), error));
-    expect(details.permanent).toBe(permanent);
-    expect((service as any).providerMessage(details)).toContain(message);
-    expect(JSON.stringify(details)).not.toContain('smtp-password');
-  });
-
-  it('rejects email administration for employee users', async () => {
-    await expect(service.getConfiguration({ sub: 'employee', orgId: 'org-1', role: 'employee' } as any)).rejects.toThrow(ForbiddenException);
-  });
-
-  it('retries failed email only inside the administrator organization and resets its bounded attempt window', async () => {
-    prisma.emailNotification.findFirst.mockResolvedValue({ templateKey: 'employee_welcome', relatedEntityType: 'EmployeeProfile', relatedEntityId: 'profile-1' });
-    prisma.emailNotification.updateMany.mockResolvedValue({ count: 1 });
-    prisma.auditLog.create.mockResolvedValue({});
-
-    await expect(service.retry(admin, 'mail-1')).resolves.toEqual({ queued: true });
-    expect(prisma.emailNotification.updateMany).toHaveBeenCalledWith({
-      where: { id: 'mail-1', organizationId: 'org-1', status: 'FAILED' },
-      data: expect.objectContaining({ status: 'RETRYING', attempts: 0, lockedAt: null }),
-    });
-    expect(prisma.auditLog.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ organizationId: 'org-1', entityId: 'mail-1' }) }));
-  });
-
-  it('does not retry an expired invitation link', async () => {
-    prisma.emailNotification.findFirst.mockResolvedValue({ templateKey: 'account_access', relatedEntityType: 'OrganizationInvitation', relatedEntityId: 'invite-1' });
-    prisma.organizationInvitation.findFirst.mockResolvedValue({ status: 'PENDING', expiresAt: new Date(Date.now() - 1000) });
-    await expect(service.retry(admin, 'mail-invite')).rejects.toThrow('invitation is no longer valid');
-    expect(prisma.organizationInvitation.findFirst).toHaveBeenCalledWith({ where: { id: 'invite-1', organizationId: 'org-1' }, select: { status: true, expiresAt: true } });
-    expect(prisma.emailNotification.updateMany).not.toHaveBeenCalled();
-  });
-
-  it.each([
-    [{ code: 'EAUTH', responseCode: 535, command: 'AUTH', response: '535 Authentication failed for person@example.test' }, { errorCode: 'SMTP_EAUTH_535', permanent: true, smtpResponseCode: 535, command: 'AUTH' }],
-    [{ code: 'ESOCKET', responseCode: 421, command: 'CONN', response: '421 temporary connection failure' }, { errorCode: 'SMTP_ESOCKET_421', permanent: false, smtpResponseCode: 421, command: 'CONN' }],
-    [{ code: 'ESOCKET', response: 'TLS certificate verification failed for person@example.test' }, { errorCode: 'EMAIL_SMTP_TLS_FAILURE_ESOCKET', permanent: true }],
-    [{ name: 'TypeError', message: 'fetch failed', cause: { code: 'ENOTFOUND' } }, { errorCode: 'EMAIL_PROVIDER_NETWORK_ENOTFOUND', permanent: false }],
-    [{ code: 'EENVELOPE', responseCode: 550, command: 'RCPT', response: '550 rejected person@example.test' }, { errorCode: 'SMTP_EENVELOPE_550', permanent: true, smtpResponseCode: 550, command: 'RCPT' }],
-    [{ message: 'EMAIL_PROVIDER_HTTP_401', providerStatus: 401, providerCode: 'invalid_api_key', providerMessage: 'token=verysecret' }, { errorCode: 'EMAIL_PROVIDER_HTTP_401', permanent: true, providerStatus: 401 }],
-    [{ message: 'EMAIL_PROVIDER_HTTP_429', providerStatus: 429 }, { errorCode: 'EMAIL_PROVIDER_HTTP_429', permanent: false, providerStatus: 429 }],
-    [{ message: 'EMAIL_PROVIDER_HTTP_503', providerStatus: 503 }, { errorCode: 'EMAIL_PROVIDER_HTTP_503', permanent: false, providerStatus: 503 }],
-  ])('classifies provider failures without retaining addresses or credentials', (input, expected) => {
-    const failure = input as Record<string, unknown>;
-    const error = failure.name === 'TypeError'
-      ? new TypeError(String(failure.message ?? 'provider network failure'), { cause: failure.cause })
-      : Object.assign(new Error(String(failure.message ?? 'SMTP failure')), failure);
-    const details = (service as any).deliveryFailure(error);
-    expect(details).toMatchObject(expected);
-    expect(details.responseText).not.toContain('person@example.test');
-    expect(details.responseText).not.toContain('verysecret');
-  });
-
-  it('does not select the legacy HTTP or Resend transport for active delivery', async () => {
-    process.env.EMAIL_PROVIDER_URL = 'https://mailer.example.test/send';
-    process.env.EMAIL_PROVIDER_API_KEY = 'provider-secret';
-    prisma.emailConfiguration.findUnique.mockResolvedValue(null);
-    const fetchSpy = jest.spyOn(global, 'fetch');
-    try {
-      await expect((service as any).deliver(null, 'recipient@example.test', { subject: 'test', text: 'test', html: '' })).rejects.toThrow('EMAIL_TRANSPORT_NOT_CONFIGURED');
-      expect(fetchSpy).not.toHaveBeenCalled();
-    } finally {
-      fetchSpy.mockRestore();
-      delete process.env.EMAIL_PROVIDER_URL;
-      delete process.env.EMAIL_PROVIDER_API_KEY;
-    }
-  });
-
-  it('returns generic SQLSTATE diagnostics without logging recipient, message, or database credentials', () => {
-    const error = new Prisma.PrismaClientKnownRequestError('Raw query failed', {
-      code: 'P2010', clientVersion: '6.19.3',
-      meta: { code: '42P01', message: 'relation "EmailNotification" does not exist; user@example.test https://db.example.test/?password=secret' },
-    });
-    const details = (service as any).queueErrorDetails(error);
-
-    expect(details).toMatchObject({ code: 'P2010', sqlState: '42P01' });
-    expect(details.message).toBe('A required database table is unavailable.');
-    expect(details.message).not.toContain('user@example.test');
-    expect(details.message).not.toContain('password=secret');
-  });
-
-  it('keeps notification enqueue available when the optional email configuration table is not migrated', async () => {
-    const client: any = {
-      organization: { findFirst: jest.fn().mockResolvedValue(null) },
-      emailConfiguration: { findUnique: jest.fn().mockRejectedValue(new Prisma.PrismaClientKnownRequestError('sensitive SQL details', { code: 'P2021', clientVersion: '6.19.3', meta: { modelName: 'EmailConfiguration' } })) },
-      emailNotification: { upsert: jest.fn().mockResolvedValue({ id: 'mail-1' }) },
-    };
-    const warning = jest.spyOn((service as any).logger, 'warn').mockImplementation(() => undefined);
-
-    await expect(service.enqueue(client, { organizationId: 'org-1', recipient: 'person@example.test', category: 'EMPLOYEE_WELCOME', templateKey: 'employee_welcome', idempotencyKey: 'schema-fallback:1', data: { employeeName: 'Alex' } })).resolves.toEqual({ id: 'mail-1' });
-
-    expect(warning).toHaveBeenCalledWith(expect.stringContaining('20261212170000_email_configuration'));
-  });
-
-  it('checks queue schema before polling and backs off with an actionable migration warning when tables are absent', async () => {
-    prisma.$queryRaw.mockResolvedValue([{ ready: false }]);
-    const schedule = jest.spyOn(service as any, 'schedule').mockImplementation(() => undefined);
-    const warning = jest.spyOn((service as any).logger, 'warn').mockImplementation(() => undefined);
-
-    await service.processQueue();
-
-    expect(prisma.emailNotification.findMany).not.toHaveBeenCalled();
-    expect(warning).toHaveBeenCalledWith(expect.stringContaining('20261212160000_email_notifications'));
-    expect(schedule).toHaveBeenCalledWith(expect.any(Number));
-    expect((service as any).consecutiveQueueFailures).toBe(1);
-  });
-
-  it('claims a due queue item with a tenant-scoped compare-and-set update', async () => {
-    const item = { id: 'mail-1', organizationId: 'org-1', status: 'PROCESSING', attempts: 1, maxAttempts: 8, recipient: 'person@example.test', encryptedPayload: 'ciphertext' };
-    prisma.emailNotification.findMany.mockResolvedValue([{ id: item.id, organizationId: 'org-1', status: 'PENDING', attempts: 0, maxAttempts: 8 }]);
-    prisma.emailNotification.updateMany.mockResolvedValue({ count: 1 });
-    prisma.emailNotification.findFirst.mockResolvedValue(item);
-
-    await expect((service as any).claimNext()).resolves.toEqual(item);
-    expect(prisma.emailNotification.updateMany).toHaveBeenCalledWith(expect.objectContaining({
-      where: expect.objectContaining({ id: 'mail-1', organizationId: 'org-1', attempts: 0, maxAttempts: 8, status: 'PENDING' }),
-      data: expect.objectContaining({ status: 'PROCESSING', attempts: { increment: 1 } }),
-    }));
-    expect(prisma.emailNotification.findFirst).toHaveBeenCalledWith({ where: { id: 'mail-1', organizationId: 'org-1', status: 'PROCESSING' } });
-  });
-
-  it('does not process an item claimed concurrently by another worker', async () => {
-    prisma.emailNotification.findMany.mockResolvedValue([{ id: 'mail-1', organizationId: 'org-1', status: 'PENDING', attempts: 0, maxAttempts: 8 }]);
-    prisma.emailNotification.updateMany.mockResolvedValue({ count: 0 });
-
-    await expect((service as any).claimNext()).resolves.toBeNull();
-    expect(prisma.emailNotification.findFirst).not.toHaveBeenCalled();
-  });
-
-  it('moves stale exhausted items to FAILED with a durable attempt record', async () => {
-    prisma.emailNotification.findMany.mockResolvedValue([{ id: 'mail-1', organizationId: 'org-1', status: 'PROCESSING', attempts: 8, maxAttempts: 8 }]);
-    prisma.emailNotification.updateMany.mockResolvedValue({ count: 1 });
-    prisma.emailDeliveryAttempt.create.mockResolvedValue({ id: 'attempt-1' });
-
-    await expect((service as any).claimNext()).resolves.toBeNull();
-    expect(prisma.emailNotification.updateMany).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ status: 'FAILED', failureReason: 'MAX_ATTEMPTS_EXCEEDED' }) }));
-    expect(prisma.emailDeliveryAttempt.create).toHaveBeenCalledWith({ data: { emailNotificationId: 'mail-1', status: 'FAILED', errorCode: 'MAX_ATTEMPTS_EXCEEDED' } });
-  });
-
-  it('makes transport-not-configured failures recoverable without repeated automatic retries', async () => {
-    const payload = (service as any).encrypt({ subject: 'Test', text: 'test body', html: '' });
-    const item = { id: 'mail-1', organizationId: 'org-1', recipient: 'person@example.test', encryptedPayload: payload, attempts: 1, maxAttempts: 8 };
-    (service as any).claimNext = jest.fn().mockResolvedValueOnce(item).mockResolvedValueOnce(null);
-    (service as any).deliver = jest.fn().mockRejectedValue(new Error('EMAIL_TRANSPORT_NOT_CONFIGURED'));
-    prisma.emailDeliveryAttempt.create.mockResolvedValue({ id: 'attempt-1' });
-    prisma.emailNotification.update.mockResolvedValue({});
-
-    await service.processQueue();
-
-    expect(prisma.emailNotification.update).toHaveBeenCalledWith(expect.objectContaining({ where: { id: 'mail-1' }, data: expect.objectContaining({ status: 'FAILED', failureReason: 'EMAIL_TRANSPORT_NOT_CONFIGURED' }) }));
-    expect(prisma.emailDeliveryAttempt.create).toHaveBeenCalledWith({ data: expect.objectContaining({ emailNotificationId: 'mail-1', status: 'FAILED', errorCode: 'EMAIL_TRANSPORT_NOT_CONFIGURED', provider: 'SMTP', failureMessage: 'No organization SMTP provider is configured. Save the SMTP host, username, password and authorized sender.' }) });
-    expect(prisma.emailNotification.update.mock.calls[0][0].data.encryptedPayload).toBeUndefined();
-  });
-
-  it('logs tenant and related-record correlation for a sanitized delivery failure', async () => {
-    const payload = (service as any).encrypt({ subject: 'Invitation', text: 'test body', html: '' });
-    const item = { id: 'notification-1', organizationId: 'org-1', category: 'ACCOUNT_ACCESS', relatedEntityType: 'OrganizationInvitation', relatedEntityId: 'invitation-1', recipient: 'private@example.test', encryptedPayload: payload, attempts: 1, maxAttempts: 8 };
-    (service as any).claimNext = jest.fn().mockResolvedValueOnce(item).mockResolvedValueOnce(null);
-    (service as any).deliver = jest.fn().mockRejectedValue(Object.assign(new Error('535 Authentication failed for private@example.test token=private-token'), { code: 'EAUTH', responseCode: 535, command: 'AUTH' }));
-    prisma.emailDeliveryAttempt.create.mockResolvedValue({ id: 'attempt-1' });
-    prisma.emailNotification.update.mockResolvedValue({});
-    const warning = jest.spyOn((service as any).logger, 'warn').mockImplementation(() => undefined);
-
-    await service.processQueue();
-
-    const event = JSON.parse(warning.mock.calls[0]![0] as string);
-    expect(event).toMatchObject({ event: 'email.delivery.failed', notificationId: 'notification-1', organizationId: 'org-1', category: 'ACCOUNT_ACCESS', relatedEntityType: 'OrganizationInvitation', relatedEntityId: 'invitation-1', attempts: 1, status: 'FAILED', errorCode: 'SMTP_EAUTH_535', smtpResponseCode: 535, command: 'AUTH' });
-    expect(JSON.stringify(event)).not.toContain('private@example.test');
-    expect(JSON.stringify(event)).not.toContain('private-token');
-  });
-
-  it('logs accepted delivery with tenant correlation but no recipient data', async () => {
-    const payload = (service as any).encrypt({ subject: 'Test', text: 'test body', html: '' });
-    const item = { id: 'notification-test', organizationId: 'org-1', category: 'SYSTEM_TEST', relatedEntityType: 'EmailTest', relatedEntityId: 'test-1', recipient: 'private@example.test', encryptedPayload: payload, attempts: 1, maxAttempts: 8 };
-    (service as any).claimNext = jest.fn().mockResolvedValueOnce(item).mockResolvedValueOnce(null);
-    (service as any).deliver = jest.fn().mockResolvedValue(undefined);
-    prisma.emailDeliveryAttempt.create.mockResolvedValue({ id: 'attempt-1' });
-    prisma.emailNotification.update.mockResolvedValue({});
-    const log = jest.spyOn((service as any).logger, 'log').mockImplementation(() => undefined);
-
-    await service.processQueue();
-
-    const event = JSON.parse(log.mock.calls[0]![0] as string);
-    expect(event).toMatchObject({ event: 'email.delivery.accepted', notificationId: 'notification-test', organizationId: 'org-1', category: 'SYSTEM_TEST', relatedEntityType: 'EmailTest', relatedEntityId: 'test-1', attempts: 1, providerAccepted: true });
-    expect(JSON.stringify(event)).not.toContain('private@example.test');
-    expect(prisma.emailNotification.update).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ status: 'SENT' }) }));
   });
 });

@@ -1,19 +1,14 @@
 import { BadRequestException, Body, Controller, DefaultValuePipe, Get, Headers, ParseEnumPipe, ParseIntPipe, Post, Query, Param, Req, Put, UnauthorizedException } from '@nestjs/common';
 import type { Request } from 'express';
-import { IsBoolean, IsEmail, IsIn, IsInt, IsOptional, IsString, Max, MaxLength, Min, MinLength } from 'class-validator';
+import { IsBoolean, IsEmail, IsIn, IsOptional, IsString, MaxLength, MinLength } from 'class-validator';
 import { EmailNotificationStatus } from '@prisma/client';
 import { AuthenticatedRequest } from '../auth/auth.types';
 import { Public } from '../auth/decorators/public.decorator';
 import { EmailService } from './email.service';
 
 class SaveEmailConfigurationDto {
-  @IsOptional() @IsIn(['SMTP']) provider?: 'SMTP';
-  @IsOptional() @IsString() @MaxLength(255) host?: string;
-  @IsOptional() @IsInt() @Min(1) @Max(65535) port?: number;
-  @IsOptional() @IsBoolean() secure?: boolean;
-  @IsOptional() @IsString() @MaxLength(255) username?: string;
-  @IsOptional() @IsString() @MaxLength(1024) password?: string;
-  @IsOptional() @IsString() @MaxLength(1024) appPassword?: string;
+  @IsIn(['BREVO']) provider!: 'BREVO';
+  @IsOptional() @IsString() @MaxLength(1024) apiKey?: string;
   @IsEmail() @MaxLength(254) senderEmail!: string;
   @IsOptional() @IsString() @MaxLength(120) senderName?: string;
   @IsOptional() @IsEmail() @MaxLength(254) replyTo?: string;
@@ -46,9 +41,9 @@ export class EmailController {
     if (!idempotencyKey) throw new BadRequestException('Idempotency-Key is required');
     return this.email.sendTest(req.user!, recipient, idempotencyKey);
   }
-  @Public() @Post('webhooks/resend') resendWebhook(@Req() req: Request & { rawBody?: Buffer }, @Headers('svix-id') eventId?: string, @Headers('svix-timestamp') timestamp?: string, @Headers('svix-signature') signature?: string) {
-    if (!req.rawBody || !eventId || !timestamp || !signature) throw new UnauthorizedException('INVALID_EMAIL_WEBHOOK');
-    return this.email.processResendWebhook(req.rawBody, eventId, timestamp, signature);
+  @Public() @Post('webhooks/brevo') brevoWebhook(@Req() req: Request, @Headers('authorization') authorization?: string) {
+    if (!authorization) throw new UnauthorizedException('INVALID_EMAIL_WEBHOOK');
+    return this.email.processBrevoWebhook(req.body, authorization);
   }
   @Get('templates/preview') templatePreview(@Req() req: AuthenticatedRequest, @Query('template') template: Parameters<EmailService['preview']>[1]) { return this.email.preview(req.user!, template); }
   @Get('templates') templates(@Req() req: AuthenticatedRequest) { return this.email.getOrganizationTemplates(req.user!); }

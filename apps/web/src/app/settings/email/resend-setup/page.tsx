@@ -1,17 +1,18 @@
 import Link from 'next/link';
 
-export default function ResendDomainSetupPage() {
+export default function SenderDomainSetupPage() {
   return <main className="mx-auto max-w-3xl space-y-5 p-6 sm:p-10">
     <Link href="/settings/email" className="text-sm text-muted-foreground underline">Back to email settings</Link>
-    <h1 className="text-2xl font-bold">Verify a sender domain with Resend</h1>
-    <p>Resend does not allow arbitrary Gmail addresses as senders. Use an address on a domain your organization controls and verifies in its Resend account.</p>
+    <h1 className="text-2xl font-bold">Authenticate the HRM sending domain with Brevo</h1>
+    <p>Use the company-owned <code>mail.appmyr.com</code> sending subdomain and sender <code>hrm@mail.appmyr.com</code>. Keep the existing root domain mail-routing and authentication records intact.</p>
     <ol className="list-decimal space-y-3 pl-5">
-      <li>Add the organization&apos;s sending domain in Resend under Domains. A sending subdomain such as <code>mail.example.com</code> can keep transactional email separate.</li>
-      <li>Open that domain&apos;s DNS instructions in Resend. Add the exact SPF and DKIM records shown there. Record names and values are account specific; copy them exactly and avoid conflicting duplicate SPF records.</li>
-      <li>Wait for Resend to verify the sending capability. Then use a sender address at the verified domain in Email Settings.</li>
-      <li>Publish DMARC at <code>_dmarc.your-domain</code> as a TXT record. Start with a monitoring policy such as <code>v=DMARC1; p=none</code>, and add a reporting address only if the organization controls that mailbox.</li>
+      <li>Create or use the company&apos;s Brevo account and add <code>mail.appmyr.com</code> under Senders and Domains.</li>
+      <li>Copy the exact Brevo code, DKIM, and DMARC record names and values from that account into the DNS zone. Values are account-specific; do not use example values.</li>
+      <li>Before changing SPF, inspect the existing record at the exact hostname. Keep the root <code>appmyr.com</code> SPF record and merge provider requirements into a single record only if Brevo requires SPF for the selected sending setup. Do not add a second SPF record.</li>
+      <li>Do not change MX records for this sending-domain setup. Configure a real monitored company mailbox separately if it will be used as Reply-To.</li>
+      <li>After DNS propagates, save the Brevo API key and sender in Email Settings, run the API/sender/DNS check, then send a controlled test to an explicitly entered mailbox.</li>
     </ol>
-    <p>Do not copy DNS values from another Resend account or use example values. Verify the status in Resend, then use <strong>Verify Resend</strong> in Email Settings.</p>
-    <p><a className="underline" href="https://resend.com/docs/dashboard/domains/introduction" target="_blank" rel="noreferrer">Resend domain setup</a> · <a className="underline" href="https://resend.com/docs/knowledge-base/how-do-i-set-up-dmarc" target="_blank" rel="noreferrer">Resend DMARC guidance</a></p>
+    <p>Brevo&apos;s shared-IP domain authentication uses its account-issued DNS instructions. SPF and MX are not required for domain authentication on shared IPs; dedicated-IP setups have separate records. HRM readiness is based on Brevo&apos;s authenticated-domain and sender responses, not merely the presence of an SPF or DMARC string.</p>
+    <p><a className="underline" href="https://help.brevo.com/hc/en-us/articles/12163873383186-Authenticate-your-domain-with-Brevo-Brevo-code-DKIM-DMARC" target="_blank" rel="noreferrer">Brevo domain authentication</a> · <a className="underline" href="https://developers.brevo.com/reference/get-domain-configuration" target="_blank" rel="noreferrer">Brevo domain DNS configuration API</a></p>
   </main>;
 }
