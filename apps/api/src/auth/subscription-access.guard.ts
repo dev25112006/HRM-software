@@ -2,6 +2,16 @@ import { CanActivate, ExecutionContext, ForbiddenException, Injectable } from '@
 import { PrismaService } from '../prisma/prisma.service';
 import { getSubscriptionLifecycle } from './subscription-lifecycle';
 import { PLAN_MODULES } from '../platform/plan-configuration';
+import { isPlan2SalesEnabled } from '../commerce/approved-pricing';
+
+const RESTRICTED_MODULES = new Set([
+  'payroll', 'recruitment', 'training-development', 'asset-management', 'vendors', 'projects',
+  'policy-compliance', 'advanced-analytics', 'ai-reporting',
+]);
+const PLAN_ONE_INCLUDED_MODULES = new Set([
+  'dashboard', 'employees', 'attendance', 'leave', 'onboarding-offboarding',
+  'employee-engagement', 'documents', 'employee-helpdesk', 'reports',
+]);
 
 @Injectable()
 export class SubscriptionAccessGuard implements CanActivate {
@@ -24,7 +34,7 @@ export class SubscriptionAccessGuard implements CanActivate {
       '/attendance/break/resume',
     ]);
     const coreAttendanceRoute = coreAttendanceRoutes.has(path);
-    const enterpriseOnly = module?.key === 'onboarding-offboarding' || module?.key === 'employee-engagement' || module?.key === 'policy-compliance';
+    const enterpriseOnly = module?.key === 'policy-compliance';
     const billingRoutes = [
       '/subscriptions/current', '/subscriptions/plans', '/subscriptions/history', '/subscriptions/payments', '/subscriptions/checkout',
       '/api/v1/subscriptions/checkout',
@@ -47,11 +57,32 @@ export class SubscriptionAccessGuard implements CanActivate {
       throw new ForbiddenException({ code: 'SUBSCRIPTION_RESTRICTED', status: lifecycle.effectiveStatus, renewalRequired: lifecycle.renewalRequired, intentionallyPaused: lifecycle.intentionallyPaused, message: 'This organization subscription does not currently allow workspace access.' });
     }
 
-    if (module?.key === 'policy-compliance' && subscription.plan.key !== 'enterprise') {
+    const planKey = subscription.plan?.key?.toLowerCase();
+    const planOne = planKey ? ['professional', 'essential'].includes(planKey) : false;
+    if (module?.key === 'policy-compliance' && planKey !== 'enterprise') {
       throw new ForbiddenException({ code: 'PLAN_FEATURE_UNAVAILABLE', feature: module.key, message: 'Company Policies & Compliance requires an Enterprise subscription.' });
     }
 
-    const featureGroups: string[][] = module && !coreAttendanceRoute ? [[module.key, ...module.aliases]] : [];
+    const reportFeatureByPath: Record<string, string> = {
+      '/reports/payroll': 'payroll', '/reports/recruitment': 'recruitment',
+      '/reports/projects': 'projects', '/reports/assets': 'asset-management',
+      '/reports/vendors': 'vendors', '/reports/training': 'training-development',
+      '/reports/overview': 'advanced-analytics',
+    };
+    const requestedRestrictedFeature = module?.key && RESTRICTED_MODULES.has(module.key)
+      ? module.key
+      : reportFeatureByPath[path];
+    const planTwoBlocked = planKey === 'enterprise' && !isPlan2SalesEnabled();
+    if (requestedRestrictedFeature && (planOne || planTwoBlocked)) {
+      const message = planTwoBlocked
+        ? `${requestedRestrictedFeature} is blocked until Plan 2 receives owner clearance.`
+        : `${requestedRestrictedFeature} is not included in the Essential plan.`;
+      throw new ForbiddenException({ code: 'PLAN_FEATURE_UNAVAILABLE', feature: requestedRestrictedFeature, message });
+    }
+
+    const planOneIncluded = planOne && ((module && PLAN_ONE_INCLUDED_MODULES.has(module.key)) ||
+      ['/reports/workforce', '/reports/attendance', '/reports/leave', '/reports/documents'].includes(path));
+    const featureGroups: string[][] = module && !coreAttendanceRoute && !planOneIncluded ? [[module.key, ...module.aliases]] : [];
     const featureFlagByModule: Record<string, string> = {
       'ai-reporting': 'aiChatbot',
       'asset-management': 'assetManagement',

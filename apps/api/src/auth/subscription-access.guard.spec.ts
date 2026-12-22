@@ -2,6 +2,9 @@ import { ExecutionContext, ForbiddenException } from '@nestjs/common';
 import { SubscriptionAccessGuard } from './subscription-access.guard';
 
 describe('SubscriptionAccessGuard', () => {
+  const originalPlan2Sales = process.env.PLAN_2_SALES_ENABLED;
+  beforeEach(() => { process.env.PLAN_2_SALES_ENABLED = 'true'; });
+  afterAll(() => { if (originalPlan2Sales === undefined) delete process.env.PLAN_2_SALES_ENABLED; else process.env.PLAN_2_SALES_ENABLED = originalPlan2Sales; });
   const context = (path: string, orgId: string | null): ExecutionContext => ({
     switchToHttp: () => ({ getRequest: () => ({ path, user: { orgId } }) }),
   }) as unknown as ExecutionContext;
@@ -110,15 +113,29 @@ describe('SubscriptionAccessGuard', () => {
     ['/employees', 'employees'],
     ['/attendance', 'attendance'],
     ['/leave/apply', 'leave'],
-    ['/recruitment', 'recruitment'],
-    ['/payroll/periods', 'payroll'],
-    ['/vendors', 'vendors'],
     ['/reports', 'reports'],
     ['/settings', 'settings'],
-  ])('allows %s when its existing module entitlement is present', async (path, moduleKey) => {
-    const prisma = { tenantSubscription: { findUnique: jest.fn().mockResolvedValue({ status: 'ACTIVE', endsAt: null, trialEndsAt: null, entitlements: { modules: [moduleKey] }, plan: { entitlements: null } }) } };
+  ])('allows included %s when its existing module entitlement is present', async (path, moduleKey) => {
+    const prisma = { tenantSubscription: { findUnique: jest.fn().mockResolvedValue({ status: 'ACTIVE', endsAt: null, trialEndsAt: null, entitlements: { modules: [moduleKey] }, plan: { key: 'professional', entitlements: null } }) } };
     const guard = new SubscriptionAccessGuard(prisma as never);
     await expect(guard.canActivate(context(path, 'org-1'))).resolves.toBe(true);
+  });
+
+  it.each([
+    ['/payroll/periods', 'payroll'], ['/recruitment', 'recruitment'], ['/training/courses', 'training-development'],
+    ['/assets', 'asset-management'], ['/vendors', 'vendors'], ['/projects', 'projects'], ['/policies', 'policy-compliance'],
+    ['/reports/overview', 'advanced-analytics'], ['/ai/chat', 'ai-reporting'],
+  ])('rejects Plan 1 direct access to %s', async (path, feature) => {
+    const prisma = { tenantSubscription: { findUnique: jest.fn().mockResolvedValue({ status: 'ACTIVE', endsAt: null, trialEndsAt: null, entitlements: { modules: ['all'] }, plan: { key: 'professional', entitlements: { modules: ['all'] } } }) } };
+    const guard = new SubscriptionAccessGuard(prisma as never);
+    await expect(guard.canActivate(context(path, 'org-professional'))).rejects.toMatchObject({ response: expect.objectContaining({ code: 'PLAN_FEATURE_UNAVAILABLE', feature }) });
+  });
+
+  it('blocks Plan 2 restricted features while the owner sales gate is closed', async () => {
+    delete process.env.PLAN_2_SALES_ENABLED;
+    const prisma = { tenantSubscription: { findUnique: jest.fn().mockResolvedValue({ status: 'ACTIVE', endsAt: null, trialEndsAt: null, entitlements: { modules: ['payroll'] }, plan: { key: 'enterprise', entitlements: { modules: ['payroll'] } } }) } };
+    const guard = new SubscriptionAccessGuard(prisma as never);
+    await expect(guard.canActivate(context('/payroll/periods', 'org-enterprise'))).rejects.toMatchObject({ response: expect.objectContaining({ feature: 'payroll' }) });
   });
 
   it.each([
@@ -143,10 +160,10 @@ describe('SubscriptionAccessGuard', () => {
   it.each([
     ['/lifecycle/dashboard', 'onboarding-offboarding'],
     ['/engagement', 'employee-engagement'],
-  ])('requires the dedicated Enterprise entitlement for %s', async (path, feature) => {
+  ])('allows the included Essential feature %s', async (path, _feature) => {
     const prisma = { tenantSubscription: { findUnique: jest.fn().mockResolvedValue({ status: 'ACTIVE', endsAt: null, trialEndsAt: null, entitlements: { modules: ['employees'] }, plan: { key: 'professional', entitlements: { modules: ['employees'] } } }) } };
     const guard = new SubscriptionAccessGuard(prisma as never);
-    await expect(guard.canActivate(context(path, 'org-professional'))).rejects.toMatchObject({ response: expect.objectContaining({ feature }) });
+    await expect(guard.canActivate(context(path, 'org-professional'))).resolves.toBe(true);
   });
 
   it.each([

@@ -1,4 +1,4 @@
-import { calculateApprovedTotal, getApprovedPrice, isPlan2SalesEnabled, pricingRegionForCountry, taxInclusiveBreakdown } from './approved-pricing';
+import { calculateAddOnCharge, calculateApprovedTotal, calculateProratedMonthlyCharge, getApprovedAddOnPrice, getApprovedPrice, isPlan2SalesEnabled, pricingRegionForCountry, taxInclusiveBreakdown } from './approved-pricing';
 
 describe('approved per-employee pricing', () => {
   it.each([
@@ -21,6 +21,38 @@ describe('approved per-employee pricing', () => {
     expect(calculateApprovedTotal('complete-ai', 'ROW', 'YEARLY', 1000).amountMinor).toBe(24_000_000);
   });
 
+  it.each([
+    ['essential', 'IN', 'YEARLY', 10, 2_388_000],
+    ['essential', 'IN', 'SIX_MONTHLY', 10, 1_434_000],
+    ['complete-ai', 'IN', 'YEARLY', 25, 11_970_000],
+    ['complete-ai', 'IN', 'SIX_MONTHLY', 25, 7_185_000],
+    ['essential', 'ROW', 'YEARLY', 10, 120_000],
+    ['complete-ai', 'ROW', 'YEARLY', 25, 600_000],
+  ] as const)('matches requested example %s %s %s for %s employees', (plan, region, cycle, employees, expected) => {
+    expect(calculateApprovedTotal(plan, region, cycle, employees).amountMinor).toBe(expected);
+  });
+
+  it.each([
+    ['complete-ai', 'IN', 'YEARLY', 5, 6, 1_077_000],
+    ['essential', 'IN', 'YEARLY', 3, 4, 214_800],
+    ['essential', 'IN', 'SIX_MONTHLY', 2, 3, 129_000],
+    ['essential', 'ROW', 'YEARLY', 5, 6, 27_000],
+  ] as const)('calculates prorated add-on amount for %s %s %s', (plan, region, cycle, quantity, months, expected) => {
+    expect(calculateAddOnCharge(plan, region, cycle, quantity, months).amountMinor).toBe(expected);
+  });
+
+  it('supports repeated add-on purchases without mutating the base employee quantity', () => {
+    expect(getApprovedAddOnPrice('essential', 'IN', 'YEARLY').monthlyMinor).toBe(17_900);
+    expect(calculateAddOnCharge('essential', 'IN', 'YEARLY', 2, 6).amountMinor + calculateAddOnCharge('essential', 'IN', 'YEARLY', 3, 6).amountMinor).toBe(537_000);
+    expect(calculateApprovedTotal('essential', 'IN', 'YEARLY', 10).employees).toBe(10);
+  });
+
+  it('prorates partial periods by exact remaining-time ratio, rounded half-up to minor unit', () => {
+    const start = new Date('2026-01-01T00:00:00Z'); const end = new Date('2027-01-01T00:00:00Z'); const halfway = new Date('2026-07-02T12:00:00Z');
+    expect(calculateProratedMonthlyCharge(35_900, 5, 12, start, end, halfway).amountMinor).toBe(1_077_000);
+    expect(calculateProratedMonthlyCharge(35_900, 1, 12, start, end, new Date('2026-12-31T12:00:00Z')).amountMinor).toBe(590);
+  });
+
   it('rejects fewer than 10 employees and unsupported international half-year cycle', () => {
     expect(() => calculateApprovedTotal('essential', 'IN', 'YEARLY', 9)).toThrow('MINIMUM_EMPLOYEE_COUNT_IS_10');
     expect(() => getApprovedPrice('essential', 'SA', 'SIX_MONTHLY')).toThrow('UNSUPPORTED_PRICING_COMBINATION');
@@ -40,4 +72,10 @@ describe('approved per-employee pricing', () => {
     expect(taxInclusiveBreakdown(10_000, 1800)).toEqual({ totalMinor: 10_000, taxableMinor: 8475, taxMinor: 1525, taxRateBasisPoints: 1800, breakdownAvailable: true });
     expect(taxInclusiveBreakdown(10_000, null)).toEqual({ totalMinor: 10_000, taxableMinor: null, taxMinor: null, taxRateBasisPoints: null, breakdownAvailable: false });
   });
+
+  it.each([[19_900, 16_864, 3_036], [23_900, 20_254, 3_646], [39_900, 33_814, 6_086], [47_900, 40_593, 7_307]] as const)(
+    'reconciles 18%% GST inside the listed inclusive price %s', (totalMinor, taxableMinor, taxMinor) => {
+      expect(taxInclusiveBreakdown(totalMinor, 1800)).toMatchObject({ totalMinor, taxableMinor, taxMinor, breakdownAvailable: true });
+    },
+  );
 });
