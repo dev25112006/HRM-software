@@ -47,7 +47,7 @@ describe('EmailService Brevo transport', () => {
     const config = { senderEmail: 'hrm@mail.appmyr.com', senderName: 'MYR HRM', notificationSettings: { __emailTransport: { provider: 'BREVO', encryptedApiKey: (service as any).encryptSecret('api-secret') } } };
     prisma.emailConfiguration.findUnique.mockResolvedValue(config);
     const domainResult = { verified: true, authenticated: true, dns_records: { brevo_code: { host_name: 'mail.appmyr.com', type: 'TXT', value: 'brevo-code=provider-issued', status: true }, dkim_record: { host_name: 'mail._domainkey.appmyr.com', type: 'TXT', value: 'v=DKIM1; p=provider-issued', status: true }, dmarc_record: { host_name: '_dmarc.mail.appmyr.com', type: 'TXT', value: 'v=DMARC1; p=none', status: true } } };
-    global.fetch = jest.fn().mockImplementation(async (url: string) => ({ ok: true, status: 200, json: async () => url.includes('/v3/account') ? { email: 'admin@myr.test' } : url.includes('/v3/senders?') ? { senders: [{ email: 'hrm@mail.appmyr.com', active: true }] } : domainResult })) as any;
+    global.fetch = jest.fn().mockImplementation(async (url: string) => ({ ok: true, status: 200, headers: { get: () => null }, text: async () => JSON.stringify(url.includes('/v3/account') ? { email: 'admin@myr.test' } : url.includes('/v3/senders?') ? { senders: [{ email: 'hrm@mail.appmyr.com', active: true }] } : domainResult) })) as any;
     const result = await service.verifyConnection(admin);
     expect(result).toMatchObject({ verified: true, checks: [{ check: 'https_connectivity_and_api_authentication', status: 'passed' }, { check: 'sender_authorization', status: 'passed' }, { check: 'sender_domain_dns_authentication', status: 'passed' }] });
     expect((result as any).dnsRecords).toEqual(expect.arrayContaining([expect.objectContaining({ value: 'brevo-code=provider-issued' })]));
@@ -57,14 +57,14 @@ describe('EmailService Brevo transport', () => {
   it('fails readiness for an unauthorized sender and authenticated-domain mismatch', async () => {
     const config = { senderEmail: 'hrm@mail.appmyr.com', notificationSettings: { __emailTransport: { provider: 'BREVO', encryptedApiKey: (service as any).encryptSecret('api-secret') } } };
     prisma.emailConfiguration.findUnique.mockResolvedValue(config);
-    global.fetch = jest.fn().mockImplementation(async (url: string) => ({ ok: true, status: 200, json: async () => url.includes('/v3/account') ? {} : url.includes('/v3/senders?') ? { senders: [] } : { verified: false, authenticated: false } })) as any;
+    global.fetch = jest.fn().mockImplementation(async (url: string) => ({ ok: true, status: 200, headers: { get: () => null }, text: async () => JSON.stringify(url.includes('/v3/account') ? {} : url.includes('/v3/senders?') ? { senders: [] } : { verified: false, authenticated: false }) })) as any;
     await expect(service.verifyConnection(admin)).resolves.toMatchObject({ verified: false, checks: [{ status: 'passed' }, { status: 'failed', errorCode: 'EMAIL_SENDER_NOT_AUTHORIZED' }] });
   });
 
   it('sends via Brevo HTTPS while preserving sender, reply-to and HTML/text content', async () => {
     const config = { provider: 'BREVO', apiKey: 'api-secret', senderEmail: 'hrm@mail.appmyr.com', senderName: 'MYR HRM', replyTo: 'support@appmyr.com' };
     jest.spyOn(service as any, 'organizationConfig').mockResolvedValue(config);
-    global.fetch = jest.fn().mockResolvedValue({ ok: true, status: 201, json: async () => ({ messageId: '<provider-id>' }) }) as any;
+    global.fetch = jest.fn().mockResolvedValue({ ok: true, status: 201, headers: { get: () => null }, text: async () => JSON.stringify({ messageId: '<provider-id>' }) }) as any;
     await expect((service as any).deliver('org-1', 'candidate@outlook.test', { subject: 'Invite', text: 'Plain text', html: '<p>HTML</p>' }, 'invite-1')).resolves.toMatchObject({ provider: 'BREVO', providerMessageId: '<provider-id>', providerStatus: 201 });
     const [url, request] = (global.fetch as jest.Mock).mock.calls[0];
     expect(url).toBe('https://api.brevo.com/v3/smtp/email');
@@ -75,6 +75,11 @@ describe('EmailService Brevo transport', () => {
     expect(payload.headers.IdempotencyKey).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
   });
 
+  it('preserves sanitized Brevo response details and request correlation IDs', async () => {
+    global.fetch = jest.fn().mockResolvedValue({ ok: false, status: 404, headers: { get: (name: string) => name === 'x-request-id' ? 'brevo-req-123' : null }, text: async () => JSON.stringify({ code: 'document_not_found', message: 'Sender domain gmail.com was not found' }) }) as any;
+    await expect((service as any).brevoRequest('/v3/senders/domains/gmail.com', 'api-secret')).rejects.toMatchObject({ providerStatus: 404, providerCode: 'document_not_found', providerMessage: 'Sender domain gmail.com was not found', providerRequestId: 'brevo-req-123' });
+  });
+
   it('accepts any valid external test recipient and records provider message id', async () => {
     jest.spyOn(service as any, 'organizationConfig').mockResolvedValue({ provider: 'BREVO', apiKey: 'api-secret', senderEmail: 'hrm@mail.appmyr.com' });
     jest.spyOn(service, 'verifyConnection').mockResolvedValue({ verified: true, message: 'verified', checks: [] } as any);
@@ -82,6 +87,19 @@ describe('EmailService Brevo transport', () => {
     prisma.emailNotification.create.mockResolvedValue({ id: 'test-mail-1' });
     await expect(service.sendTest(admin, 'person@yahoo.test', 'test-request-0001')).resolves.toMatchObject({ accepted: true, delivered: false, provider: 'BREVO', providerMessageId: '<brevo-id>' });
     expect(prisma.emailNotification.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ recipient: 'person@yahoo.test', category: 'SYSTEM_TEST' }) }));
+  });
+
+  it('runs an explicit test send when API auth and sender pass but domain lookup fails', async () => {
+    jest.spyOn(service as any, 'organizationConfig').mockResolvedValue({ provider: 'BREVO', apiKey: 'api-secret', senderEmail: 'hrm@mail.appmyr.com' });
+    jest.spyOn(service, 'verifyConnection').mockResolvedValue({ verified: false, message: 'Brevo could not find the requested sender domain.', checks: [
+      { check: 'https_connectivity_and_api_authentication', status: 'passed' },
+      { check: 'sender_authorization', status: 'passed' },
+      { check: 'sender_domain_dns_authentication', status: 'failed', providerStatus: 404 },
+    ] } as any);
+    const deliver = jest.spyOn(service as any, 'deliver').mockResolvedValue({ provider: 'BREVO', providerMessageId: '<brevo-id>', providerStatus: 201 });
+    prisma.emailNotification.create.mockResolvedValue({ id: 'test-mail-1' });
+    await expect(service.sendTest(admin, 'authorized@example.test', 'domain-check-test-0001')).resolves.toMatchObject({ accepted: true, provider: 'BREVO', providerMessageId: '<brevo-id>' });
+    expect(deliver).toHaveBeenCalledTimes(1);
   });
 
   it('limits controlled test sends to five per organization per hour', async () => {

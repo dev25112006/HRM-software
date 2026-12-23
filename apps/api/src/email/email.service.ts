@@ -316,8 +316,18 @@ export class EmailService implements OnModuleInit, OnModuleDestroy {
     const timeout = setTimeout(() => controller.abort(), 10000);
     try {
       const response = await fetch(`https://api.brevo.com${path}`, { method: body ? 'POST' : 'GET', headers: { accept: 'application/json', 'content-type': 'application/json', 'api-key': apiKey }, ...(body ? { body: JSON.stringify(body) } : {}), signal: controller.signal });
-      if (!response.ok) throw Object.assign(new Error(`EMAIL_PROVIDER_HTTP_${response.status}`), { providerStatus: response.status, providerCode: response.status === 401 || response.status === 403 ? 'authentication_failed' : response.status === 429 ? 'rate_limited' : 'request_rejected' });
-      return response.status === 204 ? {} : await response.json() as Record<string, any>;
+      const responseText = response.status === 204 ? '' : await response.text();
+      let responseBody: Record<string, unknown> = {};
+      try { responseBody = responseText ? JSON.parse(responseText) as Record<string, unknown> : {}; } catch { responseBody = {}; }
+      const providerRequestId = ['x-request-id', 'x-correlation-id', 'x-sib-request-id'].map((header) => response.headers.get(header)).find((value): value is string => Boolean(value && /^[A-Za-z0-9._:-]{1,120}$/.test(value)));
+      if (!response.ok) {
+        const providerCode = typeof responseBody.code === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(responseBody.code)
+          ? responseBody.code
+          : response.status === 401 || response.status === 403 ? 'authentication_or_permission_error' : response.status === 429 ? 'rate_limited' : 'request_rejected';
+        const providerMessage = this.safeProviderText(responseBody.message ?? responseText);
+        throw Object.assign(new Error(`EMAIL_PROVIDER_HTTP_${response.status}`), { providerStatus: response.status, providerCode, providerMessage, providerRequestId });
+      }
+      return responseBody;
     } catch (error) {
       if (error instanceof Error && error.name === 'AbortError') throw Object.assign(new Error('EMAIL_PROVIDER_TIMEOUT'), { code: 'ETIMEDOUT' });
       throw error;
@@ -348,6 +358,7 @@ export class EmailService implements OnModuleInit, OnModuleDestroy {
     const normalizedCode = codeValue?.toUpperCase().replace(/[^A-Z0-9_]/g, '').slice(0, 48);
     const command = typeof value.command === 'string' && /^[A-Z0-9_-]{1,24}$/i.test(value.command) ? value.command.toUpperCase() : undefined;
     const rawDiagnosticText = value.responseText ?? value.response ?? value.providerMessage ?? message;
+    const providerRequestId = typeof value.providerRequestId === 'string' && /^[A-Za-z0-9._:-]{1,120}$/.test(value.providerRequestId) ? value.providerRequestId : undefined;
     let errorCode = message.match(/^EMAIL_[A-Z0-9_]{3,100}$/)?.[0];
     if (!errorCode && providerStatus) errorCode = `EMAIL_PROVIDER_HTTP_${providerStatus}${normalizedCode ? `_${normalizedCode}` : ''}`;
     if (!errorCode && error instanceof Error && error.name === 'AbortError') errorCode = 'EMAIL_PROVIDER_TIMEOUT';
@@ -357,7 +368,7 @@ export class EmailService implements OnModuleInit, OnModuleDestroy {
     const permanent = ['EMAIL_TRANSPORT_NOT_CONFIGURED', 'EMAIL_SYSTEM_RESET_SENDER_NOT_CONFIGURED', 'EMAIL_SYSTEM_RESET_SENDER_INVALID', 'EMAIL_SENDER_NOT_AUTHORIZED', 'EMAIL_DOMAIN_NOT_AUTHENTICATED', 'EMAIL_UNSUPPORTED_PROVIDER'].includes(errorCode)
       || (providerStatus !== undefined && providerStatus >= 400 && providerStatus < 500 && providerStatus !== 408 && providerStatus !== 429)
       || normalizedCode === 'EAUTH';
-    return { errorCode: errorCode.slice(0, 120), permanent, providerStatus, providerCode: normalizedCode, command, responseText, errorName: error instanceof Error ? error.name.slice(0, 60) : 'UnknownError' };
+    return { errorCode: errorCode.slice(0, 120), permanent, providerStatus, providerCode: normalizedCode, providerRequestId, command, responseText, errorName: error instanceof Error ? error.name.slice(0, 60) : 'UnknownError' };
   }
 
   private providerMessage(details: ReturnType<EmailService['deliveryFailure']>) {
@@ -367,7 +378,9 @@ export class EmailService implements OnModuleInit, OnModuleDestroy {
     if (details.errorCode === 'EMAIL_DOMAIN_NOT_AUTHENTICATED') return 'The sender domain is not verified and authenticated in Brevo. Add the exact records shown in the Brevo dashboard.';
     if (details.errorCode.includes('HTTP_401') || details.errorCode.includes('HTTP_403') || details.errorCode.includes('AUTH')) return 'Brevo rejected API authentication. Check the saved API key and account access.';
     if (details.errorCode.includes('HTTP_429')) return 'Brevo rate limit reached; retry scheduled.';
-    if (details.errorCode.includes('HTTP_4')) return 'Brevo permanently rejected the request. Check sender authorization and message validation.';
+    if (details.providerStatus === 404) return `Brevo could not find the requested resource. ${details.responseText ?? 'Check whether the sender domain exists in this Brevo account.'}`;
+    if (details.providerStatus === 403 && details.providerCode?.includes('PERMISSION')) return `The Brevo API key lacks permission for this operation. ${details.responseText ?? ''}`.trim();
+    if (details.errorCode.includes('HTTP_4')) return details.responseText || 'Brevo permanently rejected the request. Check sender authorization and message validation.';
     if (details.errorCode.includes('TIMEOUT') || details.errorCode.includes('NETWORK') || details.errorCode.includes('ETIMEDOUT') || details.errorCode.includes('ENOTFOUND')) return 'Brevo HTTPS request failed. Check API host connectivity and retry.';
     return details.responseText || 'Brevo rejected the message. Check the sender and recipient configuration.';
   }
@@ -412,11 +425,11 @@ export class EmailService implements OnModuleInit, OnModuleDestroy {
     this.assertAdmin(actor);
     const config = await this.organizationConfig(actor.orgId);
     if (!config || config.provider !== 'BREVO') return { verified: false, message: 'Save a Brevo API key and authorized organization sender before running diagnostics.', checks: [] };
-    const checks: Array<{ check: string; status: 'passed' | 'failed'; elapsedMs: number; errorCode?: string; message?: string; providerStatus?: number }> = [];
+    const checks: Array<{ check: string; status: 'passed' | 'failed'; elapsedMs: number; errorCode?: string; message?: string; providerStatus?: number; providerCode?: string; providerRequestId?: string; providerResponse?: string }> = [];
     const timed = async (check: string, run: () => Promise<void>) => {
       const started = Date.now();
       try { await run(); checks.push({ check, status: 'passed', elapsedMs: Date.now() - started }); }
-      catch (error) { const detail = this.deliveryFailure(error); checks.push({ check, status: 'failed', elapsedMs: Date.now() - started, errorCode: detail.errorCode, message: this.providerMessage(detail), providerStatus: detail.providerStatus }); }
+      catch (error) { const detail = this.deliveryFailure(error); checks.push({ check, status: 'failed', elapsedMs: Date.now() - started, errorCode: detail.errorCode, message: this.providerMessage(detail), providerStatus: detail.providerStatus, providerCode: detail.providerCode, providerRequestId: detail.providerRequestId, providerResponse: detail.responseText }); }
     };
     let domains: any = null; let senders: any = null;
     await timed('https_connectivity_and_api_authentication', async () => { await this.brevoRequest('/v3/account', config.apiKey); });
@@ -452,7 +465,9 @@ export class EmailService implements OnModuleInit, OnModuleDestroy {
     const effectiveConfig = await this.organizationConfig(actor.orgId);
     if (!effectiveConfig) throw new ServiceUnavailableException('Configure an email provider before sending a test message.');
     const verification = await this.verifyConnection(actor);
-    if (!verification.verified) throw new BadRequestException(verification.message || 'Brevo API and sender configuration could not be verified.');
+    const requiredChecks = verification.checks.filter((check) => check.check === 'https_connectivity_and_api_authentication' || check.check === 'sender_authorization');
+    const requiredChecksPassed = requiredChecks.length === 2 && requiredChecks.every((check) => check.status === 'passed');
+    if (!requiredChecksPassed && !verification.verified) throw new BadRequestException(verification.message || 'Brevo API authentication and sender authorization could not be verified.');
     const windowKey = actor.orgId!;
     const nowMs = Date.now();
     const recentSends = (this.testSendWindow.get(windowKey) ?? []).filter((time) => nowMs - time < 60 * 60 * 1000);
@@ -476,12 +491,13 @@ export class EmailService implements OnModuleInit, OnModuleDestroy {
       const details = this.deliveryFailure(error);
       const provider = error && typeof error === 'object' && typeof (error as Record<string, unknown>).provider === 'string' ? String((error as Record<string, unknown>).provider) : effectiveConfig.provider;
       const message = this.providerMessage(details).slice(0, 500);
+      this.logger.warn(JSON.stringify({ event: 'email.test.failed', notificationId: notification.id, organizationId: actor.orgId, provider, ...details }));
       await this.prisma.$transaction([
         this.prisma.emailNotification.update({ where: { idempotencyKey }, data: { status: EmailNotificationStatus.FAILED, provider, failureReason: details.errorCode, failureMessage: message, lockedAt: null } }),
         this.prisma.emailDeliveryAttempt.create({ data: { emailNotificationId: notification.id, status: EmailNotificationStatus.FAILED, errorCode: details.errorCode, provider, providerStatus: details.providerStatus, providerCode: details.providerCode, failureMessage: message } }),
         this.prisma.auditLog.create({ data: { userId: actor.sub, organizationId: actor.orgId, action: 'email.test.failed', entityType: 'EmailTest', entityId: id, newValues: { provider, errorCode: details.errorCode, retryable: !details.permanent } } }),
       ]);
-      throw new ServiceUnavailableException({ code: details.errorCode, message, provider, retryable: !details.permanent });
+      throw new ServiceUnavailableException({ code: details.errorCode, message, provider, providerStatus: details.providerStatus, providerCode: details.providerCode, providerRequestId: details.providerRequestId, providerResponse: details.responseText, retryable: !details.permanent });
     }
   }
 
