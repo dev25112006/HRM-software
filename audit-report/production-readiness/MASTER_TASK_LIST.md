@@ -265,6 +265,14 @@ The prompt requests “16 requirements” but headings 2 through 16 enumerate 15
 - `apps/api/src/auth/mfa-crypto.spec.ts` and `auth.service.spec.ts`: cover encryption, TOTP, recovery codes and challenge-gated session creation.
 - Validation: focused auth/MFA tests **68 passed**; full API tests **100 suites / 1,121 tests passed**; web tests passed; API and web typechecks passed; API and web production builds passed; API lint passed with 612 existing warnings and web lint passed with 51 existing warnings; Prisma schema validation passed. Live staging migration and browser/device verification are blocked by unavailable Render/staging access.
 
+### Phase 5 attendance workflows update (2026-12-24)
+
+- `apps/api/prisma/schema.prisma` and migrations `20261224140000_attendance_regularisation` / `20261224150000_overtime_approvals`: add tenant-scoped workflow tables and status enums. Neither migration has been applied to a database.
+- `apps/api/src/attendance/attendance.service.ts`, `attendance.controller.ts`, and DTOs: employee requests, tenant-scoped HR decisions, one-reviewer separation, validation and immutable audit records for regularisation and overtime.
+- `apps/api/src/payroll/payroll.service.ts`: include approved overtime minutes by date in payroll calculation details. No monetary rate is configured or inferred.
+- `apps/web/src/components/attendance/AttendanceRegularisationPanel.tsx`, `apps/web/src/app/attendance/page.tsx`, and `apps/web/src/lib/attendance.ts`: employee request and HR review UI for both workflows.
+- Validation: focused attendance suite **85 passed**; API and web typechecks passed; API production build passed; web production build passed (84 static pages); API lint completed with 614 warnings and no errors. Live workflow and migration verification remain blocked by unavailable staging access.
+
 **Phase 5 status:** **INCOMPLETE.** MFA, attendance regularisation and overtime approvals are implemented locally with unapplied migrations. Organization OIDC SSO remains missing; staging employee verification and complete statutory/domain and all-consumer timezone checks remain outstanding. No database operation, live configuration change, or deployment was performed. Prisma validation initially could not download its engine; the local client was subsequently generated successfully from the schema.
 
 ## Phase 6 progress
