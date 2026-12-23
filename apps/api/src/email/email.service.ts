@@ -327,6 +327,7 @@ export class EmailService implements OnModuleInit, OnModuleDestroy {
         const providerMessage = this.safeProviderText(responseBody.message ?? responseText);
         throw Object.assign(new Error(`EMAIL_PROVIDER_HTTP_${response.status}`), { providerStatus: response.status, providerCode, providerMessage, providerRequestId });
       }
+      if (providerRequestId) responseBody.__providerRequestId = providerRequestId;
       return responseBody;
     } catch (error) {
       if (error instanceof Error && error.name === 'AbortError') throw Object.assign(new Error('EMAIL_PROVIDER_TIMEOUT'), { code: 'ETIMEDOUT' });
@@ -486,7 +487,8 @@ export class EmailService implements OnModuleInit, OnModuleDestroy {
         this.prisma.auditLog.create({ data: { userId: actor.sub, organizationId: actor.orgId, action: 'email.test.accepted', entityType: 'EmailTest', entityId: id, newValues: { provider: providerResult.provider, providerMessageId: providerResult.providerMessageId ?? null } } }),
       ]);
       await this.persistReadiness(actor.orgId!, { testAcceptedAt: new Date().toISOString(), provider: providerResult.provider, providerMessageId: providerResult.providerMessageId });
-      return { accepted: true, delivered: false, id, provider: providerResult.provider, providerMessageId: providerResult.providerMessageId ?? null, providerStatus: providerResult.providerStatus ?? null, providerResponse: providerResult.providerResponse ?? null, status: 'ACCEPTED' };
+      this.logger.log(JSON.stringify({ event: 'email.test.accepted', notificationId: notification.id, organizationId: actor.orgId, provider: providerResult.provider, providerStatus: providerResult.providerStatus, providerRequestId: providerResult.providerRequestId, providerMessageId: providerResult.providerMessageId }));
+      return { accepted: true, delivered: false, id, provider: providerResult.provider, providerMessageId: providerResult.providerMessageId ?? null, providerStatus: providerResult.providerStatus ?? null, providerRequestId: providerResult.providerRequestId ?? null, providerResponse: providerResult.providerResponse ?? null, status: 'ACCEPTED' };
     } catch (error) {
       const details = this.deliveryFailure(error);
       const provider = error && typeof error === 'object' && typeof (error as Record<string, unknown>).provider === 'string' ? String((error as Record<string, unknown>).provider) : effectiveConfig.provider;
@@ -649,14 +651,14 @@ export class EmailService implements OnModuleInit, OnModuleDestroy {
     return { queued: true };
   }
 
-  private async deliver(organizationId: string | null, recipient: string, payload: RenderedEmail, idempotencyKey = `email-${randomUUID()}`, systemResetOnly = false): Promise<{ provider: string; providerMessageId?: string; providerResponse?: string; providerStatus?: number }> {
+  private async deliver(organizationId: string | null, recipient: string, payload: RenderedEmail, idempotencyKey = `email-${randomUUID()}`, systemResetOnly = false): Promise<{ provider: string; providerMessageId?: string; providerResponse?: string; providerStatus?: number; providerRequestId?: string }> {
     const config = systemResetOnly
       ? organizationId ? (await this.tenantConfig(organizationId) ?? this.systemResetConfig()) : this.systemResetConfig()
       : await this.organizationConfig(organizationId);
     if (config) {
       if (config.provider !== 'BREVO') throw new Error('EMAIL_UNSUPPORTED_PROVIDER');
       const info = await this.brevoRequest('/v3/smtp/email', config.apiKey, { sender: { email: config.senderEmail, ...(config.senderName ? { name: config.senderName } : {}) }, to: [{ email: recipient }], ...(config.replyTo ? { replyTo: { email: config.replyTo } } : {}), subject: payload.subject, textContent: payload.text, htmlContent: payload.html, headers: { IdempotencyKey: this.providerIdempotencyKey(idempotencyKey), 'X-Mailin-custom': `hrm-id:${createHash('sha256').update(idempotencyKey).digest('hex').slice(0, 32)}` } });
-      return { provider: 'BREVO', providerMessageId: typeof info.messageId === 'string' ? info.messageId.slice(0, 255) : undefined, providerStatus: 201, providerResponse: 'Brevo accepted the message.' };
+      return { provider: 'BREVO', providerMessageId: typeof info.messageId === 'string' ? info.messageId.slice(0, 255) : undefined, providerStatus: 201, providerRequestId: typeof info.__providerRequestId === 'string' ? info.__providerRequestId : undefined, providerResponse: 'Brevo accepted the message.' };
     }
     if (organizationId && !config) throw new Error('EMAIL_TRANSPORT_NOT_CONFIGURED');
     throw new Error(systemResetOnly ? 'EMAIL_SYSTEM_RESET_SENDER_NOT_CONFIGURED' : 'EMAIL_TRANSPORT_NOT_CONFIGURED');
@@ -759,7 +761,7 @@ export class EmailService implements OnModuleInit, OnModuleDestroy {
           this.prisma.emailNotification.update({ where: { id: item.id }, data: { status, provider: (failureDetails as (typeof failureDetails & { provider?: string }) | undefined)?.provider ?? providerResult?.provider, providerMessageId: providerResult?.providerMessageId, failureMessage: failureDetails ? this.providerMessage(failureDetails).slice(0, 500) : null, sentAt: status === EmailNotificationStatus.SENT ? new Date() : undefined, encryptedPayload: status === EmailNotificationStatus.SENT ? '' : undefined, failureReason: errorCode, nextAttemptAt: status === EmailNotificationStatus.RETRYING ? new Date(Date.now() + backoffSeconds * 1000) : undefined, lockedAt: null } }),
         ]);
         if (status === EmailNotificationStatus.SENT) {
-          this.logger.log(JSON.stringify({ event: 'email.delivery.accepted', notificationId: item.id, organizationId: item.organizationId, category: item.category, relatedEntityType: item.relatedEntityType, relatedEntityId: item.relatedEntityId, attempts: item.attempts, providerAccepted: true }));
+          this.logger.log(JSON.stringify({ event: 'email.delivery.accepted', notificationId: item.id, organizationId: item.organizationId, category: item.category, relatedEntityType: item.relatedEntityType, relatedEntityId: item.relatedEntityId, attempts: item.attempts, providerAccepted: true, providerRequestId: providerResult?.providerRequestId, providerMessageId: providerResult?.providerMessageId }));
         }
       }
       this.consecutiveQueueFailures = 0;

@@ -64,8 +64,8 @@ describe('EmailService Brevo transport', () => {
   it('sends via Brevo HTTPS while preserving sender, reply-to and HTML/text content', async () => {
     const config = { provider: 'BREVO', apiKey: 'api-secret', senderEmail: 'hrm@mail.appmyr.com', senderName: 'MYR HRM', replyTo: 'support@appmyr.com' };
     jest.spyOn(service as any, 'organizationConfig').mockResolvedValue(config);
-    global.fetch = jest.fn().mockResolvedValue({ ok: true, status: 201, headers: { get: () => null }, text: async () => JSON.stringify({ messageId: '<provider-id>' }) }) as any;
-    await expect((service as any).deliver('org-1', 'candidate@outlook.test', { subject: 'Invite', text: 'Plain text', html: '<p>HTML</p>' }, 'invite-1')).resolves.toMatchObject({ provider: 'BREVO', providerMessageId: '<provider-id>', providerStatus: 201 });
+    global.fetch = jest.fn().mockResolvedValue({ ok: true, status: 201, headers: { get: (name: string) => name === 'x-request-id' ? 'brevo-accepted-123' : null }, text: async () => JSON.stringify({ messageId: '<provider-id>' }) }) as any;
+    await expect((service as any).deliver('org-1', 'candidate@outlook.test', { subject: 'Invite', text: 'Plain text', html: '<p>HTML</p>' }, 'invite-1')).resolves.toMatchObject({ provider: 'BREVO', providerMessageId: '<provider-id>', providerStatus: 201, providerRequestId: 'brevo-accepted-123' });
     const [url, request] = (global.fetch as jest.Mock).mock.calls[0];
     expect(url).toBe('https://api.brevo.com/v3/smtp/email');
     expect(request.method).toBe('POST');
