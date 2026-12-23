@@ -284,6 +284,7 @@ model Organization {
   employeePayrollPrivateData EmployeePayrollPrivateDetails[]
   employmentRecords          EmploymentRecord[]
   attendanceRecords          AttendanceRecord[]
+  attendanceRegularisationRequests AttendanceRegularisationRequest[]
   attendanceBreaks           AttendanceBreak[]
   auditLogs                  AuditLog[]
   sessions                   Session[]
@@ -410,6 +411,7 @@ model User {
   auditLogs                        AuditLog[]
   employeeProfiles                 EmployeeProfile[]
   sessions                         Session[]
+  attendanceRegularisationReviews AttendanceRegularisationRequest[] @relation("AttendanceRegularisationReviewedBy")
   mfaLoginChallenges               MfaLoginChallenge[]
   passwordResetTokens              PasswordResetToken[]
   reviewedLeaveApplications        LeaveApplication[]           @relation("LeaveReviewedBy")
@@ -748,6 +750,7 @@ model EmployeeProfile {
   payrollPrivateDetails     EmployeePayrollPrivateDetails?
   shiftAssignments          EmployeeShiftAssignment[]
   attendanceRecords         AttendanceRecord[]
+  attendanceRegularisationRequests AttendanceRegularisationRequest[]
   attendanceBreaks          AttendanceBreak[]
   leaveBalances             LeaveBalance[]
   leaveCarryForwardLots     LeaveCarryForwardLot[]
@@ -1952,6 +1955,34 @@ enum AttendanceStatus {
   ON_LEAVE
   HALF_DAY
   EARLY_LEAVE
+}
+
+enum AttendanceRegularisationStatus {
+  PENDING
+  APPROVED
+  REJECTED
+}
+
+model AttendanceRegularisationRequest {
+  id                 String                         @id @default(uuid())
+  organizationId     String
+  organization       Organization                   @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  employeeProfileId  String
+  employeeProfile    EmployeeProfile                @relation(fields: [employeeProfileId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  date               DateTime                       @db.Date
+  proposedCheckInAt  DateTime?
+  proposedCheckOutAt DateTime?
+  reason             String
+  status             AttendanceRegularisationStatus @default(PENDING)
+  reviewedById       String?
+  reviewedBy         User?                          @relation("AttendanceRegularisationReviewedBy", fields: [reviewedById], references: [id], onDelete: SetNull)
+  reviewNote         String?
+  reviewedAt         DateTime?
+  createdAt          DateTime                       @default(now())
+  updatedAt          DateTime                       @updatedAt
+
+  @@index([organizationId, status, date])
+  @@index([organizationId, employeeProfileId, date])
 }
 
 enum AttendanceSource {

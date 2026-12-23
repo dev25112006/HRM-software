@@ -10,6 +10,7 @@ import { createUtf8CsvBlob } from '@/lib/csv';
 import * as A from '@/lib/attendance';
 import { AttendanceAdminActions } from '@/components/attendance/AttendanceAdminActions';
 import { EmployeeAttendanceQuickActions } from '@/components/attendance/EmployeeAttendanceQuickActions';
+import { AttendanceRegularisationPanel } from '@/components/attendance/AttendanceRegularisationPanel';
 
 type User = Awaited<ReturnType<typeof fetchMe>>;
 type Summary = A.AttendanceSummary;
@@ -223,5 +224,5 @@ export default function AttendancePage() {
   if (loading) return <main className="space-y-4" aria-busy="true"><div className="h-12 w-64 animate-pulse rounded bg-muted"/><div className="h-56 animate-pulse rounded-md bg-muted"/><div className="h-80 animate-pulse rounded-md bg-muted"/></main>;
   if (!user) return <main className="rounded-md border border-red-200 bg-red-50 p-5 text-sm text-red-700">{error || 'Your account could not be loaded.'}</main>;
   const organizationView = user.role !== 'employee' && (user.permissions.includes('attendance.view') || user.permissions.includes('attendance.manage'));
-  return <main className="min-w-0 space-y-5">{error && <div role="alert" className="flex items-center gap-2 rounded-md border border-red-200 bg-red-50 p-3 text-sm text-red-700"><AlertCircle className="h-4 w-4"/>{error}<button className="ml-auto underline" onClick={() => setError('')}>Dismiss</button></div>}{organizationView ? <AdminDashboard user={user} onError={reportError}/> : <EmployeeDashboard user={user} onError={reportError}/>}</main>;
+  return <main className="min-w-0 space-y-5">{error && <div role="alert" className="flex items-center gap-2 rounded-md border border-red-200 bg-red-50 p-3 text-sm text-red-700"><AlertCircle className="h-4 w-4"/>{error}<button className="ml-auto underline" onClick={() => setError('')}>Dismiss</button></div>}{organizationView ? <AdminDashboard user={user} onError={reportError}/> : <EmployeeDashboard user={user} onError={reportError}/>} {(user.permissions.includes('attendance.checkin') || user.permissions.includes('attendance.manage')) && <AttendanceRegularisationPanel canReview={user.permissions.includes('attendance.manage')}/>}</main>;
 }

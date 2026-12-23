@@ -160,6 +160,20 @@ export async function updateAttendance(id: string, payload: { status?: Attendanc
   return request<AttendanceRecord>(`/attendance/${id}`, { method: 'PATCH', body: JSON.stringify(payload) });
 }
 
+export type AttendanceRegularisation = {
+  id: string; date: string; proposedCheckInAt: string | null; proposedCheckOutAt: string | null;
+  reason: string; status: 'PENDING' | 'APPROVED' | 'REJECTED'; reviewNote: string | null;
+  employeeProfile?: { employeeId: string; user: { firstName: string; lastName: string; email: string } };
+};
+export async function createAttendanceRegularisation(payload: { date: string; checkInAt?: string; checkOutAt?: string; reason: string }) {
+  return request<AttendanceRegularisation>('/attendance/regularisation', { method: 'POST', body: JSON.stringify(payload) });
+}
+export async function fetchMyAttendanceRegularisations() { return request<AttendanceRegularisation[]>('/attendance/regularisation/me'); }
+export async function fetchAttendanceRegularisations(status = 'PENDING') { return request<AttendanceRegularisation[]>(`/attendance/regularisation?status=${encodeURIComponent(status)}`); }
+export async function reviewAttendanceRegularisation(id: string, decision: 'approve' | 'reject', note: string) {
+  return request<AttendanceRegularisation>(`/attendance/regularisation/${encodeURIComponent(id)}/${decision}`, { method: 'POST', body: JSON.stringify({ note }) });
+}
+
 export async function fetchShifts() {
   return request<Shift[]>('/attendance/shifts');
 }

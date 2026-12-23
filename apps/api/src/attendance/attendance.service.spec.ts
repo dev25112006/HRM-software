@@ -2,7 +2,7 @@ import { Test, TestingModule } from '@nestjs/testing';
 import { ConflictException, ForbiddenException } from '@nestjs/common';
 import { AttendanceService } from './attendance.service';
 import { PrismaService } from '../prisma/prisma.service';
-import { AttendanceSource, Prisma } from '@prisma/client';
+import { AttendanceSource, AttendanceStatus, Prisma } from '@prisma/client';
 import { AttendanceEvidenceStorage } from './attendance-evidence.storage';
 import { NotificationsService } from '../notifications/notifications.service';
 
@@ -29,6 +29,7 @@ describe('AttendanceService', () => {
       $transaction: jest.fn(async (arg: any) => (Array.isArray(arg) ? Promise.all(arg) : arg(prisma))),
       attendanceRecord: { findUnique: jest.fn(), findFirst: jest.fn(), findMany: jest.fn(), groupBy: jest.fn(), count: jest.fn(), create: jest.fn(), update: jest.fn(), updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
       employeeProfile: { findFirst: jest.fn(), findMany: jest.fn(), count: jest.fn().mockResolvedValue(2) },
+      attendanceRegularisationRequest: { findFirst: jest.fn(), findMany: jest.fn().mockResolvedValue([]), create: jest.fn(), updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
       organization: { findUnique: jest.fn().mockResolvedValue({ settings: {} }) },
       attendanceBreak: { findFirst: jest.fn(), findMany: jest.fn().mockResolvedValue([]), create: jest.fn(), updateMany: jest.fn() },
       organizationMembership: { findMany: jest.fn().mockResolvedValue([]) },
@@ -74,6 +75,30 @@ describe('AttendanceService', () => {
     prisma.attendanceRecord.findUnique.mockResolvedValue({ id: 'existing' });
     await expect(service.checkIn(user, { employeeId: 'emp-1' } as any)).rejects.toThrow('Attendance already recorded for this date');
     expect(prisma.attendanceRecord.create).not.toHaveBeenCalled();
+  });
+
+  it('creates a tenant-scoped attendance regularisation request and records its audit event', async () => {
+    const requestedTime = '2026-12-23T09:00:00.000Z';
+    prisma.attendanceRegularisationRequest.create.mockResolvedValue({ id: 'regularisation-1' });
+    await expect(service.createRegularisationRequest(user, { date: '2026-12-23', checkInAt: requestedTime, reason: 'Forgot to record my arrival.' } as any)).resolves.toEqual({ id: 'regularisation-1' });
+    expect(prisma.attendanceRegularisationRequest.create).toHaveBeenCalledWith({ data: expect.objectContaining({ organizationId: 'org-1', employeeProfileId: 'emp-1', reason: 'Forgot to record my arrival.' }) });
+    expect(prisma.auditLog.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ action: 'attendance.regularisation.requested', entityId: 'regularisation-1' }) }));
+  });
+
+  it('prevents reviewers from approving their own regularisation request', async () => {
+    prisma.attendanceRegularisationRequest.findFirst.mockResolvedValue({ id: 'regularisation-1', status: 'PENDING', employeeProfileId: 'emp-1', employeeProfile: { id: 'emp-1', userId: user.sub } });
+    await expect(service.reviewRegularisationRequest(user, 'regularisation-1', 'APPROVED')).rejects.toBeInstanceOf(ForbiddenException);
+    expect(prisma.attendanceRegularisationRequest.updateMany).not.toHaveBeenCalled();
+  });
+
+  it('applies an approved regularisation to the tenant attendance record and audits both changes', async () => {
+    const date = new Date('2026-12-23T00:00:00.000Z');
+    prisma.attendanceRegularisationRequest.findFirst.mockResolvedValue({ id: 'regularisation-1', organizationId: 'org-1', employeeProfileId: 'emp-2', date, proposedCheckInAt: new Date('2026-12-23T09:00:00.000Z'), proposedCheckOutAt: new Date('2026-12-23T17:00:00.000Z'), reason: 'Forgot to record my full day.', status: 'PENDING', employeeProfile: { id: 'emp-2', userId: 'user-2' } });
+    prisma.attendanceRegularisationRequest.findFirst.mockResolvedValueOnce({ id: 'regularisation-1', organizationId: 'org-1', employeeProfileId: 'emp-2', date, proposedCheckInAt: new Date('2026-12-23T09:00:00.000Z'), proposedCheckOutAt: new Date('2026-12-23T17:00:00.000Z'), reason: 'Forgot to record my full day.', status: 'PENDING', employeeProfile: { id: 'emp-2', userId: 'user-2' } }).mockResolvedValueOnce({ id: 'regularisation-1', status: 'APPROVED' });
+    prisma.attendanceRecord.findUnique.mockResolvedValue(null);
+    await expect(service.reviewRegularisationRequest(user, 'regularisation-1', 'APPROVED')).resolves.toMatchObject({ status: 'APPROVED' });
+    expect(prisma.attendanceRecord.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ organizationId: 'org-1', employeeProfileId: 'emp-2', date, status: AttendanceStatus.PRESENT, source: AttendanceSource.MANUAL }) }));
+    expect(prisma.auditLog.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ action: 'attendance.regularisation.approved', entityType: 'AttendanceRecord' }) }));
   });
 
   it('allows an administrator to quick punch in without image or GPS and audits the actor separately', async () => {

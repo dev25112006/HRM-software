@@ -8,6 +8,7 @@ import {
   Param,
   Query,
   ParseUUIDPipe,
+  ParseEnumPipe,
   Req,
   ForbiddenException,
   UnauthorizedException,
@@ -25,6 +26,7 @@ import { JwtPayload } from '../auth/crypto';
 import { Permissions } from '../auth/decorators/permissions.decorator';
 
 import { AttendanceService } from './attendance.service';
+import { AttendanceRegularisationStatus } from '@prisma/client';
 import { CheckInDto } from './dto/check-in.dto';
 import { CheckOutDto } from './dto/check-out.dto';
 import { UpdateAttendanceDto } from './dto/update-attendance.dto';
@@ -33,6 +35,7 @@ import { CreateShiftDto } from './dto/create-shift.dto';
 import { UpdateShiftDto } from './dto/update-shift.dto';
 import { AssignShiftDto } from './dto/assign-shift.dto';
 import { AdminAttendanceRosterDto, AdminAttendancePunchDto, BulkAdminAttendanceDto } from './dto/admin-attendance.dto';
+import { CreateAttendanceRegularisationDto, ReviewAttendanceRegularisationDto } from './dto/attendance-regularisation.dto';
 
 @Controller('attendance')
 export class AttendanceController {
@@ -219,6 +222,36 @@ export class AttendanceController {
     this.requireAnyPermission(user, 'attendance.view', 'attendance.manage');
 
     return this.service.employeeHistory(user, employeeId, query);
+  }
+
+  @Post('regularisation')
+  @Permissions('attendance.checkin')
+  createRegularisationRequest(@Req() req: AuthenticatedRequest, @Body() dto: CreateAttendanceRegularisationDto) {
+    return this.service.createRegularisationRequest(this.getUser(req), dto);
+  }
+
+  @Get('regularisation/me')
+  @Permissions('attendance.checkin')
+  myRegularisationRequests(@Req() req: AuthenticatedRequest) {
+    return this.service.myRegularisationRequests(this.getUser(req));
+  }
+
+  @Get('regularisation')
+  @Permissions('attendance.manage')
+  regularisationRequests(@Req() req: AuthenticatedRequest, @Query('status', new ParseEnumPipe(AttendanceRegularisationStatus, { optional: true })) status?: AttendanceRegularisationStatus) {
+    return this.service.regularisationRequests(this.getUser(req), status);
+  }
+
+  @Post('regularisation/:id/approve')
+  @Permissions('attendance.manage')
+  approveRegularisation(@Req() req: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string, @Body() dto: ReviewAttendanceRegularisationDto) {
+    return this.service.reviewRegularisationRequest(this.getUser(req), id, 'APPROVED', dto.note);
+  }
+
+  @Post('regularisation/:id/reject')
+  @Permissions('attendance.manage')
+  rejectRegularisation(@Req() req: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string, @Body() dto: ReviewAttendanceRegularisationDto) {
+    return this.service.reviewRegularisationRequest(this.getUser(req), id, 'REJECTED', dto.note);
   }
 
   @Get(':id')

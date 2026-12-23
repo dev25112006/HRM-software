@@ -9,13 +9,14 @@ import { CreateShiftDto } from './dto/create-shift.dto';
 import { UpdateShiftDto } from './dto/update-shift.dto';
 import { AssignShiftDto } from './dto/assign-shift.dto';
 import { AdminAttendanceRosterDto, BulkAdminAttendanceDto } from './dto/admin-attendance.dto';
-import { AttendanceStatus, AttendanceSource, Prisma } from '@prisma/client';
+import { AttendanceStatus, AttendanceSource, AttendanceRegularisationStatus, Prisma } from '@prisma/client';
 import { AttendanceEvidenceStorage } from './attendance-evidence.storage';
 import { UploadedFile } from '../common/uploaded-file';
 import { NotificationsService } from '../notifications/notifications.service';
 import { calculateProductiveMinutes } from './attendance-calculation';
 import { AttendanceSummaryService } from './attendance-summary.service';
 import { organizationLocalDate, organizationWallTimeToUtc } from '../common/organization-timezone';
+import { CreateAttendanceRegularisationDto } from './dto/attendance-regularisation.dto';
 
 // Browser geolocation accuracy is an estimated radius in meters. Keep this
 // configurable per organization, with the product default formerly set to 200m.
@@ -738,6 +739,77 @@ export class AttendanceService {
     });
 
     return updated;
+  }
+
+  async createRegularisationRequest(user: JwtPayload, dto: CreateAttendanceRegularisationDto) {
+    const { orgId, employee } = await this.resolveEmployee(user);
+    if (!dto.checkInAt && !dto.checkOutAt) throw new BadRequestException('Provide a proposed check-in or check-out time.');
+    const checkInAt = dto.checkInAt ? new Date(dto.checkInAt) : null;
+    const checkOutAt = dto.checkOutAt ? new Date(dto.checkOutAt) : null;
+    if (checkInAt && checkOutAt && checkOutAt <= checkInAt) throw new BadRequestException('Check-out must be after check-in.');
+    const date = new Date(`${dto.date}T00:00:00.000Z`);
+    const request = await this.prisma.$transaction(async (tx) => {
+      const locked = await tx.$queryRaw<Array<{ id: string }>>(Prisma.sql`SELECT "id" FROM "EmployeeProfile" WHERE "id" = ${employee.id} AND "organizationId" = ${orgId} AND "deletedAt" IS NULL FOR UPDATE`);
+      if (!locked.length) throw new NotFoundException('Employee profile not found.');
+      const pending = await tx.attendanceRegularisationRequest.findFirst({ where: { organizationId: orgId, employeeProfileId: employee.id, date, status: AttendanceRegularisationStatus.PENDING }, select: { id: true } });
+      if (pending) throw new ConflictException('A regularisation request is already pending for this date.');
+      const created = await tx.attendanceRegularisationRequest.create({ data: { organizationId: orgId, employeeProfileId: employee.id, date, proposedCheckInAt: checkInAt, proposedCheckOutAt: checkOutAt, reason: dto.reason.trim() } });
+      await tx.auditLog.create({ data: { userId: user.sub, organizationId: orgId, action: 'attendance.regularisation.requested', entityType: 'AttendanceRegularisationRequest', entityId: created.id, newValues: { date: dto.date, proposedCheckInAt: checkInAt?.toISOString() ?? null, proposedCheckOutAt: checkOutAt?.toISOString() ?? null, reason: dto.reason.trim() } } });
+      return created;
+    });
+    return request;
+  }
+
+  async myRegularisationRequests(user: JwtPayload) {
+    const { orgId, employee } = await this.resolveEmployee(user);
+    return this.prisma.attendanceRegularisationRequest.findMany({ where: { organizationId: orgId, employeeProfileId: employee.id }, orderBy: [{ date: 'desc' }, { createdAt: 'desc' }] });
+  }
+
+  async regularisationRequests(user: JwtPayload, status?: AttendanceRegularisationStatus) {
+    const organizationId = this.getOrgId(user);
+    return this.prisma.attendanceRegularisationRequest.findMany({
+      where: { organizationId, ...(status ? { status } : {}) },
+      include: { employeeProfile: { select: { id: true, employeeId: true, user: { select: { firstName: true, lastName: true, email: true } } }, }, reviewedBy: { select: { id: true, firstName: true, lastName: true } } },
+      orderBy: [{ status: 'asc' }, { date: 'desc' }, { createdAt: 'desc' }],
+    });
+  }
+
+  async reviewRegularisationRequest(user: JwtPayload, id: string, decision: 'APPROVED' | 'REJECTED', note?: string) {
+    const organizationId = this.getOrgId(user);
+    const request = await this.prisma.attendanceRegularisationRequest.findFirst({ where: { id, organizationId }, include: { employeeProfile: { select: { id: true, userId: true, employmentStatus: true } } } });
+    if (!request) throw new NotFoundException('Regularisation request not found.');
+    if (request.employeeProfile.userId === user.sub) throw new ForbiddenException('You cannot review your own attendance regularisation request.');
+    if (request.status !== AttendanceRegularisationStatus.PENDING) throw new ConflictException('This regularisation request has already been reviewed.');
+    if (decision === 'REJECTED' && (note?.trim().length ?? 0) < 5) throw new BadRequestException('Give a short reason when rejecting a regularisation request.');
+
+    const timeZone = await this.organizationTimeZone(organizationId);
+    const effectiveDate = request.date.toISOString().slice(0, 10);
+    return this.prisma.$transaction(async (tx) => {
+      const claimed = await tx.attendanceRegularisationRequest.updateMany({ where: { id, organizationId, status: AttendanceRegularisationStatus.PENDING }, data: { status: decision, reviewedById: user.sub, reviewNote: note?.trim() || null, reviewedAt: new Date() } });
+      if (claimed.count !== 1) throw new ConflictException('This regularisation request has already been reviewed.');
+      let attendanceId: string | null = null;
+      if (decision === 'APPROVED') {
+        const existing = await tx.attendanceRecord.findUnique({ where: { organizationId_employeeProfileId_date: { organizationId, employeeProfileId: request.employeeProfileId, date: request.date } } });
+        const checkInAt = request.proposedCheckInAt ?? existing?.checkInAt ?? null;
+        const checkOutAt = request.proposedCheckOutAt ?? existing?.checkOutAt ?? null;
+        if (!checkInAt) throw new BadRequestException('A check-in time is required before attendance can be regularised.');
+        if (checkOutAt && checkOutAt <= checkInAt) throw new BadRequestException('The proposed check-out must be after check-in.');
+        const shift = existing?.shiftId ? await tx.shift.findFirst({ where: { id: existing.shiftId, organizationId } }) : null;
+        const lateMinutes = this.calculateLateMinutes(checkInAt, shift, timeZone, effectiveDate);
+        const status = lateMinutes > 0 ? AttendanceStatus.LATE : AttendanceStatus.PRESENT;
+        const previousBreaks = existing ? await tx.attendanceBreak.findMany({ where: { attendanceRecordId: existing.id, organizationId, endedAt: { not: null } }, select: { startedAt: true, endedAt: true } }) : [];
+        const actualWorkMinutes = checkOutAt ? this.productiveMinutes(checkInAt, checkOutAt, previousBreaks) : null;
+        const oldValues = existing ? { status: existing.status, checkInAt: existing.checkInAt, checkOutAt: existing.checkOutAt, lateMinutes: existing.lateMinutes, actualWorkMinutes: existing.actualWorkMinutes } : null;
+        const patch = { checkInAt, checkOutAt, lateMinutes, status, actualWorkMinutes, correctionReason: `Regularisation approved: ${request.reason}`, correctedById: user.sub };
+        const attendance = existing
+          ? await tx.attendanceRecord.update({ where: { id: existing.id }, data: patch })
+          : await tx.attendanceRecord.create({ data: { organizationId, employeeProfileId: request.employeeProfileId, date: request.date, source: AttendanceSource.MANUAL, ...patch } });
+        attendanceId = attendance.id;
+        await tx.auditLog.create({ data: { userId: user.sub, organizationId, action: 'attendance.regularisation.approved', entityType: 'AttendanceRecord', entityId: attendance.id, oldValues: oldValues as Prisma.InputJsonValue | undefined, newValues: { checkInAt: checkInAt.toISOString(), checkOutAt: checkOutAt?.toISOString() ?? null, lateMinutes, status, requestId: id, reason: request.reason } } });
+      }
+      await tx.auditLog.create({ data: { userId: user.sub, organizationId, action: `attendance.regularisation.${decision.toLowerCase()}`, entityType: 'AttendanceRegularisationRequest', entityId: id, oldValues: { status: 'PENDING' }, newValues: { status: decision, note: note?.trim() || null, attendanceId } } });
+      return tx.attendanceRegularisationRequest.findFirst({ where: { id, organizationId } });
+    });
   }
 
   async summary(user: JwtPayload, date?: string) {
