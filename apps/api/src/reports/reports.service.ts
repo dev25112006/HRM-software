@@ -173,7 +173,7 @@ export class ReportsService {
     const [summaries] = await Promise.all([
       this.attendanceSummary?.summarizeRange(organizationId, from.toISOString().slice(0, 10), to.toISOString().slice(0, 10), { departmentId: query.departmentId, designationId: query.designationId }) ?? Promise.resolve([]),
     ]);
-    const counts = { PRESENT: 0, LATE: 0, ABSENT: 0, ON_LEAVE: 0, INCOMPLETE: 0 };
+    const counts = { PRESENT: 0, LATE: 0, HALF_DAY: 0, EARLY_LEAVE: 0, ABSENT: 0, ON_LEAVE: 0, INCOMPLETE: 0 };
     const departmentCounts = new Map<string, number>();
     const trendByStatus: Array<{ date: string; status: string; count: number }> = [];
     const trend: Array<{ date: string; count: number }> = [];
@@ -184,10 +184,10 @@ export class ReportsService {
       return classification.eligible && classification.status !== 'FUTURE' && (!query.status || visibleStatus === query.status || (query.status === 'PRESENT' && classification.status === 'PRESENT'));
     };
     for (const item of summaries) {
-      const daily = { PRESENT: 0, LATE: 0, ABSENT: 0, ON_LEAVE: 0, INCOMPLETE: 0 };
+      const daily = { PRESENT: 0, LATE: 0, HALF_DAY: 0, EARLY_LEAVE: 0, ABSENT: 0, ON_LEAVE: 0, INCOMPLETE: 0 };
       const dailyByStatus = new Map<string, number>();
       for (const classification of item.classifications.filter(selected)) {
-        const bucket = classification.status === 'APPROVED_LEAVE' ? 'ON_LEAVE' : classification.status === 'INCOMPLETE' ? 'INCOMPLETE' : classification.status === 'ABSENT' ? 'ABSENT' : classification.status === 'LATE' ? 'LATE' : 'PRESENT';
+        const bucket = classification.status === 'APPROVED_LEAVE' ? 'ON_LEAVE' : classification.status === 'INCOMPLETE' ? 'INCOMPLETE' : classification.status === 'ABSENT' ? 'ABSENT' : classification.status === 'LATE' ? 'LATE' : classification.status === 'HALF_DAY' ? 'HALF_DAY' : classification.status === 'EARLY_LEAVE' ? 'EARLY_LEAVE' : 'PRESENT';
         totalProductiveMinutes += classification.productiveMinutes ?? 0;
         daily[bucket] += 1;
         const detailStatus = bucket === 'ON_LEAVE' ? 'ON_LEAVE' : classification.attendanceStatus ?? bucket;
@@ -207,7 +207,7 @@ export class ReportsService {
     const total = Object.values(counts).reduce((sum, count) => sum + count, 0);
     const present = counts.PRESENT;
     const byStatus = Object.entries(counts).map(([status, count]) => ({ status, count }));
-    return { totalRecords: total, present, absent: counts.ABSENT, late: counts.LATE, incomplete: counts.INCOMPLETE, invalidRecords: summaries.reduce((sum, item) => sum + item.summary.invalidRecords, 0), totalProductiveMinutes, attendancePercent: total ? Math.round(((present + counts.LATE) / total) * 100) : 0, byStatus, byDepartment: [...departmentCounts].map(([department, count]) => ({ department, count })), trend, trendByStatus, history, page, limit };
+    return { totalRecords: total, present, absent: counts.ABSENT, late: counts.LATE, halfDay: counts.HALF_DAY, earlyLeave: counts.EARLY_LEAVE, incomplete: counts.INCOMPLETE, invalidRecords: summaries.reduce((sum, item) => sum + item.summary.invalidRecords, 0), totalProductiveMinutes, attendancePercent: total ? Math.round(((present + counts.LATE + counts.HALF_DAY + counts.EARLY_LEAVE) / total) * 100) : 0, byStatus, byDepartment: [...departmentCounts].map(([department, count]) => ({ department, count })), trend, trendByStatus, history, page, limit };
   }
 
   async leave(actor: Actor, query: ReportQueryDto) {

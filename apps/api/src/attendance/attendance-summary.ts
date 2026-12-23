@@ -23,7 +23,7 @@ export type DailyAttendanceClassification = {
   checkInAt?: Date | null;
   checkOutAt?: Date | null;
   lateMinutes?: number;
-  status: 'PRESENT' | 'LATE' | 'ABSENT' | 'APPROVED_LEAVE' | 'INCOMPLETE' | 'NOT_SCHEDULED' | 'FUTURE';
+  status: 'PRESENT' | 'LATE' | 'HALF_DAY' | 'EARLY_LEAVE' | 'ABSENT' | 'APPROVED_LEAVE' | 'INCOMPLETE' | 'NOT_SCHEDULED' | 'FUTURE';
   attendanceStatus?: AttendanceStatus;
   eligible: boolean;
   productiveMinutes: number | null;
@@ -46,7 +46,14 @@ export function classifyDailyAttendance(input: DailyAttendanceInput): DailyAtten
   if (!attendance.checkInAt || !attendance.checkOutAt) return { ...base, status: 'INCOMPLETE' };
   try {
     const productiveMinutes = calculateProductiveMinutes(attendance.checkInAt, attendance.checkOutAt, attendance.breaks);
-    return { ...base, status: attendance.status === AttendanceStatus.LATE || attendance.lateMinutes > 0 ? 'LATE' : 'PRESENT', attendanceStatus: attendance.status, productiveMinutes };
+    const status = attendance.status === AttendanceStatus.LATE || attendance.lateMinutes > 0
+      ? 'LATE'
+      : attendance.status === AttendanceStatus.HALF_DAY
+        ? 'HALF_DAY'
+        : attendance.status === AttendanceStatus.EARLY_LEAVE
+          ? 'EARLY_LEAVE'
+          : 'PRESENT';
+    return { ...base, status, attendanceStatus: attendance.status, productiveMinutes };
   } catch {
     return { ...base, status: 'INCOMPLETE', invalidRecord: true };
   }
@@ -57,12 +64,12 @@ export function summarizeDailyClassifications(items: DailyAttendanceClassificati
   const count = (status: DailyAttendanceClassification['status']) => eligible.filter((item) => item.status === status).length;
   return {
     totalEmployees: eligible.length,
-    present: count('PRESENT'), late: count('LATE'), absent: count('ABSENT'),
+    present: count('PRESENT'), late: count('LATE'), halfDay: count('HALF_DAY'), earlyLeave: count('EARLY_LEAVE'), absent: count('ABSENT'),
     onLeave: count('APPROVED_LEAVE'), incomplete: count('INCOMPLETE'),
     notScheduled: items.filter((item) => item.status === 'NOT_SCHEDULED').length,
     future: items.filter((item) => item.eligible && item.status === 'FUTURE').length,
     invalidRecords: eligible.filter((item) => item.invalidRecord).length,
-    totalRecords: eligible.filter((item) => ['PRESENT', 'LATE', 'INCOMPLETE'].includes(item.status)).length,
+    totalRecords: eligible.filter((item) => ['PRESENT', 'LATE', 'HALF_DAY', 'EARLY_LEAVE', 'INCOMPLETE'].includes(item.status)).length,
     notCheckedIn: count('ABSENT') + eligible.filter((item) => item.status === 'INCOMPLETE' && !item.checkInAt).length,
     totalProductiveMinutes: eligible.reduce((sum, item) => sum + (item.productiveMinutes ?? 0), 0),
   };

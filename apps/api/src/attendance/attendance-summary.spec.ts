@@ -24,6 +24,14 @@ describe('classifyDailyAttendance', () => {
     const invalid = classifyDailyAttendance({ ...base, attendance: { status: AttendanceStatus.PRESENT, checkInAt: new Date('2026-12-20T08:00:00Z'), checkOutAt: new Date('2026-12-21T09:00:00Z'), lateMinutes: 0, breaks: [] } });
     expect(invalid).toMatchObject({ status: 'INCOMPLETE', invalidRecord: true });
   });
+  it('preserves recorded half-day and early-leave statuses in the shared summary', () => {
+    const record = (status: AttendanceStatus) => ({ status, checkInAt: new Date('2026-12-20T08:00:00Z'), checkOutAt: new Date('2026-12-20T11:30:00Z'), lateMinutes: 0, breaks: [] });
+    const halfDay = classifyDailyAttendance({ ...base, attendance: record(AttendanceStatus.HALF_DAY) });
+    const earlyLeave = classifyDailyAttendance({ ...base, attendance: record(AttendanceStatus.EARLY_LEAVE) });
+    expect(halfDay.status).toBe('HALF_DAY');
+    expect(earlyLeave.status).toBe('EARLY_LEAVE');
+    expect(summarizeDailyClassifications([halfDay, earlyLeave])).toMatchObject({ totalEmployees: 2, halfDay: 1, earlyLeave: 1, present: 0, totalRecords: 2 });
+  });
   it('reconciles eligible employees into mutually exclusive buckets', () => {
     const results = [
       classifyDailyAttendance(base),

@@ -76,3 +76,20 @@ Audited definitions: 59. Organization reports use /reports/{section}; exports us
 - Other operational registers return fields necessary to identify and understand the business records. Role-level access applies; report-level field restrictions beyond category permissions are not separately modeled.
 - Filter option IDs remain in the authenticated response because the UI needs them to submit tenant-scoped filters. Export metadata says a filter was applied and does not echo those IDs.
 - Exports use the same service methods and tenant filters as on-screen data. CSV/XLSX/PDF are generated server-side. CSV escaping and formula neutralization are covered in `common/tabular-files.spec.ts`.
+
+### Phase 2 P0 verification update (2026-12-23)
+
+This update records verification of the Phase 2 work on branch `staging-deploy-fix-20261212`, based on the current repository source. It supplements the 59-report matrix above.
+
+| Area | Verified implementation | Regression evidence | Live QA |
+|---|---|---|---|
+| Payroll | Decimal-based calculations, effective-dated salary assignments, proration, attendance/leave deductions, currency-separated reporting, and payroll state locking were reviewed. | Focused suite passed: `pnpm --filter @hrm/api test --runInBand src/payroll src/attendance src/leave src/reports` (22 suites, 290 tests). | NOT VERIFIED: no authorized staging employee/payroll workflow was available for this run. |
+| Attendance | Shared attendance classification and the service/report consumers were reviewed. Persisted `HALF_DAY` and `EARLY_LEAVE` statuses were incorrectly folded into `PRESENT`; fixed in the shared classifier and report buckets. | Classifier and report regressions cover both statuses; included in the 290-test run. Web dashboard test includes both buckets. | NOT VERIFIED: no authorized staging attendance workflow was available for this run. |
+| Leave | Balance, concurrency, carry-forward allocation/reversal, partial-day and mixed joiner/exit proration paths and tests were reviewed. No reproducible defect was found in the reviewed code. | Leave suites included in the 290-test run. | NOT VERIFIED: no authorized staging leave approval workflow was available for this run. |
+| Dashboard | Management dashboard metrics consume report/attendance APIs; attendance chart now keeps half-day and early-leave counts distinct. Employee dashboard uses the authenticated personal-report endpoints. | `pnpm --filter @hrm/web test` passed, including `dashboard-attendance.test.mjs`; web typecheck passed. | NOT VERIFIED: dashboard values were not compared against live tenant data. |
+| Reports, privacy and tenant isolation | Rechecked all 59 library definitions against the export field map and service section map. Server-side permissions and active-organization scope remain in the service; payroll totals remain grouped by currency. | Report service/controller tests passed as part of the 22-suite run. | NOT VERIFIED: no cross-tenant staging probes or live export download were performed. |
+| Cross-module consistency | Confirmed payroll consumes approved leave and attendance records; payroll reports consume finalized persisted payroll records; attendance dashboard and reports now preserve recorded attendance status categories. | API regression suites and web tests passed. No isolated database integration workflow was run. | NOT VERIFIED: complete employee-to-payroll workflow needs authorized staging data. |
+
+Validation on 2026-12-23: API and web typechecks passed. API production build passed. Web production build compiled and generated all 84 static pages after running with the repository-required build-only `API_INTERNAL_HOSTPORT` and `NEXT_PUBLIC_URL` values; a first sandboxed attempt was blocked by Windows `spawn EPERM`, and the authorized unsandboxed retry completed. Build environment values were local compile-time origins, not deployed service configuration.
+
+This is implementation and regression-test evidence, not a live QA or deployment claim. No staging/production data was changed and no deployment was performed.
