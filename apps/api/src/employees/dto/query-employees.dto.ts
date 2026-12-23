@@ -18,6 +18,11 @@ export class QueryEmployeesDto {
   departmentId?: string;
 
   @IsOptional()
+  @Transform(({ value }) => value === 'true' ? true : value === 'false' ? false : value)
+  @IsBoolean()
+  unassignedDepartment?: boolean;
+
+  @IsOptional()
   @IsUUID()
   branchId?: string;
 

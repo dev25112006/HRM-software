@@ -96,7 +96,7 @@ describe('EmployeesService', () => {
       organization: { findUnique: jest.fn().mockResolvedValue({ name: 'Acme Workspace' }), findFirst: jest.fn().mockResolvedValue({ settings: {} }) },
       employmentRecord: { create: jest.fn(), findFirst: jest.fn(), update: jest.fn() },
       branch: { findFirst: jest.fn(), findMany: jest.fn().mockResolvedValue([]), update: jest.fn() },
-      department: { findFirst: jest.fn() },
+      department: { findFirst: jest.fn(), count: jest.fn().mockResolvedValue(0) },
       designation: { findFirst: jest.fn() },
       auditLog: { create: jest.fn().mockResolvedValue({}) },
     };
@@ -224,6 +224,32 @@ describe('EmployeesService', () => {
     const activationUrl = email.enqueue.mock.calls[0]![1].data.activationUrl as string;
     const rawActivationToken = new URL(activationUrl).hash.slice('#token='.length);
     expect(JSON.stringify(diagnosticLog.mock.calls)).not.toContain(decodeURIComponent(rawActivationToken));
+  });
+
+  it('requires a department when the organization has active departments', async () => {
+    prisma.department.count.mockResolvedValue(1);
+    await expect(service.create(user, { ...createDto, departmentId: undefined })).rejects.toThrow(
+      'Select a department before creating or saving this employee',
+    );
+    expect(prisma.employeeProfile.create).not.toHaveBeenCalled();
+  });
+
+  it('allows an employee without a department when none are configured', async () => {
+    prisma.department.count.mockResolvedValue(0);
+    await expect(service.create(user, { ...createDto, departmentId: undefined })).resolves.toBeDefined();
+  });
+
+  it('lists unassigned employees within the authenticated organization', async () => {
+    prisma.employeeProfile.findMany.mockResolvedValueOnce([]);
+    prisma.employeeProfile.count.mockResolvedValueOnce(0);
+    prisma.$transaction.mockImplementationOnce((operations: Promise<unknown>[]) => Promise.all(operations));
+    await service.findAll(user, { unassignedDepartment: true } as any);
+    expect(prisma.employeeProfile.findMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({ organizationId: 'org-1', departmentId: null }),
+    }));
+    expect(prisma.employeeProfile.count).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({ organizationId: 'org-1', departmentId: null }),
+    }));
   });
 
   it('logs the failing phase and completed timings, then rethrows the original error for transaction rollback', async () => {

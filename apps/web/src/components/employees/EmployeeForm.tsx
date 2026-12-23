@@ -704,11 +704,12 @@ export function EmployeeForm({ mode, initial, onSave, onCancel }: EmployeeFormPr
         <Field label="Organization name" value={organizationName} disabled />
         <Field label="Organization ID" value={organizationId} disabled />
         <SearchableCreatableSelect
-          label="Department"
+          label={departmentOptions.length > 0 ? "Department (required)" : "Department"}
           value={form.departmentId}
           options={departmentOptions}
           onChange={(value) => updateField('departmentId', value)}
         />
+        {departmentOptions.length > 0 && <p className="-mt-3 text-xs text-muted-foreground sm:col-span-2">Choose a department to save this employee. Department assignment changes are retained in employment history.</p>}
         <SearchableCreatableSelect
           label="Designation"
           value={form.designationId}

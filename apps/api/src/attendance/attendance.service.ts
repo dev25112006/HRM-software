@@ -15,6 +15,7 @@ import { UploadedFile } from '../common/uploaded-file';
 import { NotificationsService } from '../notifications/notifications.service';
 import { calculateProductiveMinutes } from './attendance-calculation';
 import { AttendanceSummaryService } from './attendance-summary.service';
+import { organizationLocalDate, organizationWallTimeToUtc } from '../common/organization-timezone';
 
 // Browser geolocation accuracy is an estimated radius in meters. Keep this
 // configurable per organization, with the product default formerly set to 200m.
@@ -76,7 +77,7 @@ export class AttendanceService {
 
   async myStatus(user: JwtPayload) {
     const { orgId, employee } = await this.resolveEmployee(user);
-    const timeZone = this.employeeTimeZone(employee);
+    const timeZone = await this.organizationTimeZone(orgId);
     const now = new Date();
     const date = this.toDateOnly(now, timeZone);
     let [record, shift, policy] = await Promise.all([
@@ -163,7 +164,7 @@ export class AttendanceService {
   async startBreak(user: JwtPayload) {
     if (user.role === 'org_admin') throw new ForbiddenException('Organization administrators cannot start personal attendance breaks');
     const { orgId, employee } = await this.resolveEmployee(user);
-    const date = this.toDateOnly(new Date(), this.employeeTimeZone(employee));
+    const date = this.toDateOnly(new Date(), await this.organizationTimeZone(orgId));
     const policy = await this.getAttendancePolicy(orgId);
     let record = await this.prisma.attendanceRecord.findUnique({ where: { organizationId_employeeProfileId_date: { organizationId: orgId, employeeProfileId: employee.id, date: new Date(`${date}T00:00:00Z`) } }, include: { breaks: true } });
     if (!record) record = await this.prisma.attendanceRecord.findFirst({
@@ -255,7 +256,7 @@ export class AttendanceService {
       where: employeeId
         ? { id: employeeId, organizationId: orgId, deletedAt: null }
         : { userId: user.sub, organizationId: orgId, deletedAt: null },
-      include: { user: { select: { id: true, timeZone: true, firstName: true, lastName: true, email: true } } },
+      include: { user: { select: { id: true, firstName: true, lastName: true, email: true } } },
     });
     if (!employee) throw new NotFoundException(employeeId ? 'Employee not found' : 'Employee profile not found');
     if (
@@ -267,21 +268,12 @@ export class AttendanceService {
     return { orgId, employee };
   }
 
-  private employeeTimeZone(employee: { user: { timeZone: string } }): string {
-    return employee.user.timeZone || 'UTC';
-  }
-
   private toDateOnly(value: Date, timeZone: string): string {
-    return new Intl.DateTimeFormat('en-CA', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' }).format(value);
+    return organizationLocalDate(value, timeZone);
   }
 
   private zonedWallToUtc(date: string, time: string, timeZone: string): Date {
-    const wall = new Date(`${date}T${time}:00Z`);
-    const utcWall = wall.getTime();
-    const tzWall = new Date(wall.toLocaleString('en-US', { timeZone })).getTime();
-    const utcReference = new Date(wall.toLocaleString('en-US', { timeZone: 'UTC' })).getTime();
-    const offset = tzWall - utcReference;
-    return new Date(utcWall - offset);
+    return organizationWallTimeToUtc(date, time, timeZone);
   }
 
   private parseTime(value: string): { hour: number; minute: number } {
@@ -371,7 +363,7 @@ export class AttendanceService {
     const organizationId = this.getOrgId(user);
     const employee = await this.prisma.employeeProfile.findFirst({
       where: { id: employeeId, organizationId, deletedAt: null, employmentStatus: 'ACTIVE' },
-      include: { user: { select: { id: true, timeZone: true, firstName: true, lastName: true } }, department: { select: { id: true, name: true } } },
+      include: { user: { select: { id: true, firstName: true, lastName: true } }, department: { select: { id: true, name: true } } },
     });
     if (!employee) throw new NotFoundException('Active employee not found in this organization');
     const timeZone = await this.organizationTimeZone(organizationId);
@@ -472,7 +464,7 @@ export class AttendanceService {
     const policy = await this.requirements(user);
     const policyValues = await this.getAttendancePolicy(orgId);
     this.validateEvidence(dto, image, policy.requireLocation, policy.maxGpsAccuracyMeters);
-    const timeZone = this.employeeTimeZone(employee);
+    const timeZone = await this.organizationTimeZone(orgId);
     const date = dto.date || this.toDateOnly(new Date(), timeZone);
     const existing = await this.prisma.attendanceRecord.findUnique({
       where: { organizationId_employeeProfileId_date: { organizationId: orgId, employeeProfileId: employee.id, date: new Date(`${date}T00:00:00Z`) } },
@@ -571,7 +563,7 @@ export class AttendanceService {
     if (checkOutAt <= openRecord.checkInAt) throw new BadRequestException('Check-out must be after check-in');
     if (await this.prisma.attendanceBreak.findFirst({ where: { organizationId: orgId, attendanceRecordId: openRecord.id, endedAt: null }, select: { id: true } })) throw new BadRequestException('Resume work before punching out.');
 
-    const timeZone = this.employeeTimeZone(employee);
+    const timeZone = await this.organizationTimeZone(orgId);
     const shift = openRecord.shiftId
       ? await this.prisma.shift.findFirst({ where: { id: openRecord.shiftId, organizationId: orgId } })
       : await this.activeShift(orgId, employee.id, openRecord.date.toISOString().slice(0, 10));
@@ -698,7 +690,7 @@ export class AttendanceService {
 
   async update(user: JwtPayload, id: string, dto: UpdateAttendanceDto) {
     const orgId = this.getOrgId(user);
-    const existing = await this.prisma.attendanceRecord.findFirst({ where: { id, organizationId: orgId }, include: { employeeProfile: { include: { user: { select: { timeZone: true } } } } } });
+    const existing = await this.prisma.attendanceRecord.findFirst({ where: { id, organizationId: orgId } });
     if (!existing) throw new NotFoundException('Attendance record not found');
 
     if (dto.checkInAt && dto.checkOutAt && new Date(dto.checkOutAt) <= new Date(dto.checkInAt)) {
@@ -710,8 +702,7 @@ export class AttendanceService {
     if (checkInAt && checkOutAt && checkOutAt <= checkInAt) throw new BadRequestException('Check-out must be after check-in');
     let lateMinutes = existing.lateMinutes;
     if (dto.checkInAt && existing.shiftId) {
-      const employee = existing.employeeProfile;
-      const timeZone = employee.user.timeZone || 'UTC';
+      const timeZone = await this.organizationTimeZone(orgId);
       const date = existing.date.toISOString().slice(0, 10);
       const shift = await this.prisma.shift.findFirst({ where: { id: existing.shiftId, organizationId: orgId } });
       if (shift) lateMinutes = this.calculateLateMinutes(new Date(dto.checkInAt), shift, timeZone, date);

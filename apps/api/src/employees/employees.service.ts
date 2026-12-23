@@ -468,6 +468,7 @@ export class EmployeesService {
         }
       }
       try {
+        await this.requireDepartmentWhenConfigured(this.prisma, orgId, dto.departmentId);
         await this.validateRelations(this.prisma, orgId, {
           branchId: dto.branchId,
           departmentId: dto.departmentId,
@@ -580,6 +581,21 @@ export class EmployeesService {
       date.getUTCMonth() === month - 1 &&
       date.getUTCDate() === day
     );
+  }
+
+  private async requireDepartmentWhenConfigured(
+    client: PrismaService | Prisma.TransactionClient,
+    organizationId: string,
+    departmentId?: string | null,
+  ): Promise<void> {
+    const configuredDepartments = await client.department.count({
+      where: { organizationId, deletedAt: null, isActive: true },
+    });
+    if (configuredDepartments > 0 && !departmentId) {
+      throw new BadRequestException(
+        "Select a department before creating or saving this employee. This organization has departments configured.",
+      );
+    }
   }
 
   private async validateRelations(
@@ -732,6 +748,7 @@ export class EmployeesService {
 
     if (query.status) where.employmentStatus = query.status;
     if (query.departmentId) where.departmentId = query.departmentId;
+    else if (query.unassignedDepartment) where.departmentId = null;
     if (query.branchId) where.branchId = query.branchId;
     if (query.designationId) where.designationId = query.designationId;
 
@@ -1329,13 +1346,15 @@ export class EmployeesService {
 
             const validatedRelations = await runPhase(
               "organization_relation_validation",
-              () =>
-                this.validateRelations(tx, orgId, {
+              async () => {
+                await this.requireDepartmentWhenConfigured(tx, orgId, dto.departmentId);
+                return this.validateRelations(tx, orgId, {
                   branchId: dto.branchId,
                   departmentId: dto.departmentId,
                   designationId: dto.designationId,
                   managerId: dto.managerId,
-                }),
+                });
+              },
             );
 
             const employeeId = await runPhase(
@@ -1739,6 +1758,12 @@ export class EmployeesService {
         include: { user: true },
       });
       if (!existing) throw new NotFoundException("Employee not found");
+
+      if (dto.departmentId !== undefined) {
+        await this.requireDepartmentWhenConfigured(tx, orgId, dto.departmentId);
+      } else if (!existing.departmentId) {
+        await this.requireDepartmentWhenConfigured(tx, orgId, existing.departmentId);
+      }
 
       await this.validateRelations(
         tx,

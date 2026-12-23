@@ -121,7 +121,8 @@ export default function EmployeeDirectory() {
     try {
       const result = await fetchEmployees({
         search: debouncedSearch || undefined,
-        departmentId: department || undefined,
+        departmentId: department && department !== '__unassigned__' ? department : undefined,
+        unassignedDepartment: department === '__unassigned__',
         branchId: branch || undefined,
         designationId: designation || undefined,
         status: employmentStatus || undefined,
@@ -246,7 +247,7 @@ export default function EmployeeDirectory() {
               <Button type="button" variant="outline" size="sm" aria-expanded={filtersOpen} onClick={() => setFiltersOpen((open) => !open)}><Filter className="mr-2 h-4 w-4"/>Filter{activeFilterCount > 0 ? <span className="ml-2 rounded-full bg-primary px-1.5 text-[10px] text-primary-foreground">{activeFilterCount}</span> : null}</Button>
               {filtersOpen && <div className="absolute right-0 top-full z-30 mt-2 grid w-[min(22rem,calc(100vw-2rem))] gap-4 rounded-xl border border-border bg-card p-4 shadow-xl">
                 <div className="flex items-center justify-between"><h2 className="text-sm font-semibold">Employee filters</h2><button type="button" aria-label="Close filters" onClick={() => setFiltersOpen(false)} className="rounded p-1 text-muted-foreground hover:bg-muted"><IconX className="h-4 w-4"/></button></div>
-                <Select label="Department" placeholder="All departments" value={department} onChange={(e) => { setDepartment(e.target.value); setMeta((m) => ({ ...m, page: 1 })); }} options={departments.map((d) => ({ value: d.id, label: d.name }))}/>
+                <Select label="Department" placeholder="All departments" value={department} onChange={(e) => { setDepartment(e.target.value); setMeta((m) => ({ ...m, page: 1 })); }} options={[{ value: '__unassigned__', label: 'Unassigned' }, ...departments.map((d) => ({ value: d.id, label: d.name }))]}/>
                 <Select label="Branch / location" placeholder="All locations" value={branch} onChange={(e) => { setBranch(e.target.value); setMeta((m) => ({ ...m, page: 1 })); }} options={branches.map((item) => ({ value: item.id, label: item.name }))}/>
                 <Select label="Designation" placeholder="All designations" value={designation} onChange={(e) => { setDesignation(e.target.value); setMeta((m) => ({ ...m, page: 1 })); }} options={designations.map((item) => ({ value: item.id, label: item.name }))}/>
                 <Select label="Employment status" placeholder="All statuses" value={employmentStatus} onChange={(e) => { setEmploymentStatus(e.target.value); setMeta((m) => ({ ...m, page: 1 })); }} options={EMPLOYMENT_STATUSES.map((s) => ({ value: s.id, label: s.label }))}/>
