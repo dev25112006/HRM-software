@@ -1,13 +1,18 @@
 import { BadRequestException, Body, Controller, DefaultValuePipe, Get, Headers, ParseEnumPipe, ParseIntPipe, Post, Query, Param, Req, Put, UnauthorizedException } from '@nestjs/common';
 import type { Request } from 'express';
-import { IsBoolean, IsEmail, IsIn, IsOptional, IsString, MaxLength, MinLength } from 'class-validator';
+import { IsBoolean, IsEmail, IsIn, IsInt, IsOptional, IsString, MaxLength, Min, Max, MinLength } from 'class-validator';
 import { EmailNotificationStatus } from '@prisma/client';
 import { AuthenticatedRequest } from '../auth/auth.types';
 import { Public } from '../auth/decorators/public.decorator';
 import { EmailService } from './email.service';
 
 class SaveEmailConfigurationDto {
-  @IsIn(['BREVO']) provider!: 'BREVO';
+  @IsIn(['SMTP', 'RESEND', 'BREVO']) provider!: 'SMTP' | 'RESEND' | 'BREVO';
+  @IsOptional() @IsString() @MaxLength(255) host?: string;
+  @IsOptional() @IsInt() @Min(1) @Max(65535) port?: number;
+  @IsOptional() @IsBoolean() secure?: boolean;
+  @IsOptional() @IsString() @MaxLength(255) username?: string;
+  @IsOptional() @IsString() @MaxLength(1024) password?: string;
   @IsOptional() @IsString() @MaxLength(1024) apiKey?: string;
   @IsEmail() @MaxLength(254) senderEmail!: string;
   @IsOptional() @IsString() @MaxLength(120) senderName?: string;
@@ -49,8 +54,8 @@ export class EmailController {
   @Get('templates') templates(@Req() req: AuthenticatedRequest) { return this.email.getOrganizationTemplates(req.user!); }
   @Put('templates') saveTemplate(@Req() req: AuthenticatedRequest, @Body() dto: EmailTemplateDto) { return this.email.saveOrganizationTemplate(req.user!, dto.templateKey, dto.subject, dto.body, dto.enabled ?? true); }
   @Post('templates/preview') previewTemplate(@Req() req: AuthenticatedRequest, @Body() dto: EmailTemplateDto) { return this.email.previewOrganizationTemplate(req.user!, dto.templateKey, dto.subject, dto.body); }
-  @Get('logs') logs(@Req() req: AuthenticatedRequest, @Query('page', new DefaultValuePipe(1), ParseIntPipe) page: number, @Query('pageSize', new DefaultValuePipe(25), ParseIntPipe) pageSize: number, @Query('category') category?: string, @Query('status', new ParseEnumPipe(EmailNotificationStatus, { optional: true })) status?: EmailNotificationStatus, @Query('search') search?: string) {
-    return this.email.list(req.user!, page, pageSize, category, status, search);
+  @Get('logs') logs(@Req() req: AuthenticatedRequest, @Query('page', new DefaultValuePipe(1), ParseIntPipe) page: number, @Query('pageSize', new DefaultValuePipe(25), ParseIntPipe) pageSize: number, @Query('category') category?: string, @Query('status', new ParseEnumPipe(EmailNotificationStatus, { optional: true })) status?: EmailNotificationStatus, @Query('search') search?: string, @Query('from') from?: string, @Query('to') to?: string) {
+    return this.email.list(req.user!, page, pageSize, category, status, search, from, to);
   }
   @Post('logs/:id/retry') retry(@Req() req: AuthenticatedRequest, @Param('id') id: string) { return this.email.retry(req.user!, id); }
 }
