@@ -124,3 +124,18 @@ Prioritized consolidated findings. File paths are repository-relative; line refe
 4. P1.4 payment production controls and reconciliation.
 5. P1.5 green CI builds/lint and reliable deployment pipeline.
 6. P2 operational storage, notifications, payroll validation, migration rehearsal and recovery controls; then P3 polish.
+
+## Phase 3 verification update (2026-12-23)
+
+**Phase 2:** IMPLEMENTATION COMPLETE — LIVE QA PENDING. This status is retained; no live P0 workflows were run in this continuation.
+
+| Phase 3 gate | Result | Evidence / remaining work |
+|---|---|---|
+| Existing P1 implementation review | Reviewed; no application permission, employee search, lifecycle, or payment-mode defect was reproduced in the reviewed source and tests. | Prior commits `a28a2f4`, `cf43ac1`, `9d6fd37`, and `bc885c5` are present in history. Platform and tenant guard, employee search/lifecycle, activation, payment, dashboard, session, and action-state tests are included in the full API/web runs. The four demo dashboard widgets are not rendered by the customer dashboard route. |
+| P1.4 checklist discovery | Confirmed from this master list as production payment configuration and reconciliation. | Production validation rejects sandbox mode; sandbox completion is disabled in production; PayU verification/webhook logic and tests exist. No staging payment was performed and the deployed payment mode could not be inspected, so live reconciliation/disabled mode is NOT VERIFIED. |
+| Automated validation | COMPLETE for local checks below. | API: `pnpm --filter @hrm/api test --runInBand` — 97 suites, 1,101 tests passed. Web: `pnpm --filter @hrm/web test` — passed. API/web typechecks and production builds passed in this repository session. API lint: 0 errors, 608 warnings. Web lint: 0 errors, 51 warnings. |
+| Web lint command portability | FIXED. | The package script used POSIX-only `ESLINT_USE_FLAT_CONFIG=false` syntax and failed under Windows. It now invokes `apps/web/scripts/lint.mjs`, which sets the variable through Node and runs the same ESLint command. |
+| Deployment verification | BLOCKED / NOT VERIFIED. | `render services list` failed while connecting to the Render API because the configured machine proxy refused the connection. API/web deployed commit SHAs and health checks were therefore unavailable. No deployment was triggered. |
+| Mandatory live QA | BLOCKED / NOT VERIFIED. | Authorized staging login/test-account access and database verification were unavailable in this run. No cross-tenant API probe, employee mutation, invitation, leave approval, asset operation, or staging payment was performed. Request authorized staging account access and working Render API connectivity before claiming live QA. |
+
+**Phase 3 status:** automated implementation checks complete, deployment and live QA pending. The implementation and automated-validation gates must not be represented as deployment or production verification. No production/customer data was changed.
