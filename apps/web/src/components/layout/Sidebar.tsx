@@ -53,6 +53,7 @@ export const mainNav: NavItem[] = [
 
 export const settingsNav: NavItem[] = [
   { href: '/settings', label: 'Settings', icon: IconSettings, module: 'settings' },
+  { href: '/settings/email', label: 'Email Settings', icon: IconSettings, permission: 'settings.hr.manage', module: 'settings' },
 ];
 
 export const employeePrimaryNav: NavItem[] = [
@@ -117,6 +118,7 @@ export function Sidebar({
   const isActive = (href: string) => {
     if (href === '/documents') return pathname === href;
     if (href === '/') return pathname === '/';
+    if (href === '/settings') return pathname === href;
     return pathname.startsWith(href);
   };
 
@@ -216,7 +218,7 @@ export function Sidebar({
               {t('company')}
             </p>
             <ul className="space-y-1">
-              {settingsNav.filter((item) => !item.module || entitled(item.module)).map((item) => {
+              {settingsNav.filter((item) => (!item.module || entitled(item.module)) && hasNavigationPermission(item)).map((item) => {
                 const active = isActive(item.href);
                 const Icon = item.icon;
                 return (
