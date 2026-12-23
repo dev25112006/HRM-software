@@ -11,6 +11,7 @@ import { AppearanceSettingsPanel, AuthenticationSettingsPanel, LocalizationSetti
 import { AISettingsPanel } from './AISettingsPanel';
 import { EmailTemplatesPanel } from './EmailTemplatesPanel';
 import { NotificationsSettingsPanel } from './NotificationsSettingsPanel';
+import { MfaSettingsPanel } from './MfaSettingsPanel';
 
 type SettingsValues = Record<string, string | boolean | null | undefined>;
 type SessionInfo = { id: string; ipAddress: string | null; userAgent: string | null; createdAt: string; expiresAt: string; isCurrent: boolean };
@@ -258,5 +259,6 @@ function SettingField({ label, children }: { label: string; children: ReactNode 
 }
 
 function SecurityStatusRow({ title, detail, status, good = false }: { title: string; detail: string; status: string; good?: boolean }) {
+  if (title === 'Two Factor Authentication') return <MfaSettingsPanel />;
   return <div className="flex flex-wrap items-center justify-between gap-3 py-4"><div className="min-w-0"><h2 className="font-semibold">{title}</h2><p className="mt-1 break-words text-sm text-muted-foreground">{detail}</p></div><span className={`rounded-full px-2.5 py-1 text-xs font-semibold ${good ? 'bg-emerald-100 text-emerald-800' : 'bg-muted text-muted-foreground'}`}>{status}</span></div>;
 }

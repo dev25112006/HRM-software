@@ -61,10 +61,12 @@ async function main() {
 
   const auth = new AuthService(prisma as never);
   const platformLogin = await auth.login('enterprise-demo-superadmin@peoplepilot.local', localPassword('Local Demo Super Admin'), { ipAddress: '127.0.0.1', userAgent: 'enterprise-demo-verification' });
+  if ('mfaRequired' in platformLogin) throw new Error('Demo verification account requires an interactive MFA challenge');
   requireCondition(platformLogin.role === 'platform_admin' && platformLogin.organization === null && platformLogin.permissions.length === 3 && platformLogin.permissions.includes('platform.tenants.view') && platformLogin.permissions.includes('platform.tenants.manage') && platformLogin.permissions.includes('platform.plans.manage'), 'Local Super Admin login or minimal permissions are invalid.');
   const results: Array<{ email: string; role: string; permissions: string[]; accessToken: string; userId: string }> = [];
   for (const account of ACCOUNTS) {
     const login = await auth.login(account.email, localPassword(account.heading), { ipAddress: '127.0.0.1', userAgent: 'enterprise-demo-verification' });
+    if ('mfaRequired' in login) throw new Error('Demo verification account requires an interactive MFA challenge');
     requireCondition(login.role === account.role && login.organization?.id === organization.id && login.organization.slug === ORG_SLUG, `Login context mismatch for ${account.email}.`);
     const jwt = verifyJwt(login.accessToken, process.env.JWT_SECRET);
     requireCondition(jwt?.role === account.role && jwt.orgId === organization.id, `Signed tenant context mismatch for ${account.email}.`);

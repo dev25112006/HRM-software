@@ -115,7 +115,9 @@ function mapMe(body: unknown): AuthUser {
   };
 }
 
-export async function login(email: string, password: string, rememberMe = REMEMBER_ME_DEFAULT): Promise<AuthUser> {
+export type MfaLoginChallenge = { mfaRequired: true; challengeToken: string };
+
+export async function login(email: string, password: string, rememberMe = REMEMBER_ME_DEFAULT): Promise<AuthUser | MfaLoginChallenge> {
   let payload: ReturnType<typeof createLoginRequestPayload>;
   try {
     payload = createLoginRequestPayload(email, password, rememberMe);
@@ -180,14 +182,30 @@ export async function login(email: string, password: string, rememberMe = REMEMB
       }
       throw new AuthError('Unable to sign in. Please check your details and try again.', res.status);
     }
-    const body: MeResponse = (await res.json()) as MeResponse;
+    const body: unknown = await res.json();
     if (generation !== meCacheGeneration) throw new AuthError('Sign-in was superseded by another authentication operation.');
-    const user = mapMe(body);
+    if (isRecord(body) && body.mfaRequired === true && typeof body.challengeToken === 'string') return { mfaRequired: true, challengeToken: body.challengeToken };
+    const user = mapMe(body as MeResponse);
     // The login response intentionally omits subscription entitlements. Do not
     // cache it as a complete identity; the post-login /auth/me call must load
     // permissions and plan modules before the sidebar filters navigation.
     return user;
   });
+}
+
+export async function verifyMfaLogin(challengeToken: string, code: string): Promise<AuthUser> {
+  const res = await fetch(`${API_BASE_URL}/auth/mfa/challenge`, {
+    method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ challengeToken, code }),
+  });
+  if (!res.ok) {
+    let message = 'The verification code is invalid or expired.';
+    try { const body: unknown = await res.json(); if (isRecord(body) && typeof body.message === 'string') message = body.message; } catch { /* Keep a generic challenge error. */ }
+    throw new AuthError(message, res.status);
+  }
+  const user = mapMe(await res.json() as MeResponse);
+  clearMeCache();
+  return user;
 }
 
 export async function requestPasswordReset(email: string): Promise<void> {

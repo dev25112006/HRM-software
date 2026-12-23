@@ -186,6 +186,7 @@ export class AuthController {
         userAgent: req.headers['user-agent'],
         previousAccessTokens: this.cookieValues(req, 'access_token'),
         previousRefreshTokens: this.cookieValues(req, 'refresh_token'),
+        rememberMe: dto.rememberMe ?? false,
       });
     } catch (error) {
       if (error instanceof UnauthorizedException) {
@@ -195,6 +196,9 @@ export class AuthController {
       throw error;
     }
     this.clearFailedAttempts(key);
+    if ('challengeToken' in result) {
+      return { mfaRequired: true, challengeToken: result.challengeToken };
+    }
     this.clearAuthCookies(res, req);
     this.setCookies(res, result.accessToken, result.refreshToken, dto.rememberMe ?? false);
     return {

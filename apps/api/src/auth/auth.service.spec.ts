@@ -4,6 +4,7 @@ import { AuthService } from './auth.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { JwtPayload, signJwt, verifyJwt, sha256, hashPassword, verifyPassword } from './crypto';
 import * as crypto from './crypto';
+import { createTotpSecret, encryptTotpSecret, totpAt } from './mfa-crypto';
 
 const JWT_SECRET = 'test-secret';
 
@@ -39,7 +40,8 @@ describe('AuthService', () => {
   beforeEach(async () => {
     process.env.JWT_SECRET = JWT_SECRET;
     prisma = {
-      user: { findUnique: jest.fn(), findFirst: jest.fn(), update: jest.fn() },
+      user: { findUnique: jest.fn(), findFirst: jest.fn(), update: jest.fn(), updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
+      mfaLoginChallenge: { create: jest.fn().mockResolvedValue({ id: 'mfa-challenge-1' }), findFirst: jest.fn(), updateMany: jest.fn().mockResolvedValue({ count: 1 }), deleteMany: jest.fn().mockResolvedValue({ count: 0 }) },
       organizationMembership: { findFirst: jest.fn() },
       tenantSubscription: { findUnique: jest.fn().mockResolvedValue(null) },
       session: {
@@ -66,6 +68,8 @@ describe('AuthService', () => {
     prisma.session.create.mockResolvedValue({ id: 'sess-1' });
     prisma.session.findFirst.mockResolvedValue({ id: 'sess-1' });
   });
+
+  afterEach(() => jest.restoreAllMocks());
 
   describe('validateCredentials', () => {
     it('rejects unknown user', async () => {
@@ -116,6 +120,42 @@ describe('AuthService', () => {
   });
 
   describe('login', () => {
+    it('withholds session tokens until a valid MFA challenge is completed', async () => {
+      jest.spyOn(crypto, 'verifyPassword').mockReturnValue(true);
+      prisma.user.findUnique.mockImplementation(async ({ where }: { where: { email?: string; id?: string } }) => where.email === baseUser.email || where.id === baseUser.id ? { ...baseUser, mfaEnabledAt: new Date(), mfaSecretEncrypted: 'encrypted' } : null);
+      const result = await service.login(baseUser.email, 'pw', {});
+      expect(result).toMatchObject({ mfaRequired: true });
+      expect(result).not.toHaveProperty('accessToken');
+      expect(prisma.session.create).not.toHaveBeenCalled();
+    });
+
+    it('accepts a time-based code to finish an MFA login challenge exactly once', async () => {
+      const previousKey = process.env.FILE_STORAGE_ENCRYPTION_KEY;
+      process.env.FILE_STORAGE_ENCRYPTION_KEY = 'b'.repeat(64);
+      const secret = createTotpSecret();
+      const mfaUser = { ...baseUser, mfaEnabledAt: new Date(), mfaSecretEncrypted: encryptTotpSecret(secret), mfaRecoveryCodeHashes: [] };
+      jest.spyOn(crypto, 'verifyPassword').mockReturnValue(true);
+      prisma.user.findUnique.mockImplementation(async ({ where }: { where: { email?: string; id?: string } }) => where.email === baseUser.email || where.id === baseUser.id ? { ...mfaUser, memberships: [] } : null);
+      prisma.mfaLoginChallenge.findFirst.mockResolvedValue({ id: 'challenge-1', userId: baseUser.id, rememberMe: true });
+      const started = await service.login(baseUser.email, 'pw', { rememberMe: true });
+      if (!('mfaRequired' in started)) throw new Error('Expected MFA challenge');
+      const result = await service.verifyMfaChallenge(started.challengeToken, totpAt(secret), {});
+      expect(result.accessToken).toBeTruthy();
+      expect(result.rememberMe).toBe(true);
+      expect(prisma.mfaLoginChallenge.updateMany).toHaveBeenCalledTimes(2);
+      if (previousKey === undefined) delete process.env.FILE_STORAGE_ENCRYPTION_KEY; else process.env.FILE_STORAGE_ENCRYPTION_KEY = previousKey;
+    });
+
+    it('returns recovery codes only after a successful TOTP enrollment confirmation', async () => {
+      const previousKey = process.env.FILE_STORAGE_ENCRYPTION_KEY;
+      process.env.FILE_STORAGE_ENCRYPTION_KEY = 'c'.repeat(64);
+      const secret = createTotpSecret();
+      prisma.user.findUnique.mockResolvedValue({ ...baseUser, mfaEnabledAt: null, mfaSecretEncrypted: encryptTotpSecret(secret) });
+      const result = await service.confirmMfaEnrollment(baseUser.id, totpAt(secret));
+      expect(result.recoveryCodes).toHaveLength(10);
+      expect(prisma.user.updateMany).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ mfaRecoveryCodeHashes: expect.arrayContaining([expect.any(String)]) }) }));
+      if (previousKey === undefined) delete process.env.FILE_STORAGE_ENCRYPTION_KEY; else process.env.FILE_STORAGE_ENCRYPTION_KEY = previousKey;
+    });
     it('issues an access token and persists a hashed refresh token', async () => {
       jest.spyOn(crypto, 'verifyPassword').mockReturnValue(true);
       try {
