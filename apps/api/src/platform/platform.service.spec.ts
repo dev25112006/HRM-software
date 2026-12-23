@@ -237,6 +237,17 @@ describe('PlatformService', () => {
     expect(prisma.organization.findMany).toHaveBeenCalledWith(expect.objectContaining({ skip: 0, take: 25 }));
   });
 
+  it('uses the authoritative billable employee count for organization usage', async () => {
+    prisma.user.findUnique.mockResolvedValue({ id: 'platform-user', isActive: true, platformRole: { scope: 'PLATFORM', permissions: [{ permission: { key: 'platform.tenants.view' } }] } });
+    prisma.tenantSubscription.findUnique.mockResolvedValue({ status: 'ACTIVE', trialEndsAt: null, plan: { key: 'professional', name: 'Professional' } });
+    prisma.employeeProfile = { count: jest.fn().mockResolvedValue(99) };
+    jest.spyOn((service as any).planEntitlementService, 'countBillableEmployees').mockResolvedValue(7);
+    jest.spyOn((service as any).planEntitlementService, 'getPlanEntitlement').mockResolvedValue({ isActive: true, employeeLimit: 10 });
+
+    await expect(service.getOrganizationUsage(platformUser, 'org-1')).resolves.toMatchObject({ employeeCount: 7, employeeLimit: 10, isWithinLimit: true });
+    expect(prisma.employeeProfile.count).not.toHaveBeenCalled();
+  });
+
   it('returns a bounded joined subscription page with stable organization sorting', async () => {
     prisma.user.findUnique.mockResolvedValue({ id: 'platform-user', isActive: true, platformRole: { scope: 'PLATFORM', permissions: [{ permission: { key: 'platform.tenants.view' } }] } });
     prisma.organization.count.mockResolvedValue(26);

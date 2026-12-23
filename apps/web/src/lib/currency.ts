@@ -32,7 +32,12 @@ export function formatCurrency(amount: number | string, currency: string): strin
   const numericAmount = Number(amount);
   if (!Number.isFinite(numericAmount)) return `${currencySymbols[currency] ?? currency} ${amount}`;
   try {
-    return new Intl.NumberFormat(undefined, { style: 'currency', currency, currencyDisplay: 'symbol' }).format(numericAmount);
+    const options: Intl.NumberFormatOptions = { style: 'currency', currency, currencyDisplay: 'symbol' };
+    if (currency === 'INR') {
+      options.minimumFractionDigits = 2;
+      options.maximumFractionDigits = 2;
+    }
+    return new Intl.NumberFormat(currency === 'INR' ? 'en-IN' : undefined, options).format(numericAmount);
   } catch {
     return `${currencySymbols[currency] ?? currency} ${numericAmount.toFixed(2)}`;
   }

@@ -9,6 +9,7 @@ import { BrandMark } from '@/components/branding/BrandLogo';
 import { useLocale } from '@/components/providers/LocaleProvider';
 import { useTheme } from '@/app/theme-provider';
 import { apiFetch } from '@/lib/http';
+import { isActiveNavigationPath } from '@/lib/navigation-state';
 import { ClipboardCheck, Clock3, GraduationCap, LifeBuoy, Laptop, Megaphone, Briefcase } from 'lucide-react';
 import {
   IconDashboard,
@@ -115,12 +116,8 @@ export function Sidebar({
     return () => window.removeEventListener('organization-module-preferences-updated', update);
   }, []);
 
-  const isActive = (href: string) => {
-    if (href === '/documents') return pathname === href;
-    if (href === '/') return pathname === '/';
-    if (href === '/settings') return pathname === href;
-    return pathname.startsWith(href);
-  };
+  const isActive = (href: string, links: readonly NavItem[]) =>
+    isActiveNavigationPath(pathname, href, links.map((item) => item.href));
 
   const aliases: Record<string, string[]> = { 'onboarding-offboarding': ['onboarding-offboarding', 'employee-lifecycle', 'lifecycle'], 'employee-engagement': ['employee-engagement', 'engagement'] };
   const entitled = (module: string) => user?.planModules != null && (aliases[module] ?? [module]).some((key) => user.planModules?.includes(key));
@@ -130,6 +127,7 @@ export function Sidebar({
     || (item.href === '/policies' && user?.permissions.some((permission) => ['policies.manage', 'policies.view', 'policies.employee.view', 'policies.acknowledge'].includes(permission)))
     || (item.href === '/lifecycle' && user?.permissions.some((permission) => ['lifecycle.view', 'lifecycle.self', 'lifecycle.approve.manager', 'lifecycle.approve.hr', 'lifecycle.offboarding.initiate', 'lifecycle.manage', 'lifecycle.tasks.manage', 'lifecycle.templates.manage'].includes(permission)))
     || (item.href === '/reports' && user?.role === 'platform_admin' && user.permissions.includes('platform.tenants.view'));
+  const visibleSettingsNavigation = settingsNav.filter((item) => (!item.module || entitled(item.module)) && hasNavigationPermission(item));
   const roleNavigation = user?.role === 'employee'
     ? employeePrimaryNav.filter((item) => hasNavigationPermission(item) && (item.href !== '/lifecycle' || (lifecycleEnabled && user.permissions.includes('lifecycle.self'))) && (item.href !== '/engagement' || engagementEnabled) && (!item.module || entitled(item.module)))
       : [...mainNav.filter((item) => (item.href !== '/lifecycle' || lifecycleEnabled) && (item.href !== '/engagement' || engagementEnabled) && hasNavigationPermission(item) && (!item.module || item.href === '/policies' || entitled(item.module))),
@@ -186,7 +184,7 @@ export function Sidebar({
         <nav className={`sidebar-scroll flex min-h-0 flex-1 flex-col overflow-x-hidden overflow-y-auto overscroll-contain py-2 ${collapsed ? 'px-3 md:px-2' : 'px-3'}`}>
           <ul className="space-y-1">
             {navigation.map((item) => {
-              const active = isActive(item.href);
+              const active = isActive(item.href, navigation);
               const Icon = item.icon;
               return (
                 <li key={item.href}>
@@ -218,8 +216,8 @@ export function Sidebar({
               {t('company')}
             </p>
             <ul className="space-y-1">
-              {settingsNav.filter((item) => (!item.module || entitled(item.module)) && hasNavigationPermission(item)).map((item) => {
-                const active = isActive(item.href);
+              {visibleSettingsNavigation.map((item) => {
+                const active = isActive(item.href, visibleSettingsNavigation);
                 const Icon = item.icon;
                 return (
                   <li key={item.href}>

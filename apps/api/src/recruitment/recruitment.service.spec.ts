@@ -46,6 +46,13 @@ describe('RecruitmentService tenant boundaries and transitions', () => {
     expect(tx.auditLog.create).toHaveBeenCalled();
   });
 
+  it('rejects publishing when the user lacks the job-opening management permission', async () => {
+    const prisma = { $transaction: jest.fn() } as unknown as PrismaService;
+    const service = new RecruitmentService(prisma);
+    await expect(service.publishJobOpening(user, 'job-1')).rejects.toBeInstanceOf(ForbiddenException);
+    expect(prisma.$transaction).not.toHaveBeenCalled();
+  });
+
   it('scopes candidate lookup to the authenticated organization', async () => {
     const prisma = {
       candidate: { findFirst: jest.fn().mockResolvedValue(null) },

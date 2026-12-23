@@ -1219,7 +1219,7 @@ export class PlatformService {
     await this.assertAccess(user, 'platform.tenants.view');
 
     const [employeeCount, subscription] = await Promise.all([
-      this.prisma.employeeProfile.count({ where: { organizationId } }),
+      this.planEntitlementService.countBillableEmployees(this.prisma, organizationId),
       this.prisma.tenantSubscription.findUnique({
         where: { organizationId },
         include: { plan: true },
