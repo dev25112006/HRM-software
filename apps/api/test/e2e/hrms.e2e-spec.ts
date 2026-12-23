@@ -4,7 +4,8 @@ import { EmploymentType, Prisma, PrismaClient, RoleScope } from '@prisma/client'
 import { hashPassword } from '../../src/auth/crypto';
 import { AppModule } from '../../src/app.module';
 import { validateEnv } from '../../src/config/env.validation';
-import { writeFileSync, mkdirSync, existsSync } from 'node:fs';
+import { compareMigrationHistory } from '../../src/staging/migration-history';
+import { writeFileSync, mkdirSync, existsSync, readdirSync } from 'node:fs';
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -183,29 +184,24 @@ async function baselineCounts(): Promise<Record<string, number>> {
 }
 
 function verifyDockerTarget() {
-  const containerId = execFileSync('docker', ['compose', 'ps', '-q', 'postgres'], {
-    cwd: repositoryRoot,
-    encoding: 'utf8',
-  }).trim();
-  if (!containerId) throw new Error('E2E preflight: Compose postgres container is missing');
-  const health = execFileSync(
-    'docker',
-    ['inspect', '--format', '{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{end}}', containerId],
-    { encoding: 'utf8' },
-  ).trim();
-  if (health !== 'running|healthy') throw new Error(`E2E preflight: PostgreSQL is not healthy (${health})`);
-  const ports = execFileSync('docker', ['inspect', '--format', '{{json .NetworkSettings.Ports}}', containerId], {
-    encoding: 'utf8',
-  }).trim();
-  if (!ports.includes('"HostIp":"127.0.0.1"') || !ports.includes('"HostPort":"5432"')) {
+  const containerIds = execFileSync('docker', ['ps', '--quiet', '--filter', 'publish=5432'], { encoding: 'utf8' })
+    .split(/\r?\n/).map((value) => value.trim()).filter(Boolean);
+  const hasLoopbackPostgres = containerIds.some((containerId) => {
+    const details = execFileSync(
+      'docker',
+      ['inspect', '--format', '{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}no-healthcheck{{end}}|{{json .NetworkSettings.Ports}}', containerId],
+      { encoding: 'utf8' },
+    ).trim();
+    const [status, health, ports] = details.split('|', 3);
+    return status === 'running' && (health === 'healthy' || health === 'no-healthcheck') &&
+      ports?.includes('"HostIp":"127.0.0.1"') && ports.includes('"HostPort":"5432"');
+  });
+  if (!hasLoopbackPostgres) {
     throw new Error('E2E preflight: PostgreSQL is not published exclusively on 127.0.0.1:5432');
   }
 }
 
 async function preflight() {
-  if (resolve(repositoryRoot) !== 'C:\\Users\\akash\\OneDrive\\Desktop\\HRM software') {
-    throw new Error('E2E preflight: unexpected repository root');
-  }
   const url = process.env.DATABASE_URL;
   if (!url) throw new Error('E2E preflight: DATABASE_URL is required');
   const parsed = new URL(url);
@@ -236,18 +232,15 @@ async function preflight() {
     SELECT current_database() AS database
   `;
   if (db[0]?.database !== 'hrm_dev') throw new Error('E2E preflight: connected database is not hrm_dev');
-  const migrations = await prisma.$queryRaw<Array<{ count: bigint }>>`
-    SELECT count(*)::bigint AS count
+  const migrations = await prisma.$queryRaw<Array<{ migration_name: string; finished_at: Date | null; rolled_back_at: Date | null }>>`
+    SELECT "migration_name", "finished_at", "rolled_back_at"
     FROM "_prisma_migrations"
-    WHERE "finished_at" IS NOT NULL AND "rolled_back_at" IS NULL
   `;
-  const pending = await prisma.$queryRaw<Array<{ count: bigint }>>`
-    SELECT count(*)::bigint AS count
-    FROM "_prisma_migrations"
-    WHERE "finished_at" IS NULL AND "rolled_back_at" IS NULL
-  `;
-  if (Number(migrations[0]?.count) !== 6 || Number(pending[0]?.count) !== 0) {
-    throw new Error('E2E preflight: expected six successful migrations and no pending migrations');
+  const localMigrations = readdirSync(resolve(repositoryRoot, 'apps/api/prisma/migrations'), { withFileTypes: true })
+    .filter((entry) => entry.isDirectory()).map((entry) => entry.name);
+  const migrationDifference = compareMigrationHistory(localMigrations, migrations);
+  if (migrationDifference.missing.length || migrationDifference.unknown.length || migrationDifference.unresolvedFailures) {
+    throw new Error(`E2E preflight: migration history differs from this checkout (missing=${migrationDifference.missing.join(',') || 'none'}; unknown=${migrationDifference.unknown.join(',') || 'none'}; unresolvedFailures=${migrationDifference.unresolvedFailures})`);
   }
   validateEnv(process.env);
   manifest.baselineCounts = await baselineCounts();

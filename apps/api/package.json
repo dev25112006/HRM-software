@@ -11,6 +11,7 @@
     "lint": "eslint \"src/**/*.ts\" --cache --cache-location .cache/eslint/api",
     "typecheck": "tsc -p tsconfig.build.json --noEmit",
     "test": "jest",
+    "test:integration": "jest --config test/jest-e2e.json --runInBand",
     "test:watch": "jest --watch",
     "test:cov": "jest --coverage",
     "prisma:generate": "node scripts/prisma.cjs generate",
