@@ -183,7 +183,9 @@ export async function login(email: string, password: string, rememberMe = REMEMB
     const body: MeResponse = (await res.json()) as MeResponse;
     if (generation !== meCacheGeneration) throw new AuthError('Sign-in was superseded by another authentication operation.');
     const user = mapMe(body);
-    cacheAuthUser(user, generation);
+    // The login response intentionally omits subscription entitlements. Do not
+    // cache it as a complete identity; the post-login /auth/me call must load
+    // permissions and plan modules before the sidebar filters navigation.
     return user;
   });
 }
@@ -255,7 +257,6 @@ export async function demoLogin(role: DemoRoleKey): Promise<AuthUser> {
     const body: MeResponse = (await res.json()) as MeResponse;
     if (generation !== meCacheGeneration) throw new AuthError('Sign-in was superseded by another authentication operation.');
     const user = mapMe(body);
-    cacheAuthUser(user, generation);
     return user;
   });
 }

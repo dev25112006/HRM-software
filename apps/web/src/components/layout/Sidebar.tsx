@@ -54,7 +54,6 @@ export const mainNav: NavItem[] = [
 
 export const settingsNav: NavItem[] = [
   { href: '/settings', label: 'Settings', icon: IconSettings, module: 'settings' },
-  { href: '/settings/email', label: 'Email Settings', icon: IconSettings, permission: 'settings.hr.manage', module: 'settings' },
 ];
 
 export const employeePrimaryNav: NavItem[] = [
@@ -85,6 +84,7 @@ export function Sidebar({
   collapsed = false,
   onToggleCollapse,
   user,
+  loading = false,
   lifecycleEnabled = false,
   engagementEnabled = false,
   onLogout,
@@ -94,6 +94,7 @@ export function Sidebar({
   collapsed?: boolean;
   onToggleCollapse?: () => void;
   user?: AuthUser | null;
+  loading?: boolean;
   lifecycleEnabled?: boolean;
   engagementEnabled?: boolean;
   onLogout?: () => void;
@@ -101,20 +102,22 @@ export function Sidebar({
   const pathname = usePathname() || '/';
   const { t } = useLocale();
   const { sidebarSize } = useTheme();
-  const [modulePreferences, setModulePreferences] = useState<Record<string, boolean> | null>(null);
+  const [modulePreferenceState, setModulePreferenceState] = useState<{ scope: string; loaded: boolean; value: Record<string, boolean> | null } | null>(null);
   const preferenceUserId = user?.id;
   const preferenceUserRole = user?.role;
+  const preferenceScope = `${user?.organization?.id ?? ''}:${preferenceUserId ?? ''}`;
   useEffect(() => {
-    if (!preferenceUserId || !['org_admin', 'hr_manager'].includes(preferenceUserRole ?? '')) { setModulePreferences(null); return; }
+    if (!preferenceUserId || !['org_admin', 'hr_manager'].includes(preferenceUserRole ?? '')) { setModulePreferenceState({ scope: preferenceScope, loaded: true, value: null }); return; }
     let active = true;
-    void apiFetch('/settings/organization').then((response) => response.ok ? response.json() : null).then((settings: { modulePreferences?: Record<string, boolean> } | null) => { if (active) setModulePreferences(settings?.modulePreferences ?? null); }).catch(() => { if (active) setModulePreferences(null); });
+    setModulePreferenceState({ scope: preferenceScope, loaded: false, value: null });
+    void apiFetch('/settings/organization').then((response) => response.ok ? response.json() : null).then((settings: { modulePreferences?: Record<string, boolean> } | null) => { if (active) setModulePreferenceState({ scope: preferenceScope, loaded: true, value: settings?.modulePreferences ?? null }); }).catch(() => { if (active) setModulePreferenceState({ scope: preferenceScope, loaded: true, value: null }); });
     return () => { active = false; };
-  }, [preferenceUserId, preferenceUserRole]);
+  }, [preferenceScope, preferenceUserId, preferenceUserRole]);
   useEffect(() => {
-    const update = (event: Event) => setModulePreferences((event as CustomEvent<Record<string, boolean>>).detail);
+    const update = (event: Event) => setModulePreferenceState({ scope: preferenceScope, loaded: true, value: (event as CustomEvent<Record<string, boolean>>).detail });
     window.addEventListener('organization-module-preferences-updated', update);
     return () => window.removeEventListener('organization-module-preferences-updated', update);
-  }, []);
+  }, [preferenceScope]);
 
   const isActive = (href: string, links: readonly NavItem[]) =>
     isActiveNavigationPath(pathname, href, links.map((item) => item.href));
@@ -137,12 +140,15 @@ export function Sidebar({
       ...(entitled('documents') && (user?.role === 'org_admin' || user?.permissions.includes('documents.view') || user?.permissions.includes('documents.self'))
         ? [{ href: '/documents', label: 'Documents', icon: IconEmployees } as NavItem]
         : [])];
+  const modulePreferences = modulePreferenceState?.scope === preferenceScope ? modulePreferenceState.value : null;
+  const preferenceLoading = Boolean(user && ['org_admin', 'hr_manager'].includes(user.role ?? '') && (modulePreferenceState?.scope !== preferenceScope || !modulePreferenceState.loaded));
+  const navigationLoading = loading || preferenceLoading;
   const preferenceAllowed = (item: NavItem) => {
     if (!modulePreferences) return true;
     const routePreference: Record<string, string[]> = { '/employees': ['employees'], '/projects': ['projects'], '/reports': ['reports'], '/recruitment': ['leads', 'pipeline'], '/engagement': ['activities'], '/payroll': ['accounting'] };
     return (routePreference[item.href] ?? []).every((key) => modulePreferences[key] !== false);
   };
-  const navigation = roleNavigation.filter(preferenceAllowed);
+  const navigation = navigationLoading ? [] : roleNavigation.filter(preferenceAllowed);
 
   return (
     <>
@@ -181,9 +187,9 @@ export function Sidebar({
           </button>
         </div>
 
-        <nav className={`sidebar-scroll flex min-h-0 flex-1 flex-col overflow-x-hidden overflow-y-auto overscroll-contain py-2 ${collapsed ? 'px-3 md:px-2' : 'px-3'}`}>
+        <nav aria-label="Primary navigation" aria-busy={navigationLoading} className={`sidebar-scroll flex min-h-0 flex-1 flex-col overflow-x-hidden overflow-y-auto overscroll-contain py-2 ${collapsed ? 'px-3 md:px-2' : 'px-3'}`}>
           <ul className="space-y-1">
-            {navigation.map((item) => {
+            {navigationLoading ? <li role="status" className="rounded-lg px-3 py-3 text-xs text-slate-400">Loading your permitted modules...</li> : navigation.map((item) => {
               const active = isActive(item.href, navigation);
               const Icon = item.icon;
               return (
@@ -211,7 +217,7 @@ export function Sidebar({
             })}
           </ul>
 
-          <div className={`${collapsed ? 'mt-3 md:mt-3' : 'mt-6'} border-t border-white/10 pt-4`}>
+          {!navigationLoading && <div className={`${collapsed ? 'mt-3 md:mt-3' : 'mt-6'} border-t border-white/10 pt-4`}>
             <p className={`px-3 pb-2 text-[11px] font-semibold uppercase tracking-wider text-slate-500 ${collapsed ? 'md:hidden' : ''}`}>
               {t('company')}
             </p>
@@ -240,7 +246,7 @@ export function Sidebar({
                 );
               })}
             </ul>
-          </div>
+          </div>}
 
           <div className="mt-auto border-t border-white/10 pt-4">
             <div className={`flex items-center gap-3 rounded-lg py-2 ${collapsed ? 'px-3 md:justify-center md:px-0' : 'px-3'}`}>

@@ -387,6 +387,7 @@ export function AppShell({
           setSidebarCollapsed((value) => !value)
         }
         user={user}
+        loading={authLoading || !user}
         lifecycleEnabled={lifecycleEntitlement === 'allowed'}
         engagementEnabled={engagementEntitlement === 'allowed'}
         onLogout={handleLogout}

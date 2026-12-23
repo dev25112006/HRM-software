@@ -34,3 +34,22 @@ test('the generic single-segment route produces a real 404 for unknown sections'
   assert.match(source, /import\s*\{\s*notFound\s*\}\s*from\s*['"]next\/navigation['"]/);
   assert.match(source, /notFound\(\)/);
 });
+
+test('primary email settings remain linked from Settings without a duplicate sidebar item', () => {
+  const sidebar = readFileSync(resolve(here, '../components/layout/Sidebar.tsx'), 'utf8');
+  const settingsPage = readFileSync(resolve(appDir, 'settings/page.tsx'), 'utf8');
+  const settingsNav = sidebar.match(/export const settingsNav: NavItem\[\] = \[([\s\S]*?)\];/)?.[1] ?? '';
+  assert.match(settingsNav, /href: '\/settings', label: 'Settings'/);
+  assert.doesNotMatch(settingsNav, /\/settings\/email|Email Settings/);
+  assert.match(settingsPage, /name: 'Email Settings', href: '\/settings\/email'/);
+  assert.equal(hasRoutePage(appDir, ['settings', 'email']), true);
+});
+
+test('the sidebar waits for authenticated and tenant preference context before rendering modules', () => {
+  const appShell = readFileSync(resolve(here, '../components/layout/AppShell.tsx'), 'utf8');
+  const sidebar = readFileSync(resolve(here, '../components/layout/Sidebar.tsx'), 'utf8');
+  assert.match(appShell, /loading=\{authLoading \|\| !user\}/);
+  assert.match(sidebar, /const navigationLoading = loading \|\| preferenceLoading/);
+  assert.match(sidebar, /Loading your permitted modules/);
+  assert.match(sidebar, /navigationLoading \? \[\] : roleNavigation\.filter\(preferenceAllowed\)/);
+});

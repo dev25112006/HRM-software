@@ -12,7 +12,7 @@ registerHooks({
   },
 });
 
-const { fetchMe, login, logout } = await import('./auth.ts');
+const { fetchMe, getCachedAuthUser, login, logout } = await import('./auth.ts');
 
 test('private image API URLs strip the configured API base path exactly once', () => {
   assert.equal(resolveApiRequestPath('https://web.example.test/api-backend/settings/profile-photos/user-1', 'https://web.example.test/api-backend'), '/settings/profile-photos/user-1');
@@ -47,6 +47,42 @@ test('concurrent session checks share one /auth/me request', async () => {
     const [firstUser, secondUser] = await Promise.all([first, second]);
     assert.equal(firstUser, secondUser);
     assert.equal(meCalls, 1);
+  } finally {
+    globalThis.fetch = originalFetch;
+    invalidateAuthRequests();
+  }
+});
+
+test('login does not cache the partial login response before authoritative plan modules load', async () => {
+  const originalFetch = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (url) => {
+    const path = endpoint(url);
+    calls.push(path);
+    if (path.endsWith('/auth/logout')) return new Response('{}', { status: 201 });
+    if (path.endsWith('/auth/login')) return signedInResponse();
+    if (path.endsWith('/auth/me')) return Response.json({
+      user: { id: 'new.user@example.test', email: 'new.user@example.test', firstName: 'New', lastName: 'User' },
+      organization: { id: 'org-new', name: 'New Org', slug: 'new-org' },
+      role: 'org_admin',
+      permissions: ['employees.view', 'attendance.view'],
+      planModules: ['employees', 'attendance', 'leave', 'payroll'],
+      subscriptionPlanKey: 'enterprise',
+      subscriptionStatus: 'ACTIVE',
+      subscriptionAccessRestricted: false,
+    });
+    throw new Error(`Unexpected request ${path}`);
+  };
+
+  try {
+    const partialLoginUser = await login('new.user@example.test', 'password');
+    assert.equal(partialLoginUser.planModules, null);
+    assert.equal(getCachedAuthUser(), null);
+    const authenticatedUser = await fetchMe();
+    assert.deepEqual(authenticatedUser.planModules, ['employees', 'attendance', 'leave', 'payroll']);
+    assert.equal(authenticatedUser.subscriptionPlanKey, 'enterprise');
+    assert.equal(getCachedAuthUser(), authenticatedUser);
+    assert.equal(calls.filter((path) => path.endsWith('/auth/me')).length, 1);
   } finally {
     globalThis.fetch = originalFetch;
     invalidateAuthRequests();
