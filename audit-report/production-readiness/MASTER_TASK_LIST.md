@@ -139,3 +139,14 @@ Prioritized consolidated findings. File paths are repository-relative; line refe
 | Mandatory live QA | BLOCKED / NOT VERIFIED. | Authorized staging login/test-account access and database verification were unavailable in this run. No cross-tenant API probe, employee mutation, invitation, leave approval, asset operation, or staging payment was performed. Request authorized staging account access and working Render API connectivity before claiming live QA. |
 
 **Phase 3 status:** automated implementation checks complete, deployment and live QA pending. The implementation and automated-validation gates must not be represented as deployment or production verification. No production/customer data was changed.
+
+## Phase 4 UI/UX verification update (2026-12-23)
+
+| P2 item | Phase 4 result | Evidence / remaining work |
+|---|---|---|
+| P2.3 Generic foundation route and navigation targets | UI route inventory verified; no Phase 4 defect reproduced. | The generic single-segment route calls Next.js `notFound()`. A regression test now verifies that every literal href in the customer and platform sidebar navigation resolves to an app page and that the generic route remains a 404. This does not certify every workflow's loading/error/empty/success states; those still need route-specific review. |
+| P2.4 Notifications and account security UI | Existing unsupported channels are clearly labeled unavailable; no UI promise or broken control was reproduced. | Notification settings explain that Push/SMS providers are unavailable and expose supported email preferences. No MFA launch requirement is documented here. Email delivery, preference enforcement, retry/status, and security backend requirements remain open until verified end to end. |
+| P2.9 Frontend, integration, E2E and isolation coverage | Partially addressed. | Added the sidebar route inventory regression test to `apps/web/src/lib/navigation-routes.test.mjs` and included it in the web test script. Full frontend behavior, API integration, ephemeral database, migration, E2E and tenant isolation coverage remain open. |
+| Other P2 items | No changes in this UI-only phase. | P2.1, P2.2, P2.5-P2.8, and P2.10 remain as previously documented; they require backend, operational, domain, or staging work outside this phase's verified UI scope. |
+
+**Phase 4 status:** UI source review and targeted navigation regression coverage completed; no independently verified user-facing defect required an application behavior change. Automated validation, deployment, and live browser QA results are recorded with the Phase 4 delivery report. Existing Phase 1, Phase 2, and Phase 3 status is unchanged.
