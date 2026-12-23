@@ -9,7 +9,7 @@ import { CreateShiftDto } from './dto/create-shift.dto';
 import { UpdateShiftDto } from './dto/update-shift.dto';
 import { AssignShiftDto } from './dto/assign-shift.dto';
 import { AdminAttendanceRosterDto, BulkAdminAttendanceDto } from './dto/admin-attendance.dto';
-import { AttendanceStatus, AttendanceSource, AttendanceRegularisationStatus, Prisma } from '@prisma/client';
+import { AttendanceStatus, AttendanceSource, AttendanceRegularisationStatus, OvertimeRequestStatus, Prisma } from '@prisma/client';
 import { AttendanceEvidenceStorage } from './attendance-evidence.storage';
 import { UploadedFile } from '../common/uploaded-file';
 import { NotificationsService } from '../notifications/notifications.service';
@@ -17,6 +17,7 @@ import { calculateProductiveMinutes } from './attendance-calculation';
 import { AttendanceSummaryService } from './attendance-summary.service';
 import { organizationLocalDate, organizationWallTimeToUtc } from '../common/organization-timezone';
 import { CreateAttendanceRegularisationDto } from './dto/attendance-regularisation.dto';
+import { CreateOvertimeRequestDto } from './dto/overtime.dto';
 
 // Browser geolocation accuracy is an estimated radius in meters. Keep this
 // configurable per organization, with the product default formerly set to 200m.
@@ -809,6 +810,48 @@ export class AttendanceService {
       }
       await tx.auditLog.create({ data: { userId: user.sub, organizationId, action: `attendance.regularisation.${decision.toLowerCase()}`, entityType: 'AttendanceRegularisationRequest', entityId: id, oldValues: { status: 'PENDING' }, newValues: { status: decision, note: note?.trim() || null, attendanceId } } });
       return tx.attendanceRegularisationRequest.findFirst({ where: { id, organizationId } });
+    });
+  }
+
+  async createOvertimeRequest(user: JwtPayload, dto: CreateOvertimeRequestDto) {
+    const { orgId, employee } = await this.resolveEmployee(user);
+    const date = new Date(`${dto.date}T00:00:00.000Z`);
+    if (Number.isNaN(date.getTime()) || date.toISOString().slice(0, 10) !== dto.date) throw new BadRequestException('Enter a valid attendance date.');
+    const attendance = await this.prisma.attendanceRecord.findUnique({ where: { organizationId_employeeProfileId_date: { organizationId: orgId, employeeProfileId: employee.id, date } }, select: { id: true, checkInAt: true, checkOutAt: true } });
+    if (!attendance?.checkInAt || !attendance.checkOutAt) throw new ConflictException('A completed attendance record is required before requesting overtime.');
+    return this.prisma.$transaction(async (tx) => {
+      const locked = await tx.$queryRaw<Array<{ id: string }>>(Prisma.sql`SELECT "id" FROM "EmployeeProfile" WHERE "id" = ${employee.id} AND "organizationId" = ${orgId} AND "deletedAt" IS NULL FOR UPDATE`);
+      if (!locked.length) throw new NotFoundException('Employee profile not found.');
+      const duplicate = await tx.overtimeRequest.findFirst({ where: { organizationId: orgId, employeeProfileId: employee.id, date, status: OvertimeRequestStatus.PENDING }, select: { id: true } });
+      if (duplicate) throw new ConflictException('An overtime request is already pending for this date.');
+      const created = await tx.overtimeRequest.create({ data: { organizationId: orgId, employeeProfileId: employee.id, date, requestedMinutes: dto.requestedMinutes, reason: dto.reason.trim() } });
+      await tx.auditLog.create({ data: { organizationId: orgId, userId: user.sub, action: 'overtime.requested', entityType: 'OvertimeRequest', entityId: created.id, newValues: { date: dto.date, requestedMinutes: dto.requestedMinutes, reason: dto.reason.trim() } } });
+      return created;
+    });
+  }
+
+  async myOvertimeRequests(user: JwtPayload) {
+    const { orgId, employee } = await this.resolveEmployee(user);
+    return this.prisma.overtimeRequest.findMany({ where: { organizationId: orgId, employeeProfileId: employee.id }, orderBy: [{ date: 'desc' }, { createdAt: 'desc' }] });
+  }
+
+  async overtimeRequests(user: JwtPayload, status?: OvertimeRequestStatus) {
+    const organizationId = this.getOrgId(user);
+    return this.prisma.overtimeRequest.findMany({ where: { organizationId, ...(status ? { status } : {}) }, include: { employeeProfile: { select: { id: true, employeeId: true, user: { select: { firstName: true, lastName: true, email: true } } }, }, reviewedBy: { select: { id: true, firstName: true, lastName: true } } }, orderBy: [{ status: 'asc' }, { date: 'desc' }, { createdAt: 'desc' }] });
+  }
+
+  async reviewOvertimeRequest(user: JwtPayload, id: string, decision: 'APPROVED' | 'REJECTED', note?: string) {
+    const organizationId = this.getOrgId(user);
+    const request = await this.prisma.overtimeRequest.findFirst({ where: { id, organizationId }, include: { employeeProfile: { select: { userId: true } } } });
+    if (!request) throw new NotFoundException('Overtime request not found.');
+    if (request.employeeProfile.userId === user.sub) throw new ForbiddenException('You cannot review your own overtime request.');
+    if (request.status !== OvertimeRequestStatus.PENDING) throw new ConflictException('This overtime request has already been reviewed.');
+    if (decision === 'REJECTED' && (note?.trim().length ?? 0) < 5) throw new BadRequestException('Give a short reason when rejecting an overtime request.');
+    return this.prisma.$transaction(async (tx) => {
+      const changed = await tx.overtimeRequest.updateMany({ where: { id, organizationId, status: OvertimeRequestStatus.PENDING }, data: { status: decision, reviewedById: user.sub, reviewNote: note?.trim() || null, reviewedAt: new Date() } });
+      if (changed.count !== 1) throw new ConflictException('This overtime request has already been reviewed.');
+      await tx.auditLog.create({ data: { organizationId, userId: user.sub, action: `overtime.${decision.toLowerCase()}`, entityType: 'OvertimeRequest', entityId: id, oldValues: { status: 'PENDING' }, newValues: { status: decision, note: note?.trim() || null, requestedMinutes: request.requestedMinutes } } });
+      return tx.overtimeRequest.findFirst({ where: { id, organizationId } });
     });
   }
 

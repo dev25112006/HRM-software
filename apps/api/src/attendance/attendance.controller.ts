@@ -26,7 +26,7 @@ import { JwtPayload } from '../auth/crypto';
 import { Permissions } from '../auth/decorators/permissions.decorator';
 
 import { AttendanceService } from './attendance.service';
-import { AttendanceRegularisationStatus } from '@prisma/client';
+import { AttendanceRegularisationStatus, OvertimeRequestStatus } from '@prisma/client';
 import { CheckInDto } from './dto/check-in.dto';
 import { CheckOutDto } from './dto/check-out.dto';
 import { UpdateAttendanceDto } from './dto/update-attendance.dto';
@@ -36,6 +36,7 @@ import { UpdateShiftDto } from './dto/update-shift.dto';
 import { AssignShiftDto } from './dto/assign-shift.dto';
 import { AdminAttendanceRosterDto, AdminAttendancePunchDto, BulkAdminAttendanceDto } from './dto/admin-attendance.dto';
 import { CreateAttendanceRegularisationDto, ReviewAttendanceRegularisationDto } from './dto/attendance-regularisation.dto';
+import { CreateOvertimeRequestDto, ReviewOvertimeRequestDto } from './dto/overtime.dto';
 
 @Controller('attendance')
 export class AttendanceController {
@@ -253,6 +254,26 @@ export class AttendanceController {
   rejectRegularisation(@Req() req: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string, @Body() dto: ReviewAttendanceRegularisationDto) {
     return this.service.reviewRegularisationRequest(this.getUser(req), id, 'REJECTED', dto.note);
   }
+
+  @Post('overtime')
+  @Permissions('attendance.checkin')
+  createOvertimeRequest(@Req() req: AuthenticatedRequest, @Body() dto: CreateOvertimeRequestDto) { return this.service.createOvertimeRequest(this.getUser(req), dto); }
+
+  @Get('overtime/me')
+  @Permissions('attendance.checkin')
+  myOvertimeRequests(@Req() req: AuthenticatedRequest) { return this.service.myOvertimeRequests(this.getUser(req)); }
+
+  @Get('overtime')
+  @Permissions('attendance.manage')
+  overtimeRequests(@Req() req: AuthenticatedRequest, @Query('status', new ParseEnumPipe(OvertimeRequestStatus, { optional: true })) status?: OvertimeRequestStatus) { return this.service.overtimeRequests(this.getUser(req), status); }
+
+  @Post('overtime/:id/approve')
+  @Permissions('attendance.manage')
+  approveOvertimeRequest(@Req() req: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string, @Body() dto: ReviewOvertimeRequestDto) { return this.service.reviewOvertimeRequest(this.getUser(req), id, 'APPROVED', dto.note); }
+
+  @Post('overtime/:id/reject')
+  @Permissions('attendance.manage')
+  rejectOvertimeRequest(@Req() req: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string, @Body() dto: ReviewOvertimeRequestDto) { return this.service.reviewOvertimeRequest(this.getUser(req), id, 'REJECTED', dto.note); }
 
   @Get(':id')
   @Permissions('attendance.view')

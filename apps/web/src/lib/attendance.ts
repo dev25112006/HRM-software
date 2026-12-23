@@ -173,6 +173,11 @@ export async function fetchAttendanceRegularisations(status = 'PENDING') { retur
 export async function reviewAttendanceRegularisation(id: string, decision: 'approve' | 'reject', note: string) {
   return request<AttendanceRegularisation>(`/attendance/regularisation/${encodeURIComponent(id)}/${decision}`, { method: 'POST', body: JSON.stringify({ note }) });
 }
+export type OvertimeRequest = { id: string; date: string; requestedMinutes: number; reason: string; status: 'PENDING' | 'APPROVED' | 'REJECTED'; reviewNote: string | null; employeeProfile?: { employeeId: string; user: { firstName: string; lastName: string } } };
+export async function createOvertimeRequest(payload: { date: string; requestedMinutes: number; reason: string }) { return request<OvertimeRequest>('/attendance/overtime', { method: 'POST', body: JSON.stringify(payload) }); }
+export async function fetchMyOvertimeRequests() { return request<OvertimeRequest[]>('/attendance/overtime/me'); }
+export async function fetchOvertimeRequests(status = 'PENDING') { return request<OvertimeRequest[]>(`/attendance/overtime?status=${encodeURIComponent(status)}`); }
+export async function reviewOvertimeRequest(id: string, decision: 'approve' | 'reject', note: string) { return request<OvertimeRequest>(`/attendance/overtime/${encodeURIComponent(id)}/${decision}`, { method: 'POST', body: JSON.stringify({ note }) }); }
 
 export async function fetchShifts() {
   return request<Shift[]>('/attendance/shifts');

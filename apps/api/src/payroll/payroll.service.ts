@@ -862,6 +862,10 @@ export class PayrollService {
           },
           select: { date: true, status: true, lateMinutes: true, shiftId: true, checkInAt: true, checkOutAt: true },
         });
+        const approvedOvertime = await tx.overtimeRequest.findMany({
+          where: { organizationId, employeeProfileId: employee.id, status: 'APPROVED', date: { gte: period.startDate, lte: period.endDate } },
+          select: { date: true, requestedMinutes: true }, orderBy: { date: 'asc' },
+        });
         const approvedLeaves = await tx.leaveApplication.findMany({
           where: {
             organizationId,
@@ -1000,6 +1004,12 @@ export class PayrollService {
               includedInBasePayProration: true,
             },
             components: lines,
+            approvedOvertime: {
+              minutes: approvedOvertime.reduce((sum, item) => sum + item.requestedMinutes, 0),
+              entries: approvedOvertime.map((item) => ({ date: item.date.toISOString().slice(0, 10), minutes: item.requestedMinutes })),
+              monetaryEarningsApplied: false,
+              reason: 'No verified organization overtime rate or salary component is configured.',
+            },
             salarySegments: segments.map((segment) => ({ salaryStructureId: segment.assignment.salaryStructure.id, salaryStructure: segment.assignment.salaryStructure.name, effectiveFrom: segment.dates[0], effectiveTo: segment.dates.at(-1), eligibleDays: segment.dates.length, payableDays: segment.payableDays, monthlyBaseSalary: segment.monthlyBase.toFixed(2), basePay: roundMoney(segment.monthlyBase.mul(segment.ratio)).toFixed(2) })),
             attendanceEvents: attendance.filter((record) => ['ABSENT', 'HALF_DAY', 'LATE'].includes(record.status)).map((record) => ({
               date: record.date.toISOString().slice(0, 10), status: record.status, lateMinutes: record.lateMinutes,

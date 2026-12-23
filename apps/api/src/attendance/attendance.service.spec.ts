@@ -30,6 +30,7 @@ describe('AttendanceService', () => {
       attendanceRecord: { findUnique: jest.fn(), findFirst: jest.fn(), findMany: jest.fn(), groupBy: jest.fn(), count: jest.fn(), create: jest.fn(), update: jest.fn(), updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
       employeeProfile: { findFirst: jest.fn(), findMany: jest.fn(), count: jest.fn().mockResolvedValue(2) },
       attendanceRegularisationRequest: { findFirst: jest.fn(), findMany: jest.fn().mockResolvedValue([]), create: jest.fn(), updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
+      overtimeRequest: { findFirst: jest.fn(), findMany: jest.fn().mockResolvedValue([]), create: jest.fn(), updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
       organization: { findUnique: jest.fn().mockResolvedValue({ settings: {} }) },
       attendanceBreak: { findFirst: jest.fn(), findMany: jest.fn().mockResolvedValue([]), create: jest.fn(), updateMany: jest.fn() },
       organizationMembership: { findMany: jest.fn().mockResolvedValue([]) },
@@ -99,6 +100,20 @@ describe('AttendanceService', () => {
     await expect(service.reviewRegularisationRequest(user, 'regularisation-1', 'APPROVED')).resolves.toMatchObject({ status: 'APPROVED' });
     expect(prisma.attendanceRecord.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ organizationId: 'org-1', employeeProfileId: 'emp-2', date, status: AttendanceStatus.PRESENT, source: AttendanceSource.MANUAL }) }));
     expect(prisma.auditLog.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ action: 'attendance.regularisation.approved', entityType: 'AttendanceRecord' }) }));
+  });
+
+  it('requires a completed attendance record before creating an overtime request', async () => {
+    prisma.attendanceRecord.findUnique.mockResolvedValue({ id: 'att-1', checkInAt: new Date('2026-12-23T09:00:00Z'), checkOutAt: null });
+    await expect(service.createOvertimeRequest(user, { date: '2026-12-23', requestedMinutes: 60, reason: 'Worked beyond my shift.' } as any)).rejects.toBeInstanceOf(ConflictException);
+    expect(prisma.overtimeRequest.create).not.toHaveBeenCalled();
+  });
+
+  it('reviews an overtime request within the tenant and writes an audit event', async () => {
+    const request = { id: 'ot-1', organizationId: 'org-1', requestedMinutes: 90, status: 'PENDING', employeeProfile: { userId: 'user-2' } };
+    prisma.overtimeRequest.findFirst.mockResolvedValueOnce(request).mockResolvedValueOnce({ ...request, status: 'APPROVED' });
+    await expect(service.reviewOvertimeRequest(user, 'ot-1', 'APPROVED')).resolves.toMatchObject({ id: 'ot-1', status: 'APPROVED' });
+    expect(prisma.overtimeRequest.updateMany).toHaveBeenCalledWith(expect.objectContaining({ where: { id: 'ot-1', organizationId: 'org-1', status: 'PENDING' }, data: expect.objectContaining({ status: 'APPROVED', reviewedById: user.sub }) }));
+    expect(prisma.auditLog.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ action: 'overtime.approved', entityId: 'ot-1' }) }));
   });
 
   it('allows an administrator to quick punch in without image or GPS and audits the actor separately', async () => {

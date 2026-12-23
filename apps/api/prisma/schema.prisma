@@ -285,6 +285,7 @@ model Organization {
   employmentRecords          EmploymentRecord[]
   attendanceRecords          AttendanceRecord[]
   attendanceRegularisationRequests AttendanceRegularisationRequest[]
+  overtimeRequests             OvertimeRequest[]
   attendanceBreaks           AttendanceBreak[]
   auditLogs                  AuditLog[]
   sessions                   Session[]
@@ -412,6 +413,7 @@ model User {
   employeeProfiles                 EmployeeProfile[]
   sessions                         Session[]
   attendanceRegularisationReviews AttendanceRegularisationRequest[] @relation("AttendanceRegularisationReviewedBy")
+  overtimeReviews                  OvertimeRequest[]                  @relation("OvertimeReviewedBy")
   mfaLoginChallenges               MfaLoginChallenge[]
   passwordResetTokens              PasswordResetToken[]
   reviewedLeaveApplications        LeaveApplication[]           @relation("LeaveReviewedBy")
@@ -751,6 +753,7 @@ model EmployeeProfile {
   shiftAssignments          EmployeeShiftAssignment[]
   attendanceRecords         AttendanceRecord[]
   attendanceRegularisationRequests AttendanceRegularisationRequest[]
+  overtimeRequests             OvertimeRequest[]
   attendanceBreaks          AttendanceBreak[]
   leaveBalances             LeaveBalance[]
   leaveCarryForwardLots     LeaveCarryForwardLot[]
@@ -1980,6 +1983,33 @@ model AttendanceRegularisationRequest {
   reviewedAt         DateTime?
   createdAt          DateTime                       @default(now())
   updatedAt          DateTime                       @updatedAt
+
+  @@index([organizationId, status, date])
+  @@index([organizationId, employeeProfileId, date])
+}
+
+enum OvertimeRequestStatus {
+  PENDING
+  APPROVED
+  REJECTED
+}
+
+model OvertimeRequest {
+  id                 String               @id @default(uuid())
+  organizationId     String
+  organization       Organization         @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  employeeProfileId  String
+  employeeProfile    EmployeeProfile      @relation(fields: [employeeProfileId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  date               DateTime             @db.Date
+  requestedMinutes   Int
+  reason             String
+  status             OvertimeRequestStatus @default(PENDING)
+  reviewedById       String?
+  reviewedBy         User?                @relation("OvertimeReviewedBy", fields: [reviewedById], references: [id], onDelete: SetNull)
+  reviewNote         String?
+  reviewedAt         DateTime?
+  createdAt          DateTime             @default(now())
+  updatedAt          DateTime             @updatedAt
 
   @@index([organizationId, status, date])
   @@index([organizationId, employeeProfileId, date])
