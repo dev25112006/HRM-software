@@ -8,7 +8,7 @@ describe('SettingsService role boundaries', () => {
     organizationMembership: { findFirst: jest.Mock };
     organization: { update: jest.Mock; findFirst: jest.Mock };
     platformSetting: { findUnique: jest.Mock; upsert: jest.Mock };
-    role: { findFirst: jest.Mock; findMany: jest.Mock };
+    role: { findFirst: jest.Mock; findMany: jest.Mock; create: jest.Mock };
     permission: { findMany: jest.Mock };
     rolePermission: { findMany: jest.Mock; deleteMany: jest.Mock; createMany: jest.Mock };
     user: { findFirst: jest.Mock; findUnique: jest.Mock; update: jest.Mock };
@@ -31,7 +31,7 @@ describe('SettingsService role boundaries', () => {
       organizationMembership: { findFirst: jest.fn() },
       organization: { update: jest.fn(), findFirst: jest.fn() },
       platformSetting: { findUnique: jest.fn(), upsert: jest.fn() },
-      role: { findFirst: jest.fn(), findMany: jest.fn() },
+      role: { findFirst: jest.fn(), findMany: jest.fn(), create: jest.fn() },
       permission: { findMany: jest.fn() },
       rolePermission: { findMany: jest.fn(), deleteMany: jest.fn(), createMany: jest.fn() },
       user: { findFirst: jest.fn(), findUnique: jest.fn(), update: jest.fn() },
@@ -159,6 +159,34 @@ describe('SettingsService role boundaries', () => {
     await expect(service.updateOrganizationSettings('org-a', 'hr-1', 'hr_manager', { languageSettings: { defaultLanguage: 'hi', availableLanguages: ['en'] } })).rejects.toBeInstanceOf(BadRequestException);
     expect(prisma.organization.update).not.toHaveBeenCalled();
     await expect(service.updateOrganizationSettings('org-a', 'hr-1', 'hr_manager', { seoSettings: { metaTitle: 'Careers' } })).resolves.toBeDefined();
+  });
+
+  it('allows an organization administrator to create a tenant-scoped custom role and audits it', async () => {
+    prisma.organizationMembership.findFirst.mockResolvedValue({ role: { key: 'org_admin', permissions: [] } });
+    prisma.permission.findMany.mockResolvedValue([{ id: 'permission-employees-view', key: 'employees.view' }]);
+    prisma.role.create.mockResolvedValue({ id: 'role-1', name: 'Support Team', key: 'custom_support_team', isSystem: false });
+    prisma.rolePermission.createMany.mockResolvedValue({ count: 1 });
+    prisma.auditLog.create.mockResolvedValue({});
+
+    await expect(service.createOrganizationRole('org-a', 'admin-a', { name: ' Support Team ', permissionKeys: ['employees.view'] })).resolves.toEqual({ id: 'role-1', name: 'Support Team', key: 'custom_support_team', isSystem: false, permissionKeys: ['employees.view'] });
+    expect(prisma.role.create).toHaveBeenCalledWith({ data: { name: 'Support Team', key: 'custom_support_team', scope: 'ORGANIZATION', organizationId: 'org-a', description: null, isSystem: false } });
+    expect(prisma.auditLog.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ organizationId: 'org-a', action: 'settings.role.create' }) }));
+  });
+
+  it('prevents a custom role manager from delegating permissions they do not hold', async () => {
+    prisma.organizationMembership.findFirst.mockResolvedValue({ role: { key: 'hr_manager', permissions: [{ permission: { key: 'roles.manage' } }, { permission: { key: 'employees.view' } }] } });
+    prisma.role.findFirst.mockResolvedValue({ id: 'custom-role', isSystem: false });
+    await expect(service.createOrganizationRole('org-a', 'hr-a', { name: 'Escalated', permissionKeys: ['platform.tenants.manage'] })).rejects.toBeInstanceOf(ForbiddenException);
+    await expect(service.updateOrganizationRolePermissions('org-a', 'hr-a', 'custom-role', ['employees.delete'])).rejects.toBeInstanceOf(ForbiddenException);
+    expect(prisma.role.create).not.toHaveBeenCalled();
+    expect(prisma.rolePermission.deleteMany).not.toHaveBeenCalled();
+  });
+
+  it('shows a delegated permission catalog to non-admin role managers', async () => {
+    prisma.organizationMembership.findFirst.mockResolvedValue({ role: { key: 'hr_manager', permissions: [{ permission: { key: 'roles.manage' } }, { permission: { key: 'employees.view' } }] } });
+    prisma.permission.findMany.mockResolvedValue([{ key: 'employees.view', name: 'View employees' }]);
+    await expect(service.getOrganizationPermissions('org-a', 'hr-a')).resolves.toEqual([{ key: 'employees.view', name: 'View employees' }]);
+    expect(prisma.permission.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: { NOT: { key: { startsWith: 'platform.' } }, key: { in: ['roles.manage', 'employees.view'] } } }));
   });
 
   it('uses organization admin access without accepting another tenant from user input', async () => {

@@ -24,7 +24,7 @@ import { fileUploadLimitBytes } from '../documents/file-upload-limits';
 import { PlatformSettingsDto } from './platform-settings.dto';
 import { OrganizationSettingsDto } from './organization-settings.dto';
 import { PersonalSettingsDto } from './personal-settings.dto';
-import { UpdateRolePermissionsDto } from './role-permissions.dto';
+import { CreateOrganizationRoleDto, UpdateRolePermissionsDto } from './role-permissions.dto';
 import { CreateDepartmentDto, UpdateDepartmentDto } from './department.dto';
 import { Permissions } from '../auth/decorators/permissions.decorator';
 import { Public } from '../auth/decorators/public.decorator';
@@ -235,6 +235,11 @@ export class SettingsController {
   @Get('organization/permissions')
   async getOrganizationPermissions(@Req() req: AuthenticatedRequest) {
     return this.settingsService.getOrganizationPermissions(req.user?.orgId ?? null, this.getUserId(req));
+  }
+
+  @Post('organization/roles')
+  async createOrganizationRole(@Req() req: AuthenticatedRequest, @Body() dto: CreateOrganizationRoleDto) {
+    return this.settingsService.createOrganizationRole(req.user?.orgId ?? null, this.getUserId(req), dto);
   }
 
   @Patch('organization/roles/:roleId/permissions')

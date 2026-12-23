@@ -2,6 +2,7 @@
 
 import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
 import { apiFetch } from '@/lib/http';
+import { getIanaTimeZones } from '@/lib/timezones';
 
 type SeoSettings = { metaTitle: string; metaKeywords: string; metaDescription: string; canonicalUrl: string; ogTitle: string; ogDescription: string; ogImageUrl: string };
 type RecordPrefixes = { employee: string; invoice: string; candidate: string; referral: string; client: string; ticket: string; job: string; asset: string };
@@ -86,7 +87,7 @@ export function WebsiteSettingsPanel({ panel, canManage }: { panel: Panel; canMa
       {panel === 'Language' && <div className="space-y-5">
         <div className="grid gap-4 md:grid-cols-2">
           <Field label="Default language"><select className={inputClass} value={settings.languageSettings.defaultLanguage} onChange={(event) => updateLanguage('defaultLanguage', event.target.value as 'en' | 'hi')}><option value="en">English</option><option value="hi" disabled={!settings.languageSettings.availableLanguages.includes('hi')}>Hindi</option></select></Field>
-          <Field label="Timezone"><select className={inputClass} value={settings.languageSettings.timezone} onChange={(event) => updateLanguage('timezone', event.target.value)}>{['UTC', 'Asia/Kolkata', 'America/New_York', 'Europe/London'].map((timezone) => <option key={timezone}>{timezone}</option>)}</select></Field>
+          <Field label="Timezone"><select className={inputClass} value={settings.languageSettings.timezone} onChange={(event) => updateLanguage('timezone', event.target.value)}>{getIanaTimeZones(settings.languageSettings.timezone).map((timezone) => <option key={timezone}>{timezone}</option>)}</select></Field>
           <Field label="Date format"><select className={inputClass} value={settings.languageSettings.dateFormat} onChange={(event) => updateLanguage('dateFormat', event.target.value)}>{['DD/MM/YYYY', 'MM/DD/YYYY', 'YYYY-MM-DD'].map((format) => <option key={format}>{format}</option>)}</select></Field>
           <Field label="Time format"><select className={inputClass} value={settings.languageSettings.timeFormat} onChange={(event) => updateLanguage('timeFormat', event.target.value as '12h' | '24h')}><option value="12h">12 hour</option><option value="24h">24 hour</option></select></Field>
           <Field label="Financial year starts"><select className={inputClass} value={settings.languageSettings.financialYearStart} onChange={(event) => updateLanguage('financialYearStart', event.target.value)}>{['JANUARY', 'APRIL', 'JULY', 'OCTOBER'].map((month) => <option key={month} value={month}>{month[0] + month.slice(1).toLowerCase()}</option>)}</select></Field>

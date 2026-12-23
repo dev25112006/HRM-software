@@ -777,20 +777,49 @@ export class SettingsService {
   }
 
   async getOrganizationPermissions(organizationId: string | null, userId: string) {
-    await this.requireRoleManager(organizationId, userId);
+    const { membership } = await this.requireRoleManager(organizationId, userId);
+    const isAdmin = membership.role?.key === 'org_admin';
+    const delegatedKeys = new Set(membership.role?.permissions.map(({ permission }) => permission.key) ?? []);
     return this.prisma.permission.findMany({
-      where: { NOT: { key: { startsWith: 'platform.' } } },
+      where: { NOT: { key: { startsWith: 'platform.' } }, ...(!isAdmin ? { key: { in: [...delegatedKeys] } } : {}) },
       orderBy: [{ module: 'asc' }, { key: 'asc' }],
       select: { key: true, name: true, description: true, module: true, action: true },
     });
   }
 
+  async createOrganizationRole(organizationId: string | null, userId: string, input: { name: string; description?: string | null; permissionKeys: string[] }) {
+    const { organizationId: tenantId, membership } = await this.requireRoleManager(organizationId, userId);
+    const name = input.name.trim();
+    const key = `custom_${name.normalize('NFKD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 48)}`;
+    if (key === 'custom_') throw new BadRequestException('Role name must contain letters or numbers');
+    const keys = [...new Set(input.permissionKeys)];
+    const isAdmin = membership.role?.key === 'org_admin';
+    const delegatedKeys = new Set(membership.role?.permissions.map(({ permission }) => permission.key) ?? []);
+    if (!isAdmin && keys.some((permissionKey) => !delegatedKeys.has(permissionKey))) throw new ForbiddenException('You cannot delegate permissions you do not hold');
+    const permissions = await this.prisma.permission.findMany({ where: { key: { in: keys }, NOT: { key: { startsWith: 'platform.' } }, ...(!isAdmin ? { key: { in: keys.filter((permissionKey) => delegatedKeys.has(permissionKey)) } } : {}) }, select: { id: true, key: true } });
+    if (permissions.length !== keys.length) throw new ForbiddenException('Unknown or platform-scoped permissions cannot be assigned');
+    try {
+      return await this.prisma.$transaction(async (tx) => {
+        const role = await tx.role.create({ data: { name, key, scope: RoleScope.ORGANIZATION, organizationId: tenantId, description: input.description?.trim() || null, isSystem: false } });
+        if (permissions.length) await tx.rolePermission.createMany({ data: permissions.map(({ id }) => ({ roleId: role.id, permissionId: id })) });
+        await tx.auditLog.create({ data: { organizationId: tenantId, userId, action: 'settings.role.create', entityType: 'Role', entityId: role.id, newValues: { key, permissionKeys: keys } } });
+        return { id: role.id, name: role.name, key: role.key, isSystem: role.isSystem, permissionKeys: keys };
+      });
+    } catch (error) {
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') throw new ConflictException('A role with this name already exists');
+      throw error;
+    }
+  }
+
   async updateOrganizationRolePermissions(organizationId: string | null, userId: string, roleId: string, permissionKeys: string[]) {
-    const { organizationId: tenantId } = await this.requireRoleManager(organizationId, userId);
+    const { organizationId: tenantId, membership } = await this.requireRoleManager(organizationId, userId);
     const role = await this.prisma.role.findFirst({ where: { id: roleId, organizationId: tenantId, scope: RoleScope.ORGANIZATION } });
     if (!role) throw new NotFoundException('Organization role not found');
     if (role.isSystem) throw new ForbiddenException('Built-in roles cannot be edited');
     const keys = [...new Set(permissionKeys)];
+    const isAdmin = membership.role?.key === 'org_admin';
+    const delegatedKeys = new Set(membership.role?.permissions.map(({ permission }) => permission.key) ?? []);
+    if (!isAdmin && keys.some((permissionKey) => !delegatedKeys.has(permissionKey))) throw new ForbiddenException('You cannot delegate permissions you do not hold');
     const permissions = await this.prisma.permission.findMany({ where: { key: { in: keys }, NOT: { key: { startsWith: 'platform.' } } }, select: { id: true, key: true } });
     if (permissions.length !== keys.length) throw new ForbiddenException('Unknown or platform-scoped permissions cannot be assigned');
     const previous = await this.prisma.rolePermission.findMany({ where: { roleId }, include: { permission: { select: { key: true } } } });
