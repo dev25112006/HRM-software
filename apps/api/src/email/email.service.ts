@@ -251,24 +251,33 @@ export class EmailService implements OnModuleInit, OnModuleDestroy {
     await this.prisma.emailConfiguration.update({ where: { organizationId }, data: { notificationSettings: { ...settings, __emailReadiness: { ...current, ...patch } } } });
   }
 
-  private async assertDispatchReady(client: QueueClient, organizationId: string) {
+  private readinessIssues(config: Awaited<ReturnType<EmailService['organizationConfig']>>, readiness: EmailReadiness, requireTestAcceptance: boolean) {
+    const missing: string[] = [];
+    if (!config) return ['organization email provider configuration and decryptable credentials'];
+    if (!config.senderEmail?.trim()) missing.push('organization sender email');
+    const domain = config.senderEmail.split('@').pop()?.toLowerCase() ?? '';
+    if (!readiness.connectionVerifiedAt || readiness.provider !== config.provider || readiness.senderDomain !== domain) {
+      missing.push(`current ${config.provider} authentication and sender diagnostics`);
+    }
+    if ((config.provider === 'BREVO' || config.provider === 'RESEND') && !readiness.senderDomainVerified) {
+      missing.push(`${config.provider} authenticated sender domain`);
+    }
+    if (requireTestAcceptance && !readiness.testAcceptedAt) missing.push(`${config.provider} accepted test message`);
+    return missing;
+  }
+
+  private async assertDispatchReady(client: QueueClient, organizationId: string, requireTestAcceptance = true) {
     if (process.env.NODE_ENV === 'test') return;
     const config = await this.organizationEmailConfiguration(client, organizationId);
     const settings = this.notificationSettings(config?.notificationSettings);
     const readiness = settings.__emailReadiness && typeof settings.__emailReadiness === 'object' && !Array.isArray(settings.__emailReadiness)
       ? settings.__emailReadiness as EmailReadiness : {};
-    const missing: string[] = [];
-    if (!config) missing.push('organization email provider configuration');
-    if (config && !config.senderEmail?.trim()) missing.push('organization sender email');
+    const activeConfig = await this.organizationConfig(organizationId);
     const transport = settings.__emailTransport as OrganizationTransportSetting | undefined;
-    if (transport?.provider === 'SMTP') {
-      if (!readiness.connectionVerifiedAt) missing.push('successful SMTP authentication');
-      if (!readiness.testAcceptedAt) missing.push('SMTP accepted test message');
-    } else if (transport?.provider === 'RESEND' || transport?.provider === 'BREVO') {
-      if (!readiness.connectionVerifiedAt) missing.push(`successful ${transport.provider} authentication and sender/domain verification`);
-      if (!readiness.senderDomainVerified) missing.push(`${transport.provider} authenticated sender domain`);
-      if (!readiness.testAcceptedAt) missing.push(`${transport.provider} accepted test message`);
-    } else missing.push('supported provider credentials');
+    const missing = this.readinessIssues(activeConfig, readiness, requireTestAcceptance);
+    if (!transport?.provider || transport.provider !== activeConfig?.provider || config?.senderEmail?.trim().toLowerCase() !== activeConfig?.senderEmail?.trim().toLowerCase()) {
+      missing.push('active organization provider and sender configuration');
+    }
     if (missing.length) throw new ServiceUnavailableException({ code: 'EMAIL_READINESS_REQUIRED', message: `Customer email dispatch is blocked. Complete: ${missing.join(', ')}.`, missing });
   }
 
@@ -550,10 +559,10 @@ export class EmailService implements OnModuleInit, OnModuleDestroy {
     const effectiveConfig = await this.organizationConfig(actor.orgId);
     if (!effectiveConfig) throw new ServiceUnavailableException('Configure an email provider before sending a test message.');
     const verification = await this.verifyConnection(actor);
-    const requiredNames = effectiveConfig.provider === 'BREVO' ? ['https_connectivity_and_api_authentication', 'sender_authorization'] : effectiveConfig.provider === 'RESEND' ? ['resend_api_authentication'] : ['smtp_connection_and_authentication'];
-    const requiredChecks = verification.checks.filter((check) => requiredNames.includes(check.check));
-    const requiredChecksPassed = requiredChecks.length === requiredNames.length && requiredChecks.every((check) => check.status === 'passed');
-    if (!requiredChecksPassed && !verification.verified) throw new BadRequestException(verification.message || `${effectiveConfig.provider} authentication and sender authorization could not be verified.`);
+    if (!verification.verified) throw new BadRequestException(verification.message || `${effectiveConfig.provider} authentication, sender authorization, and domain readiness could not be verified.`);
+    const senderDomain = effectiveConfig.senderEmail.split('@').pop()?.toLowerCase() ?? '';
+    const testReadinessIssues = this.readinessIssues(effectiveConfig, { provider: effectiveConfig.provider, senderDomain, connectionVerifiedAt: new Date().toISOString(), senderDomainVerified: effectiveConfig.provider !== 'SMTP' }, false);
+    if (testReadinessIssues.length) throw new BadRequestException({ code: 'EMAIL_READINESS_REQUIRED', message: `Controlled test send is blocked. Complete: ${testReadinessIssues.join(', ')}.`, missing: testReadinessIssues });
     const windowKey = actor.orgId!;
     const nowMs = Date.now();
     const recentSends = (this.testSendWindow.get(windowKey) ?? []).filter((time) => nowMs - time < 60 * 60 * 1000);
@@ -714,7 +723,16 @@ export class EmailService implements OnModuleInit, OnModuleDestroy {
     if (start && end && start > end) throw new BadRequestException('Email log start date must be before end date.');
     const where: Prisma.EmailNotificationWhereInput = { organizationId: actor.orgId, ...(category ? { category } : {}), ...(status ? { status } : {}), ...(search ? { recipient: { contains: search.trim().slice(0, 160), mode: 'insensitive' } } : {}), ...(start || end ? { createdAt: { ...(start ? { gte: start } : {}), ...(end ? { lte: end } : {}) } } : {}) };
     const [data, total] = await this.prisma.$transaction([this.prisma.emailNotification.findMany({ where, orderBy: { createdAt: 'desc' }, skip: (page - 1) * pageSize, take: pageSize, select: { id: true, recipient: true, category: true, templateKey: true, subject: true, relatedEntityType: true, status: true, attempts: true, maxAttempts: true, provider: true, failureReason: true, failureMessage: true, createdAt: true, sentAt: true, nextAttemptAt: true } }), this.prisma.emailNotification.count({ where })]);
-    return { data, page, pageSize, total, totalPages: Math.ceil(total / pageSize) };
+    return {
+      data: data.map((item) => ({
+        ...item,
+        nextAttemptAt: item.status === EmailNotificationStatus.PENDING || item.status === EmailNotificationStatus.RETRYING ? item.nextAttemptAt : null,
+      })),
+      page,
+      pageSize,
+      total,
+      totalPages: Math.ceil(total / pageSize),
+    };
   }
 
   async retry(actor: JwtPayload, id: string) {
