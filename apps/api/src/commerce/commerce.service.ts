@@ -6,7 +6,7 @@ import { ProvisioningService } from '../provisioning/provisioning.service';
 import { randomToken, sha256 } from '../auth/crypto';
 import { getSubscriptionLifecycle } from '../auth/subscription-lifecycle';
 import { PayuFields, payuCommandHash, payuRequestHash, payuResponseHash, safelyMatchesPayuHash } from './payu-hash';
-import { isPlan2SalesEnabled } from './approved-pricing';
+import { calculateApprovedTotal, getApprovedAddOnPrice, getApprovedPrice, isPlan2SalesEnabled, taxInclusiveBreakdown, type PricingCycle, type PricingPlan, type PricingRegion } from './approved-pricing';
 import { assertSellablePlan, validatePlanEntitlements } from '../platform/plan-configuration';
 import { calculateBillingTotalMinor, getConfiguredEmployeeLimit, getConfiguredUserLimit, getPerUserMonthlyFeeMinor } from '../platform/subscription-billing';
 import { findLatestPlanChange, parseScheduledDowngrade } from '../platform/scheduled-plan-change';
@@ -213,6 +213,24 @@ export class CommerceService implements OnModuleInit, OnModuleDestroy {
 
   async products() {
     return this.prisma.product.findMany({ where: { isActive: true, slug: 'hrm' }, orderBy: { name: 'asc' }, include: { plans: { where: { key: { in: ['professional', 'enterprise'] }, isActive: true }, include: { prices: { where: { isActive: true, currency: 'INR', billingInterval: { in: ['MONTHLY', 'YEARLY'] } }, orderBy: [{ billingInterval: 'asc' }, { version: 'desc' }] } } } } });
+  }
+
+  approvedPricing() {
+    const regions: PricingRegion[] = ['IN', 'SA', 'AE', 'ROW'];
+    const plans: PricingPlan[] = ['essential', 'complete-ai'];
+    const cycles: PricingCycle[] = ['YEARLY', 'SIX_MONTHLY'];
+    return {
+      minimumEmployees: 10,
+      taxInclusive: true,
+      plan2PurchaseAvailable: isPlan2SalesEnabled(),
+      plans: plans.map((plan) => ({ key: plan, name: plan === 'essential' ? 'Essential' : 'Complete + AI Reports', purchaseAvailable: plan === 'essential' || isPlan2SalesEnabled(), pricing: regions.flatMap((region) => cycles.flatMap((cycle) => {
+        try {
+          const price = getApprovedPrice(plan, region, cycle);
+          const total = calculateApprovedTotal(plan, region, cycle, 10);
+          return [{ ...price, amountForMinimumEmployeesMinor: total.amountMinor, minimumEmployees: total.employees, tax: taxInclusiveBreakdown(price.monthlyMinor, region === 'IN' ? 1800 : null), addOn: getApprovedAddOnPrice(plan, region, cycle) }];
+        } catch { return []; }
+      })) })),
+    };
   }
 
   async adminProducts() {

@@ -279,3 +279,32 @@ The prompt requests “16 requirements” but headings 2 through 16 enumerate 15
 
 - **Sub-phase A — employee and organization data: IMPLEMENTED LOCALLY.** Commit `994286ecc617ac74ac0fb63e90575305bcaf34a6` added required department assignment when active departments exist, an unassigned employee filter, organization-timezone attendance date helpers, and Asia/Kolkata/UTC/DST/overnight regression tests. Local API tests, web tests, typechecks and builds passed. Render/live tenant verification was not performed.
 - **Sub-phases B–F: NOT IMPLEMENTED.** Attendance/leave integration, payroll, reports, module consolidation and optional-module/navigation cleanup remain outstanding.
+
+## Phase 7 email onboarding, setup and commercial workflows
+
+| Scope | Status | Verified implementation / remaining work |
+|---|---|---|
+| 1. Company-domain email onboarding | **PARTIAL** | Existing tenant email configuration and test-send infrastructure remains. Domain DNS instructions/status and consistent provider-specific production invitation readiness need an end-to-end pass; no DNS evidence or live delivery is claimed. |
+| 2. First-login setup wizard | **PARTIAL** | Existing setup wizard is dependency-aware and resumable, but not all required setup dependencies have distinct validated steps. |
+| 3. Setup progress checklist | **PARTIAL** | Existing server-side organization settings persistence is reused; multiple-admin concurrency and recalculation coverage remain. |
+| 4. Setup save/resume | **PARTIAL** | Existing tenant-scoped server persistence exists; cross-session live verification remains. |
+| 5. Company onboarding checklist | **PARTIAL** | Existing wizard state is the source; actual email/billing readiness integration and complete blocked-state coverage remain. |
+| 6. Plan 1 and Plan 2 pricing | **PARTIAL** | Existing approved price matrix and decimal-safe helpers cover all specified regional rates and minimum-10 totals. Added public `/api/v1/pricing/approved` and changed `/pricing` to show tax-inclusive approved prices. Existing online checkout does not yet consume this price/quantity model, so its purchase action is disabled pending safe integration. |
+| 7. Employee add-on pricing | **PARTIAL** | Existing approved price and pro-rata helpers have tests. Checkout/webhook integration with currency lock and duplicate-payment verification remains. |
+| 8. Pro-rata billing | **PARTIAL** | Existing exact-time proration helper is tested; no production payment flow consumes it for employee additions yet. |
+| 9. International geo-pricing | **PARTIAL** | API approved pricing provides India, Saudi Arabia, UAE and rest-of-world schedules; checkout country confirmation and currency lock persistence are not implemented. |
+| 10. Currency lock after signup | **NOT IMPLEMENTED** | Checkout remains INR/catalogue based; organization billing country/currency locking is outstanding. |
+| 11. Tax-inclusive checkout | **PARTIAL** | Approved schedule reports tax-inclusive rates and India GST breakup. Existing checkout does not yet compute its payment amount from this schedule; checkout/payment equality is therefore not claimed. |
+| 12. Subscription feature restrictions | **PARTIAL / EXISTING** | Backend entitlement and subscription guards exist. Plan 2 purchase/payment callback guard remains closed by default; a complete module/role/expired-subscription matrix is outstanding. |
+| 13. Upgrade calculations | **PARTIAL** | Existing subscription actions and price snapshots exist; approved regional/quantity proration and explicit upgrade confirmation are not fully wired. |
+| 14. Discount codes | **NOT IMPLEMENTED** | No server-validated, audited discount lifecycle was added. No discount or default rate was invented. |
+| 15. Admin subscription experience | **PARTIAL** | Existing subscription page shows current plan, usage and payment history. It does not yet expose the full approved regional employee billing model and renewal terms consistently. |
+
+**Phase 7 status: INCOMPLETE.** The approved public price schedule is now visible and Plan 2 remains non-purchasable in the pricing UI and backend default path. Online Plan 1 checkout is deliberately disabled because the existing checkout still trusts catalogue prices and a single-user quantity instead of the approved regional minimum-10 schedule. Email readiness integration, full setup checklist, locked-currency checkout, verified tax/payment reconciliation, discounts and live provider/payment/browser verification remain outstanding. No payment, email, DNS or Render live success is claimed.
+
+### Phase 7 pricing display implementation update (2026-12-24)
+
+- `apps/api/src/commerce/commerce.service.ts` and `commerce.controller.ts`: expose the existing approved pricing matrix through public `GET /api/v1/pricing/approved`, including minimum-10 totals, add-on rates, India inclusive GST breakup and the Plan 2 purchase gate.
+- `apps/web/src/app/pricing/page.tsx`: show confirmed region/cycle pricing and tax-inclusive totals. Both purchase actions are disabled because checkout does not yet consume this price schedule; this prevents a displayed price/payment mismatch.
+- `apps/api/src/commerce/commerce.service.spec.ts`: cover all four regional Plan 1 prices, India tax breakup, 10-employee minimum total and Plan 2 unavailable-by-default response.
+- Validation: Commerce and approved-pricing suites **87 passed**; full web test script passed; API/web typechecks passed; API/web production builds passed; API lint **0 errors / 614 warnings**; web lint **0 errors / 51 warnings**; `git diff --check` passed. Render and live checkout were not tested.

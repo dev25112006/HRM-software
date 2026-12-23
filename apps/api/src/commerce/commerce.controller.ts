@@ -40,6 +40,7 @@ export class CommerceController {
   constructor(private readonly commerce: CommerceService) {}
 
   @Public() @Get('products') products() { return this.commerce.products(); }
+  @Public() @Get('pricing/approved') approvedPricing() { return this.commerce.approvedPricing(); }
   @Public() @Get('products/:productSlug/plans') productPlans(@Param('productSlug') slug: string) { return this.commerce.productPlans(slug); }
 
   @Get('me/workspaces') workspaces(@Req() req: AuthenticatedRequest) {

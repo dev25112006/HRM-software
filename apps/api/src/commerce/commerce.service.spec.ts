@@ -21,6 +21,19 @@ describe('CommerceService payment webhook', () => {
     await expect(service.createPaymentSession('order-1', accessToken)).rejects.toThrow('PLAN_2_SALES_PENDING_OWNER_CLEARANCE');
   });
 
+  it('serves approved tax-inclusive regional pricing and marks Plan 2 unavailable by default', () => {
+    delete process.env.PLAN_2_SALES_ENABLED;
+    const catalog = service.approvedPricing();
+    expect(catalog.minimumEmployees).toBe(10);
+    expect(catalog.taxInclusive).toBe(true);
+    const essential = catalog.plans.find((plan) => plan.key === 'essential')!;
+    expect(essential.pricing.find((price) => price.region === 'IN' && price.cycle === 'YEARLY')).toMatchObject({ currency: 'INR', monthlyMinor: 19_900, amountForMinimumEmployeesMinor: 2_388_000, tax: { taxableMinor: 16_864, taxMinor: 3_036 } });
+    expect(essential.pricing.find((price) => price.region === 'SA' && price.cycle === 'YEARLY')).toMatchObject({ currency: 'SAR', monthlyMinor: 3_800 });
+    expect(essential.pricing.find((price) => price.region === 'AE' && price.cycle === 'YEARLY')).toMatchObject({ currency: 'AED', monthlyMinor: 3_700 });
+    expect(essential.pricing.find((price) => price.region === 'ROW' && price.cycle === 'YEARLY')).toMatchObject({ currency: 'USD', monthlyMinor: 1_000 });
+    expect(catalog.plans.find((plan) => plan.key === 'complete-ai')).toMatchObject({ purchaseAvailable: false });
+  });
+
   beforeEach(() => {
     process.env.PLAN_2_SALES_ENABLED = 'true';
     process.env.PAYMENT_WEBHOOK_SECRET = secret;
