@@ -126,6 +126,18 @@ describe('AuthService', () => {
   });
 
   describe('login', () => {
+    it('fails closed when the database is missing the MFA secret column', async () => {
+      const schemaError = Object.assign(new Error('Required column was not found'), {
+        code: 'P2022',
+        meta: { modelName: 'User', column: 'User.mfaSecretEncrypted' },
+      });
+      prisma.user.findUnique.mockRejectedValueOnce(schemaError);
+
+      await expect(service.login(baseUser.email, 'pw', {})).rejects.toBe(schemaError);
+      expect(prisma.session.create).not.toHaveBeenCalled();
+      expect(prisma.mfaLoginChallenge.create).not.toHaveBeenCalled();
+    });
+
     it('withholds session tokens until a valid MFA challenge is completed', async () => {
       jest.spyOn(crypto, 'verifyPassword').mockReturnValue(true);
       prisma.user.findUnique.mockImplementation(async ({ where }: { where: { email?: string; id?: string } }) => where.email === baseUser.email || where.id === baseUser.id ? { ...baseUser, mfaEnabledAt: new Date(), mfaSecretEncrypted: 'encrypted' } : null);
