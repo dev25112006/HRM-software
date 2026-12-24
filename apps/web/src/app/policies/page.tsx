@@ -1,5 +1,5 @@
-'use client';
+import { redirect } from 'next/navigation';
 
-import PoliciesWorkspace from '@/components/policies/PoliciesWorkspace';
-
-export default function PoliciesPage() { return <PoliciesWorkspace />; }
+export default function PoliciesRoute() {
+  redirect('/company?section=policies');
+}

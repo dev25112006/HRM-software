@@ -34,7 +34,7 @@ const settingsGroups: { name: string; accent: string; entries: SettingsEntry[] }
   ] },
   { name: 'App Settings', accent: 'bg-violet-50 text-violet-700 dark:bg-violet-950/30 dark:text-violet-300', entries: [
     { name: 'Salary Settings', scope: 'organization', permission: 'payroll.manage.salary' }, { name: 'Approval Settings', scope: 'organization', permission: 'settings.hr.manage' },
-    { name: 'Invoice Settings', scope: 'organization', permission: 'settings.hr.manage' }, { name: 'Leave Type', scope: 'organization', permission: 'leave.manage.types' },
+    { name: 'Leave Type', scope: 'organization', permission: 'leave.manage.types' },
     { name: 'Custom Fields', scope: 'organization', permission: 'employees.update' },
   ] },
   { name: 'System Settings', accent: 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/30 dark:text-emerald-300', entries: [

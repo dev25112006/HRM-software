@@ -53,3 +53,16 @@ test('the sidebar waits for authenticated and tenant preference context before r
   assert.match(sidebar, /Loading your permitted modules/);
   assert.match(sidebar, /navigationLoading \? \[\] : roleNavigation\.filter\(preferenceAllowed\)/);
 });
+
+test('attendance shifts stay nested and company features share one hub entry', () => {
+  const sidebar = readFileSync(resolve(here, '../components/layout/Sidebar.tsx'), 'utf8');
+  assert.match(sidebar, /href: '\/company', label: 'Company Hub'/);
+  assert.doesNotMatch(sidebar, /href: '\/attendance\/shifts'/);
+  assert.doesNotMatch(sidebar, /href: '\/policies'|href: '\/engagement'|href: '\/documents'/);
+  assert.equal(hasRoutePage(appDir, ['company']), true);
+  assert.equal(hasRoutePage(appDir, ['attendance', 'shifts']), true);
+  const documentRoute = readFileSync(resolve(appDir, 'documents/page.tsx'), 'utf8');
+  assert.match(documentRoute, /documentSection/);
+  assert.match(readFileSync(resolve(appDir, 'documents/requirements/page.tsx'), 'utf8'), /section=documents&documentSection=requirements/);
+  assert.match(readFileSync(resolve(appDir, 'documents/reports/page.tsx'), 'utf8'), /section=documents&documentSection=reports/);
+});

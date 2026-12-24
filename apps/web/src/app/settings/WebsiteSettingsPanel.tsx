@@ -5,14 +5,14 @@ import { apiFetch } from '@/lib/http';
 import { getIanaTimeZones } from '@/lib/timezones';
 
 type SeoSettings = { metaTitle: string; metaKeywords: string; metaDescription: string; canonicalUrl: string; ogTitle: string; ogDescription: string; ogImageUrl: string };
-type RecordPrefixes = { employee: string; invoice: string; candidate: string; referral: string; client: string; ticket: string; job: string; asset: string };
+type RecordPrefixes = { employee: string; candidate: string; referral: string; ticket: string; job: string; asset: string };
 type LanguageSettings = { defaultLanguage: 'en' | 'hi'; availableLanguages: Array<'en' | 'hi'>; languageSwitcher: boolean; timezone: string; dateFormat: string; timeFormat: '12h' | '24h'; financialYearStart: string; startingMonth: string };
 type OrganizationSettings = { seoSettings: SeoSettings; recordPrefixes: RecordPrefixes; languageSettings: LanguageSettings };
 type Panel = 'SEO Settings' | 'Prefixes' | 'Language';
 
 const empty: OrganizationSettings = {
   seoSettings: { metaTitle: '', metaKeywords: '', metaDescription: '', canonicalUrl: '', ogTitle: '', ogDescription: '', ogImageUrl: '' },
-  recordPrefixes: { employee: 'EMP-', invoice: 'INV-', candidate: 'CAND-', referral: 'REF-', client: 'CLI-', ticket: 'TIC-', job: 'JOB-', asset: 'AST-' },
+  recordPrefixes: { employee: 'EMP-', candidate: 'CAND-', referral: 'REF-', ticket: 'TIC-', job: 'JOB-', asset: 'AST-' },
   languageSettings: { defaultLanguage: 'en', availableLanguages: ['en'], languageSwitcher: false, timezone: 'UTC', dateFormat: 'DD/MM/YYYY', timeFormat: '24h', financialYearStart: 'APRIL', startingMonth: 'JANUARY' },
 };
 
@@ -81,7 +81,7 @@ export function WebsiteSettingsPanel({ panel, canManage }: { panel: Panel; canMa
         <p className="text-xs text-muted-foreground">SEO metadata is used on the public careers job pages. Public metadata contains no organization settings or private fields.</p>
       </div>}
       {panel === 'Prefixes' && <div className="grid gap-x-8 gap-y-4 md:grid-cols-2">
-        {([['employee', 'Employee'], ['client', 'Clients'], ['invoice', 'Invoice'], ['ticket', 'Tickets'], ['candidate', 'Candidate'], ['job', 'Job'], ['referral', 'Referral'], ['asset', 'Assets']] as const).map(([key, label]) => <Field key={key} label={label}><input className={inputClass} maxLength={16} pattern="[A-Za-z0-9-]{1,16}" value={settings.recordPrefixes[key]} onChange={(event) => updatePrefix(key, event.target.value)} /></Field>)}
+        {([['employee', 'Employee'], ['ticket', 'Tickets'], ['candidate', 'Candidate'], ['job', 'Job'], ['referral', 'Referral'], ['asset', 'Assets']] as const).map(([key, label]) => <Field key={key} label={label}><input className={inputClass} maxLength={16} pattern="[A-Za-z0-9-]{1,16}" value={settings.recordPrefixes[key]} onChange={(event) => updatePrefix(key, event.target.value)} /></Field>)}
         <p className="text-xs text-muted-foreground md:col-span-2">The employee prefix applies to newly generated employee IDs. Existing identifiers are preserved.</p>
       </div>}
       {panel === 'Language' && <div className="space-y-5">

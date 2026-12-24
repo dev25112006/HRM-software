@@ -6,15 +6,14 @@ import { COMMON_CURRENCIES } from '@/lib/currency';
 import { useTheme, type AppearanceColor, appearanceColors } from '@/app/theme-provider';
 
 type LanguageSettings = { defaultLanguage: 'en' | 'hi'; availableLanguages: Array<'en' | 'hi'>; languageSwitcher: boolean; timezone: string; dateFormat: string; timeFormat: '12h' | '24h'; financialYearStart: string; startingMonth: string; currencySymbol: string; currencyPosition: 'before' | 'after'; decimalSeparator: '.' | ','; thousandSeparator: ',' | '.' | ' ' };
-type ModulePreferences = Record<'employees' | 'clients' | 'projects' | 'contacts' | 'companies' | 'deals' | 'leads' | 'pipeline' | 'activities' | 'sales' | 'accounting' | 'reports', boolean>;
+type ModulePreferences = Record<'employees' | 'projects' | 'leads' | 'pipeline' | 'activities' | 'accounting' | 'reports', boolean>;
 type OrganizationSettings = { languageSettings: LanguageSettings; currency: string; modulePreferences: ModulePreferences };
 const defaultLanguage: LanguageSettings = { defaultLanguage: 'en', availableLanguages: ['en'], languageSwitcher: false, timezone: 'UTC', dateFormat: 'DD/MM/YYYY', timeFormat: '24h', financialYearStart: 'APRIL', startingMonth: 'JANUARY', currencySymbol: '$', currencyPosition: 'before', decimalSeparator: '.', thousandSeparator: ',' };
-const defaultPreferences: ModulePreferences = { employees: true, clients: true, projects: true, contacts: true, companies: true, deals: true, leads: true, pipeline: true, activities: true, sales: true, accounting: true, reports: true };
+const defaultPreferences: ModulePreferences = { employees: true, projects: true, leads: true, pipeline: true, activities: true, accounting: true, reports: true };
 const modules: Array<[keyof ModulePreferences, string, string | null]> = [
-  ['employees', 'Employees', 'employees'], ['clients', 'Clients', null], ['projects', 'Projects', 'projects'],
-  ['contacts', 'Contacts', null], ['companies', 'Companies', null], ['deals', 'Deals', null],
+  ['employees', 'Employees', 'employees'], ['projects', 'Projects', 'projects'],
   ['leads', 'Leads', 'recruitment'], ['pipeline', 'Pipeline', 'recruitment'], ['activities', 'Activities', 'engagement'],
-  ['sales', 'Sales', null], ['accounting', 'Accounting', 'payroll'], ['reports', 'Reports', 'reports'],
+  ['accounting', 'Accounting', 'payroll'], ['reports', 'Reports', 'reports'],
 ];
 const fieldClass = 'h-10 w-full rounded-md border border-border bg-background px-3 text-sm outline-none focus:ring-2 focus:ring-orange-500 disabled:cursor-not-allowed disabled:opacity-60';
 

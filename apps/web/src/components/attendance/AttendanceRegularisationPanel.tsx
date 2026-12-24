@@ -33,7 +33,7 @@ export function AttendanceRegularisationPanel({ canReview }: { canReview: boolea
     catch (cause) { setError(cause instanceof Error ? cause.message : 'Review could not be saved.'); }
     finally { setBusy(false); }
   };
-  return <section className="space-y-4 rounded-md border border-border bg-card p-4 sm:p-5" aria-labelledby="regularisation-title">
+  return <section id="attendance-corrections-panel" className="space-y-4 rounded-md border border-border bg-card p-4 sm:p-5" aria-labelledby="regularisation-title">
     <div><h2 id="regularisation-title" className="text-base font-semibold">Attendance corrections</h2><p className="mt-1 text-sm text-muted-foreground">Request a correction with a reason. Times are entered in UTC.</p></div>
     {!canReview && <form onSubmit={(event) => void submit(event)} className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
       <label className="text-xs font-medium">Attendance date<input className={`${inputClass} mt-1`} type="date" required value={date} onChange={(event) => setDate(event.target.value)}/></label>

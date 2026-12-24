@@ -1,7 +1,5 @@
-'use client';
-
-import { EngagementPage } from '@/components/engagement/EngagementPage';
+import { redirect } from 'next/navigation';
 
 export default function EngagementRoute() {
-  return <EngagementPage />;
+  redirect('/company?section=engagement');
 }

@@ -324,3 +324,17 @@ The prompt requests “16 requirements” but headings 2 through 16 enumerate 15
 - The current User MFA fields (`mfaSecretEncrypted`, `mfaEnabledAt`, `mfaRecoveryCodeHashes`) are defined by `20261224130000_user_mfa`, an additive migration. Temporary credential fields are defined by `20261117180000_manual_customer_provisioning`. Static schema/migration consistency and auth login/session tests pass.
 - The local `.env` files contain no `DATABASE_URL`, and no connected Render/database log tool is available. Therefore the exact missing production column, production migration status, live login result, and deployed SHA remain **unverified**. No database or user/session data was modified. Render staging's configured pre-deploy script performs migration status and reviewed `migrate deploy` before startup; the production deployment path was not available for inspection.
 - Validation for this investigation: Prisma schema validation passed with a localhost placeholder (no database connection); focused auth/schema/error-filter tests passed **52 tests**; full API suite passed **101 suites / 1,136 tests**; API typecheck/build and lint passed. No live DB or login verification occurred.
+
+## Phase 8 module structure, consolidation and product cleanup
+
+| Scope | Status | Verified implementation / remaining work |
+|---|---|---|
+| Attendance and Shift navigation | **IMPLEMENTED LOCALLY; verification pending** | Shift Management is nested under Attendance with section navigation for overview, daily records, shifts/assignments, and corrections. Existing routes, APIs, assignments, timezone and overnight handling are preserved. |
+| Company Hub consolidation | **IMPLEMENTED LOCALLY; verification pending** | Policies, company documents and engagement share `/company` sections. Existing `/policies`, `/documents`, and `/engagement` entry routes redirect into the hub; employee document routes and APIs remain. |
+| Vendors and Projects Plan 2 | **EXISTING BACKEND GATE; full matrix pending** | Existing subscription entitlement guard restricts these modules and Plan 2 remains disabled unless its server gate is enabled. No Plan 2 purchase/enablement was performed; tenant data remains in place. |
+| CRM/Sales placeholders | **IMPLEMENTED LOCALLY; verification pending** | Fake CRM module preference toggles and misleading dashboard Sales Overview placeholder removed; actual vendor purchases remain visible. |
+| Fake invoice UI | **IMPLEMENTED LOCALLY; verification pending** | Placeholder dashboard invoice card, invoice settings entry and invoice prefix control removed. Commerce invoices and payment history remain available. |
+| Production login P2022 | **UNRESOLVED; live evidence unavailable** | P2022 diagnostics now retain a validated missing-column identifier, but production migration status/column and login are unverified because no production database or log access is available. No migration or production data was changed. |
+| Validation and delivery | **LOCAL VALIDATION PASSED; delivery pending** | API tests: 101 suites / 1,136 tests passed; web tests passed; API and web typechecks passed; API and web production builds passed (85 static web pages); API lint 0 errors / 616 warnings; web lint 0 errors / 51 warnings. Phase 8 commit and push remain pending. |
+
+**Phase 8 status: INCOMPLETE until local validation and commit are complete.** P2022 remains a separate production verification blocker and is not claimed fixed.

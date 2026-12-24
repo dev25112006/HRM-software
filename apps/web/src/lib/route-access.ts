@@ -14,6 +14,8 @@ export function canOpenApplicationRoute(pathname: string, role: ApplicationRole,
   if (pathname === '/settings') return role === 'org_admin' || role === 'hr_manager' || hasAny(permissions, ['settings.organization.view', 'settings.hr.manage', 'roles.manage', 'settings.roles.manage']);
   if (pathname === '/profile' || pathname.startsWith('/profile/')) return Boolean(role);
 
+  if (pathname === '/company' || pathname.startsWith('/company/')) return role === 'org_admin' || hasAny(permissions, ['policies.manage', 'policies.view', 'policies.employee.view', 'policies.acknowledge', 'documents.view', 'documents.self', 'documents.upload', 'platform.documents.view', 'engagement.view', 'engagement.manage']);
+
   if (pathname === '/attendance/shifts' || pathname.startsWith('/attendance/shifts/')) return hasAny(permissions, ['attendance.manage']);
   if (pathname === '/attendance' || pathname.startsWith('/attendance/')) return hasAny(permissions, ['attendance.view', 'attendance.manage', 'attendance.checkin', 'attendance.checkout']);
   if (pathname === '/leave' || pathname.startsWith('/leave/')) return hasAny(permissions, ['leave.view', 'leave.request', 'leave.approve']);
