@@ -10,6 +10,7 @@ import { calculateApprovedTotal, getApprovedAddOnPrice, getApprovedPrice, isPlan
 import { assertSellablePlan, validatePlanEntitlements } from '../platform/plan-configuration';
 import { calculateBillingTotalMinor, getConfiguredEmployeeLimit, getConfiguredUserLimit, getPerUserMonthlyFeeMinor } from '../platform/subscription-billing';
 import { findLatestPlanChange, parseScheduledDowngrade } from '../platform/scheduled-plan-change';
+import { billableEmployeeMembershipWhere } from '../services/plan-entitlement.service';
 
 type NewOrder = { productSlug: string; planKey: string; interval: 'MONTHLY' | 'YEARLY' | 'ONE_TIME'; currency: string; organizationName: string; organizationSlug: string; ownerName: string; ownerEmail: string };
 type ApprovedOrder = { plan: PricingPlan; billingCountry: string; billingCycle: PricingCycle; employeeCount: number; organizationName: string; organizationSlug: string; ownerName: string; ownerEmail: string };
@@ -447,7 +448,7 @@ export class CommerceService implements OnModuleInit, OnModuleDestroy {
       throw new BadRequestException('PURCHASED_USER_CAPACITY_EXCEEDS_SUPPORTED_RANGE');
     }
     if (userLimit !== null && billableUsers > userLimit) throw new BadRequestException(`This workspace has ${billableUsers} registered users, above the ${userLimit}-seat limit. Remove memberships or select a plan with enough seats before checkout.`);
-    const employeeCount = await this.prisma.organizationMembership.count({ where: { organizationId, role: { key: 'employee' }, user: { deletedAt: null, platformRoleId: null, OR: [{ employeeProfiles: { none: { organizationId } } }, { employeeProfiles: { some: { organizationId, deletedAt: null, employmentStatus: { notIn: ['TERMINATED', 'RESIGNED', 'RETIRED', 'INACTIVE'] } } } }] } } });
+    const employeeCount = await this.prisma.organizationMembership.count({ where: billableEmployeeMembershipWhere(organizationId) });
     const employeeLimit = getConfiguredEmployeeLimit(plan.entitlements);
     if (employeeLimit !== null && employeeCount > employeeLimit) throw new BadRequestException(`This workspace has ${employeeCount} employees, above the ${employeeLimit}-employee limit. Remove or deactivate employee records before checkout.`);
     const perUserMonthlyFeeMinor = getPerUserMonthlyFeeMinor(plan.entitlements);
@@ -980,7 +981,7 @@ export class CommerceService implements OnModuleInit, OnModuleDestroy {
       calculateBillingTotalMinor(catalogPrice.amountMinor, snapshot.perUserMonthlyFeeMinor ?? 0, snapshot.billableUsers ?? 0, snapshot.billingInterval as 'MONTHLY' | 'YEARLY') !== snapshot.amountMinor) {
       throw new ConflictException('SUBSCRIPTION_ORDER_CATALOG_MISMATCH');
     }
-    const employeeCount = await tx.organizationMembership.count({ where: { organizationId: order.organizationId, role: { key: 'employee' }, user: { deletedAt: null, platformRoleId: null, OR: [{ employeeProfiles: { none: { organizationId: order.organizationId } } }, { employeeProfiles: { some: { organizationId: order.organizationId, deletedAt: null, employmentStatus: { notIn: ['TERMINATED', 'RESIGNED', 'RETIRED', 'INACTIVE'] } } } }] } } });
+    const employeeCount = await tx.organizationMembership.count({ where: billableEmployeeMembershipWhere(order.organizationId) });
     const employeeLimit = getConfiguredEmployeeLimit(snapshot.entitlements);
     if (employeeLimit !== null && employeeCount > employeeLimit) throw new ConflictException('SUBSCRIPTION_EMPLOYEE_LIMIT_EXCEEDED');
     const current = await tx.tenantSubscription.findUnique({ where: { organizationId: order.organizationId }, include: { plan: true, price: true } });

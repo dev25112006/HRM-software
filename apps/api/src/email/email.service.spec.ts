@@ -133,6 +133,30 @@ describe('EmailService Brevo transport', () => {
     expect(prisma.emailNotification.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ recipient: 'person@yahoo.test', category: 'SYSTEM_TEST' }) }));
   });
 
+  it('persists accepted test-send readiness for the same provider and sender used by invitation dispatch', async () => {
+    const previous = process.env.NODE_ENV;
+    process.env.NODE_ENV = 'production';
+    const encryptedApiKey = (service as any).encryptSecret('tenant-brevo-key');
+    const senderEmail = 'hr@acme.example';
+    let storedSettings: Record<string, unknown> = {
+      __emailTransport: { provider: 'BREVO', providers: { BREVO: { encryptedApiKey } } },
+      __emailReadiness: { provider: 'BREVO', senderDomain: 'acme.example', connectionVerifiedAt: new Date().toISOString(), senderDomainVerified: true },
+    };
+    try {
+      prisma.emailConfiguration.findUnique.mockImplementation(async () => ({ senderEmail, notificationSettings: storedSettings }));
+      prisma.emailConfiguration.update.mockImplementationOnce(async ({ data }: any) => { storedSettings = data.notificationSettings; return { senderEmail, notificationSettings: storedSettings }; });
+      prisma.emailNotification.create.mockResolvedValue({ id: 'test-mail-readiness' });
+      jest.spyOn(service as any, 'organizationConfig').mockResolvedValue({ provider: 'BREVO', apiKey: 'decrypted-key', senderEmail });
+      jest.spyOn(service, 'verifyConnection').mockResolvedValue({ verified: true, message: 'verified', checks: [] } as any);
+      jest.spyOn(service as any, 'deliver').mockResolvedValue({ provider: 'BREVO', providerMessageId: '<accepted-id>', providerStatus: 201 });
+
+      await expect(service.sendTest(admin, 'qa@example.test', 'brevo-readiness-0001')).resolves.toMatchObject({ accepted: true, delivered: false, provider: 'BREVO' });
+      await expect((service as any).assertDispatchReady(prisma, 'org-1')).resolves.toBeUndefined();
+      expect((storedSettings.__emailReadiness as Record<string, unknown>).testAcceptedAt).toEqual(expect.any(String));
+      expect((storedSettings.__emailReadiness as Record<string, unknown>).provider).toBe('BREVO');
+    } finally { if (previous === undefined) delete process.env.NODE_ENV; else process.env.NODE_ENV = previous; }
+  });
+
   it('blocks a test send when API auth and sender pass but domain authentication fails', async () => {
     jest.spyOn(service as any, 'organizationConfig').mockResolvedValue({ provider: 'BREVO', apiKey: 'api-secret', senderEmail: 'hrm@mail.appmyr.com' });
     jest.spyOn(service, 'verifyConnection').mockResolvedValue({ verified: false, message: 'Brevo could not find the requested sender domain.', checks: [

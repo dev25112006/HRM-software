@@ -3,6 +3,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import { getSubscriptionLifecycle } from '../auth/subscription-lifecycle';
 import { calculateBillingTotalMinor, calculateMonthlyTotalMinor, getConfiguredEmployeeLimit, getConfiguredUserLimit, getPerUserMonthlyFeeMinor } from './subscription-billing';
 import { findLatestPlanChange, parseScheduledDowngrade } from './scheduled-plan-change';
+import { billableEmployeeMembershipWhere } from '../services/plan-entitlement.service';
 
 @Injectable()
 export class SubscriptionsService {
@@ -26,7 +27,7 @@ export class SubscriptionsService {
     });
     const [billableUsers, employeeCount, organization] = await Promise.all([
       this.prisma.organizationMembership.count({ where: { organizationId: orgId, user: { deletedAt: null, platformRoleId: null } } }),
-      this.prisma.organizationMembership.count({ where: { organizationId: orgId, role: { key: 'employee' }, user: { deletedAt: null, platformRoleId: null, OR: [{ employeeProfiles: { none: { organizationId: orgId } } }, { employeeProfiles: { some: { organizationId: orgId, deletedAt: null, employmentStatus: { notIn: ['TERMINATED', 'RESIGNED', 'RETIRED', 'INACTIVE'] } } } }] } } }),
+      this.prisma.organizationMembership.count({ where: billableEmployeeMembershipWhere(orgId) }),
       this.prisma.organization.findUnique({ where: { id: orgId }, select: { settings: true } }),
     ]);
     const settings = organization?.settings && typeof organization.settings === 'object' && !Array.isArray(organization.settings)
@@ -107,7 +108,7 @@ export class SubscriptionsService {
       const registeredUsers = await tx.organizationMembership.count({ where: { organizationId: orgId, user: { deletedAt: null, platformRoleId: null } } });
       const seatLimit = getConfiguredUserLimit(target.entitlements);
       if (seatLimit !== null && registeredUsers > seatLimit) throw new BadRequestException(`This workspace has ${registeredUsers} registered users, above the ${target.name} limit of ${seatLimit}. Remove memberships before scheduling or renewing on this plan. No users or data will be deleted automatically.`);
-      const employeeCount = await tx.organizationMembership.count({ where: { organizationId: orgId, role: { key: 'employee' }, user: { deletedAt: null, platformRoleId: null, OR: [{ employeeProfiles: { none: { organizationId: orgId } } }, { employeeProfiles: { some: { organizationId: orgId, deletedAt: null, employmentStatus: { notIn: ['TERMINATED', 'RESIGNED', 'RETIRED', 'INACTIVE'] } } } }] } } });
+      const employeeCount = await tx.organizationMembership.count({ where: billableEmployeeMembershipWhere(orgId) });
       const employeeLimit = getConfiguredEmployeeLimit(target.entitlements);
       if (employeeLimit !== null && employeeCount > employeeLimit) throw new BadRequestException(`This workspace has ${employeeCount} employees, above the ${target.name} limit of ${employeeLimit}. Remove or deactivate employee records before scheduling or renewing on this plan.`);
       const previous = await findLatestPlanChange(tx, orgId, current.id);
@@ -170,7 +171,7 @@ export class SubscriptionsService {
     return Promise.all(subscriptions.map(async (subscription) => {
       const [registeredUsers, employees] = await Promise.all([
         this.prisma.organizationMembership.count({ where: { organizationId: subscription.organizationId, user: { deletedAt: null, platformRoleId: null } } }),
-        this.prisma.organizationMembership.count({ where: { organizationId: subscription.organizationId, role: { key: 'employee' }, user: { deletedAt: null, platformRoleId: null, OR: [{ employeeProfiles: { none: { organizationId: subscription.organizationId } } }, { employeeProfiles: { some: { organizationId: subscription.organizationId, deletedAt: null, employmentStatus: { notIn: ['TERMINATED', 'RESIGNED', 'RETIRED', 'INACTIVE'] } } } }] } } }),
+        this.prisma.organizationMembership.count({ where: billableEmployeeMembershipWhere(subscription.organizationId) }),
       ]);
       const entitlements = subscription.entitlements && typeof subscription.entitlements === 'object' && !Array.isArray(subscription.entitlements)
         ? subscription.entitlements as Record<string, unknown>

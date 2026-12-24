@@ -338,3 +338,25 @@ The prompt requests “16 requirements” but headings 2 through 16 enumerate 15
 | Validation and delivery | **IMPLEMENTATION COMMITTED AND PUSHED** | API tests: 101 suites / 1,136 tests passed; web tests passed; API and web typechecks passed; API and web production builds passed (85 static web pages); API lint 0 errors / 616 warnings; web lint 0 errors / 51 warnings. Product cleanup commit `6e73198e8f1c77f7ec76830f2c7a443346f7448a` is pushed to `staging-deploy-fix-20261212`. |
 
 **Phase 8 product cleanup: IMPLEMENTED LOCALLY, VALIDATED, COMMITTED AND PUSHED.** The full urgent request remains **INCOMPLETE** because production login P2022 has not been resolved or live-verified; the exact missing column and production migration state are unknown. No production database was accessed or changed.
+
+## Phase 9 final QA and customer readiness (2026-12-24)
+
+**Overall: INCOMPLETE / BLOCKED. CTO verdict: NOT CUSTOMER-READY.** Phase 9 adds local code consolidation and regression coverage but does not establish live customer readiness. Production P2022 remains unresolved and database-backed/live workflow verification is unavailable. See `PHASE_9_FINAL_QA_REPORT.md` for evidence and exact blockers.
+
+| Acceptance area | Phase 9 status | Evidence / remaining work |
+|---|---|---|
+| TESTQA discovery and safe cleanup | **BLOCKED** | Static source/config search in specified code paths found no matches; no local/staging/production database access, ownership graph or before/after counts. No deletion performed. |
+| Employee count and billing | **IMPLEMENTED; LIVE RECONCILIATION BLOCKED** | Centralized the existing approved billable-membership predicate across entitlement/subscription/platform/commerce and added regression coverage. Real tenant counts and all-module reconciliation unavailable; quantities/charges unchanged. |
+| Platform Admin / HR Admin / Employee QA | **BLOCKED** | Unit authorization tests pass; authorized role accounts and full positive/negative UI/API journeys unavailable. |
+| Payroll workflow | **IMPLEMENTED LOCALLY; E2E BLOCKED** | Unit suite passes; staging lifecycle, payslip and export evidence unavailable. |
+| Leave workflow | **IMPLEMENTED LOCALLY; E2E BLOCKED** | Unit suite passes; full approval/timezone/attendance/payroll journey unavailable. |
+| Email workflow | **IMPLEMENTED LOCALLY; LIVE DELIVERY BLOCKED** | Added accepted test-send readiness/dispatch regression and tests pass. Provider credentials, DNS and inbox delivery evidence unavailable. |
+| Reports and exports | **IMPLEMENTED LOCALLY; DATA COMPARISON BLOCKED** | Existing unit tests pass; parsed known-data exports against authorized UI/API results not verified. |
+| Responsive QA | **BLOCKED** | No browser target/server; six required viewport sizes and screenshots not run. |
+| Permission audit | **BLOCKED** | Unit checks pass; complete endpoint inventory and live IDOR/cross-tenant/revocation checks not run. |
+| Golden workflow | **BLOCKED** | No isolated staging tenant or authorized accounts. |
+| Production deployment and verification | **BLOCKED** | No Render access; production API health/login and deployed SHAs unknown. No deployment/migration performed. |
+| Defect closure | **PARTIAL** | Count predicate consolidation and email readiness regression implemented. P2022 remains P1 unresolved because production schema/log evidence is unavailable. |
+| Quality gates | **PARTIAL** | API tests 101 suites/1,138 pass; web 20 files/62 pass; API typecheck and lint pass (616 warnings). Integration, Prisma engine validation, browser E2E and production gates blocked. API build result recorded in Phase 9 report. |
+
+Do not mark Phase 9 complete or alter prior Phase 5–8 statuses until the report’s blocked acceptance evidence is obtained. The full report lists exact test commands, environment failures, prior statuses and closure criteria.

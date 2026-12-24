@@ -2,7 +2,7 @@
 import { OrganizationStatus, Prisma, SubscriptionStatus, PublicDemoRequestStatus } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { JwtPayload, hashPassword, randomToken, sha256 } from '../auth/crypto';
-import { PlanEntitlementService } from './plan-entitlement.service';
+import { PlanEntitlementService, billableEmployeeMembershipWhere } from './plan-entitlement.service';
 import { assertSellablePlan, validatePlanEntitlements } from './plan-configuration';
 import { findLatestPlanChange, parseScheduledDowngrade } from './scheduled-plan-change';
 import { CommerceService } from '../commerce/commerce.service';
@@ -190,7 +190,7 @@ export class PlatformService {
       const data = await Promise.all(organizations.map(async ({ tenantSubscription, ...organization }) => {
         if (!tenantSubscription) return { organization, subscription: null };
         const registeredUsers = await tx.organizationMembership.count({ where: { organizationId: organization.id, user: { deletedAt: null, platformRoleId: null } } });
-        const employeeCount = await tx.organizationMembership.count({ where: { organizationId: organization.id, role: { key: 'employee' }, user: { deletedAt: null, platformRoleId: null, OR: [{ employeeProfiles: { none: { organizationId: organization.id } } }, { employeeProfiles: { some: { organizationId: organization.id, deletedAt: null, employmentStatus: { notIn: ['TERMINATED', 'RESIGNED', 'RETIRED', 'INACTIVE'] } } } }] } } });
+        const employeeCount = await tx.organizationMembership.count({ where: billableEmployeeMembershipWhere(organization.id) });
         const entitlements = tenantSubscription.entitlements && typeof tenantSubscription.entitlements === 'object' && !Array.isArray(tenantSubscription.entitlements)
           ? tenantSubscription.entitlements as Record<string, unknown>
           : tenantSubscription.plan.entitlements && typeof tenantSubscription.plan.entitlements === 'object' && !Array.isArray(tenantSubscription.plan.entitlements)
