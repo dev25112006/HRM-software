@@ -6,6 +6,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import { PlanEntitlementService } from '../services/plan-entitlement.service';
 import { CommerceService } from '../commerce/commerce.service';
 import { EmailService } from '../email/email.service';
+import { verifyPassword } from '../auth/crypto';
 
 describe('EmployeesService', () => {
   let service: EmployeesService;
@@ -445,6 +446,22 @@ describe('EmployeesService', () => {
 
     await expect(service.create(user, createDto)).rejects.toThrow('db fail');
     expect(prisma.auditLog.create).not.toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ action: 'employee.create' }) }));
+  });
+
+  it('creates a secure active login account and skips invitation when the admin provisions a password', async () => {
+    const password = 'a-unique-secure-password-123';
+    await service.create(user, { ...createDto, initialPassword: password, confirmPassword: password });
+    const data = prisma.user.create.mock.calls[0][0].data;
+    expect(data).toMatchObject({ isActive: true, emailVerified: true, email: 'john@example.com' });
+    expect(data.passwordHash).not.toBe(password);
+    expect(verifyPassword(password, data.passwordHash)).toBe(true);
+    expect(prisma.organizationInvitation.create).not.toHaveBeenCalled();
+  });
+
+  it('rejects mismatched admin-provisioned passwords before writing records', async () => {
+    await expect(service.create(user, { ...createDto, initialPassword: 'a-secure-password-123', confirmPassword: 'a-different-password-456' })).rejects.toThrow('PASSWORDS_DO_NOT_MATCH');
+    expect(prisma.user.create).not.toHaveBeenCalled();
+    expect(prisma.employeeProfile.create).not.toHaveBeenCalled();
   });
 
   it('rejects a pending existing account rather than creating a duplicate login', async () => {

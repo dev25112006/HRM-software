@@ -9,6 +9,7 @@ import { formatCurrency } from '@/lib/currency';
 import { resolveReportSection } from './report-navigation';
 import { ReportVisualizations } from './ReportVisualizations';
 import { formatReportValue } from './report-format.mjs';
+import { basicReportSections } from './report-plan-sections';
 
 type Row = Record<string, unknown>;
 type ReportPayload = Record<string, unknown>;
@@ -128,7 +129,7 @@ const CATEGORY_ICONS: Record<string, typeof Users> = {
   onboarding: Users, documents: FileText,
 };
 const STATUS_FILTERS: Record<string, string[]> = { workforce: ['ACTIVE', 'LEAVE_WITHOUT_PAY', 'TERMINATED', 'RESIGNED', 'RETIRED'], attendance: ['PRESENT', 'LATE', 'ABSENT', 'ON_LEAVE', 'HALF_DAY', 'EARLY_LEAVE'], leave: ['PENDING', 'APPROVED', 'REJECTED', 'CANCELLED'], payroll: ['DRAFT', 'CALCULATED', 'REVIEWED', 'APPROVED', 'FINALIZED'], documents: ['SUBMITTED', 'UNDER_REVIEW', 'APPROVED', 'REJECTED', 'RESUBMISSION_REQUIRED'], vendors: ['ACTIVE', 'PENDING', 'ON_HOLD', 'INACTIVE'], projects: ['TODO', 'IN_PROGRESS', 'IN_REVIEW', 'BLOCKED', 'COMPLETED'], assets: ['AVAILABLE', 'ASSIGNED', 'UNDER_MAINTENANCE', 'RETIRED'], helpdesk: ['OPEN', 'PENDING', 'RESOLVED', 'CLOSED'], training: ['ASSIGNED', 'IN_PROGRESS', 'COMPLETED'], onboarding: ['PENDING_APPROVAL', 'IN_PROGRESS', 'COMPLETED', 'CANCELLED'] };
-const PATHS: Record<string, string> = { overview: '/reports/overview', personal: '/reports/personal', workforce: '/reports/workforce', attendance: '/reports/attendance', leave: '/reports/leave', payroll: '/reports/payroll', recruitment: '/reports/recruitment', documents: '/reports/documents', vendors: '/reports/vendors', platform: '/reports/platform' };
+const PATHS: Record<string, string> = { overview: '/reports/basic-overview', personal: '/reports/personal', workforce: '/reports/workforce', attendance: '/reports/attendance', leave: '/reports/leave', payroll: '/reports/payroll', recruitment: '/reports/recruitment', documents: '/reports/documents', vendors: '/reports/vendors', platform: '/reports/platform' };
 Object.assign(PATHS, { projects: '/reports/projects', assets: '/reports/assets', helpdesk: '/reports/helpdesk', training: '/reports/training', onboarding: '/reports/onboarding' });
 const text = formatReportValue;
 const reportMoney = (row: Row, field: string): string => {
@@ -273,9 +274,9 @@ export default function ReportsDashboard({ initialSection = 'overview' }: { init
       const data = await res.json() as ReportPayload;
       setPayload(data);
       if (desired === 'overview') {
-        setSections(['overview', ...Object.keys((data.sections as ReportPayload | undefined) ?? {})]);
+        setSections(Object.keys((data.sections as ReportPayload | undefined) ?? {}));
       }
-      else if (activeModules !== null && !activeModules.includes('advanced-analytics')) setSections(['attendance', 'leave', 'payroll', 'recruitment']);
+      else if (activeModules !== null && !activeModules.includes('advanced-analytics')) setSections(basicReportSections(activeModules));
       else if (desired === 'personal' || desired === 'platform') setSections([desired]);
       setActive(desired);
     } catch (err) {

@@ -2,7 +2,6 @@ import { CanActivate, ExecutionContext, ForbiddenException, Injectable } from '@
 import { PrismaService } from '../prisma/prisma.service';
 import { getSubscriptionLifecycle } from './subscription-lifecycle';
 import { PLAN_MODULES } from '../platform/plan-configuration';
-import { isPlan2SalesEnabled } from '../commerce/approved-pricing';
 
 const RESTRICTED_MODULES = new Set([
   'payroll', 'recruitment', 'training-development', 'asset-management', 'vendors', 'projects',
@@ -72,11 +71,8 @@ export class SubscriptionAccessGuard implements CanActivate {
     const requestedRestrictedFeature = module?.key && RESTRICTED_MODULES.has(module.key)
       ? module.key
       : reportFeatureByPath[path];
-    const planTwoBlocked = planKey === 'enterprise' && !isPlan2SalesEnabled();
-    if (requestedRestrictedFeature && (planOne || planTwoBlocked)) {
-      const message = planTwoBlocked
-        ? `${requestedRestrictedFeature} is blocked until Plan 2 receives owner clearance.`
-        : `${requestedRestrictedFeature} is not included in the Essential plan.`;
+    if (requestedRestrictedFeature && planOne) {
+      const message = `${requestedRestrictedFeature} is not included in the Professional plan.`;
       throw new ForbiddenException({ code: 'PLAN_FEATURE_UNAVAILABLE', feature: requestedRestrictedFeature, message });
     }
 

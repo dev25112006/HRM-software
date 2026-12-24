@@ -149,6 +149,19 @@ describe('ReportsService access boundaries', () => {
     expect(result.sections).not.toHaveProperty('projects');
   });
 
+  it('serves a basic overview without invoking advanced overview sections', async () => {
+    prisma.organizationMembership.findFirst.mockResolvedValue({ role: { key: 'hr_manager', permissions: [{ permission: { key: 'reports.view' } }, { permission: { key: 'employees.view' } }] } });
+    prisma.tenantSubscription.findUnique.mockResolvedValue({ entitlements: { modules: ['employees', 'attendance', 'leave', 'reports'] }, plan: { key: 'professional', entitlements: null } });
+    prisma.employeeProfile.count.mockResolvedValue(0);
+    prisma.employeeProfile.groupBy.mockResolvedValue([]);
+    prisma.employeeProfile.findMany.mockResolvedValue([]);
+    prisma.employmentRecord.count.mockResolvedValue(0);
+    const result = await service.basicOverview({ ...actor, role: 'hr_manager', permissions: ['reports.view', 'employees.view'] }, {});
+    expect(Object.keys(result.sections)).toEqual(['workforce']);
+    expect(result.sections).not.toHaveProperty('payroll');
+    expect(result.sections).not.toHaveProperty('recruitment');
+  });
+
   it('serves only permission-authorized report sections within the active organization', async () => {
     prisma.organizationMembership.findFirst.mockResolvedValue({ role: { key: 'hr_manager', permissions: [
       { permission: { key: 'reports.view' } }, { permission: { key: 'employees.view' } },

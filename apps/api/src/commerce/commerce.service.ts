@@ -231,7 +231,7 @@ export class CommerceService implements OnModuleInit, OnModuleDestroy {
       minimumEmployees: 10,
       taxInclusive: true,
       plan2PurchaseAvailable: isPlan2SalesEnabled(),
-      plans: plans.map((plan) => ({ key: plan, name: plan === 'essential' ? 'Essential' : 'Complete + AI Reports', purchaseAvailable: plan === 'essential' || isPlan2SalesEnabled(), pricing: regions.flatMap((region) => cycles.flatMap((cycle) => {
+      plans: plans.map((plan) => ({ key: plan, name: plan === 'essential' ? 'Professional' : 'Enterprise', purchaseAvailable: plan === 'essential' || isPlan2SalesEnabled(), pricing: regions.flatMap((region) => cycles.flatMap((cycle) => {
         try {
           const price = getApprovedPrice(plan, region, cycle);
           const total = calculateApprovedTotal(plan, region, cycle, 10);

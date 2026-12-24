@@ -119,6 +119,25 @@ export class ReportsService {
     return { scope: 'organization', organizationId: ctx.organizationId, organizationName: organization?.name ?? 'Organization', generatedAt: new Date(), range: this.range(query), sections: Object.fromEntries(results) };
   }
 
+  async basicOverview(actor: Actor, query: ReportQueryDto) {
+    const ctx = await this.context(actor);
+    if (ctx.roleKey === 'employee') throw new ForbiddenException('Use personal reports');
+    if (ctx.roleKey !== 'org_admin' && !ctx.permissions.includes('reports.view')) throw new ForbiddenException('Missing reports.view permission');
+    const subscription = await this.prisma.tenantSubscription.findUnique({ where: { organizationId: ctx.organizationId }, include: { plan: { select: { key: true, entitlements: true } } } });
+    const catalog = subscription?.plan.entitlements && typeof subscription.plan.entitlements === 'object' && !Array.isArray(subscription.plan.entitlements) ? subscription.plan.entitlements as Record<string, unknown> : {};
+    const snapshot = subscription?.entitlements && typeof subscription.entitlements === 'object' && !Array.isArray(subscription.entitlements) ? subscription.entitlements as Record<string, unknown> : {};
+    const modules = Array.isArray(snapshot.modules) ? snapshot.modules : catalog.modules;
+    const basicSections = ['workforce', 'attendance', 'leave', 'documents', 'helpdesk', 'onboarding'];
+    const moduleBySection: Record<string, string> = { workforce: 'employees', attendance: 'attendance', leave: 'leave', documents: 'documents', helpdesk: 'employee-helpdesk', onboarding: 'onboarding-offboarding' };
+    const available = basicSections.filter((section) => {
+      if (ctx.roleKey !== 'org_admin' && !ctx.permissions.includes(PERMISSION[section]!)) return false;
+      return !Array.isArray(modules) || modules.some((module) => moduleBySection[section] === module || (section === 'helpdesk' && module === 'helpdesk'));
+    });
+    const results = await Promise.all(available.map(async (section) => [section, await this.section(actor, section, query)] as const));
+    const organization = await this.prisma.organization.findFirst({ where: { id: ctx.organizationId, deletedAt: null }, select: { name: true } });
+    return { scope: 'organization', organizationId: ctx.organizationId, organizationName: organization?.name ?? 'Organization', generatedAt: new Date(), range: this.range(query), sections: Object.fromEntries(results) };
+  }
+
   private section(actor: Actor, section: string, query: ReportQueryDto) {
     switch (section) {
       case 'workforce': return this.workforce(actor, query);

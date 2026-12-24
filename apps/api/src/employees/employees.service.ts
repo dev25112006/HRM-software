@@ -16,7 +16,7 @@ import { UpdateEmployeeDto } from "./dto/update-employee.dto";
 import { UpdateStatusDto } from "./dto/update-status.dto";
 import { UpdateOwnProfileDto } from "./dto/update-own-profile.dto";
 import { QueryEmployeesDto } from "./dto/query-employees.dto";
-import { JwtPayload } from "../auth/crypto";
+import { JwtPayload, hashPassword } from "../auth/crypto";
 import { plainToInstance } from "class-transformer";
 import { validate } from "class-validator";
 import { parseEmployeeFile } from "./csv-import";
@@ -1104,6 +1104,7 @@ export class EmployeesService {
   }
 
   async create(user: JwtPayload, dto: CreateEmployeeDto, requestId?: string) {
+    if (Boolean(dto.initialPassword) !== Boolean(dto.confirmPassword) || (dto.initialPassword && dto.initialPassword !== dto.confirmPassword)) throw new BadRequestException('PASSWORDS_DO_NOT_MATCH');
     const orgId = this.getOrgId(user);
     const email = dto.workEmail.trim().toLowerCase();
     const transactionInvocationStartedAt = performance.now();
@@ -1425,8 +1426,9 @@ export class EmployeesService {
                             firstName: dto.firstName,
                             lastName: dto.lastName,
                             phone: dto.phone,
-                            isActive: false,
-                            emailVerified: false,
+                            isActive: Boolean(dto.initialPassword),
+                            emailVerified: Boolean(dto.initialPassword),
+                            passwordHash: dto.initialPassword ? hashPassword(dto.initialPassword) : null,
                           },
                           select: {
                             id: true,
@@ -1453,7 +1455,7 @@ export class EmployeesService {
                       }),
                     );
                   else recordProvisioningReuse("existing_membership_reuse");
-                  const activationToken = existingUser ? null : randomToken();
+                  const activationToken = existingUser || dto.initialPassword ? null : randomToken();
                   const createdInvitation = activationToken
                     ? await runProvisioningOperation(
                         "invitation_creation",

@@ -432,7 +432,9 @@ export function AppShell({
                         : lifecyclePlanDenied
                           ? lifecycleEntitlementError || 'Onboarding & Offboarding requires an active Enterprise subscription with the employee-management entitlement.'
                           : planDenied
-                            ? 'This feature is not included in your current plan. Upgrade to Enterprise to unlock it.'
+                            ? pathname.startsWith('/payroll') && user?.subscriptionPlanKey?.toLowerCase() === 'enterprise'
+                              ? 'Payroll access is awaiting global Plan 2 availability. Contact your platform administrator; reloading will not change this status.'
+                              : 'This feature is not included in your current plan. Upgrade to Enterprise to unlock it.'
                             : 'Your organization role does not have permission to open this module.'}
                   </p>
                   {(planDenied || engagementPlanDenied) && user && (user.role === 'org_admin' || user.permissions.includes('subscriptions.billing.manage')) && <button type="button" onClick={() => router.push('/subscription')} className="mt-4 rounded-lg bg-blue-700 px-4 py-2 text-sm font-semibold text-white">View subscription</button>}

@@ -18,6 +18,7 @@ export class ReportsController {
   constructor(private readonly reports: ReportsService, private readonly employees: EmployeesService) {}
 
   @Get('filter-options') filterOptions(@Req() req: AuthenticatedRequest, @Query() query: ReportQueryDto) { return this.reports.filterOptions(req.user as JwtPayload, query); }
+  @Get('basic-overview') basicOverview(@Req() req: AuthenticatedRequest, @Query() query: ReportQueryDto) { return this.reports.basicOverview(req.user as JwtPayload, query); }
   @Get('overview') overview(@Req() req: AuthenticatedRequest, @Query() query: ReportQueryDto) { return this.reports.overview(req.user as JwtPayload, query); }
   @Get('personal') personal(@Req() req: AuthenticatedRequest, @Query() query: ReportQueryDto) { return this.reports.personal(req.user as JwtPayload, query); }
   @Get('workforce') workforce(@Req() req: AuthenticatedRequest, @Query() query: ReportQueryDto) { return this.reports.workforce(req.user as JwtPayload, query); }

@@ -36,6 +36,25 @@ describe('SubscriptionAccessGuard', () => {
     await expect(guard.canActivate(context('/payroll/periods', 'org-1'))).rejects.toThrow(ForbiddenException);
   });
 
+  it.each([
+    ['professional', false, false], ['enterprise', false, true], ['enterprise', true, true], ['professional', true, false],
+  ])('%s payroll entitlement is independent from global sales clearance (%s)', async (planKey, clearance, allowed) => {
+    process.env.PLAN_2_SALES_ENABLED = String(clearance);
+    const prisma = { tenantSubscription: { findUnique: jest.fn().mockResolvedValue({ status: 'ACTIVE', endsAt: null, trialEndsAt: null, entitlements: { modules: planKey === 'enterprise' ? ['payroll'] : ['employees', 'reports'] }, plan: { key: planKey, entitlements: { modules: planKey === 'enterprise' ? ['payroll'] : ['employees', 'reports'] } } }) } };
+    const guard = new SubscriptionAccessGuard(prisma as never);
+    if (allowed) await expect(guard.canActivate(context('/payroll/periods', 'org-1'))).resolves.toBe(true);
+    else await expect(guard.canActivate(context('/payroll/periods', 'org-1'))).rejects.toMatchObject({ response: expect.objectContaining({ feature: 'payroll' }) });
+  });
+
+  it('allows Professional basic reports but keeps advanced overview and payroll reports blocked', async () => {
+    process.env.PLAN_2_SALES_ENABLED = 'false';
+    const prisma = { tenantSubscription: { findUnique: jest.fn().mockResolvedValue({ status: 'ACTIVE', endsAt: null, trialEndsAt: null, entitlements: { modules: ['reports', 'employees', 'attendance', 'leave'] }, plan: { key: 'professional', entitlements: null } }) } };
+    const guard = new SubscriptionAccessGuard(prisma as never);
+    await expect(guard.canActivate(context('/reports/basic-overview', 'org-1'))).resolves.toBe(true);
+    await expect(guard.canActivate(context('/reports/overview', 'org-1'))).rejects.toMatchObject({ response: expect.objectContaining({ feature: 'advanced-analytics' }) });
+    await expect(guard.canActivate(context('/reports/payroll', 'org-1'))).rejects.toMatchObject({ response: expect.objectContaining({ feature: 'payroll' }) });
+  });
+
   it('allows Enterprise Projects and Tasks only when the projects entitlement is present', async () => {
     const entitledPrisma = { tenantSubscription: { findUnique: jest.fn().mockResolvedValue({ status: 'ACTIVE', endsAt: null, trialEndsAt: null, entitlements: { modules: ['projects'] }, plan: { entitlements: { modules: ['projects'] } } }) } };
     const entitledGuard = new SubscriptionAccessGuard(entitledPrisma as never);
@@ -131,11 +150,11 @@ describe('SubscriptionAccessGuard', () => {
     await expect(guard.canActivate(context(path, 'org-professional'))).rejects.toMatchObject({ response: expect.objectContaining({ code: 'PLAN_FEATURE_UNAVAILABLE', feature }) });
   });
 
-  it('blocks Plan 2 restricted features while the owner sales gate is closed', async () => {
+  it('allows already-entitled Enterprise features while the Plan 2 sales gate is closed', async () => {
     delete process.env.PLAN_2_SALES_ENABLED;
     const prisma = { tenantSubscription: { findUnique: jest.fn().mockResolvedValue({ status: 'ACTIVE', endsAt: null, trialEndsAt: null, entitlements: { modules: ['payroll'] }, plan: { key: 'enterprise', entitlements: { modules: ['payroll'] } } }) } };
     const guard = new SubscriptionAccessGuard(prisma as never);
-    await expect(guard.canActivate(context('/payroll/periods', 'org-enterprise'))).rejects.toMatchObject({ response: expect.objectContaining({ feature: 'payroll' }) });
+    await expect(guard.canActivate(context('/payroll/periods', 'org-enterprise'))).resolves.toBe(true);
   });
 
   it.each([

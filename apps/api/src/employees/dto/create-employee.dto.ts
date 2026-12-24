@@ -7,6 +7,7 @@ import {
   IsUUID,
   Matches,
   MaxLength,
+  MinLength,
   ValidateNested,
 } from 'class-validator';
 import { Type } from 'class-transformer';
@@ -32,6 +33,18 @@ export class CreateEmployeeDto {
   @IsEmail()
   @MaxLength(254)
   workEmail!: string;
+
+  @IsOptional()
+  @IsString()
+  @MinLength(12)
+  @MaxLength(1024)
+  initialPassword?: string;
+
+  @IsOptional()
+  @IsString()
+  @MinLength(12)
+  @MaxLength(1024)
+  confirmPassword?: string;
 
   @IsOptional()
   @IsEmail()

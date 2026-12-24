@@ -298,6 +298,9 @@ function Field({
 export function EmployeeForm({ mode, initial, onSave, onCancel }: EmployeeFormProps) {
   const router = useRouter();
   const [form, setForm] = useState<FormValues>(() => mode === 'edit' && initial ? formValuesFromEmployee(initial) : { ...EMPTY_VALUES, hireDate: todayInput() });
+  const [initialPassword, setInitialPassword] = useState('');
+  const [confirmInitialPassword, setConfirmInitialPassword] = useState('');
+  const [showInitialPassword, setShowInitialPassword] = useState(false);
   const [photoReference, setPhotoReference] = useState<string | null>(initial?.user.avatarUrl ?? null);
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [saving, setSaving] = useState(false);
@@ -462,12 +465,15 @@ export function EmployeeForm({ mode, initial, onSave, onCancel }: EmployeeFormPr
       return;
     }
 
-    setSaving(true);
     setSubmitError(null);
+    if (mode === 'create' && initialPassword && initialPassword.length < 12) { setSubmitError('Initial password must be at least 12 characters.'); return; }
+    if (mode === 'create' && initialPassword !== confirmInitialPassword) { setSubmitError('Passwords do not match.'); return; }
+    setSaving(true);
     const payload = {
       firstName: form.firstName.trim(),
       lastName: form.lastName.trim(),
       workEmail: form.workEmail.trim(),
+      ...(mode === 'create' && initialPassword ? { initialPassword, confirmPassword: confirmInitialPassword } : {}),
       personalEmail: form.personalEmail.trim() || null,
       phone: form.phone.trim() || undefined,
       employeeId: mode === 'create' ? form.employeeId.trim() || undefined : undefined,
@@ -836,6 +842,7 @@ export function EmployeeForm({ mode, initial, onSave, onCancel }: EmployeeFormPr
         </div>
       </div>
 
+      {mode === 'create' && <section className="rounded-xl border border-border bg-card p-4"><h2 className="font-semibold">Login account (optional)</h2><p className="mt-1 text-sm text-muted-foreground">Set an initial password to activate the login account immediately. Leave blank to use the invitation activation flow.</p><div className="mt-3 grid gap-3 sm:grid-cols-2"><label className="text-sm">Initial password<input autoComplete="new-password" type={showInitialPassword ? 'text' : 'password'} minLength={12} value={initialPassword} onChange={(event) => setInitialPassword(event.target.value)} className="mt-1 block w-full rounded-lg border border-input bg-background px-3 py-2"/><span className="mt-1 block text-xs text-muted-foreground">At least 12 characters.</span></label><label className="text-sm">Confirm password<input autoComplete="new-password" type={showInitialPassword ? 'text' : 'password'} minLength={12} value={confirmInitialPassword} onChange={(event) => setConfirmInitialPassword(event.target.value)} className="mt-1 block w-full rounded-lg border border-input bg-background px-3 py-2"/></label></div><button type="button" onClick={() => setShowInitialPassword((visible) => !visible)} className="mt-2 text-xs font-medium text-primary">{showInitialPassword ? 'Hide passwords' : 'Show passwords'}</button></section>}
       {referenceError && <div className="rounded-xl border border-danger/20 bg-danger/5 px-4 py-3 text-sm text-danger" role="alert">Failed to load employee reference data: {referenceError}</div>}
       {createdEmployee && <div role="status" className="space-y-3 rounded-lg border border-emerald-300 bg-emerald-50 p-4 text-sm text-emerald-900"><div><p className="font-semibold">Employee created successfully.</p><p className="mt-1">{createdEmployee.employeeId} · {createdEmployee.user.firstName} {createdEmployee.user.lastName} has been added to this organization.</p></div>{invitationDelivery && <p>{invitationDelivery === 'QUEUED' ? 'The account activation invitation was queued for delivery.' : invitationDelivery === 'SENT' ? 'The account activation invitation was sent.' : invitationDelivery === 'EXISTING_ACCOUNT_LINKED' ? 'The employee was linked to an existing People Pilot account.' : 'Invitation delivery failed. An administrator can retry it from Manage Account Access.'}</p>}<Button type="button" variant="outline" onClick={() => router.push('/employees')}>View employee directory</Button></div>}
       {submitError && <div className="rounded-xl border border-danger/20 bg-danger/5 px-4 py-3 text-sm text-danger" role="alert">{submitError}</div>}
