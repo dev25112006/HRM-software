@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { registerHooks } from 'node:module';
 import test from 'node:test';
-import { apiFetch, invalidateAuthRequests, refreshSession, resolveApiRequestPath } from './http.ts';
+import { apiFetch, invalidateAuthRequests, refreshSession, resolveApiRequestPath, setApiCacheScope } from './http.ts';
 
 registerHooks({
   resolve(specifier, context, nextResolve) {
@@ -19,6 +19,61 @@ test('private image API URLs strip the configured API base path exactly once', (
   assert.equal(resolveApiRequestPath('https://web.example.test/api-backend/settings/organization/logo?size=small', 'https://web.example.test/api-backend'), '/settings/organization/logo?size=small');
   assert.equal(resolveApiRequestPath('/settings/organization/logo', 'https://web.example.test/api-backend'), '/settings/organization/logo');
   assert.equal(resolveApiRequestPath('https://cdn.example.test/photo.jpg', 'https://web.example.test/api-backend'), null);
+});
+
+test('reference GET responses are reused within one authenticated scope', async () => {
+  const originalFetch = globalThis.fetch;
+  let calls = 0;
+  setApiCacheScope('user-a:org-a:org_admin:employees.view');
+  globalThis.fetch = async () => { calls += 1; return Response.json([{ id: 'dept-a', name: 'Operations' }]); };
+  try {
+    const first = await apiFetch('/employees/departments');
+    const second = await apiFetch('/employees/departments');
+    assert.deepEqual(await first.json(), [{ id: 'dept-a', name: 'Operations' }]);
+    assert.deepEqual(await second.json(), [{ id: 'dept-a', name: 'Operations' }]);
+    assert.equal(calls, 1);
+  } finally {
+    globalThis.fetch = originalFetch;
+    invalidateAuthRequests();
+  }
+});
+
+test('reference cache is isolated by authenticated scope and bypassed for no-store requests', async () => {
+  const originalFetch = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = async () => { calls += 1; return Response.json([{ call: calls }]); };
+  try {
+    setApiCacheScope('user-a:org-a:org_admin:employees.view');
+    await apiFetch('/employees/branches');
+    setApiCacheScope('user-b:org-a:employee:employees.view');
+    await apiFetch('/employees/branches');
+    await apiFetch('/employees/branches', { cache: 'no-store' });
+    assert.equal(calls, 3);
+  } finally {
+    globalThis.fetch = originalFetch;
+    invalidateAuthRequests();
+  }
+});
+
+test('a successful mutation invalidates cached reference responses', async () => {
+  const originalFetch = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = async (_url, init) => {
+    if (init?.method === 'POST') return new Response(null, { status: 204 });
+    calls += 1;
+    return Response.json([{ call: calls }]);
+  };
+  try {
+    setApiCacheScope('user-a:org-a:org_admin:employees.view');
+    await apiFetch('/employees/departments');
+    await apiFetch('/employees/departments');
+    await apiFetch('/employees/profile-options', { method: 'POST' });
+    await apiFetch('/employees/departments');
+    assert.equal(calls, 2);
+  } finally {
+    globalThis.fetch = originalFetch;
+    invalidateAuthRequests();
+  }
 });
 
 test('concurrent session checks share one /auth/me request', async () => {

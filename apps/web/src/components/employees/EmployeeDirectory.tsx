@@ -294,9 +294,10 @@ export default function EmployeeDirectory() {
         }
       />
 
-      {error && (
+      {error && data.length === 0 && (
         <ErrorState title="Unable to load employees" description={error} onRetry={load} className="max-w-md mx-auto" />
       )}
+      {error && data.length > 0 && <div className="rounded-xl border border-danger/20 bg-danger/5 px-4 py-3 text-sm text-danger" role="alert">Refresh failed: {error} <button type="button" className="ml-2 font-semibold underline" onClick={() => void load()}>Retry</button></div>}
 
       {statusActionError && (
         <div className="rounded-xl border border-danger/20 bg-danger/5 px-4 py-3 text-sm text-danger" role="alert">
@@ -317,13 +318,13 @@ export default function EmployeeDirectory() {
         </div>
       )}
 
-      {loading && !error && (
+      {loading && !error && data.length === 0 && (
         <div className="rounded-xl border border-border bg-card px-4 py-8 text-center text-sm text-muted-foreground" role="status" aria-live="polite">
           Loading employees…
         </div>
       )}
 
-      {!loading && !error && (
+      {(!loading || data.length > 0) && (!error || data.length > 0) && (
         <>
           <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
             {[

@@ -32,11 +32,37 @@ let authMutationQueue: Promise<void> = Promise.resolve();
 let authMutationCount = 0;
 let redirectingToLogin = false;
 const inFlightGets = new Map<string, Promise<Response>>();
+const responseCache = new Map<string, { response: Response; expiresAt: number }>();
+let apiCacheScope = 'unresolved-session';
+// Keep permission-scoped browser data shorter-lived than the authoritative
+// session cache; no sensitive employee/payroll responses are admitted here.
+const API_REFERENCE_CACHE_TTL_MS = 15_000;
+
+function referenceCacheTtl(path: string): number {
+  const pathname = path.split('?', 1)[0] ?? path;
+  return /^\/employees\/(?:departments|branches|designations|profile-options)$/.test(pathname)
+    || pathname === '/attendance/shifts'
+    || pathname === '/documents/types'
+    ? API_REFERENCE_CACHE_TTL_MS
+    : 0;
+}
+
+export function setApiCacheScope(scope: string | null) {
+  const nextScope = scope ?? 'unresolved-session';
+  if (nextScope === apiCacheScope) return;
+  apiCacheScope = nextScope;
+  responseCache.clear();
+}
+
+export function invalidateApiResponseCache() {
+  responseCache.clear();
+}
 
 /** Fence cached/in-flight requests when this browser changes authenticated identity. */
 export function invalidateAuthRequests() {
   authRequestGeneration += 1;
   inFlightGets.clear();
+  responseCache.clear();
   refreshController?.abort();
   refreshController = null;
   refreshPromise = null;
@@ -151,15 +177,20 @@ export async function apiFetch(path: string, init: RequestInit = {}, retry = tru
   }
   const normalizedPath = path.replace(/^(?:\/api-backend)+(\/|$)/, '$1');
   const url = `${API_BASE_URL}${normalizedPath}`;
+  const isGet = (init.method?.toUpperCase() ?? 'GET') === 'GET';
+  const cacheTtl = isGet && init.cache !== 'no-store' ? referenceCacheTtl(normalizedPath) : 0;
   const headers = new Headers(init.headers);
   const request: RequestInit = {
     ...init,
     credentials: 'include',
     headers,
   };
-  const res = request.method?.toUpperCase() === 'GET' || !request.method
-    ? await fetchGetOnce(url, request)
-    : await fetch(url, request);
+  const cacheKey = `${requestGeneration}\n${apiCacheScope}\n${url}\n${request.credentials ?? 'include'}\n${[...headers.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([key, value]) => `${key}:${value}`).join('\n')}`;
+  const cached = cacheTtl ? responseCache.get(cacheKey) : undefined;
+  if (cached && cached.expiresAt > Date.now()) return cached.response.clone();
+  if (cached) responseCache.delete(cacheKey);
+
+  const res = isGet ? await fetchGetOnce(url, request) : await fetch(url, request);
 
   if (requestGeneration !== authRequestGeneration) {
     if (request.method?.toUpperCase() === 'GET' || !request.method) return apiFetch(path, init, retry);
@@ -175,6 +206,15 @@ export async function apiFetch(path: string, init: RequestInit = {}, retry = tru
     if (refreshOutcome !== 'unauthorized' || requestGeneration !== authRequestGeneration) return res;
     const cleared = await clearAuthSession(requestGeneration);
     if (cleared && !NO_REDIRECT_PATHS.some((prefix) => path.startsWith(prefix))) redirectToLogin();
+  }
+
+  if (cacheTtl && res.ok && requestGeneration === authRequestGeneration) {
+    responseCache.set(cacheKey, { response: res.clone(), expiresAt: Date.now() + cacheTtl });
+    while (responseCache.size > 100) responseCache.delete(responseCache.keys().next().value!);
+  } else if (!isGet) {
+    // Mutation effects cross module boundaries, so clear the small reference cache
+    // conservatively until endpoint-specific invalidation contracts exist.
+    invalidateApiResponseCache();
   }
 
   return res;

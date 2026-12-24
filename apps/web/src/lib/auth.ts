@@ -1,4 +1,4 @@
-import { API_BASE_URL, apiFetch, clearAuthSession, invalidateAuthRequests, runAuthMutation } from '@/lib/http';
+import { API_BASE_URL, apiFetch, clearAuthSession, invalidateAuthRequests, runAuthMutation, setApiCacheScope } from '@/lib/http';
 import { createLoginRequestPayload, LoginRequestValidationError, REMEMBER_ME_DEFAULT } from '@/lib/login-request';
 import { readFreshSessionCache, SESSION_CACHE_TTL_MS } from './session-cache';
 
@@ -62,7 +62,10 @@ let meRequest: Promise<AuthUser> | null = null;
 let meCacheGeneration = 0;
 
 function cacheAuthUser(user: AuthUser, generation = meCacheGeneration): AuthUser {
-  if (generation === meCacheGeneration) cachedMe = { user, expiresAt: Date.now() + SESSION_CACHE_TTL_MS };
+  if (generation === meCacheGeneration) {
+    cachedMe = { user, expiresAt: Date.now() + SESSION_CACHE_TTL_MS };
+    setApiCacheScope(`${user.id}:${user.organization?.id ?? 'platform'}:${user.role ?? 'none'}:${[...user.permissions].sort().join(',')}`);
+  }
   return user;
 }
 
@@ -75,6 +78,7 @@ function clearMeCache() {
   meCacheGeneration += 1;
   cachedMe = null;
   meRequest = null;
+  setApiCacheScope(null);
   invalidateAuthRequests();
   return meCacheGeneration;
 }
