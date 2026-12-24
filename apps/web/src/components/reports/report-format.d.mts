@@ -1,1 +1,1 @@
-export function formatReportValue(value: unknown): string;
+export function formatReportValue(value: unknown, field?: string): string;

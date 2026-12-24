@@ -16,15 +16,26 @@ type Context = { organizationId: string; roleKey: string; permissions: string[] 
 type AttendanceReportHistory = { date: Date; status: string; lateMinutes: number; checkInAt: Date | null; checkOutAt: Date | null; invalidRecord: boolean; actualWorkMinutes: number | null; employeeProfile: { employeeId: string; designation: { name: string } | null; user: { firstName: string; lastName: string } } };
 const reportCell = (value: unknown): string => {
   if (value == null) return '';
-  if (value instanceof Date) return value.toISOString();
+  if (value instanceof Date) return value.toISOString().slice(0, 10);
   if (Array.isArray(value)) return value.map(reportCell).join('; ');
-  if (typeof value === 'object') return Object.entries(value as Record<string, unknown>).map(([key, child]) => `${key}: ${reportCell(child)}`).join('; ');
+  if (typeof value === 'object') {
+    const record = value as Record<string, unknown>;
+    const firstName = typeof record.firstName === 'string' ? record.firstName.trim() : '';
+    const lastName = typeof record.lastName === 'string' ? record.lastName.trim() : '';
+    if (firstName || lastName) return [firstName, lastName].filter(Boolean).join(' ');
+    return Object.values(record).map(reportCell).filter(Boolean).join('; ');
+  }
   return String(value);
 };
 const PERMISSION: Record<string, string> = {
   workforce: 'employees.view', attendance: 'attendance.view', leave: 'leave.view', payroll: 'payroll.view',
   recruitment: 'recruitment.view.dashboard', documents: 'documents.view', vendors: 'vendors.view',
   projects: 'projects.view', assets: 'assets.manage', helpdesk: 'helpdesk.manage', training: 'training.manage', onboarding: 'lifecycle.view',
+};
+const REPORT_MODULE_ENTITLEMENT: Record<string, { module: string; flag?: string }> = {
+  workforce: { module: 'employees' }, attendance: { module: 'attendance' }, leave: { module: 'leave' }, payroll: { module: 'payroll' }, recruitment: { module: 'recruitment' },
+  documents: { module: 'documents' }, vendors: { module: 'vendors' }, projects: { module: 'projects' }, assets: { module: 'asset-management', flag: 'assetManagement' },
+  helpdesk: { module: 'employee-helpdesk', flag: 'employeeHelpdesk' }, training: { module: 'training-development', flag: 'trainingDevelopment' }, onboarding: { module: 'onboarding-offboarding' },
 };
 const REPORT_EXPORT_FIELDS: Record<string, Record<string, string | string[]>> = {
   workforce: { headcount: ['total', 'active', 'inactive'], directory: 'rows', 'employee-status': 'byStatus', department: 'byDepartment', designation: 'byDesignation', 'employment-type': 'byEmploymentType', joiners: 'joinersByMonth', 'joiner-register': 'recentJoiners', 'exit-summary': 'exits' },
@@ -67,6 +78,18 @@ export class ReportsService {
     if (context.roleKey === 'employee') throw new ForbiddenException('Management reports are not available to employees');
     const required = PERMISSION[section];
     if (context.roleKey !== 'org_admin' && (!required || (!context.permissions.includes(required) && !(section === 'projects' && context.permissions.includes('projects.manage'))))) throw new ForbiddenException(`Missing ${required ?? 'report'} permission`);
+    const subscription = await this.prisma.tenantSubscription.findUnique({ where: { organizationId: context.organizationId }, include: { plan: { select: { isActive: true, entitlements: true } } } });
+    const now = new Date();
+    const expiry = subscription?.status === 'TRIAL' ? subscription.trialEndsAt : subscription?.endsAt;
+    if (!subscription || !['ACTIVE', 'TRIAL'].includes(subscription.status) || (expiry && expiry <= now) || !subscription.plan.isActive) throw new ForbiddenException('An active organization subscription is required for reports');
+    const configured = subscription.entitlements && typeof subscription.entitlements === 'object' && !Array.isArray(subscription.entitlements) ? subscription.entitlements as Record<string, unknown> : {};
+    const plan = subscription.plan.entitlements && typeof subscription.plan.entitlements === 'object' && !Array.isArray(subscription.plan.entitlements) ? subscription.plan.entitlements as Record<string, unknown> : {};
+    const entitlements = { ...plan, ...configured };
+    const modules = entitlements.modules;
+    const requiredModule = REPORT_MODULE_ENTITLEMENT[section];
+    if (requiredModule && ((requiredModule.flag && entitlements[requiredModule.flag] === false) || (Array.isArray(modules) && modules.every((value) => typeof value === 'string') && !modules.includes(requiredModule.module) && entitlements[requiredModule.flag ?? ''] !== true))) {
+      throw new ForbiddenException(`The organization plan does not include ${section} reports`);
+    }
     return context;
   }
 
@@ -103,15 +126,10 @@ export class ReportsService {
     const snapshot = subscription?.entitlements && typeof subscription.entitlements === 'object' && !Array.isArray(subscription.entitlements) ? subscription.entitlements as Record<string, unknown> : {};
     const entitlements = { ...catalog, ...snapshot };
     const modules = Array.isArray(snapshot.modules) ? snapshot.modules : catalog.modules;
-    const moduleEntitlement: Record<string, { module: string; flag?: string }> = {
-      workforce: { module: 'employees' }, attendance: { module: 'attendance' }, leave: { module: 'leave' }, payroll: { module: 'payroll' }, recruitment: { module: 'recruitment' },
-      documents: { module: 'documents' }, vendors: { module: 'vendors' }, projects: { module: 'projects' }, assets: { module: 'asset-management', flag: 'assetManagement' },
-      helpdesk: { module: 'employee-helpdesk', flag: 'employeeHelpdesk' }, training: { module: 'training-development', flag: 'trainingDevelopment' }, onboarding: { module: 'onboarding-offboarding' },
-    };
     const available = Object.entries(PERMISSION).filter(([section, permission]) => {
       if (ctx.roleKey !== 'org_admin' && !ctx.permissions.includes(permission) && !(section === 'projects' && ctx.permissions.includes('projects.manage'))) return false;
       if (!Array.isArray(modules) || !modules.every((value) => typeof value === 'string')) return true; // legacy plan without explicit module list
-      const required = moduleEntitlement[section]!;
+      const required = REPORT_MODULE_ENTITLEMENT[section]!;
       if (required.flag && entitlements[required.flag] === true) return true;
       return modules.includes(required.module) && (!required.flag || entitlements[required.flag] !== false);
     }).map(([section]) => section);
@@ -183,7 +201,10 @@ export class ReportsService {
     const monthCounts = new Map<string, number>();
     for (const row of hireDays) { const month = row.hireDate.toISOString().slice(0, 7); monthCounts.set(month, (monthCounts.get(month) ?? 0) + row._count._all); }
     const total = byStatus.reduce((sum, row) => sum + row._count._all, 0);
-    return { total, active, inactive, joiners, recentJoiners, rows, page: query.page, limit: query.limit, exits, byStatus: byStatus.map((r) => ({ status: r.employmentStatus, count: r._count._all })), byDepartment: byDepartmentIds.map((r) => ({ name: departments.find((d) => d.id === r.departmentId)?.name ?? 'Unassigned', count: r._count._all })), byDesignation: byDesignationIds.map((r) => ({ name: designations.find((d) => d.id === r.designationId)?.name ?? 'Unassigned', count: r._count._all })), byEmploymentType: byType.map((r) => ({ type: r.employmentType, count: r._count._all })), joinersByMonth: [...monthCounts].map(([month, count]) => ({ month, count })) };
+    const employeeName = (user: { firstName: string; lastName: string } | null | undefined) => [user?.firstName, user?.lastName].filter((part): part is string => Boolean(part?.trim())).join(' ') || '—';
+    const directoryRows = rows.map((row) => ({ employeeId: row.employeeId, hireDate: row.hireDate, employmentType: row.employmentType, employmentStatus: row.employmentStatus, employeeName: employeeName(row.user), department: row.department?.name ?? 'Unassigned', designation: row.designation?.name ?? 'Unassigned' }));
+    const joinerRows = recentJoiners.map((row) => ({ employeeId: row.employeeId, hireDate: row.hireDate, employeeName: employeeName(row.user), department: row.department?.name ?? 'Unassigned', designation: row.designation?.name ?? 'Unassigned' }));
+    return { total, active, inactive, joiners, recentJoiners: joinerRows, rows: directoryRows, page: query.page, limit: query.limit, exits, byStatus: byStatus.map((r) => ({ status: r.employmentStatus, count: r._count._all })), byDepartment: byDepartmentIds.map((r) => ({ name: departments.find((d) => d.id === r.departmentId)?.name ?? 'Unassigned', count: r._count._all })), byDesignation: byDesignationIds.map((r) => ({ name: designations.find((d) => d.id === r.designationId)?.name ?? 'Unassigned', count: r._count._all })), byEmploymentType: byType.map((r) => ({ type: r.employmentType, count: r._count._all })), joinersByMonth: [...monthCounts].map(([month, count]) => ({ month, count })) };
   }
 
   async attendance(actor: Actor, query: ReportQueryDto) {
@@ -591,21 +612,33 @@ export class ReportsService {
       const organization = await this.prisma.organization.findFirst({ where: { id: query.organizationId, deletedAt: null }, select: { name: true } });
       organizationName = organization?.name ?? 'Selected organization';
     }
-    const rows: string[][] = [];
-    const flatten = (value: unknown, prefix = '') => {
-      if (Array.isArray(value)) {
-        if (!value.length) rows.push([prefix, '(no records)']);
-        else value.forEach((item, index) => flatten(item, `${prefix}[${index + 1}]`));
-      } else if (value && typeof value === 'object' && !(value instanceof Date)) {
-        for (const [key, child] of Object.entries(value as Record<string, unknown>)) flatten(child, prefix ? `${prefix}.${key}` : key);
-      } else rows.push([prefix, value instanceof Date ? value.toISOString() : String(value ?? '')]);
+    const displayValue = (value: unknown, field = ''): string => {
+      if (value == null) return '';
+      if (value instanceof Date) return value.toISOString().slice(0, 10);
+      if (typeof value === 'string' && /(?:checkInAt|checkOutAt|punchIn|punchOut|time)$/i.test(field) && /^\d{4}-\d{2}-\d{2}T/.test(value)) return new Intl.DateTimeFormat('en', { hour: '2-digit', minute: '2-digit', hour12: true }).format(new Date(value));
+      if (typeof value === 'string' && /(?:date|At|Date)$/.test(field) && /^\d{4}-\d{2}-\d{2}T/.test(value)) return value.slice(0, 10);
+      if (Array.isArray(value)) return value.map((item) => displayValue(item, field)).join('; ');
+      if (typeof value === 'object') return reportCell(value);
+      return String(value);
     };
-    flatten(reportData);
+    const titleCase = (field: string) => field.replace(/([a-z0-9])([A-Z])/g, '$1 $2').replace(/^./, (letter) => letter.toUpperCase());
+    const recordRows = Array.isArray(reportData) && reportData.every((row) => row && typeof row === 'object' && !Array.isArray(row) && !(row instanceof Date)) ? reportData as Record<string, unknown>[] : null;
+    const recordKeys = recordRows?.length ? [...new Set(recordRows.flatMap((row) => Object.keys(row)))] : [];
+    const headers = ['Report', 'Organization', 'Generated at', 'Selected filters', ...(recordRows?.length ? recordKeys.map(titleCase) : ['Metric', 'Value'])];
+    const rows = recordRows?.length
+      ? recordRows.map((row) => recordKeys.map((key) => displayValue(row[key], key)))
+      : (() => {
+          const entries: string[][] = [];
+          const flatten = (value: unknown, prefix = '') => {
+            if (Array.isArray(value)) value.forEach((item, index) => flatten(item, `${prefix} ${index + 1}`.trim()));
+            else if (value && typeof value === 'object' && !(value instanceof Date)) for (const [key, child] of Object.entries(value as Record<string, unknown>)) flatten(child, prefix ? `${prefix} ${titleCase(key)}` : titleCase(key));
+            else entries.push([prefix, displayValue(value, prefix)]);
+          };
+          flatten(reportData);
+          return entries.length ? entries : [['Result', '(no records)']];
+        })();
     const filters = [query.reportId && `Report: ${reportTitle}`, query.from && `From: ${query.from}`, query.to && `To: ${query.to}`, query.departmentId && 'Department filter: applied', query.designationId && 'Designation filter: applied', query.employmentType && `Employment type: ${query.employmentType}`, query.status && `Status: ${query.status}`, query.priority && `Priority: ${query.priority}`, section === 'platform' && query.organizationId && 'Organization filter: applied', section === 'platform' && query.planId && 'Plan filter: applied'].filter(Boolean).join('; ') || 'None';
-    const table: Table = {
-      headers: ['Report', 'Organization', 'Generated at', 'Selected filters', 'Metric / record', 'Value'],
-      rows: rows.length ? rows.map(([metric, value]) => [reportTitle, organizationName, generatedAt.toISOString(), filters, metric ?? '', value ?? '']) : [[reportTitle, organizationName, generatedAt.toISOString(), filters, 'Result', '(no records)']],
-    };
+    const table: Table = { headers, rows: rows.map((row) => [reportTitle, organizationName, generatedAt.toISOString(), filters, ...row]) };
     const base = `${section}-${query.reportId ?? 'report'}-${generatedAt.toISOString().slice(0, 10)}`;
     if (format === 'xlsx') return { filename: `${base}.xlsx`, contentType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', body: renderXlsx(table, 'HRM Report') };
     if (format === 'pdf') {
@@ -632,7 +665,7 @@ export class ReportsService {
           const allKeys = [...new Set(records.flatMap((record) => Object.keys(record)))];
           const keys = allKeys.slice(0, 5);
           const headers = [...keys.map((key) => key.replace(/([A-Z])/g, ' $1')), ...(allKeys.length > 5 ? ['Additional details'] : [])];
-          const detailRows = records.map((record) => [...keys.map((key) => pdfCell(record[key])), ...(allKeys.length > 5 ? [allKeys.slice(5).filter((key) => record[key] !== undefined).map((key) => `${key}: ${pdfCell(record[key])}`).join('; ')] : [])]);
+          const detailRows = records.map((record) => [...keys.map((key) => displayValue(record[key], key)), ...(allKeys.length > 5 ? [allKeys.slice(5).filter((key) => record[key] !== undefined).map((key) => `${titleCase(key)}: ${displayValue(record[key], key)}`).join('; ')] : [])]);
           pdfSections.push({ title: title.replace(/([A-Z])/g, ' $1').toUpperCase(), headers, rows: detailRows });
         } else if (values.length) pdfSections.push({ title: title.toUpperCase(), headers: ['Value'], rows: values.map((value) => [pdfCell(value)]) });
       }

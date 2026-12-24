@@ -33,7 +33,7 @@ describe('ReportsService access boundaries', () => {
   const attendanceSummary = { summarizeRange: jest.fn().mockResolvedValue([]) };
   beforeEach(() => {
     jest.clearAllMocks();
-    prisma.tenantSubscription.findUnique.mockResolvedValue(null);
+    prisma.tenantSubscription.findUnique.mockResolvedValue({ status: 'ACTIVE', endsAt: null, trialEndsAt: null, entitlements: null, plan: { isActive: true, entitlements: { modules: ['employees', 'attendance', 'leave', 'payroll', 'recruitment', 'documents', 'vendors', 'projects', 'asset-management', 'employee-helpdesk', 'training-development', 'onboarding-offboarding'] } } });
     service = new ReportsService(prisma as unknown as PrismaService, branding as never, attendanceSummary as never);
   });
 
@@ -127,6 +127,18 @@ describe('ReportsService access boundaries', () => {
     expect(result.byDepartment.map((row) => row.currency)).toEqual(['INR', 'USD']);
   });
 
+  it('blocks payroll report endpoints when a Professional plan lacks payroll entitlement', async () => {
+    prisma.tenantSubscription.findUnique.mockResolvedValue({ status: 'ACTIVE', endsAt: null, trialEndsAt: null, entitlements: null, plan: { isActive: true, entitlements: { modules: ['employees', 'attendance', 'leave'] } } });
+    await expect(service.payroll({ ...actor, role: 'org_admin' }, {})).rejects.toBeInstanceOf(ForbiddenException);
+    expect(prisma.payrollRecord.findMany).not.toHaveBeenCalled();
+  });
+
+  it('blocks report generation for an expired subscription regardless of org-admin permissions', async () => {
+    prisma.tenantSubscription.findUnique.mockResolvedValue({ status: 'TRIAL', endsAt: null, trialEndsAt: new Date('2020-01-01T00:00:00.000Z'), entitlements: null, plan: { isActive: true, entitlements: { modules: ['employees'] } } });
+    await expect(service.workforce({ ...actor, role: 'org_admin' }, {})).rejects.toBeInstanceOf(ForbiddenException);
+    expect(prisma.employeeProfile.count).not.toHaveBeenCalled();
+  });
+
   it.each(['projects', 'assets', 'helpdesk', 'training', 'onboarding'] as const)('denies employee access to the %s organization report before querying data', async (section) => {
     prisma.organizationMembership.findFirst.mockResolvedValue({ role: { key: 'employee', permissions: [] } });
     await expect(service[section](actor, {})).rejects.toBeInstanceOf(ForbiddenException);
@@ -151,7 +163,7 @@ describe('ReportsService access boundaries', () => {
 
   it('serves a basic overview without invoking advanced overview sections', async () => {
     prisma.organizationMembership.findFirst.mockResolvedValue({ role: { key: 'hr_manager', permissions: [{ permission: { key: 'reports.view' } }, { permission: { key: 'employees.view' } }] } });
-    prisma.tenantSubscription.findUnique.mockResolvedValue({ entitlements: { modules: ['employees', 'attendance', 'leave', 'reports'] }, plan: { key: 'professional', entitlements: null } });
+    prisma.tenantSubscription.findUnique.mockResolvedValue({ status: 'ACTIVE', endsAt: null, trialEndsAt: null, entitlements: { modules: ['employees', 'attendance', 'leave', 'reports'] }, plan: { key: 'professional', isActive: true, entitlements: null } });
     prisma.employeeProfile.count.mockResolvedValue(0);
     prisma.employeeProfile.groupBy.mockResolvedValue([]);
     prisma.employeeProfile.findMany.mockResolvedValue([]);
@@ -282,20 +294,25 @@ describe('ReportsService access boundaries', () => {
     prisma.department.findMany.mockResolvedValue([]);
     prisma.designation.findMany.mockResolvedValue([]);
     prisma.employmentRecord.count.mockResolvedValue(0);
-    const result = await service.exportReport({ ...actor, role: 'org_admin' }, 'workforce', { from: '2026-01-01', to: '2026-01-31', departmentId: 'department-1' } as never, format);
+    const result = await service.exportReport({ ...actor, role: 'org_admin' }, 'workforce', { reportId: 'directory', from: '2026-01-01', to: '2026-01-31', departmentId: 'department-1' } as never, format);
     expect(result.filename).toMatch(new RegExp(`\\.${format}$`));
     expect(Buffer.isBuffer(result.body)).toBe(true);
     if (format === 'csv') {
       const table = parseCsv(result.body.toString('utf8'));
-      expect(table.headers).toContain('Selected filters');
-      expect(table.rows.some((row) => row.includes('Example Org'))).toBe(true);
-      expect(table.rows.some((row) => row.includes('Asha'))).toBe(true);
+      expect(table.headers).toContain('Hire Date');
+      expect(table.headers).toContain('Employee Name');
+      expect(table.rows[0]).toContain('2026-01-04');
+      expect(table.rows[0]?.join(' ')).toContain('Asha Rao');
+      expect(result.body.toString('utf8')).not.toContain('firstName:');
+      expect(result.body.toString('utf8')).not.toContain('lastName:');
       expect(result.body.toString('utf8')).not.toContain('department-1');
     } else if (format === 'xlsx') {
       const table = parseXlsx(result.body);
-      expect(table.headers).toContain('Selected filters');
-      expect(table.rows.some((row) => row.includes('Example Org'))).toBe(true);
-      expect(table.rows.some((row) => row.includes('Asha'))).toBe(true);
+      expect(table.headers).toContain('Hire Date');
+      expect(table.headers).toContain('Employee Name');
+      expect(table.rows[0]).toContain('2026-01-04');
+      expect(table.rows[0]?.join(' ')).toContain('Asha Rao');
+      expect(table.rows[0]?.join(' ')).not.toContain('firstName');
     } else {
       expect(result.body.subarray(0, 8).toString('latin1')).toContain('%PDF-1.4');
       expect(result.body.toString('latin1')).toContain('Example Org');
@@ -304,6 +321,8 @@ describe('ReportsService access boundaries', () => {
       expect(result.body.toString('latin1')).not.toContain('{"');
       expect(result.body.toString('latin1')).not.toContain('employee@example.test');
       expect(result.body.toString('latin1')).toContain('Organization administrator');
+      expect(result.body.toString('latin1')).toContain('Asha Rao');
+      expect(result.body.toString('latin1')).not.toContain('firstName');
       expect(result.contentType).toBe('application/pdf');
       expect(branding.resolve).toHaveBeenCalledWith('org-own');
     }
