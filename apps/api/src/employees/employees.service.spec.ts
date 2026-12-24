@@ -76,6 +76,7 @@ describe('EmployeesService', () => {
         create: jest.fn(),
         update: jest.fn(),
         updateMany: jest.fn(),
+        delete: jest.fn().mockResolvedValue({}),
       },
       employeeProfile: {
         findFirst: jest.fn(),
@@ -84,6 +85,7 @@ describe('EmployeesService', () => {
         update: jest.fn(),
         updateMany: jest.fn(),
         count: jest.fn(),
+        delete: jest.fn().mockResolvedValue({}),
       },
       employeeProfileDetails: {
         create: jest.fn().mockImplementation(({ data }: any) => Promise.resolve({ id: 'details-1', ...data })),
@@ -93,7 +95,8 @@ describe('EmployeesService', () => {
       employeeProfileOption: { create: jest.fn(), findMany: jest.fn() },
       role: { findFirst: jest.fn().mockResolvedValue({ id: 'role-employee' }) },
       organizationInvitation: { create: jest.fn().mockResolvedValue({ id: 'invite-1', expiresAt: new Date('2024-02-01T00:00:00Z') }) },
-      organizationMembership: { count: jest.fn().mockResolvedValue(1), create: jest.fn().mockResolvedValue({}), findUnique: jest.fn().mockResolvedValue(null), findMany: jest.fn().mockResolvedValue([]) },
+      organizationMembership: { count: jest.fn().mockResolvedValue(1), create: jest.fn().mockResolvedValue({}), findUnique: jest.fn().mockResolvedValue(null), findMany: jest.fn().mockResolvedValue([]), deleteMany: jest.fn().mockResolvedValue({ count: 1 }) },
+      payrollRecord: { count: jest.fn().mockResolvedValue(0) },
       organization: { findUnique: jest.fn().mockResolvedValue({ name: 'Acme Workspace' }), findFirst: jest.fn().mockResolvedValue({ settings: {} }) },
       employmentRecord: { create: jest.fn(), findFirst: jest.fn(), update: jest.fn() },
       branch: { findFirst: jest.fn(), findMany: jest.fn().mockResolvedValue([]), update: jest.fn() },
@@ -155,6 +158,63 @@ describe('EmployeesService', () => {
   });
 
   afterEach(() => jest.restoreAllMocks());
+
+  describe('permanent employee deletion', () => {
+    const eligibleEmployee = { id: 'delete-employee', userId: 'delete-user', user: { avatarUrl: null }, documents: [{ versions: [{ storageKey: 'private-file.enc' }] }] };
+
+    beforeEach(() => {
+      prisma.employeeProfile.findFirst.mockResolvedValue(eligibleEmployee);
+      prisma.organizationMembership.findUnique.mockResolvedValue({ isActive: true, role: { key: 'employee' } });
+      prisma.employeeProfile.count.mockResolvedValue(0);
+      prisma.organizationMembership.count.mockResolvedValue(0);
+      prisma.payrollRecord.count.mockResolvedValue(0);
+    });
+
+    it('deletes eligible tenant profile and login in the same transaction', async () => {
+      await expect(service.deletePermanently({ ...user, role: 'org_admin' }, eligibleEmployee.id)).resolves.toEqual({ deleted: true, fileCleanupPending: 1 });
+      expect(prisma.employeeProfile.findFirst).toHaveBeenCalledWith(expect.objectContaining({ where: { id: eligibleEmployee.id, organizationId: 'org-1' } }));
+      expect(prisma.employeeProfile.delete).toHaveBeenCalledWith({ where: { id: eligibleEmployee.id } });
+      expect(prisma.organizationMembership.deleteMany).toHaveBeenCalledWith({ where: { userId: 'delete-user', organizationId: 'org-1' } });
+      expect(prisma.user.delete).toHaveBeenCalledWith({ where: { id: 'delete-user' } });
+      expect(prisma.auditLog.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ action: 'employee.permanently_delete', entityId: eligibleEmployee.id, newValues: { deleted: true } }) }));
+    });
+
+    it('rejects a caller without employees.delete', async () => {
+      await expect(service.deletePermanently({ ...user, role: 'hr_manager' }, eligibleEmployee.id)).rejects.toThrow('employees.delete');
+      expect(prisma.employeeProfile.delete).not.toHaveBeenCalled();
+    });
+
+    it('rejects an id outside this organization', async () => {
+      prisma.employeeProfile.findFirst.mockResolvedValueOnce(null);
+      await expect(service.deletePermanently({ ...user, role: 'org_admin' }, 'foreign-employee')).rejects.toThrow('not found in this organization');
+      expect(prisma.employeeProfile.delete).not.toHaveBeenCalled();
+    });
+
+    it('prevents self-deletion', async () => {
+      prisma.employeeProfile.findFirst.mockResolvedValueOnce({ ...eligibleEmployee, userId: user.sub });
+      await expect(service.deletePermanently({ ...user, role: 'org_admin' }, eligibleEmployee.id)).rejects.toThrow('cannot permanently delete your own');
+    });
+
+    it('blocks deletion when payroll retention applies', async () => {
+      prisma.payrollRecord.count.mockResolvedValueOnce(2);
+      await expect(service.deletePermanently({ ...user, role: 'org_admin' }, eligibleEmployee.id)).rejects.toThrow('financial and statutory retention');
+      expect(prisma.employeeProfile.delete).not.toHaveBeenCalled();
+    });
+
+    it('protects the last active organization administrator', async () => {
+      prisma.organizationMembership.findUnique.mockResolvedValueOnce({ isActive: true, role: { key: 'org_admin' } });
+      prisma.organizationMembership.count.mockResolvedValueOnce(0);
+      await expect(service.deletePermanently({ ...user, role: 'org_admin' }, eligibleEmployee.id)).rejects.toThrow('last active organization administrator');
+      expect(prisma.employeeProfile.delete).not.toHaveBeenCalled();
+    });
+
+    it('does not continue account deletion when profile deletion fails in the transaction', async () => {
+      prisma.employeeProfile.delete.mockRejectedValueOnce(new Error('database failure'));
+      await expect(service.deletePermanently({ ...user, role: 'org_admin' }, eligibleEmployee.id)).rejects.toThrow('database failure');
+      expect(prisma.user.delete).not.toHaveBeenCalled();
+      expect(prisma.auditLog.create).not.toHaveBeenCalled();
+    });
+  });
 
   it('creates an employee and initial employment record', async () => {
     const result = await service.create(user, createDto, '123e4567-e89b-42d3-a456-426614174000');
@@ -1008,13 +1068,6 @@ describe('EmployeesService', () => {
 
     await expect(service.archive(user, 'foreign-employee', 'Retention cleanup')).rejects.toThrow('Employee not found');
     expect(prisma.employeeProfile.findFirst).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({ id: 'foreign-employee', organizationId: 'org-1' }) }));
-  });
-
-  it('blocks permanent deletion and performs no destructive database operation', async () => {
-    prisma.employeeProfile.findFirst.mockResolvedValue(existingProfile);
-
-    await expect(service.deletePermanently(user, 'emp-1')).rejects.toThrow('Permanent employee deletion is disabled');
-    expect(prisma.employeeProfile.delete).toBeUndefined();
   });
 
   it('throws when employee is not found', async () => {

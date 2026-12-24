@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
-import { LayoutGrid, List, Users, UserCheck, UserX, UserPlus, MoreVertical, Filter } from 'lucide-react';
+import { LayoutGrid, List, Users, UserCheck, UserX, UserPlus, MoreVertical, Filter, Trash2 } from 'lucide-react';
 import {
   fetchDepartments,
   fetchBranches,
@@ -13,6 +13,7 @@ import {
   updateEmployeeStatus,
   archiveEmployee,
   restoreEmployee,
+  deleteEmployeePermanently,
   type Employee,
   type EmployeeStats,
   type EmploymentStatus,
@@ -26,7 +27,7 @@ import { Select } from '@/components/ui/Select';
 import { Badge } from '@/components/ui/Badge';
 import { Avatar } from '@/components/ui/Avatar';
 import { resolveAvatarUrl } from '@/lib/http';
-import { ConfirmDialog } from '@/components/ui/Dialog';
+import { ConfirmDialog, Dialog } from '@/components/ui/Dialog';
 import { EmptyState } from '@/components/ui/EmptyState';
 import { ErrorState } from '@/components/ui/EmptyState';
 import { Pagination } from '@/components/ui/Pagination';
@@ -92,6 +93,11 @@ export default function EmployeeDirectory() {
   const [statusActionError, setStatusActionError] = useState<string | null>(null);
   const [statusActionNotice, setStatusActionNotice] = useState<string | null>(null);
   const [canManageLifecycle, setCanManageLifecycle] = useState(false);
+  const [canDeleteEmployees, setCanDeleteEmployees] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<Employee | null>(null);
+  const [deleteIdentity, setDeleteIdentity] = useState('');
+  const [deleteChecked, setDeleteChecked] = useState(false);
+  const [deleteLoading, setDeleteLoading] = useState(false);
   const [archivedView, setArchivedView] = useState(false);
   const [viewMode, setViewMode] = useState<'list' | 'grid'>('list');
   const [filtersOpen, setFiltersOpen] = useState(false);
@@ -179,7 +185,7 @@ export default function EmployeeDirectory() {
 
   useEffect(() => {
     let active = true;
-    void fetchMe().then((user) => { if (active) setCanManageLifecycle(user.permissions.includes('employees.deactivate')); }).catch(() => { if (active) setCanManageLifecycle(false); });
+    void fetchMe().then((user) => { if (active) { setCanManageLifecycle(user.permissions.includes('employees.deactivate')); setCanDeleteEmployees(user.role === 'org_admin' || user.permissions.includes('employees.delete')); } }).catch(() => { if (active) { setCanManageLifecycle(false); setCanDeleteEmployees(false); } });
     return () => { active = false; };
   }, []);
 
@@ -234,6 +240,27 @@ export default function EmployeeDirectory() {
     if (!window.confirm('Restore this employee record? Employment status and sign-in access will remain unchanged.')) return;
     try { setStatusActionError(null); await restoreEmployee(id); setStatusActionNotice('Employee record restored. Employment status and sign-in access were not changed.'); await load(); }
     catch (cause) { setStatusActionError(cause instanceof Error ? cause.message : 'Employee could not be restored.'); }
+  };
+
+  const deleteIdentityMatches = Boolean(deleteTarget && deleteIdentity.trim().toLocaleLowerCase() === `${deleteTarget.user.firstName} ${deleteTarget.user.lastName} ${deleteTarget.user.email}`.toLocaleLowerCase());
+  const handlePermanentDelete = async () => {
+    if (!deleteTarget || !deleteIdentityMatches || !deleteChecked || deleteLoading) return;
+    setDeleteLoading(true);
+    setStatusActionError(null);
+    try {
+      const result = await deleteEmployeePermanently(deleteTarget.id);
+      setData((current) => current.filter((employee) => employee.id !== deleteTarget.id));
+      setMeta((current) => ({ ...current, total: Math.max(0, current.total - 1), totalPages: Math.max(1, Math.ceil(Math.max(0, current.total - 1) / current.pageSize)) }));
+      setDeleteTarget(null);
+      setDeleteIdentity('');
+      setDeleteChecked(false);
+      setStatusActionNotice(result.fileCleanupPending ? `Employee deleted. Cleanup remains pending for ${result.fileCleanupPending} private file${result.fileCleanupPending === 1 ? '' : 's'}.` : 'Employee permanently deleted.');
+      await Promise.all([load(), loadStats()]);
+    } catch (cause) {
+      setStatusActionError(cause instanceof Error ? cause.message : 'Employee could not be permanently deleted.');
+    } finally {
+      setDeleteLoading(false);
+    }
   };
 
   return (
@@ -343,6 +370,7 @@ export default function EmployeeDirectory() {
                 ...(canManageLifecycle && !archivedView && isActive ? [{ id: 'deactivate', label: 'Deactivate employment', danger: true, icon: <IconX className="h-4 w-4"/>, onClick: () => { setConfirmTarget({ id: emp.id, to: 'INACTIVE', label: 'Deactivate' }); setConfirmOpen(true); } }] : []),
                 ...(canManageLifecycle && !archivedView && emp.employmentStatus === 'INACTIVE' ? [{ id: 'activate', label: 'Reactivate employment', icon: <IconX className="h-4 w-4"/>, onClick: () => { setConfirmTarget({ id: emp.id, to: 'ACTIVE', label: 'Reactivate' }); setConfirmOpen(true); } }] : []),
                 ...(canManageLifecycle && !archivedView && ['INACTIVE', 'TERMINATED', 'RESIGNED', 'RETIRED'].includes(emp.employmentStatus) ? [{ id: 'archive', label: 'Archive record', danger: true, icon: <IconX className="h-4 w-4"/>, onClick: () => void handleArchive(emp.id) }] : []),
+                ...(canDeleteEmployees ? [{ id: 'delete', label: 'Delete Employee', danger: true, icon: <Trash2 className="h-4 w-4"/>, onClick: () => { setDeleteTarget(emp); setDeleteIdentity(''); setDeleteChecked(false); setStatusActionError(null); } }] : []),
                 ...(canManageLifecycle && archivedView ? [{ id: 'restore', label: 'Restore record', icon: <IconX className="h-4 w-4"/>, onClick: () => void handleRestore(emp.id) }] : []),
               ]}/></span>
               <button type="button" onClick={() => router.push(`/employees/${emp.id}`)} className="mx-auto block rounded-full border border-[#fb6120] p-1"><span className="relative block"><Avatar name={name} src={resolveAvatarUrl(emp.user.avatarUrl, emp.user.id)} size="lg"/><i className={`absolute bottom-0 right-0 h-3 w-3 rounded-full border-2 border-white ${isActive ? 'bg-[#00c861]' : 'bg-[#ed1111]'}`}/></span></button>
@@ -405,6 +433,7 @@ export default function EmployeeDirectory() {
                               ...(canManageLifecycle && !archivedView && isActive ? [{ id: 'deactivate', label: 'Deactivate employment', danger: true, icon: <IconX className="h-4 w-4" />, onClick: () => { setConfirmTarget({ id: emp.id, to: 'INACTIVE', label: 'Deactivate' }); setConfirmOpen(true); } }] : []),
                               ...(canManageLifecycle && !archivedView && emp.employmentStatus === 'INACTIVE' ? [{ id: 'activate', label: 'Reactivate employment', icon: <IconX className="h-4 w-4" />, onClick: () => { setConfirmTarget({ id: emp.id, to: 'ACTIVE', label: 'Reactivate' }); setConfirmOpen(true); } }] : []),
                               ...(canManageLifecycle && !archivedView && ['INACTIVE', 'TERMINATED', 'RESIGNED', 'RETIRED'].includes(emp.employmentStatus) ? [{ id: 'archive', label: 'Archive record', danger: true, icon: <IconX className="h-4 w-4" />, onClick: () => void handleArchive(emp.id) }] : []),
+                              ...(canDeleteEmployees ? [{ id: 'delete', label: 'Delete Employee', danger: true, icon: <Trash2 className="h-4 w-4" />, onClick: () => { setDeleteTarget(emp); setDeleteIdentity(''); setDeleteChecked(false); setStatusActionError(null); } }] : []),
                               ...(canManageLifecycle && archivedView ? [{ id: 'restore', label: 'Restore record', icon: <IconX className="h-4 w-4" />, onClick: () => void handleRestore(emp.id) }] : []),
                             ]}
                           />
@@ -439,6 +468,23 @@ export default function EmployeeDirectory() {
           confirmLabel={confirmTarget?.label}
         />
       )}
+      <Dialog
+        open={Boolean(deleteTarget)}
+        onClose={() => { if (!deleteLoading) setDeleteTarget(null); }}
+        title="Permanently delete employee?"
+        size="md"
+        footer={<><Button variant="ghost" disabled={deleteLoading} onClick={() => setDeleteTarget(null)}>Cancel</Button><Button variant="danger" disabled={!deleteIdentityMatches || !deleteChecked || deleteLoading} onClick={() => void handlePermanentDelete()}>{deleteLoading ? 'Deleting…' : 'Permanently delete'}</Button></>}
+      >
+        {deleteTarget && <div className="space-y-4">
+          <p className="text-sm font-medium text-red-700">This action permanently deletes this employee and their associated HRM records. This cannot be undone.</p>
+          <div className="rounded-lg bg-muted p-3 text-sm"><p className="font-semibold">{deleteTarget.user.firstName} {deleteTarget.user.lastName}</p><p className="text-muted-foreground">{deleteTarget.user.email}</p></div>
+          <label className="block space-y-1 text-sm font-medium">Type the employee name and email to confirm
+            <Input value={deleteIdentity} onChange={(event) => setDeleteIdentity(event.target.value)} placeholder="Full name and email" aria-label="Employee name and email confirmation" />
+          </label>
+          <label className="flex items-start gap-2 text-sm"><input className="mt-1" type="checkbox" checked={deleteChecked} onChange={(event) => setDeleteChecked(event.target.checked)} /><span>I understand this permanently removes the employee and eligible associated records.</span></label>
+          {statusActionError && <p role="alert" className="text-sm text-red-700">{statusActionError}</p>}
+        </div>}
+      </Dialog>
     </div>
   );
 }

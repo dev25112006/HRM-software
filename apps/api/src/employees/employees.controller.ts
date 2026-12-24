@@ -172,7 +172,6 @@ export class EmployeesController {
   }
 
   @Delete(':id')
-  @Permissions('employees.deactivate')
   deletePermanently(@Req() req: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string) {
     return this.service.deletePermanently(req.user as JwtPayload, id);
   }

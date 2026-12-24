@@ -245,6 +245,6 @@ export async function restoreEmployee(id: string): Promise<{ changed: boolean; a
   return request(`/employees/${id}/restore`, { method: 'POST' });
 }
 
-export async function deleteEmployeePermanently(id: string): Promise<never> {
+export async function deleteEmployeePermanently(id: string): Promise<{ deleted: true; fileCleanupPending: number }> {
   return request(`/employees/${id}`, { method: 'DELETE' });
 }

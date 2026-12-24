@@ -665,6 +665,29 @@ afterAll(async () => {
 }, 120000);
 
 describe('HRMS real PostgreSQL API integration', () => {
+  it('permanently deletes an eligible isolated employee fixture and invalidates its login session', async () => {
+    const admin = actor('primary', 'org_admin').agent!;
+    const created = await assertResponse(admin.post('/employees').send({
+      firstName: runId,
+      lastName: 'DeleteFixture',
+      workEmail: `${runTag}.permanent-delete@example.invalid`,
+      employeeId: `${runTag.toUpperCase()}-PERMANENT-DELETE`,
+      hireDate: '2026-01-01',
+      employmentType: 'FULL_TIME',
+    }), 201);
+    const employeeId = track('employee', created.body.id);
+    const accountId = track('user', created.body.user.id);
+    const auditCount = await prisma.auditLog.count({ where: { organizationId: primaryOrganizationId, action: 'employee.permanently_delete', entityId: employeeId } });
+
+    const deleted = await assertResponse(admin.delete(`/employees/${employeeId}`), 200);
+    expect(deleted.body).toMatchObject({ deleted: true });
+    expect(await prisma.employeeProfile.count({ where: { id: employeeId, organizationId: primaryOrganizationId } })).toBe(0);
+    expect(await prisma.user.count({ where: { id: accountId } })).toBe(0);
+    expect(await prisma.session.count({ where: { userId: accountId } })).toBe(0);
+    expect(await prisma.auditLog.count({ where: { organizationId: primaryOrganizationId, action: 'employee.permanently_delete', entityId: employeeId } })).toBe(auditCount + 1);
+    await assertResponse(admin.delete(`/employees/${employeeId}`), 404);
+  });
+
   it('authenticates Organization Admin, HR Manager, and Employee using their database role grants', async () => {
     for (const role of ['org_admin', 'hr_manager', 'employee'] as const) {
       const account = accounts.primary[role];

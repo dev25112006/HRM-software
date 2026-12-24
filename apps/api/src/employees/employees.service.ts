@@ -2147,15 +2147,101 @@ export class EmployeesService {
     });
   }
 
-  async deletePermanently(user: JwtPayload, id: string): Promise<never> {
+  async deletePermanently(user: JwtPayload, id: string): Promise<{ deleted: true; fileCleanupPending: number }> {
     const organizationId = this.getOrgId(user);
-    const scope = await this.assertEmployeeInScope(user, organizationId, id);
-    const employee = await this.prisma.employeeProfile.findFirst({
-      where: { id, organizationId, ...(scope.userId ? { userId: scope.userId } : {}) },
-      select: { id: true },
-    });
-    if (!employee) throw new NotFoundException("Employee not found");
-    throw new ConflictException("Permanent employee deletion is disabled to preserve payroll, attendance, leave, and document history. Archive the employee record instead.");
+    if (user.role !== "org_admin" && !user.permissions?.includes("employees.delete")) {
+      throw new ForbiddenException("Permanent employee deletion requires employees.delete permission");
+    }
+
+    const storageKeys: string[] = [];
+    try {
+      await this.prisma.$transaction(async (tx) => {
+      // Serialize employee deletion with other organization lifecycle operations.
+      await tx.$queryRaw`SELECT "id" FROM "Organization" WHERE "id" = ${organizationId} FOR UPDATE`;
+      const employee = await tx.employeeProfile.findFirst({
+        where: { id, organizationId },
+        select: {
+          id: true,
+          userId: true,
+          user: { select: { avatarUrl: true } },
+          documents: { select: { versions: { select: { storageKey: true } } } },
+        },
+      });
+      if (!employee) throw new NotFoundException("Employee not found in this organization");
+      if (employee.userId === user.sub) throw new ConflictException("You cannot permanently delete your own employee account");
+
+      const userMembership = await tx.organizationMembership.findUnique({
+        where: { userId_organizationId: { userId: employee.userId, organizationId } },
+        select: { isActive: true, role: { select: { key: true } } },
+      });
+      if (userMembership?.isActive && userMembership.role?.key === "org_admin") {
+        const otherActiveAdmins = await tx.organizationMembership.count({
+          where: { organizationId, isActive: true, userId: { not: employee.userId }, role: { key: "org_admin" } },
+        });
+        if (otherActiveAdmins === 0) throw new ConflictException("The last active organization administrator cannot be deleted");
+      }
+
+      const payrollCount = await tx.payrollRecord.count({ where: { organizationId, employeeProfileId: id } });
+      if (payrollCount > 0) {
+        throw new ConflictException("This employee has payroll records subject to financial and statutory retention. Archive the employee instead; retained payroll data must remain linked to its profile.");
+      }
+
+      const [otherProfiles, otherMemberships] = await Promise.all([
+        tx.employeeProfile.count({ where: { userId: employee.userId, id: { not: id } } }),
+        tx.organizationMembership.count({ where: { userId: employee.userId, organizationId: { not: organizationId } } }),
+      ]);
+      if (otherProfiles || otherMemberships) {
+        throw new ConflictException("This login is shared with another employee profile or organization and cannot be deleted safely");
+      }
+
+      storageKeys.push(...employee.documents.flatMap((document) => document.versions.map((version) => version.storageKey)));
+      if (employee.user.avatarUrl?.startsWith("profile-photo:")) storageKeys.push(employee.user.avatarUrl.split(":").at(-1)!);
+
+      // Profile cascades remove its organization-scoped HR records. Restrict relations
+      // (including statutory data and records owned by other employees) abort atomically.
+      await tx.employeeProfile.delete({ where: { id } });
+      await tx.organizationMembership.deleteMany({ where: { userId: employee.userId, organizationId } });
+      await tx.user.delete({ where: { id: employee.userId } });
+      await tx.auditLog.create({
+        data: {
+          organizationId,
+          userId: user.sub,
+          action: "employee.permanently_delete",
+          entityType: "EmployeeProfile",
+          entityId: id,
+          newValues: { deleted: true },
+        },
+      });
+      }, { maxWait: 10_000, timeout: 30_000 });
+    } catch (error) {
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2003") {
+        throw new ConflictException("This employee has HRM records that cannot be safely removed. Archive the employee while retained or dependent records remain.");
+      }
+      throw error;
+    }
+
+    let fileCleanupPending = 0;
+    if (this.documentStorage) {
+      for (const storageKey of storageKeys) {
+        let lastError: unknown;
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+          try {
+            await this.documentStorage.remove(storageKey);
+            lastError = undefined;
+            break;
+          } catch (error) {
+            lastError = error;
+          }
+        }
+        if (lastError) {
+          fileCleanupPending += 1;
+          this.logger.error("Employee deletion file cleanup remains pending in stored file metadata", lastError instanceof Error ? lastError.stack : undefined);
+        }
+      }
+    } else {
+      fileCleanupPending = storageKeys.length;
+    }
+    return { deleted: true, fileCleanupPending };
   }
 
   async listDepartments(user: JwtPayload) {
