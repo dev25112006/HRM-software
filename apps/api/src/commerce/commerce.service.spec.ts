@@ -34,6 +34,26 @@ describe('CommerceService payment webhook', () => {
     expect(catalog.plans.find((plan) => plan.key === 'complete-ai')).toMatchObject({ purchaseAvailable: false });
   });
 
+  it('creates an India approved checkout using server prices and a ten employee minimum', async () => {
+    prisma.commerceOrder.findUnique.mockResolvedValue(null);
+    prisma.subscriptionPlan.findFirst.mockResolvedValue({ id: 'plan-1', key: 'professional', name: 'Professional', entitlements: {}, product: { id: 'product-1', slug: 'hrm' }, prices: [{ id: 'price-year', billingInterval: 'YEARLY' }] });
+    prisma.user.findUnique.mockResolvedValue(null);
+    prisma.commerceCustomer.upsert.mockResolvedValue({ id: 'customer-1' });
+    const tx = { commerceOrder: { create: jest.fn(async ({ data }: any) => ({ ...data, status: 'PENDING_PAYMENT' })) }, commerceOrderItem: { create: jest.fn() } };
+    prisma.$transaction.mockImplementation((fn: (value: unknown) => unknown) => fn(tx));
+    const result = await service.createApprovedOrder({ plan: 'essential', billingCountry: 'IN', billingCycle: 'YEARLY', employeeCount: 3, organizationName: 'Acme', organizationSlug: 'acme', ownerName: 'Owner', ownerEmail: 'owner@example.test' }, 'approved-order-01');
+    expect(result).toMatchObject({ amountMinor: 2_388_000, currency: 'INR', employeeCount: 3, billableEmployees: 10 });
+    expect(tx.commerceOrder.create.mock.calls[0][0].data).toMatchObject({ amountMinor: 2_388_000, currency: 'INR', planSnapshot: { approvedPricing: true, billingCountry: 'IN', employeeCount: 3, billableEmployees: 10, termMonths: 12, monthlyPerEmployeeMinor: 19_900, taxSnapshot: { taxableMinor: 2_023_729, taxMinor: 364_271 } } });
+    expect(tx.commerceOrderItem.create.mock.calls[0][0].data).toMatchObject({ quantity: 10, totalAmountMinor: 2_388_000, currency: 'INR' });
+  });
+
+  it('rejects unsupported country checkout and keeps the Plan 2 gate closed server-side', async () => {
+    delete process.env.PLAN_2_SALES_ENABLED;
+    const base = { billingCountry: 'IN', billingCycle: 'YEARLY' as const, employeeCount: 10, organizationName: 'Acme', organizationSlug: 'acme', ownerName: 'Owner', ownerEmail: 'owner@example.test' };
+    await expect(service.createApprovedOrder({ ...base, plan: 'complete-ai' }, 'approved-order-02')).rejects.toThrow('PLAN_2_SALES_PENDING_OWNER_CLEARANCE');
+    await expect(service.createApprovedOrder({ ...base, plan: 'essential', billingCountry: 'SA' }, 'approved-order-03')).rejects.toThrow('PAYU_CHECKOUT_SUPPORTS_CONFIRMED_INDIA_BILLING_ONLY');
+  });
+
   beforeEach(() => {
     process.env.PLAN_2_SALES_ENABLED = 'true';
     process.env.PAYMENT_WEBHOOK_SECRET = secret;
@@ -342,6 +362,18 @@ describe('CommerceService payment webhook', () => {
     expect(prisma.$transaction).not.toHaveBeenCalled();
   });
 
+  it('rechecks the Plan 2 purchase gate before accepting a signed success webhook', async () => {
+    delete process.env.PLAN_2_SALES_ENABLED;
+    prisma.commercePayment.findUnique.mockResolvedValue({
+      id: 'payment-1', provider: 'sandbox', providerPaymentId: event.paymentId,
+      orderId: event.orderId, amountMinor: event.amountMinor, currency: event.currency,
+      order: { id: event.orderId, amountMinor: event.amountMinor, currency: event.currency, planSnapshot: { planKey: 'enterprise' } },
+    });
+    const request = signed(event);
+    await expect(service.processWebhook('sandbox', request.body, request.timestamp, request.signature)).rejects.toThrow('PLAN_2_SALES_PENDING_OWNER_CLEARANCE');
+    expect(prisma.$transaction).not.toHaveBeenCalled();
+  });
+
   it('persists a verified success and outbox event transactionally', async () => {
     prisma.commercePayment.findUnique.mockResolvedValue({
       id: 'payment-1', provider: 'sandbox', providerPaymentId: event.paymentId,
@@ -353,12 +385,14 @@ describe('CommerceService payment webhook', () => {
       commercePayment: { update: jest.fn() },
       commerceOrder: { update: jest.fn() },
       commerceOutbox: { createMany: jest.fn() },
+      commerceInvoice: { upsert: jest.fn() },
     };
     prisma.$transaction.mockImplementation((fn: (value: unknown) => unknown) => fn(tx));
     const request = signed(event);
     await expect(service.processWebhook('sandbox', request.body, request.timestamp, request.signature)).resolves.toEqual({ accepted: true, duplicate: false });
     expect(tx.commerceOrder.update).toHaveBeenCalledWith({ where: { id: event.orderId }, data: { status: 'PAID' } });
     expect(tx.commerceOutbox.createMany).toHaveBeenCalledWith({ data: [{ orderId: event.orderId, eventType: 'PAID_ORDER_PROVISIONING' }], skipDuplicates: true });
+    expect(tx.commerceInvoice.upsert).toHaveBeenCalledWith(expect.objectContaining({ where: { orderId: event.orderId }, create: expect.objectContaining({ amountMinor: 12500, currency: 'INR', invoiceNumber: expect.stringMatching(/^PP-\d{4}-/) }) }));
   });
 
   it('records a failed payment without enqueueing tenant provisioning', async () => {
@@ -597,20 +631,9 @@ describe('CommerceService payment webhook', () => {
     await service.onModuleDestroy();
   });
 
-  it('calculates a new order from persisted price and snapshots that price', async () => {
-    prisma.commerceOrder.findUnique.mockResolvedValue(null);
-    prisma.subscriptionPlan.findFirst.mockResolvedValue({ id: 'plan-1', key: 'professional', name: 'Professional', entitlements: { maxUsers: 15, maxEmployees: 15, perUserMonthlyFeeMinor: 4900 }, product: { id: 'product-1', slug: 'hrm' }, prices: [{ id: 'price-1', amountMinor: 269900, currency: 'INR', billingInterval: 'MONTHLY' }] });
-    prisma.user.findUnique.mockResolvedValue(null);
-    prisma.commerceCustomer.upsert.mockResolvedValue({ id: 'customer-1' });
-    const tx = {
-      commerceOrder: { create: jest.fn(async ({ data }: any) => ({ ...data, status: 'PENDING_PAYMENT' })) },
-      commerceOrderItem: { create: jest.fn() },
-    };
-    prisma.$transaction.mockImplementation((fn: (value: unknown) => unknown) => fn(tx));
-    const result = await service.createOrder({ productSlug: 'hrm', planKey: 'professional', interval: 'MONTHLY', currency: 'INR', organizationName: 'Acme', organizationSlug: 'acme', ownerName: 'Owner', ownerEmail: 'owner@example.com' }, 'checkout-key-0001');
-    expect(result.amountMinor).toBe(274800);
-    expect(tx.commerceOrder.create.mock.calls[0][0].data.planSnapshot).toMatchObject({ amountMinor: 274800, flatPriceMinor: 269900, perUserMonthlyFeeMinor: 4900, billableUsers: 1, currency: 'INR', entitlements: { maxUsers: 15, maxEmployees: 15, perUserMonthlyFeeMinor: 4900 } });
-    expect(tx.commerceOrderItem.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ unitAmountMinor: 274800, totalAmountMinor: 274800 }) }));
+  it('rejects legacy monthly catalogue checkout so purchases use the approved schedule', async () => {
+    await expect(service.createOrder({ productSlug: 'hrm', planKey: 'professional', interval: 'MONTHLY', currency: 'INR', organizationName: 'Acme', organizationSlug: 'acme', ownerName: 'Owner', ownerEmail: 'owner@example.com' }, 'checkout-key-0001')).rejects.toThrow('APPROVED_BILLING_CYCLE_REQUIRED');
+    expect(prisma.subscriptionPlan.findFirst).not.toHaveBeenCalled();
   });
 
   it.each([

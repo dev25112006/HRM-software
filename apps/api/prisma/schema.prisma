@@ -3315,6 +3315,7 @@ model CommerceOrder {
   createdAt           DateTime               @default(now())
   updatedAt           DateTime               @updatedAt
   payments            CommercePayment[]
+  invoice             CommerceInvoice?
   webhookEvents       PaymentWebhookEvent[]
   outboxEvents        CommerceOutbox[]
   emailAttempts       CommerceEmailAttempt[]
@@ -3356,6 +3357,20 @@ model CommercePayment {
   updatedAt         DateTime              @updatedAt
 
   @@index([orderId, status])
+}
+
+model CommerceInvoice {
+  id            String        @id @default(uuid())
+  orderId       String        @unique
+  order         CommerceOrder @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  invoiceNumber String        @unique
+  amountMinor   Int
+  currency      String        @db.VarChar(3)
+  snapshot      Json
+  issuedAt      DateTime      @default(now())
+  createdAt     DateTime      @default(now())
+
+  @@index([issuedAt])
 }
 
 model PaymentWebhookEvent {

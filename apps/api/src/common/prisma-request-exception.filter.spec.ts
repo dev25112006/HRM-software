@@ -36,6 +36,34 @@ describe('PrismaRequestExceptionFilter', () => {
     expect(logger).not.toHaveBeenCalledWith(expect.stringContaining('secret connection detail'));
   });
 
+  it('logs the safe missing column name for P2022 without exposing arbitrary metadata', () => {
+    const { filter, host, logger, response } = setup();
+    const failure = new Prisma.PrismaClientKnownRequestError(
+      'column does not exist; secret connection detail must not be logged',
+      { code: 'P2022', clientVersion: '6.19.3', meta: { modelName: 'User', column: 'User.mfaEnabledAt', detail: 'secret' } },
+    );
+
+    filter.catch(failure, host);
+
+    expect(response.status).toHaveBeenCalledWith(503);
+    expect(logger).toHaveBeenCalledWith(expect.stringContaining('"modelName":"User"'));
+    expect(logger).toHaveBeenCalledWith(expect.stringContaining('"column":"User.mfaEnabledAt"'));
+    expect(logger).not.toHaveBeenCalledWith(expect.stringContaining('secret'));
+  });
+
+  it('does not log malformed P2022 column metadata', () => {
+    const { filter, host, logger } = setup();
+    const failure = new Prisma.PrismaClientKnownRequestError(
+      'column does not exist',
+      { code: 'P2022', clientVersion: '6.19.3', meta: { modelName: 'User', column: 'User.passwordHash; DROP TABLE User' } },
+    );
+
+    filter.catch(failure, host);
+
+    expect(logger).toHaveBeenCalledWith(expect.stringContaining('"modelName":"User"'));
+    expect(logger).not.toHaveBeenCalledWith(expect.stringContaining('passwordHash'));
+  });
+
   it('returns sanitized service-unavailable diagnostics for an unreachable database', () => {
     const { filter, host, response, body } = setup();
     const failure = new Prisma.PrismaClientInitializationError(

@@ -24,14 +24,35 @@ export class SubscriptionsService {
       where: { organizationId: orgId },
       include: { plan: true, price: true },
     });
-    const [billableUsers, employeeCount] = await Promise.all([
+    const [billableUsers, employeeCount, organization] = await Promise.all([
       this.prisma.organizationMembership.count({ where: { organizationId: orgId, user: { deletedAt: null, platformRoleId: null } } }),
       this.prisma.organizationMembership.count({ where: { organizationId: orgId, role: { key: 'employee' }, user: { deletedAt: null, platformRoleId: null, OR: [{ employeeProfiles: { none: { organizationId: orgId } } }, { employeeProfiles: { some: { organizationId: orgId, deletedAt: null, employmentStatus: { notIn: ['TERMINATED', 'RESIGNED', 'RETIRED', 'INACTIVE'] } } } }] } } }),
+      this.prisma.organization.findUnique({ where: { id: orgId }, select: { settings: true } }),
     ]);
+    const settings = organization?.settings && typeof organization.settings === 'object' && !Array.isArray(organization.settings)
+      ? organization.settings as Record<string, unknown> : {};
+    const billing = settings.billing && typeof settings.billing === 'object' && !Array.isArray(settings.billing)
+      ? settings.billing as Record<string, unknown> : {};
+    const purchasedQuantity = Number.isSafeInteger(billing.billableEmployeesAtPurchase) && (billing.billableEmployeesAtPurchase as number) >= 0
+      ? billing.billableEmployeesAtPurchase as number : null;
+    const estimatedQuantity = Number.isSafeInteger(billing.employeeCountAtPurchase) && (billing.employeeCountAtPurchase as number) >= 0
+      ? billing.employeeCountAtPurchase as number : null;
+    const quantityReconciliation = {
+      estimatedEmployeesAtSignup: estimatedQuantity,
+      actualEmployees: employeeCount,
+      minimumBillableEmployees: 10,
+      purchasedBillableEmployees: purchasedQuantity,
+      currentBillableEmployees: Math.max(10, employeeCount),
+      additionalEmployeesRequiringConfirmation: purchasedQuantity === null ? 0 : Math.max(0, employeeCount - purchasedQuantity),
+      removalEffectiveAt: subscription?.endsAt ?? null,
+      changeRequiresAdministratorConfirmation: purchasedQuantity !== null && employeeCount > purchasedQuantity,
+      chargeOnReconciliation: false,
+    };
     if (!subscription) return {
       subscription: null,
       usage: { billableUsers, employeeCount, userLimit: null, employeeLimit: null, availableSeats: null, availableEmployees: null, perUserMonthlyFeeMinor: null, flatMonthlyFeeMinor: null, monthlyTotalMinor: null, billingTotalMinor: null, billingInterval: null, isWithinLimit: null, isWithinEmployeeLimit: null },
       daysRemaining: null,
+      quantityReconciliation,
     };
     const lifecycle = getSubscriptionLifecycle(subscription);
     const snapshot = subscription.entitlements ?? subscription.plan.entitlements;
@@ -69,6 +90,7 @@ export class SubscriptionsService {
       },
       usage: { billableUsers, employeeCount, userLimit, employeeLimit, availableSeats: userLimit === null ? null : Math.max(0, userLimit - billableUsers), availableEmployees: employeeLimit === null ? null : Math.max(0, employeeLimit - employeeCount), perUserMonthlyFeeMinor, flatMonthlyFeeMinor, monthlyTotalMinor, billingTotalMinor, billingInterval, isWithinLimit: userLimit === null || billableUsers <= userLimit, isWithinEmployeeLimit: employeeLimit === null || employeeCount <= employeeLimit },
       daysRemaining: lifecycle.expiresAt ? Math.max(0, Math.ceil((lifecycle.expiresAt.getTime() - Date.now()) / 86_400_000)) : null,
+      quantityReconciliation,
     };
   }
 
@@ -132,7 +154,7 @@ export class SubscriptionsService {
   async payments(orgId: string) {
     return this.prisma.commercePayment.findMany({
       where: { order: { organizationId: orgId } }, orderBy: { createdAt: 'desc' }, take: 100,
-      select: { id: true, provider: true, providerPaymentId: true, status: true, amountMinor: true, currency: true, verifiedAt: true, createdAt: true, order: { select: { planSnapshot: true, status: true } } },
+      select: { id: true, provider: true, providerPaymentId: true, status: true, amountMinor: true, currency: true, verifiedAt: true, createdAt: true, order: { select: { planSnapshot: true, status: true, invoice: { select: { invoiceNumber: true, issuedAt: true } } } } },
     });
   }
 

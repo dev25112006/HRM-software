@@ -20,6 +20,12 @@ describe('AuthService', () => {
     lastName: 'Doe',
     isActive: true,
     mustChangePassword: false,
+    temporaryPasswordExpiresAt: null,
+    phone: null,
+    avatarUrl: null,
+    mfaSecretEncrypted: null,
+    mfaEnabledAt: null,
+    mfaRecoveryCodeHashes: [],
   };
   const org = { id: 'org-1', name: 'Acme Corp', slug: 'acme', status: 'ACTIVE' };
   const role = {
@@ -180,6 +186,23 @@ describe('AuthService', () => {
       } finally {
         jest.restoreAllMocks();
       }
+    });
+
+    it('loads and preserves an existing employee tenant role when optional user fields are null', async () => {
+      jest.spyOn(crypto, 'verifyPassword').mockReturnValue(true);
+      const employeeRole = { ...role, key: 'employee', permissions: [{ permission: { key: 'employees.self.view' } }] };
+      const employeeMembership = { ...membership, role: employeeRole };
+      prisma.user.findUnique.mockImplementation(async ({ where }: any) =>
+        where.email === baseUser.email ? { ...baseUser, phone: null, avatarUrl: null, temporaryPasswordExpiresAt: null, mfaEnabledAt: null, mfaSecretEncrypted: null, mfaRecoveryCodeHashes: [], platformRole: null, memberships: [employeeMembership] } : null,
+      );
+      prisma.organizationMembership.findFirst.mockResolvedValue(employeeMembership);
+      try {
+        const result = await service.login(baseUser.email, 'pw', {});
+        expect(result.role).toBe('employee');
+        expect(result.organization).toMatchObject({ id: org.id, slug: org.slug });
+        expect(result.permissions).toEqual(['employees.self.view']);
+        expect(prisma.session.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ userId: baseUser.id, organizationId: org.id }) }));
+      } finally { jest.restoreAllMocks(); }
     });
 
     it('strips platform permissions from a tenant role and revokes previous browser sessions', async () => {

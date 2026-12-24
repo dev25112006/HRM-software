@@ -17,6 +17,16 @@ class OrderDto {
   @IsString() @MinLength(2) ownerName!: string;
   @IsEmail() ownerEmail!: string;
 }
+class ApprovedOrderDto {
+  @IsIn(['essential', 'complete-ai']) plan!: 'essential' | 'complete-ai';
+  @IsString() billingCountry!: string;
+  @IsIn(['YEARLY', 'SIX_MONTHLY']) billingCycle!: 'YEARLY' | 'SIX_MONTHLY';
+  @IsInt() @Min(0) @Max(100000) employeeCount!: number;
+  @IsString() @MinLength(2) organizationName!: string;
+  @IsString() @MinLength(2) organizationSlug!: string;
+  @IsString() @MinLength(2) ownerName!: string;
+  @IsEmail() ownerEmail!: string;
+}
 
 class ProductDto { @IsString() @MinLength(2) slug!: string; @IsString() @MinLength(2) name!: string; @IsOptional() @IsString() description?: string }
 class PlanDto {
@@ -51,6 +61,11 @@ export class CommerceController {
   @Public() @Post('checkout/orders') createOrder(@Body() dto: OrderDto, @Headers('idempotency-key') key?: string) {
     if (!key) throw new UnauthorizedException('Idempotency-Key is required');
     return this.commerce.createOrder(dto, key);
+  }
+
+  @Public() @Post('checkout/approved-orders') createApprovedOrder(@Body() dto: ApprovedOrderDto, @Headers('idempotency-key') key?: string) {
+    if (!key) throw new UnauthorizedException('Idempotency-Key is required');
+    return this.commerce.createApprovedOrder(dto, key);
   }
 
   @Public() @Post('checkout/orders/:orderId/payment-session') paymentSession(@Param('orderId') id: string, @Body() dto: PaymentSessionDto) { return this.commerce.createPaymentSession(id, dto.accessToken); }

@@ -49,6 +49,7 @@ function createConcurrencyHarness(
   let lastTransaction: {
     payrollRecord: { deleteMany: jest.Mock; createMany: jest.Mock };
     payrollPeriod: { update: jest.Mock; findFirst: jest.Mock };
+    overtimeRequest: { findMany: jest.Mock };
     $executeRaw: jest.Mock;
     $queryRaw: jest.Mock;
   } | undefined;
@@ -132,6 +133,7 @@ function createConcurrencyHarness(
         employeeSalaryAssignment,
         attendanceRecord,
         leaveApplication,
+        overtimeRequest: { findMany: jest.fn().mockResolvedValue([]) },
         payrollRecord: {
           findMany: jest.fn().mockResolvedValue([]),
           deleteMany: jest.fn().mockImplementation(async ({ where }: { where: unknown }) => {
@@ -222,6 +224,7 @@ describe('PayrollService', () => {
       organizationPayrollStatutoryProfile: { findUnique: jest.fn().mockResolvedValue({ state: 'Test State', taxYear: '2023-24', pfApplicable: false, esiApplicable: false, professionTaxApplicable: false, tdsApplicable: false }) },
       organizationHoliday: { findMany: jest.fn().mockResolvedValue([{ date: new Date('2024-02-04T00:00:00.000Z'), paid: true, branchId: null, departmentId: null }, { date: new Date('2024-02-05T00:00:00.000Z'), paid: false, branchId: null, departmentId: null }]) },
       employeeShiftAssignment: { findMany: jest.fn().mockResolvedValue([]) },
+      overtimeRequest: { findMany: jest.fn().mockResolvedValue([]) },
       payrollPeriod: {
         findFirst: jest.fn().mockResolvedValue({
           id: 'period-1',

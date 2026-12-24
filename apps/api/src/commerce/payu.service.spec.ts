@@ -67,6 +67,7 @@ describe('PayU payment verification', () => {
     const tx = {
       paymentWebhookEvent: { create: jest.fn().mockResolvedValue({ id: 'event-1' }), update: jest.fn() },
       commercePayment: { findUnique: jest.fn().mockResolvedValue({ status: 'PENDING' }), update: jest.fn() },
+      commerceInvoice: { upsert: jest.fn() },
       commerceOrder: { updateMany: jest.fn() },
       commerceOutbox: { createMany: jest.fn() },
     };
