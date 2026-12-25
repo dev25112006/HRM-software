@@ -1,3 +1,4 @@
+import { Logger } from '@nestjs/common';
 import { PrismaService } from './prisma.service';
 
 describe('PrismaService startup readiness', () => {
@@ -21,11 +22,25 @@ describe('PrismaService startup readiness', () => {
     const service = new PrismaService();
     const connect = jest.spyOn(service, '$connect').mockResolvedValue(undefined);
     const query = jest.spyOn(service, '$queryRaw')
-      .mockResolvedValueOnce([{ database: 'peoplepilot', schema: 'public' }])
+      .mockResolvedValueOnce([{ database: 'peoplepilot', schema: 'public', databaseUser: 'postgres.txcgqchklkwcxrrkmyyu' }])
+      .mockResolvedValueOnce([{ migrationName: '20261224150000_overtime_approvals', started: true, finished: false, rolledBack: false }])
+      .mockResolvedValueOnce([{
+        overtimeTable: false,
+        overtimeStatusEnum: false,
+        overtimeConstraints: [],
+        overtimeIndexes: [],
+        statutoryApplicabilityColumn: false,
+        statutoryApplicabilityEnum: false,
+      }])
       .mockResolvedValueOnce([{ ready: true }]);
+    const log = jest.spyOn(Logger.prototype, 'log').mockImplementation(() => undefined);
     await expect(service.onModuleInit()).resolves.toBeUndefined();
     expect(connect).toHaveBeenCalledTimes(1);
-    expect(query).toHaveBeenCalledTimes(2);
+    expect(query).toHaveBeenCalledTimes(4);
+    const loggedText = log.mock.calls.join('\n');
+    expect(loggedText).toContain('"supabaseProjectRef":"txcgqchklkwcxrrkmyyu"');
+    expect(loggedText).toContain('20261224150000_overtime_approvals');
+    expect(loggedText).not.toContain('postgres.txcgqchklkwcxrrkmyyu');
   });
 
   it('bounds unavailable database retries and logs only sanitized connection diagnostics', async () => {

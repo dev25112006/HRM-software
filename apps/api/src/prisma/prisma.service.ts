@@ -13,9 +13,11 @@ export class PrismaService extends PrismaClient implements OnModuleInit {
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
       try {
         await this.$connect();
-        const connected = await this.$queryRaw<Array<{ database: string; schema: string }>>`
-          SELECT current_database() AS database, current_schema() AS schema
+        const connected = await this.$queryRaw<Array<{ database: string; schema: string; databaseUser: string }>>`
+          SELECT current_database() AS database, current_schema() AS schema, current_user AS "databaseUser"
         `;
+        const databaseUser = connected[0]?.databaseUser ?? '';
+        const supabaseProjectRef = /^postgres\.([a-z0-9]{20})$/i.exec(databaseUser)?.[1] ?? null;
         this.logger.log(JSON.stringify({
           event: 'prisma.database.connected',
           host: target.host,
@@ -23,7 +25,67 @@ export class PrismaService extends PrismaClient implements OnModuleInit {
           database: connected[0]?.database ?? target.database,
           schema: connected[0]?.schema ?? target.schema,
           configuredDatabase: target.database,
+          supabaseProjectRef,
         }));
+        try {
+          const migrations = await this.$queryRaw<Array<{
+            migrationName: string;
+            started: boolean;
+            finished: boolean;
+            rolledBack: boolean;
+          }>>`
+            SELECT
+              migration_name AS "migrationName",
+              started_at IS NOT NULL AS started,
+              finished_at IS NOT NULL AS finished,
+              rolled_back_at IS NOT NULL AS "rolledBack"
+            FROM "_prisma_migrations"
+            ORDER BY started_at
+          `;
+          const payrollObjects = await this.$queryRaw<Array<{
+            overtimeTable: boolean;
+            overtimeStatusEnum: boolean;
+            overtimeConstraints: Array<{ name: string; type: string; validated: boolean }>;
+            overtimeIndexes: string[];
+            statutoryApplicabilityColumn: boolean;
+            statutoryApplicabilityEnum: boolean;
+          }>>`
+            SELECT
+              to_regclass('"OvertimeRequest"') IS NOT NULL AS "overtimeTable",
+              to_regtype('"OvertimeRequestStatus"') IS NOT NULL AS "overtimeStatusEnum",
+              COALESCE((
+                SELECT json_agg(json_build_object('name', conname, 'type', contype, 'validated', convalidated))
+                FROM pg_constraint
+                WHERE conrelid = to_regclass('"OvertimeRequest"')
+              ), '[]'::json) AS "overtimeConstraints",
+              COALESCE((
+                SELECT json_agg(indexname ORDER BY indexname)
+                FROM pg_indexes
+                WHERE schemaname = current_schema() AND tablename = 'OvertimeRequest'
+              ), '[]'::json) AS "overtimeIndexes",
+              EXISTS (
+                SELECT 1 FROM information_schema.columns
+                WHERE table_schema = current_schema()
+                  AND table_name = 'OrganizationPayrollStatutoryProfile'
+                  AND column_name = 'pfApplicabilityStatus'
+              ) AS "statutoryApplicabilityColumn",
+              to_regtype('"PayrollApplicabilityStatus"') IS NOT NULL AS "statutoryApplicabilityEnum"
+          `;
+          this.logger.log(JSON.stringify({
+            event: 'prisma.database.schema_diagnostic',
+            migrationLedger: migrations.map((migration) => ({
+              name: migration.migrationName,
+              status: migration.rolledBack || !migration.finished ? 'FAILED_OR_UNRESOLVED' : 'APPLIED',
+              started: migration.started,
+            })),
+            payrollObjects: payrollObjects[0] ?? null,
+          }));
+        } catch (error) {
+          const code = error && typeof error === 'object' && 'code' in error && typeof error.code === 'string'
+            ? error.code
+            : 'unknown';
+          this.logger.error(JSON.stringify({ event: 'prisma.database.schema_diagnostic_failed', code }));
+        }
         const schema = await this.$queryRaw<Array<{ ready: boolean }>>`SELECT to_regclass('"CommerceOutbox"') IS NOT NULL AS ready`;
         if (!schema[0]?.ready) {
           this.logger.error('Database is reachable, but required table "CommerceOutbox" is missing from the configured schema. Apply pending Prisma migrations before processing commerce events.');
