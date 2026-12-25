@@ -18,6 +18,7 @@ describe('PayrollService employee tax declarations', () => {
       taxRegime: null,
       previousEmployerTaxableSalary: null,
       previousEmployerTds: null,
+      annualProjectedTaxableIncome: null,
       declared80C: null,
       declared80D: null,
       annualRentPaid: null,

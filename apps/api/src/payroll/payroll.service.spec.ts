@@ -126,7 +126,7 @@ function createConcurrencyHarness(
         },
         employeeProfile,
         organization,
-        organizationPayrollStatutoryProfile: { findUnique: jest.fn().mockResolvedValue(options.statutoryProfile === undefined ? { state: 'Test State', taxYear: '2026-27', pfApplicable: false, esiApplicable: false, professionTaxApplicable: false, tdsApplicable: false } : options.statutoryProfile) },
+        organizationPayrollStatutoryProfile: { findUnique: jest.fn().mockResolvedValue(options.statutoryProfile === undefined ? { state: 'Test State', taxYear: '2026-27', pfApplicable: false, pfApplicabilityStatus: 'NOT_APPLICABLE', pfApplicabilityReason: 'Test organization is not covered', esiApplicable: false, esiApplicabilityStatus: 'NOT_APPLICABLE', esiApplicabilityReason: 'Test organization is not covered', professionTaxApplicable: false, professionTaxApplicabilityStatus: 'NOT_APPLICABLE', professionTaxApplicabilityReason: 'Test jurisdiction does not levy PT', tdsApplicable: false, tdsApplicabilityStatus: 'NOT_APPLICABLE', tdsApplicabilityReason: 'Test TDS profile is not applicable' } : options.statutoryProfile) },
         employeePayrollPrivateDetails: { findUnique: jest.fn().mockResolvedValue(null) },
         organizationHoliday,
         employeeShiftAssignment: { findMany: jest.fn().mockResolvedValue([]) },
@@ -221,7 +221,7 @@ describe('PayrollService', () => {
     const tx = {
       $queryRaw: jest.fn().mockResolvedValue([{ id: 'period-1' }]),
       organization: { findUnique: jest.fn().mockResolvedValue({ settings: {} }) },
-      organizationPayrollStatutoryProfile: { findUnique: jest.fn().mockResolvedValue({ state: 'Test State', taxYear: '2023-24', pfApplicable: false, esiApplicable: false, professionTaxApplicable: false, tdsApplicable: false }) },
+      organizationPayrollStatutoryProfile: { findUnique: jest.fn().mockResolvedValue({ state: 'Test State', taxYear: '2023-24', pfApplicable: false, pfApplicabilityStatus: 'NOT_APPLICABLE', pfApplicabilityReason: 'Not covered', esiApplicable: false, esiApplicabilityStatus: 'NOT_APPLICABLE', esiApplicabilityReason: 'Not covered', professionTaxApplicable: false, professionTaxApplicabilityStatus: 'NOT_APPLICABLE', professionTaxApplicabilityReason: 'No PT', tdsApplicable: false, tdsApplicabilityStatus: 'NOT_APPLICABLE', tdsApplicabilityReason: 'Not applicable' }) },
       organizationHoliday: { findMany: jest.fn().mockResolvedValue([{ date: new Date('2024-02-04T00:00:00.000Z'), paid: true, branchId: null, departmentId: null }, { date: new Date('2024-02-05T00:00:00.000Z'), paid: false, branchId: null, departmentId: null }]) },
       employeeShiftAssignment: { findMany: jest.fn().mockResolvedValue([]) },
       overtimeRequest: { findMany: jest.fn().mockResolvedValue([]) },
@@ -485,8 +485,26 @@ describe('PayrollService', () => {
 
     const enabled = createConcurrencyHarness(PayrollPeriodStatus.DRAFT, { statutoryProfile: { state: 'Unspecified state', taxYear: '2026-27', pfApplicable: true, esiApplicable: true, professionTaxApplicable: true, tdsApplicable: true } });
     const enabledResult = await enabled.service.previewPayrollPeriod(user, 'period-1', ['employee-1']);
-    expect(enabledResult.employees[0]?.blockingIssues.map((issue: { code: string }) => issue.code)).toEqual(expect.arrayContaining(['PF_VERIFIED_RULES_UNAVAILABLE', 'ESI_VERIFIED_RULES_UNAVAILABLE', 'PT_VERIFIED_RULES_UNAVAILABLE', 'TDS_VERIFIED_RULES_UNAVAILABLE', 'EMPLOYEE_TAX_REGIME_MISSING']));
+    expect(enabledResult.employees[0]?.blockingIssues.map((issue: { code: string }) => issue.code)).toEqual(expect.arrayContaining(['PF_VERIFIED_RULES_UNAVAILABLE', 'ESI_VERIFIED_RULES_UNAVAILABLE', 'PT_VERIFIED_RULES_UNAVAILABLE', 'TDS_VERIFIED_RULES_UNAVAILABLE', 'EMPLOYEE_PF_MEMBERSHIP_UNVERIFIED', 'EMPLOYEE_ESI_COVERAGE_UNVERIFIED', 'EMPLOYEE_TAX_REGIME_MISSING', 'EMPLOYEE_PROJECTED_TAXABLE_INCOME_MISSING']));
     await expect(enabled.service.calculatePayrollPeriod(user, 'period-1', ['employee-1'])).rejects.toThrow('Payroll generation is blocked');
+  });
+
+  it('accepts a reasoned PT not-applicable status for Uttar Pradesh and leaves the PT deduction at zero', async () => {
+    const harness = createConcurrencyHarness(PayrollPeriodStatus.DRAFT, {
+      completeAttendance: true,
+      statutoryProfile: {
+        state: 'Uttar Pradesh', taxYear: '2026-27',
+        pfApplicable: false, pfApplicabilityStatus: 'UNVERIFIED', pfApplicabilityReason: null,
+        esiApplicable: false, esiApplicabilityStatus: 'UNVERIFIED', esiApplicabilityReason: null,
+        professionTaxApplicable: false, professionTaxApplicabilityStatus: 'NOT_APPLICABLE', professionTaxApplicabilityReason: 'Uttar Pradesh does not levy salaried employee Professional Tax.',
+        tdsApplicable: false, tdsApplicabilityStatus: 'UNVERIFIED', tdsApplicabilityReason: null,
+      },
+    });
+    const preview = await harness.service.previewPayrollPeriod(user, 'period-1', ['employee-1']);
+    const employee = preview.employees[0];
+    expect(employee?.blockingIssues.map((issue: { code: string }) => issue.code)).not.toContain('PT_VERIFIED_RULES_UNAVAILABLE');
+    expect(employee?.deductions).toBe('0.00');
+    expect(employee?.netPay).toBe(employee?.grossEarnings);
   });
 
   it('includes the effective exit date as the final payable calendar day', async () => {

@@ -30,8 +30,14 @@ export interface PayrollPrivateDetails {
   accountNumber?: string | null;
   ifscCode?: string | null;
   uan?: string | null;
+  pfMembershipStatus?: 'UNVERIFIED' | 'VERIFIED_MEMBER' | 'VERIFIED_NOT_COVERED';
+  pfMembershipReason?: string | null;
+  esiCoverageStatus?: 'UNVERIFIED' | 'VERIFIED_MEMBER' | 'VERIFIED_NOT_COVERED';
+  esiInsuranceNumber?: string | null;
+  esiCoverageReason?: string | null;
   pan?: string | null;
   taxRegime?: 'OLD' | 'NEW' | null;
+  annualProjectedTaxableIncome?: string | null;
 }
 
 export interface EmployeePayrollProfile {

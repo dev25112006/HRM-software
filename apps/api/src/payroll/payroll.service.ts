@@ -10,7 +10,7 @@ import {
   Logger,
 } from '@nestjs/common';
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
-import { PayrollPeriodStatus, Prisma } from '@prisma/client';
+import { PayrollApplicabilityStatus, PayrollPeriodStatus, Prisma } from '@prisma/client';
 import { JwtPayload } from '../auth/crypto';
 import { PrismaService } from '../prisma/prisma.service';
 import { renderPayslipPdf } from './payslip-pdf';
@@ -33,7 +33,7 @@ import {
 } from './dtos';
 import { EmployeePayrollPrivateDetailsDto } from './dto/employee-payroll-private-details.dto';
 import { EmployeeTaxDeclarationDto } from './dto/employee-tax-declaration.dto';
-import { PayrollStatutoryConfigurationDto } from './dto/payroll-statutory-configuration.dto';
+import { PayrollApplicabilityStatusDto, PayrollStatutoryConfigurationDto } from './dto/payroll-statutory-configuration.dto';
 import { EmailService } from '../email/email.service';
 
 type Tx = Prisma.TransactionClient;
@@ -52,6 +52,34 @@ function dateOnly(value: string): Date {
 
 function calendarDays(start: Date, end: Date): number {
   return Math.floor((end.getTime() - start.getTime()) / 86_400_000) + 1;
+}
+
+function resolveApplicability(
+  status: PayrollApplicabilityStatusDto | undefined,
+  legacyApplicable: boolean | undefined,
+  label: string,
+  reason: string | null | undefined,
+) {
+  const resolvedStatus = status ?? (legacyApplicable === true ? 'APPLICABLE' : 'UNVERIFIED');
+  const applicable = resolvedStatus === 'APPLICABLE';
+  if (legacyApplicable !== undefined && legacyApplicable !== applicable) {
+    throw new BadRequestException(`${label} applicability status conflicts with its legacy applies flag`);
+  }
+  const normalizedReason = reason?.trim() || null;
+  if (resolvedStatus === 'NOT_APPLICABLE' && !normalizedReason) {
+    throw new BadRequestException(`A reason is required when ${label} is marked not applicable`);
+  }
+  if (resolvedStatus === 'APPLICABLE' && !normalizedReason) {
+    throw new BadRequestException(`An evidence reference is required when ${label} is marked applicable`);
+  }
+  return { status: resolvedStatus as PayrollApplicabilityStatus, applicable, reason: normalizedReason };
+}
+
+function profileApplicabilityStatus(
+  status: PayrollApplicabilityStatus | null | undefined,
+  legacyApplicable: boolean,
+): PayrollApplicabilityStatus {
+  return status ?? (legacyApplicable ? PayrollApplicabilityStatus.APPLICABLE : PayrollApplicabilityStatus.UNVERIFIED);
 }
 
 function roundMoney(value: Prisma.Decimal): Prisma.Decimal {
@@ -160,27 +188,41 @@ export class PayrollService {
 
   async getStatutoryConfiguration(user: JwtPayload) {
     const organizationId = this.getOrgId(user);
-    const profile = await this.prisma.organizationPayrollStatutoryProfile.findUnique({ where: { organizationId }, select: { state: true, taxYear: true, pfApplicable: true, esiApplicable: true, professionTaxApplicable: true, tdsApplicable: true, encryptedIdentifiers: true, updatedAt: true } });
+    const profile = await this.prisma.organizationPayrollStatutoryProfile.findUnique({ where: { organizationId }, select: { state: true, taxYear: true, pfApplicable: true, pfApplicabilityStatus: true, pfApplicabilityReason: true, esiApplicable: true, esiApplicabilityStatus: true, esiApplicabilityReason: true, professionTaxApplicable: true, professionTaxApplicabilityStatus: true, professionTaxApplicabilityReason: true, tdsApplicable: true, tdsApplicabilityStatus: true, tdsApplicabilityReason: true, encryptedIdentifiers: true, updatedAt: true } });
     if (!profile) return { configured: false, configuration: null };
     const identifiers = this.decryptStatutoryIdentifiers(organizationId, profile.encryptedIdentifiers);
-    return { configured: true, configuration: { state: profile.state, taxYear: profile.taxYear, pfApplicable: profile.pfApplicable, esiApplicable: profile.esiApplicable, professionTaxApplicable: profile.professionTaxApplicable, tdsApplicable: profile.tdsApplicable, pfEstablishmentConfigured: !!identifiers.pfEstablishmentCode, esiEstablishmentConfigured: !!identifiers.esiEstablishmentCode, professionTaxJurisdictionConfigured: !!identifiers.professionTaxJurisdiction }, updatedAt: profile.updatedAt };
+    return { configured: true, configuration: { state: profile.state, taxYear: profile.taxYear, pfApplicable: profile.pfApplicable, pfApplicabilityStatus: profile.pfApplicabilityStatus, pfApplicabilityReason: profile.pfApplicabilityReason, esiApplicable: profile.esiApplicable, esiApplicabilityStatus: profile.esiApplicabilityStatus, esiApplicabilityReason: profile.esiApplicabilityReason, professionTaxApplicable: profile.professionTaxApplicable, professionTaxApplicabilityStatus: profile.professionTaxApplicabilityStatus, professionTaxApplicabilityReason: profile.professionTaxApplicabilityReason, tdsApplicable: profile.tdsApplicable, tdsApplicabilityStatus: profile.tdsApplicabilityStatus, tdsApplicabilityReason: profile.tdsApplicabilityReason, pfEstablishmentConfigured: !!identifiers.pfEstablishmentCode, esiEstablishmentConfigured: !!identifiers.esiEstablishmentCode, professionTaxJurisdictionConfigured: !!identifiers.professionTaxJurisdiction }, updatedAt: profile.updatedAt };
   }
 
   async updateStatutoryConfiguration(user: JwtPayload, dto: PayrollStatutoryConfigurationDto) {
     const organizationId = this.getOrgId(user);
-    if (dto.pfApplicable && !dto.pfEstablishmentCode?.trim()) throw new BadRequestException('PF establishment configuration is required when PF applies');
-    if (dto.esiApplicable && !dto.esiEstablishmentCode?.trim()) throw new BadRequestException('ESI establishment configuration is required when ESI applies');
-    if (dto.professionTaxApplicable && !dto.professionTaxJurisdiction?.trim()) throw new BadRequestException('Profession tax jurisdiction is required when PT applies');
+    const state = dto.state.trim();
+    if (!state) throw new BadRequestException('Organization state is required');
+    const pf = resolveApplicability(dto.pfApplicabilityStatus, dto.pfApplicable, 'PF', dto.pfApplicabilityReason);
+    const esi = resolveApplicability(dto.esiApplicabilityStatus, dto.esiApplicable, 'ESI', dto.esiApplicabilityReason);
+    const professionTax = resolveApplicability(dto.professionTaxApplicabilityStatus, dto.professionTaxApplicable, 'profession tax', dto.professionTaxApplicabilityReason);
+    const tds = resolveApplicability(dto.tdsApplicabilityStatus, dto.tdsApplicable, 'TDS', dto.tdsApplicabilityReason);
     return this.prisma.$transaction(async (tx) => {
-      const encryptedIdentifiers = this.encryptStatutoryIdentifiers(organizationId, dto);
+      const existing = await tx.organizationPayrollStatutoryProfile.findUnique({ where: { organizationId }, select: { encryptedIdentifiers: true } });
+      const existingIdentifiers = existing ? this.decryptStatutoryIdentifiers(organizationId, existing.encryptedIdentifiers) : {};
+      const identifiers = {
+        ...existingIdentifiers,
+        pfEstablishmentCode: dto.pfEstablishmentCode?.trim() || existingIdentifiers.pfEstablishmentCode,
+        esiEstablishmentCode: dto.esiEstablishmentCode?.trim() || existingIdentifiers.esiEstablishmentCode,
+        professionTaxJurisdiction: dto.professionTaxJurisdiction?.trim() || existingIdentifiers.professionTaxJurisdiction,
+      };
+      if (pf.applicable && !identifiers.pfEstablishmentCode) throw new BadRequestException('PF establishment configuration is required when PF applies');
+      if (esi.applicable && !identifiers.esiEstablishmentCode) throw new BadRequestException('ESI establishment configuration is required when ESI applies');
+      if (professionTax.applicable && !identifiers.professionTaxJurisdiction) throw new BadRequestException('Profession tax jurisdiction is required when PT applies');
+      const encryptedIdentifiers = this.encryptStatutoryIdentifiers(organizationId, { ...dto, ...identifiers });
       const profile = await tx.organizationPayrollStatutoryProfile.upsert({
         where: { organizationId },
-        create: { organizationId, state: dto.state.trim(), taxYear: dto.taxYear, pfApplicable: dto.pfApplicable, esiApplicable: dto.esiApplicable, professionTaxApplicable: dto.professionTaxApplicable, tdsApplicable: dto.tdsApplicable, encryptedIdentifiers, updatedById: user.sub },
-        update: { state: dto.state.trim(), taxYear: dto.taxYear, pfApplicable: dto.pfApplicable, esiApplicable: dto.esiApplicable, professionTaxApplicable: dto.professionTaxApplicable, tdsApplicable: dto.tdsApplicable, encryptedIdentifiers, updatedById: user.sub },
+        create: { organizationId, state, taxYear: dto.taxYear, pfApplicable: pf.applicable, pfApplicabilityStatus: pf.status, pfApplicabilityReason: pf.reason, esiApplicable: esi.applicable, esiApplicabilityStatus: esi.status, esiApplicabilityReason: esi.reason, professionTaxApplicable: professionTax.applicable, professionTaxApplicabilityStatus: professionTax.status, professionTaxApplicabilityReason: professionTax.reason, tdsApplicable: tds.applicable, tdsApplicabilityStatus: tds.status, tdsApplicabilityReason: tds.reason, encryptedIdentifiers, updatedById: user.sub },
+        update: { state, taxYear: dto.taxYear, pfApplicable: pf.applicable, pfApplicabilityStatus: pf.status, pfApplicabilityReason: pf.reason, esiApplicable: esi.applicable, esiApplicabilityStatus: esi.status, esiApplicabilityReason: esi.reason, professionTaxApplicable: professionTax.applicable, professionTaxApplicabilityStatus: professionTax.status, professionTaxApplicabilityReason: professionTax.reason, tdsApplicable: tds.applicable, tdsApplicabilityStatus: tds.status, tdsApplicabilityReason: tds.reason, encryptedIdentifiers, updatedById: user.sub },
         select: { updatedAt: true },
       });
-      await this.audit(tx, user, 'payroll.statutory.configuration.update', 'OrganizationPayrollStatutoryProfile', organizationId, undefined, { state: dto.state, taxYear: dto.taxYear, pfApplicable: dto.pfApplicable, esiApplicable: dto.esiApplicable, professionTaxApplicable: dto.professionTaxApplicable, tdsApplicable: dto.tdsApplicable });
-      return { configured: true, configuration: { state: dto.state.trim(), taxYear: dto.taxYear, pfApplicable: dto.pfApplicable, esiApplicable: dto.esiApplicable, professionTaxApplicable: dto.professionTaxApplicable, tdsApplicable: dto.tdsApplicable, pfEstablishmentConfigured: !!dto.pfEstablishmentCode?.trim(), esiEstablishmentConfigured: !!dto.esiEstablishmentCode?.trim(), professionTaxJurisdictionConfigured: !!dto.professionTaxJurisdiction?.trim() }, updatedAt: profile.updatedAt };
+      await this.audit(tx, user, 'payroll.statutory.configuration.update', 'OrganizationPayrollStatutoryProfile', organizationId, undefined, { state, taxYear: dto.taxYear, pfApplicable: pf.applicable, pfApplicabilityStatus: pf.status, pfApplicabilityReason: pf.reason, esiApplicable: esi.applicable, esiApplicabilityStatus: esi.status, esiApplicabilityReason: esi.reason, professionTaxApplicable: professionTax.applicable, professionTaxApplicabilityStatus: professionTax.status, professionTaxApplicabilityReason: professionTax.reason, tdsApplicable: tds.applicable, tdsApplicabilityStatus: tds.status, tdsApplicabilityReason: tds.reason });
+      return { configured: true, configuration: { state, taxYear: dto.taxYear, pfApplicable: pf.applicable, pfApplicabilityStatus: pf.status, pfApplicabilityReason: pf.reason, esiApplicable: esi.applicable, esiApplicabilityStatus: esi.status, esiApplicabilityReason: esi.reason, professionTaxApplicable: professionTax.applicable, professionTaxApplicabilityStatus: professionTax.status, professionTaxApplicabilityReason: professionTax.reason, tdsApplicable: tds.applicable, tdsApplicabilityStatus: tds.status, tdsApplicabilityReason: tds.reason, pfEstablishmentConfigured: !!identifiers.pfEstablishmentCode, esiEstablishmentConfigured: !!identifiers.esiEstablishmentCode, professionTaxJurisdictionConfigured: !!identifiers.professionTaxJurisdiction }, updatedAt: profile.updatedAt };
     });
   }
 
@@ -534,6 +576,7 @@ export class PayrollService {
       taxRegime: details.taxRegime ?? null,
       previousEmployerTaxableSalary: details.previousEmployerTaxableSalary ?? null,
       previousEmployerTds: details.previousEmployerTds ?? null,
+      annualProjectedTaxableIncome: details.annualProjectedTaxableIncome ?? null,
       declared80C: details.declared80C ?? null,
       declared80D: details.declared80D ?? null,
       annualRentPaid: details.annualRentPaid ?? null,
@@ -557,6 +600,7 @@ export class PayrollService {
       taxRegime: saved.taxRegime ?? null,
       previousEmployerTaxableSalary: saved.previousEmployerTaxableSalary ?? null,
       previousEmployerTds: saved.previousEmployerTds ?? null,
+      annualProjectedTaxableIncome: saved.annualProjectedTaxableIncome ?? null,
       declared80C: saved.declared80C ?? null,
       declared80D: saved.declared80D ?? null,
       annualRentPaid: saved.annualRentPaid ?? null,
@@ -639,6 +683,10 @@ export class PayrollService {
         ? this.decryptPayrollDetails(organizationId, employeeProfileId, current.encryptedDetails)
         : {};
       const details = { ...previous, ...dto };
+      if (details.pfMembershipStatus === 'VERIFIED_MEMBER' && !details.uan?.trim()) throw new BadRequestException('A verified PF member must have the employee’s real UAN recorded');
+      if (details.pfMembershipStatus === 'VERIFIED_NOT_COVERED' && !details.pfMembershipReason?.trim()) throw new BadRequestException('A reason or evidence reference is required when the employee is verified as not covered by PF');
+      if (details.esiCoverageStatus === 'VERIFIED_MEMBER' && !details.esiInsuranceNumber?.trim()) throw new BadRequestException('A verified ESI member must have the employee’s real insurance number recorded');
+      if (details.esiCoverageStatus === 'VERIFIED_NOT_COVERED' && !details.esiCoverageReason?.trim()) throw new BadRequestException('A reason or evidence reference is required when the employee is verified as not covered by ESI');
       const changedFields = Object.keys(dto).filter((field) => dto[field as keyof EmployeePayrollPrivateDetailsDto] !== undefined);
       if (changedFields.length === 0) return previous;
       const encryptedDetails = this.encryptPayrollDetails(organizationId, employeeProfileId, details);
@@ -766,13 +814,26 @@ export class PayrollService {
         tx.employeeShiftAssignment.findMany({ where: { organizationId, effectiveFrom: { lte: period.endDate }, OR: [{ effectiveTo: null }, { effectiveTo: { gte: period.startDate } }] }, select: { employeeProfileId: true, effectiveFrom: true, effectiveTo: true, shift: { select: { workdays: true } } } }),
       ]);
       const configuredWorkdays = Array.isArray(attendancePolicy.workdays) && attendancePolicy.workdays.every((day) => Number.isInteger(day) && day >= 0 && day <= 6) ? attendancePolicy.workdays as number[] : [1, 2, 3, 4, 5];
-      const statutoryProfile = await tx.organizationPayrollStatutoryProfile.findUnique({ where: { organizationId }, select: { state: true, taxYear: true, pfApplicable: true, esiApplicable: true, professionTaxApplicable: true, tdsApplicable: true } });
+      const statutoryProfile = await tx.organizationPayrollStatutoryProfile.findUnique({ where: { organizationId }, select: { state: true, taxYear: true, pfApplicable: true, pfApplicabilityStatus: true, pfApplicabilityReason: true, esiApplicable: true, esiApplicabilityStatus: true, esiApplicabilityReason: true, professionTaxApplicable: true, professionTaxApplicabilityStatus: true, professionTaxApplicabilityReason: true, tdsApplicable: true, tdsApplicabilityStatus: true, tdsApplicabilityReason: true } });
       const statutoryConfigurationIssues: Array<{ code: string; message: string }> = [];
       if (!statutoryProfile) statutoryConfigurationIssues.push({ code: 'ORGANIZATION_STATUTORY_CONFIGURATION_MISSING', message: 'Set the organization state, tax year and applicability for PF, ESI, profession tax and TDS before payroll can be finalized.' });
-      if (statutoryProfile?.pfApplicable) statutoryConfigurationIssues.push({ code: 'PF_VERIFIED_RULES_UNAVAILABLE', message: 'PF applies, but this organization has no verified effective-dated PF rule version configured. PF cannot be calculated.' });
-      if (statutoryProfile?.esiApplicable) statutoryConfigurationIssues.push({ code: 'ESI_VERIFIED_RULES_UNAVAILABLE', message: 'ESI applies, but this organization has no verified effective-dated ESI rule version configured. ESI cannot be calculated.' });
-      if (statutoryProfile?.professionTaxApplicable) statutoryConfigurationIssues.push({ code: 'PT_VERIFIED_RULES_UNAVAILABLE', message: `Profession tax applies in ${statutoryProfile.state}, but no verified effective-dated jurisdiction rule is configured. PT cannot be calculated.` });
-      if (statutoryProfile?.tdsApplicable) statutoryConfigurationIssues.push({ code: 'TDS_VERIFIED_RULES_UNAVAILABLE', message: `Salary TDS applies for tax year ${statutoryProfile.taxYear}, but no verified effective-dated tax rule version is configured. TDS cannot be calculated.` });
+      if (statutoryProfile) {
+        const schemes = [
+          { label: 'PF', code: 'PF', status: profileApplicabilityStatus(statutoryProfile.pfApplicabilityStatus, statutoryProfile.pfApplicable), reason: statutoryProfile.pfApplicabilityReason, rulesMessage: 'PF applies, but this organization has no verified effective-dated PF rule version configured. PF cannot be calculated.' },
+          { label: 'ESI', code: 'ESI', status: profileApplicabilityStatus(statutoryProfile.esiApplicabilityStatus, statutoryProfile.esiApplicable), reason: statutoryProfile.esiApplicabilityReason, rulesMessage: 'ESI applies, but this organization has no verified effective-dated ESI rule version configured. ESI cannot be calculated.' },
+          { label: 'profession tax', code: 'PT', status: profileApplicabilityStatus(statutoryProfile.professionTaxApplicabilityStatus, statutoryProfile.professionTaxApplicable), reason: statutoryProfile.professionTaxApplicabilityReason, rulesMessage: `Profession tax applies in ${statutoryProfile.state}, but no verified effective-dated jurisdiction rule is configured. PT cannot be calculated.` },
+          { label: 'salary TDS', code: 'TDS', status: profileApplicabilityStatus(statutoryProfile.tdsApplicabilityStatus, statutoryProfile.tdsApplicable), reason: statutoryProfile.tdsApplicabilityReason, rulesMessage: `Salary TDS applies for tax year ${statutoryProfile.taxYear}, but no verified effective-dated tax rule version is configured. TDS cannot be calculated.` },
+        ];
+        for (const scheme of schemes) {
+          if (scheme.status === PayrollApplicabilityStatus.UNVERIFIED) {
+            statutoryConfigurationIssues.push({ code: `${scheme.code}_APPLICABILITY_UNVERIFIED`, message: `Verify and record whether ${scheme.label} applies to this organization before payroll can be calculated.` });
+          } else if (scheme.status === PayrollApplicabilityStatus.APPLICABLE) {
+            statutoryConfigurationIssues.push({ code: `${scheme.code}_VERIFIED_RULES_UNAVAILABLE`, message: scheme.rulesMessage });
+          } else if (!scheme.reason?.trim()) {
+            statutoryConfigurationIssues.push({ code: `${scheme.code}_NOT_APPLICABLE_REASON_MISSING`, message: `Add the reason for marking ${scheme.label} not applicable before payroll can be calculated.` });
+          }
+        }
+      }
       if (!preview && statutoryConfigurationIssues.length) {
         throw new ConflictException(`Payroll generation is blocked: ${statutoryConfigurationIssues.map((issue) => issue.message).join(' ')}`);
       }
@@ -1025,19 +1086,36 @@ export class PayrollService {
             deductionsApplied: 'configured salary-structure components only',
           },
         });
-        if (preview) {
+        {
           const employeeStatutoryIssues: Array<{ code: string; message: string }> = [];
-          if (statutoryProfile?.tdsApplicable) {
+          const pfApplies = statutoryProfile && profileApplicabilityStatus(statutoryProfile.pfApplicabilityStatus, statutoryProfile.pfApplicable) === PayrollApplicabilityStatus.APPLICABLE;
+          const esiApplies = statutoryProfile && profileApplicabilityStatus(statutoryProfile.esiApplicabilityStatus, statutoryProfile.esiApplicable) === PayrollApplicabilityStatus.APPLICABLE;
+          const tdsApplies = statutoryProfile && profileApplicabilityStatus(statutoryProfile.tdsApplicabilityStatus, statutoryProfile.tdsApplicable) === PayrollApplicabilityStatus.APPLICABLE;
+          if (pfApplies || esiApplies || tdsApplies) {
             const privateDetailsRecord = await tx.employeePayrollPrivateDetails.findUnique({ where: { employeeProfileId_organizationId: { employeeProfileId: employee.id, organizationId } }, select: { encryptedDetails: true } });
             const privateDetails = privateDetailsRecord ? this.decryptPayrollDetails(organizationId, employee.id, privateDetailsRecord.encryptedDetails) : {};
-            if (!privateDetails.taxRegime) employeeStatutoryIssues.push({ code: 'EMPLOYEE_TAX_REGIME_MISSING', message: 'Select the employee tax regime and complete the declarations required for this tax year.' });
+            if (pfApplies) {
+              if (!privateDetails.pfMembershipStatus || privateDetails.pfMembershipStatus === 'UNVERIFIED') employeeStatutoryIssues.push({ code: 'EMPLOYEE_PF_MEMBERSHIP_UNVERIFIED', message: 'Verify this employee’s PF membership and eligibility before payroll; no PF deduction is calculated while it is unverified.' });
+              if (privateDetails.pfMembershipStatus === 'VERIFIED_MEMBER' && !privateDetails.uan?.trim()) employeeStatutoryIssues.push({ code: 'EMPLOYEE_PF_UAN_MISSING', message: 'Record the employee’s real UAN before calculating PF.' });
+              if (privateDetails.pfMembershipStatus === 'VERIFIED_NOT_COVERED' && !privateDetails.pfMembershipReason?.trim()) employeeStatutoryIssues.push({ code: 'EMPLOYEE_PF_COVERAGE_REASON_MISSING', message: 'Record the evidence or reason for this employee’s verified PF non-coverage.' });
+            }
+            if (esiApplies) {
+              if (!privateDetails.esiCoverageStatus || privateDetails.esiCoverageStatus === 'UNVERIFIED') employeeStatutoryIssues.push({ code: 'EMPLOYEE_ESI_COVERAGE_UNVERIFIED', message: 'Verify this employee’s ESI coverage before payroll; no ESI deduction is calculated while it is unverified.' });
+              if (privateDetails.esiCoverageStatus === 'VERIFIED_MEMBER' && !privateDetails.esiInsuranceNumber?.trim()) employeeStatutoryIssues.push({ code: 'EMPLOYEE_ESI_NUMBER_MISSING', message: 'Record the employee’s real ESIC insurance number before calculating ESI.' });
+              if (privateDetails.esiCoverageStatus === 'VERIFIED_NOT_COVERED' && !privateDetails.esiCoverageReason?.trim()) employeeStatutoryIssues.push({ code: 'EMPLOYEE_ESI_COVERAGE_REASON_MISSING', message: 'Record the evidence or reason for this employee’s verified ESI non-coverage.' });
+            }
+            if (tdsApplies) {
+              if (!privateDetails.taxRegime) employeeStatutoryIssues.push({ code: 'EMPLOYEE_TAX_REGIME_MISSING', message: 'Select the employee-specific tax regime before calculating salary TDS.' });
+              if (!privateDetails.annualProjectedTaxableIncome) employeeStatutoryIssues.push({ code: 'EMPLOYEE_PROJECTED_TAXABLE_INCOME_MISSING', message: 'Enter the employee annual projected taxable income for this tax year before calculating salary TDS.' });
+            }
           }
           const issues = [
             ...attendanceIssues.map((issue) => ({ code: issue.reason, message: `Attendance is missing for ${issue.date}. Resolve attendance before finalizing payroll.` })),
             ...statutoryConfigurationIssues,
             ...employeeStatutoryIssues,
           ];
-          previewResults.push({
+          if (!preview && issues.length) throw new ConflictException(`Payroll generation is blocked for employee ${employee.employeeId}: ${issues.map((issue) => issue.message).join(' ')}`);
+          if (preview) previewResults.push({
             employeeProfileId: employee.id,
             employeeId: employee.employeeId,
             employeeName: `${employee.user?.firstName} ${employee.user?.lastName}`.trim(),

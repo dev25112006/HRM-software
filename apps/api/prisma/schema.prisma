@@ -199,6 +199,12 @@ enum PayrollStatutoryScheme {
   TDS
 }
 
+enum PayrollApplicabilityStatus {
+  UNVERIFIED
+  APPLICABLE
+  NOT_APPLICABLE
+}
+
 enum EmailNotificationStatus {
   PENDING
   PROCESSING
@@ -3181,9 +3187,17 @@ model OrganizationPayrollStatutoryProfile {
   state                    String       @db.VarChar(100)
   taxYear                  String       @db.VarChar(12)
   pfApplicable             Boolean
+  pfApplicabilityStatus    PayrollApplicabilityStatus @default(UNVERIFIED)
+  pfApplicabilityReason    String?    @db.VarChar(500)
   esiApplicable            Boolean
+  esiApplicabilityStatus   PayrollApplicabilityStatus @default(UNVERIFIED)
+  esiApplicabilityReason   String?    @db.VarChar(500)
   professionTaxApplicable  Boolean
+  professionTaxApplicabilityStatus PayrollApplicabilityStatus @default(UNVERIFIED)
+  professionTaxApplicabilityReason String? @db.VarChar(500)
   tdsApplicable            Boolean
+  tdsApplicabilityStatus   PayrollApplicabilityStatus @default(UNVERIFIED)
+  tdsApplicabilityReason   String?    @db.VarChar(500)
   encryptedIdentifiers     String       @db.Text
   updatedById              String
   updatedAt                DateTime     @updatedAt

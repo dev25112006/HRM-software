@@ -11,6 +11,7 @@ import { resolveAvatarUrl } from '@/lib/http';
 import { fetchEmployeePayrollProfile, type EmployeePayrollProfile } from '@/lib/payroll';
 import { standardDepartmentOptions } from '@/lib/employees';
 import { initialPayrollPreviewState, payrollPreviewReducer, type PayrollPreviewState } from '@/lib/payroll-preview-state';
+import { buildPayrollStatutoryConfigurationPayload } from '@/lib/payroll-statutory-configuration';
 
 interface Employee { id: string; employeeId: string; hireDate: string; employmentStatus?: string; department: { id: string; name: string } | null; designation: { id: string; name: string } | null; user: { id: string; firstName: string; lastName: string; email: string; phone: string | null; avatarUrl: string | null }; }
 interface Component { id: string; code: string; name: string; type: string; calculation: string; }
@@ -51,8 +52,13 @@ interface PeriodSummary {
 interface PayrollPaymentEvent { id: string; amount: string; currency: string; paymentDate: string; method: string; referenceNumber: string | null; status: string; reversalReason?: string | null; }
 interface PayrollAdjustmentEvent { id: string; amount: string; currency: string; reason: string; supportingDetails: string; status: string; reviewReason?: string | null; }
 interface PeriodPaymentReport { records: Array<{ payrollRecordId: string; status: string }>; totalsByCurrency: Array<{ currency: string; adjustedAmount: string; paidAmount: string; outstandingAmount: string }>; }
+type ApplicabilityStatus = 'UNVERIFIED' | 'APPLICABLE' | 'NOT_APPLICABLE';
 interface StatutoryConfiguration {
-  state: string; taxYear: string; pfApplicable: boolean; esiApplicable: boolean; professionTaxApplicable: boolean; tdsApplicable: boolean;
+  state: string; taxYear: string;
+  pfApplicabilityStatus: ApplicabilityStatus; pfApplicabilityReason: string;
+  esiApplicabilityStatus: ApplicabilityStatus; esiApplicabilityReason: string;
+  professionTaxApplicabilityStatus: ApplicabilityStatus; professionTaxApplicabilityReason: string;
+  tdsApplicabilityStatus: ApplicabilityStatus; tdsApplicabilityReason: string;
   pfEstablishmentCode?: string; esiEstablishmentCode?: string; professionTaxJurisdiction?: string;
 }
 interface PayrollPreviewIssue { code: string; message: string; }
@@ -128,9 +134,9 @@ export default function PayrollPage() {
   const [previewRecord, setPreviewRecord] = useState<PayrollRecord | null>(null);
   const [previewBusy, setPreviewBusy] = useState(false);
   const [payrollPreviewState, dispatchPayrollPreview] = useReducer(payrollPreviewReducer<PayrollPreview>, initialPayrollPreviewState as PayrollPreviewState<PayrollPreview>);
-  const [organizationProfile, setOrganizationProfile] = useState<{ companyName?: string; companyAddress?: string; companyEmail?: string; companyPhone?: string; companyLogoRef?: string | null }>({});
+  const [organizationProfile, setOrganizationProfile] = useState<{ companyName?: string; companyAddress?: string; companyEmail?: string; companyPhone?: string; companyState?: string; companyCountry?: string; currency?: string; companyLogoRef?: string | null }>({});
   const [historicalSummaries, setHistoricalSummaries] = useState<PeriodSummary[]>([]);
-  const [statutoryConfiguration, setStatutoryConfiguration] = useState<StatutoryConfiguration>({ state: '', taxYear: '', pfApplicable: false, esiApplicable: false, professionTaxApplicable: false, tdsApplicable: false });
+  const [statutoryConfiguration, setStatutoryConfiguration] = useState<StatutoryConfiguration>({ state: '', taxYear: '', pfApplicabilityStatus: 'UNVERIFIED', pfApplicabilityReason: '', esiApplicabilityStatus: 'UNVERIFIED', esiApplicabilityReason: '', professionTaxApplicabilityStatus: 'UNVERIFIED', professionTaxApplicabilityReason: '', tdsApplicabilityStatus: 'UNVERIFIED', tdsApplicabilityReason: '' });
   const [pfEstablishmentCode, setPfEstablishmentCode] = useState('');
   const [esiEstablishmentCode, setEsiEstablishmentCode] = useState('');
   const [professionTaxJurisdiction, setProfessionTaxJurisdiction] = useState('');
@@ -187,7 +193,7 @@ export default function PayrollPage() {
         setAccessMode('employee');
         return;
       }
-      const settings = await jsonRequest('/settings/organization') as { currency?: string; timezone?: string; companyCountry?: string; companyName?: string; companyAddress?: string; companyEmail?: string; companyPhone?: string; companyLogoRef?: string | null };
+      const settings = await jsonRequest('/settings/organization') as { currency?: string; timezone?: string; companyState?: string; companyCountry?: string; companyName?: string; companyAddress?: string; companyEmail?: string; companyPhone?: string; companyLogoRef?: string | null };
       setCurrency(settings.currency ?? (settings.companyCountry?.trim().toLowerCase() === 'india' ? 'INR' : 'USD'));
       setOrganizationTimeZone(settings.timezone ?? (settings.companyCountry?.trim().toLowerCase() === 'india' ? 'Asia/Kolkata' : 'UTC'));
       setOrganizationProfile(settings);
@@ -203,8 +209,8 @@ export default function PayrollPage() {
           : Promise.resolve({ data: [] }),
         jsonRequest('/payroll/statutory-configuration'),
       ]);
-      const statutoryResult = statutoryBody as { configured?: boolean; configuration?: Omit<StatutoryConfiguration, 'pfEstablishmentCode' | 'esiEstablishmentCode' | 'professionTaxJurisdiction'> | null };
-      if (statutoryResult.configuration) setStatutoryConfiguration(statutoryResult.configuration);
+      const statutoryResult = statutoryBody as { configured?: boolean; configuration?: Partial<StatutoryConfiguration> | null };
+      if (statutoryResult.configuration) setStatutoryConfiguration((current) => ({ ...current, ...statutoryResult.configuration, pfApplicabilityReason: statutoryResult.configuration?.pfApplicabilityReason ?? '', esiApplicabilityReason: statutoryResult.configuration?.esiApplicabilityReason ?? '', professionTaxApplicabilityReason: statutoryResult.configuration?.professionTaxApplicabilityReason ?? '', tdsApplicabilityReason: statutoryResult.configuration?.tdsApplicabilityReason ?? '' }));
       setDashboard(dashboardBody as Dashboard);
       setPeriods(periodBody as Period[]);
       setStructures(structureBody as Structure[]);
@@ -418,7 +424,8 @@ export default function PayrollPage() {
 
   async function saveStatutoryConfiguration(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    await submitRequest('/payroll/statutory-configuration', 'PATCH', { ...statutoryConfiguration, pfEstablishmentCode, esiEstablishmentCode, professionTaxJurisdiction }, () => {
+    const payload = buildPayrollStatutoryConfigurationPayload(statutoryConfiguration, { pfEstablishmentCode, esiEstablishmentCode, professionTaxJurisdiction });
+    await submitRequest('/payroll/statutory-configuration', 'PATCH', payload, () => {
       dispatchPayrollPreview({ type: 'reset' });
     });
   }
@@ -726,7 +733,45 @@ export default function PayrollPage() {
             <article className="rounded-xl border border-border bg-card p-5 shadow-sm"><h2 className="font-semibold">Payroll activity</h2><div className="mt-4 space-y-4">{[{ label: 'Active salary assignments', value: dashboard?.activeSalaryAssignments ?? 0 }, { label: 'Draft periods', value: dashboard?.periods.DRAFT ?? 0 }, { label: 'Awaiting approval', value: approvalCount }, { label: 'Finalized periods', value: dashboard?.periods.FINALIZED ?? 0 }].map((item) => <div key={item.label} className="flex items-center justify-between border-b border-border pb-3 text-sm"><span className="text-muted-foreground">{item.label}</span><span className="font-semibold tabular-nums">{item.value}</span></div>)}</div></article>
           </section>
 
-          {permissions.includes('payroll.manage.salary') && <form onSubmit={saveStatutoryConfiguration} className="grid gap-3 rounded-xl border border-border bg-card p-5"><div><h2 className="font-semibold">Statutory payroll configuration</h2><p className="mt-1 text-sm text-muted-foreground">Set the organization jurisdiction and declare which schemes apply. Establishment identifiers are encrypted at rest and are not returned by the read API.</p></div><div className="grid gap-3 sm:grid-cols-2"><label className="grid gap-1 text-sm">State / jurisdiction<input required maxLength={100} value={statutoryConfiguration.state} onChange={(event) => setStatutoryConfiguration({ ...statutoryConfiguration, state: event.target.value })} className="rounded-md border px-3 py-2"/></label><label className="grid gap-1 text-sm">Tax year<input required pattern="\d{4}-\d{2}" placeholder="2026-27" value={statutoryConfiguration.taxYear} onChange={(event) => setStatutoryConfiguration({ ...statutoryConfiguration, taxYear: event.target.value })} className="rounded-md border px-3 py-2"/></label></div><div className="grid gap-3 sm:grid-cols-2"><label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={statutoryConfiguration.pfApplicable} onChange={(event) => setStatutoryConfiguration({ ...statutoryConfiguration, pfApplicable: event.target.checked })}/>PF applies</label><label className="grid gap-1 text-sm">PF establishment code<input maxLength={80} value={pfEstablishmentCode} onChange={(event) => setPfEstablishmentCode(event.target.value)} placeholder="Enter to save when PF applies" className="rounded-md border px-3 py-2"/></label><label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={statutoryConfiguration.esiApplicable} onChange={(event) => setStatutoryConfiguration({ ...statutoryConfiguration, esiApplicable: event.target.checked })}/>ESI applies</label><label className="grid gap-1 text-sm">ESI establishment code<input maxLength={80} value={esiEstablishmentCode} onChange={(event) => setEsiEstablishmentCode(event.target.value)} placeholder="Enter to save when ESI applies" className="rounded-md border px-3 py-2"/></label><label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={statutoryConfiguration.professionTaxApplicable} onChange={(event) => setStatutoryConfiguration({ ...statutoryConfiguration, professionTaxApplicable: event.target.checked })}/>Profession tax applies</label><label className="grid gap-1 text-sm">Profession tax jurisdiction<input maxLength={80} value={professionTaxJurisdiction} onChange={(event) => setProfessionTaxJurisdiction(event.target.value)} placeholder="Enter jurisdiction when applicable" className="rounded-md border px-3 py-2"/></label><label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={statutoryConfiguration.tdsApplicable} onChange={(event) => setStatutoryConfiguration({ ...statutoryConfiguration, tdsApplicable: event.target.checked })}/>Salary TDS applies</label></div><p className="text-xs text-warning">Applicable schemes remain blocked in preview until verified, effective-dated rules and required employee declarations are configured.</p><button disabled={busy} className="justify-self-start rounded-md bg-primary px-4 py-2 text-sm text-primary-foreground disabled:opacity-50">Save statutory configuration</button></form>}
+          {permissions.includes('payroll.manage.salary') && <form onSubmit={saveStatutoryConfiguration} className="grid gap-4 rounded-xl border border-border bg-card p-5">
+            <div>
+              <h2 className="font-semibold">Statutory payroll configuration</h2>
+              <p className="mt-1 text-sm text-muted-foreground">Configure the jurisdiction, tax year, and verified scheme applicability. PF and ESI establishment identifiers are encrypted at rest and are not returned by the read API.</p>
+              <p className="mt-2 text-sm">Organization defaults: Country <strong>{organizationProfile.companyCountry || 'Not configured'}</strong> · State <strong>{organizationProfile.companyState || 'Not configured'}</strong> · Currency <strong>{organizationProfile.currency || currency}</strong></p>
+              <p className="mt-1 text-xs text-muted-foreground">Change country or payroll currency in Settings → Business Settings. This form reads those existing organization settings.</p>
+            </div>
+            <div className="grid gap-3 sm:grid-cols-2">
+              <label className="grid gap-1 text-sm">State / jurisdiction<input required maxLength={100} value={statutoryConfiguration.state} onChange={(event) => setStatutoryConfiguration({ ...statutoryConfiguration, state: event.target.value })} className="rounded-md border px-3 py-2" /></label>
+              <label className="grid gap-1 text-sm">Tax year<input required pattern="\d{4}-\d{2}" placeholder="2026-27" value={statutoryConfiguration.taxYear} onChange={(event) => setStatutoryConfiguration({ ...statutoryConfiguration, taxYear: event.target.value })} className="rounded-md border px-3 py-2" /></label>
+            </div>
+            <div className="grid gap-4 sm:grid-cols-2">
+              <div className="grid gap-2 rounded-lg border p-3">
+                <label className="grid gap-1 text-sm">PF applicability<select value={statutoryConfiguration.pfApplicabilityStatus} onChange={(event) => setStatutoryConfiguration({ ...statutoryConfiguration, pfApplicabilityStatus: event.target.value as ApplicabilityStatus })} className="rounded-md border px-3 py-2"><option value="UNVERIFIED">Needs verification</option><option value="APPLICABLE">Applicable — evidence verified</option><option value="NOT_APPLICABLE">Not applicable</option></select></label>
+                {statutoryConfiguration.pfApplicabilityStatus === 'APPLICABLE' && <label className="grid gap-1 text-sm">PF establishment code<input maxLength={80} value={pfEstablishmentCode} onChange={(event) => setPfEstablishmentCode(event.target.value)} placeholder="Verified EPFO establishment code" className="rounded-md border px-3 py-2" /></label>}
+                {statutoryConfiguration.pfApplicabilityStatus !== 'UNVERIFIED' && <label className="grid gap-1 text-sm">PF evidence reference / reason<textarea required maxLength={500} value={statutoryConfiguration.pfApplicabilityReason} onChange={(event) => setStatutoryConfiguration({ ...statutoryConfiguration, pfApplicabilityReason: event.target.value })} className="rounded-md border px-3 py-2" /></label>}
+                <p className="text-xs text-muted-foreground">Verify establishment coverage and each employee’s membership/eligibility before enabling PF. Do not enter an invented UAN.</p>
+              </div>
+              <div className="grid gap-2 rounded-lg border p-3">
+                <label className="grid gap-1 text-sm">ESI applicability<select value={statutoryConfiguration.esiApplicabilityStatus} onChange={(event) => setStatutoryConfiguration({ ...statutoryConfiguration, esiApplicabilityStatus: event.target.value as ApplicabilityStatus })} className="rounded-md border px-3 py-2"><option value="UNVERIFIED">Needs verification</option><option value="APPLICABLE">Applicable — evidence verified</option><option value="NOT_APPLICABLE">Not applicable</option></select></label>
+                {statutoryConfiguration.esiApplicabilityStatus === 'APPLICABLE' && <label className="grid gap-1 text-sm">ESI establishment code<input maxLength={80} value={esiEstablishmentCode} onChange={(event) => setEsiEstablishmentCode(event.target.value)} placeholder="Verified ESIC employer code" className="rounded-md border px-3 py-2" /></label>}
+                {statutoryConfiguration.esiApplicabilityStatus !== 'UNVERIFIED' && <label className="grid gap-1 text-sm">ESI evidence reference / reason<textarea required maxLength={500} value={statutoryConfiguration.esiApplicabilityReason} onChange={(event) => setStatutoryConfiguration({ ...statutoryConfiguration, esiApplicabilityReason: event.target.value })} className="rounded-md border px-3 py-2" /></label>}
+                <p className="text-xs text-muted-foreground">Verify establishment and employee coverage before enabling ESI. Do not enter an invented insurance number.</p>
+              </div>
+              <div className="grid gap-2 rounded-lg border p-3">
+                <label className="grid gap-1 text-sm">Professional Tax applicability<select value={statutoryConfiguration.professionTaxApplicabilityStatus} onChange={(event) => setStatutoryConfiguration({ ...statutoryConfiguration, professionTaxApplicabilityStatus: event.target.value as ApplicabilityStatus })} className="rounded-md border px-3 py-2"><option value="UNVERIFIED">Needs verification</option><option value="APPLICABLE">Applicable</option><option value="NOT_APPLICABLE">Not applicable</option></select></label>
+                {statutoryConfiguration.professionTaxApplicabilityStatus === 'APPLICABLE' && <label className="grid gap-1 text-sm">PT jurisdiction<input maxLength={80} value={professionTaxJurisdiction} onChange={(event) => setProfessionTaxJurisdiction(event.target.value)} placeholder="Applicable state / jurisdiction" className="rounded-md border px-3 py-2" /></label>}
+                {statutoryConfiguration.professionTaxApplicabilityStatus !== 'UNVERIFIED' && <label className="grid gap-1 text-sm">PT applicability reason<textarea required maxLength={500} value={statutoryConfiguration.professionTaxApplicabilityReason} onChange={(event) => setStatutoryConfiguration({ ...statutoryConfiguration, professionTaxApplicabilityReason: event.target.value })} className="rounded-md border px-3 py-2" /></label>}
+                <p className="text-xs text-muted-foreground">When Uttar Pradesh is the applicable work jurisdiction, record Not applicable with the reason; this produces no PT deduction.</p>
+              </div>
+              <div className="grid gap-2 rounded-lg border p-3">
+                <label className="grid gap-1 text-sm">Salary TDS applicability<select value={statutoryConfiguration.tdsApplicabilityStatus} onChange={(event) => setStatutoryConfiguration({ ...statutoryConfiguration, tdsApplicabilityStatus: event.target.value as ApplicabilityStatus })} className="rounded-md border px-3 py-2"><option value="UNVERIFIED">Needs verification</option><option value="APPLICABLE">Applicable</option><option value="NOT_APPLICABLE">Not applicable</option></select></label>
+                {statutoryConfiguration.tdsApplicabilityStatus !== 'UNVERIFIED' && <label className="grid gap-1 text-sm">TDS applicability evidence / reason<textarea required maxLength={500} value={statutoryConfiguration.tdsApplicabilityReason} onChange={(event) => setStatutoryConfiguration({ ...statutoryConfiguration, tdsApplicabilityReason: event.target.value })} className="rounded-md border px-3 py-2" /></label>}
+                <p className="text-xs text-muted-foreground">TDS requires each employee’s selected regime, declarations, annual projected taxable income, and a verified tax-year rule. No flat percentage is used.</p>
+              </div>
+            </div>
+            <p className="text-xs text-warning">Applicable schemes remain blocked until verified, effective-dated rules and required employee data are configured. Saving this form does not calculate or finalize payroll.</p>
+            <button disabled={busy} className="justify-self-start rounded-md bg-primary px-4 py-2 text-sm text-primary-foreground disabled:opacity-50">Save statutory configuration</button>
+          </form>}
 
           {permissions.includes('payroll.manage.salary') && <section className="grid gap-4 xl:grid-cols-2">
             <form onSubmit={createStructure} className="grid gap-3 rounded-xl border border-border bg-card p-5">
