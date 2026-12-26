@@ -160,6 +160,12 @@ export async function updateAttendance(id: string, payload: { status?: Attendanc
   return request<AttendanceRecord>(`/attendance/${id}`, { method: 'PATCH', body: JSON.stringify(payload) });
 }
 
+export type AttendanceAuditEntry = { id: string; action: string; oldValues: Record<string, unknown> | null; newValues: Record<string, unknown> | null; createdAt: string; user: { firstName: string; lastName: string } | null };
+export async function manualManageAttendance(payload: { employeeId: string; date: string; status: AttendanceStatus; checkInAt?: string; checkOutAt?: string; reason: string }) {
+  return request<AttendanceRecord>('/attendance/admin/manual', { method: 'POST', body: JSON.stringify(payload) });
+}
+export async function fetchManualAttendanceAudit(id: string) { return request<AttendanceAuditEntry[]>(`/attendance/admin/${encodeURIComponent(id)}/history`); }
+
 export type AttendanceRegularisation = {
   id: string; date: string; proposedCheckInAt: string | null; proposedCheckOutAt: string | null;
   reason: string; status: 'PENDING' | 'APPROVED' | 'REJECTED'; reviewNote: string | null;

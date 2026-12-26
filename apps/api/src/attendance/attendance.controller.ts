@@ -30,6 +30,7 @@ import { AttendanceRegularisationStatus, OvertimeRequestStatus } from '@prisma/c
 import { CheckInDto } from './dto/check-in.dto';
 import { CheckOutDto } from './dto/check-out.dto';
 import { UpdateAttendanceDto } from './dto/update-attendance.dto';
+import { ManualAttendanceDto } from './dto/manual-attendance.dto';
 import { QueryAttendanceDto } from './dto/query-attendance.dto';
 import { CreateShiftDto } from './dto/create-shift.dto';
 import { UpdateShiftDto } from './dto/update-shift.dto';
@@ -178,6 +179,22 @@ export class AttendanceController {
     const user = this.getUser(req);
     this.requireAnyPermission(user, 'attendance.manage');
     return this.service.adminRoster(user, query);
+  }
+
+  @Post('admin/manual')
+  @Permissions('attendance.manage')
+  manualManage(@Req() req: AuthenticatedRequest, @Body() dto: ManualAttendanceDto) {
+    const user = this.getUser(req);
+    this.requireAnyPermission(user, 'attendance.manage');
+    return this.service.manualManage(user, dto);
+  }
+
+  @Get('admin/:id/history')
+  @Permissions('attendance.manage')
+  manualAuditHistory(@Req() req: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string) {
+    const user = this.getUser(req);
+    this.requireAnyPermission(user, 'attendance.manage');
+    return this.service.manualAuditHistory(user, id);
   }
 
   @Post('admin/punch-in')

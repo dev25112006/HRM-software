@@ -4,6 +4,7 @@ import { JwtPayload } from '../auth/crypto';
 import { CheckInDto } from './dto/check-in.dto';
 import { CheckOutDto } from './dto/check-out.dto';
 import { UpdateAttendanceDto } from './dto/update-attendance.dto';
+import { ManualAttendanceDto } from './dto/manual-attendance.dto';
 import { QueryAttendanceDto } from './dto/query-attendance.dto';
 import { CreateShiftDto } from './dto/create-shift.dto';
 import { UpdateShiftDto } from './dto/update-shift.dto';
@@ -740,6 +741,59 @@ export class AttendanceService {
     });
 
     return updated;
+  }
+
+  async manualManage(user: JwtPayload, dto: ManualAttendanceDto) {
+    const organizationId = this.getOrgId(user);
+    const date = new Date(`${dto.date}T00:00:00.000Z`);
+    if (!Number.isFinite(date.getTime()) || date.toISOString().slice(0, 10) !== dto.date) throw new BadRequestException('Attendance date is invalid.');
+    const timeZone = await this.organizationTimeZone(organizationId);
+    const organizationDate = organizationLocalDate(new Date(), timeZone);
+    if (dto.date > organizationDate) throw new BadRequestException('Future attendance cannot be entered.');
+    const parseWallTime = (value: string | null | undefined, field: string) => {
+      if (!value) return null;
+      const match = /^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2})(?::(\d{2}))?$/.exec(value);
+      if (!match) throw new BadRequestException(`${field} must include a local date and time.`);
+      const [hour, minute] = match[2]!.split(':').map(Number);
+      if (hour! > 23 || minute! > 59 || (match[3] !== undefined && Number(match[3]) > 59)) throw new BadRequestException(`${field} has an invalid time.`);
+      const localDate = match[1]!;
+      if (field === 'Punch-in' && localDate !== dto.date) throw new BadRequestException('Punch-in must be on the selected attendance date.');
+      const nextDate = new Date(date.getTime() + 86400000).toISOString().slice(0, 10);
+      if (field === 'Punch-out' && localDate !== dto.date && localDate !== nextDate) throw new BadRequestException('Punch-out must be on the selected date or following date for an overnight shift.');
+      try { return organizationWallTimeToUtc(localDate, `${match[2]}${match[3] ? `:${match[3]}` : ''}`, timeZone); }
+      catch { throw new BadRequestException(`${field} is not a valid organization-local time.`); }
+    };
+    const checkInAt = parseWallTime(dto.checkInAt, 'Punch-in');
+    const checkOutAt = parseWallTime(dto.checkOutAt, 'Punch-out');
+    if (checkOutAt && (!checkInAt || checkOutAt <= checkInAt)) throw new BadRequestException('Punch-out must be after punch-in.');
+    if ((dto.status === AttendanceStatus.PRESENT || dto.status === AttendanceStatus.LATE || dto.status === AttendanceStatus.EARLY_LEAVE) && !checkInAt) throw new BadRequestException('This status requires a punch-in time.');
+    if ((dto.status === AttendanceStatus.ABSENT || dto.status === AttendanceStatus.ON_LEAVE) && (checkInAt || checkOutAt)) throw new BadRequestException('Absent and on-leave records cannot include punches.');
+    const reason = dto.reason.trim();
+    if (reason.length < 3) throw new BadRequestException('A correction reason of at least 3 characters is required.');
+
+    return this.prisma.$transaction(async (tx) => {
+      const employee = await tx.employeeProfile.findFirst({ where: { id: dto.employeeId, organizationId, deletedAt: null }, select: { id: true, employeeId: true } });
+      if (!employee) throw new NotFoundException('Employee not found in this organization.');
+      await tx.$queryRaw(Prisma.sql`SELECT "id" FROM "EmployeeProfile" WHERE "id" = ${employee.id} AND "organizationId" = ${organizationId} FOR UPDATE`);
+      const approvedLeave = await tx.leaveApplication.findFirst({ where: { organizationId, employeeProfileId: employee.id, status: 'APPROVED', startDate: { lte: date }, endDate: { gte: date } }, select: { id: true } });
+      if (approvedLeave && dto.status !== AttendanceStatus.ON_LEAVE) throw new ConflictException('Approved leave exists for this date. Attendance cannot overwrite it.');
+      if (dto.status === AttendanceStatus.ON_LEAVE && !approvedLeave) throw new ConflictException('On-leave attendance requires an approved leave application.');
+      const previous = await tx.attendanceRecord.findUnique({ where: { organizationId_employeeProfileId_date: { organizationId, employeeProfileId: employee.id, date } } });
+      if (approvedLeave && previous?.status === AttendanceStatus.ON_LEAVE && dto.status !== AttendanceStatus.ON_LEAVE) throw new ConflictException('Approved leave attendance is protected.');
+      const data = { status: dto.status, checkInAt, checkOutAt, source: previous?.source ?? AttendanceSource.MANUAL, correctionReason: reason, correctedById: user.sub };
+      const record = previous
+        ? await tx.attendanceRecord.update({ where: { id: previous.id }, data })
+        : await tx.attendanceRecord.create({ data: { organizationId, employeeProfileId: employee.id, date, ...data } });
+      await tx.auditLog.create({ data: { organizationId, userId: user.sub, action: previous ? 'attendance.manual.correct' : 'attendance.manual.create', entityType: 'AttendanceRecord', entityId: record.id, oldValues: previous ? { status: previous.status, checkInAt: previous.checkInAt?.toISOString() ?? null, checkOutAt: previous.checkOutAt?.toISOString() ?? null, source: previous.source } : Prisma.JsonNull, newValues: { employeeId: employee.employeeId, date: dto.date, status: record.status, checkInAt: record.checkInAt?.toISOString() ?? null, checkOutAt: record.checkOutAt?.toISOString() ?? null, reason, source: record.source } } });
+      return record;
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+  }
+
+  async manualAuditHistory(user: JwtPayload, recordId: string) {
+    const organizationId = this.getOrgId(user);
+    const record = await this.prisma.attendanceRecord.findFirst({ where: { id: recordId, organizationId }, select: { id: true } });
+    if (!record) throw new NotFoundException('Attendance record not found.');
+    return this.prisma.auditLog.findMany({ where: { organizationId, entityType: 'AttendanceRecord', entityId: recordId, action: { startsWith: 'attendance.manual.' } }, orderBy: { createdAt: 'desc' }, select: { id: true, action: true, oldValues: true, newValues: true, createdAt: true, user: { select: { firstName: true, lastName: true } } } });
   }
 
   async createRegularisationRequest(user: JwtPayload, dto: CreateAttendanceRegularisationDto) {

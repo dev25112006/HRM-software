@@ -28,6 +28,7 @@ describe('AttendanceService', () => {
       $queryRaw: jest.fn().mockResolvedValue([{ id: 'emp-1' }]),
       $transaction: jest.fn(async (arg: any) => (Array.isArray(arg) ? Promise.all(arg) : arg(prisma))),
       attendanceRecord: { findUnique: jest.fn(), findFirst: jest.fn(), findMany: jest.fn(), groupBy: jest.fn(), count: jest.fn(), create: jest.fn(), update: jest.fn(), updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
+      leaveApplication: { findFirst: jest.fn().mockResolvedValue(null) },
       employeeProfile: { findFirst: jest.fn(), findMany: jest.fn(), count: jest.fn().mockResolvedValue(2) },
       attendanceRegularisationRequest: { findFirst: jest.fn(), findMany: jest.fn().mockResolvedValue([]), create: jest.fn(), updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
       overtimeRequest: { findFirst: jest.fn(), findMany: jest.fn().mockResolvedValue([]), create: jest.fn(), updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
@@ -125,6 +126,21 @@ describe('AttendanceService', () => {
     expect(prisma.attendanceRecord.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ organizationId: 'org-1', employeeProfileId: 'emp-2', source: AttendanceSource.MANUAL, checkInAt: expect.any(Date) }) }));
     expect(prisma.auditLog.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ organizationId: 'org-1', userId: 'user-1', action: 'attendance.admin.punch_in', newValues: expect.objectContaining({ employeeProfileId: 'emp-2', actedBy: 'user-1' }) }) }));
     expect(evidence.save).not.toHaveBeenCalled();
+  });
+
+  it('creates a past manual attendance record and writes a durable audit entry', async () => {
+    prisma.organization.findUnique.mockResolvedValue({ settings: { timezone: 'Asia/Kolkata' } });
+    prisma.attendanceRecord.create.mockResolvedValue({ id: 'att-manual', organizationId: 'org-1', employeeProfileId: 'emp-2', date: new Date('2026-12-01T00:00:00Z'), status: AttendanceStatus.PRESENT, checkInAt: new Date('2026-12-01T09:00:00Z'), checkOutAt: new Date('2026-12-01T17:00:00Z'), source: AttendanceSource.MANUAL });
+    await expect(service.manualManage(user, { employeeId: 'emp-2', date: '2026-12-01', status: AttendanceStatus.PRESENT, checkInAt: '2026-12-01T09:00', checkOutAt: '2026-12-01T17:00', reason: 'Verified source record' } as any)).resolves.toMatchObject({ id: 'att-manual', source: AttendanceSource.MANUAL });
+    expect(prisma.attendanceRecord.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ organizationId: 'org-1', employeeProfileId: 'emp-2', checkInAt: new Date('2026-12-01T03:30:00.000Z'), source: AttendanceSource.MANUAL }) }));
+    expect(prisma.auditLog.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ action: 'attendance.manual.create', entityId: 'att-manual', userId: user.sub }) }));
+  });
+
+  it('rejects manual attendance that conflicts with approved leave or includes invalid punches', async () => {
+    prisma.leaveApplication.findFirst.mockResolvedValueOnce({ id: 'leave-approved' });
+    await expect(service.manualManage(user, { employeeId: 'emp-2', date: '2026-12-01', status: AttendanceStatus.PRESENT, checkInAt: '2026-12-01T09:00', reason: 'Evidence reviewed' } as any)).rejects.toBeInstanceOf(ConflictException);
+    await expect(service.manualManage(user, { employeeId: 'emp-2', date: '2026-12-01', status: AttendanceStatus.PRESENT, checkInAt: '2026-12-01T17:00', checkOutAt: '2026-12-01T09:00', reason: 'Evidence reviewed' } as any)).rejects.toThrow('Punch-out must be after punch-in');
+    expect(prisma.attendanceRecord.create).not.toHaveBeenCalled();
   });
 
   it('prevents a duplicate admin punch-in and rejects punch-out without an open record', async () => {
