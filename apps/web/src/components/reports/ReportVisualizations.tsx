@@ -1,7 +1,7 @@
 'use client';
 
 type Row = Record<string, unknown>;
-type Props = { section: string; data: Row };
+type Props = { section: string; data: Row; reportTitle?: string; reportRows?: Row[] };
 type ChartSpec = { title: string; key: string; label: string; value: string; format?: 'money' | 'percent'; kind: 'bar' | 'line' };
 
 const SPECS: Record<string, [ChartSpec, ChartSpec]> = {
@@ -17,6 +17,8 @@ const SPECS: Record<string, [ChartSpec, ChartSpec]> = {
   helpdesk: [{ title: 'Tickets by priority', key: 'byPriority', label: 'priority', value: 'count', kind: 'bar' }, { title: 'Tickets over time', key: 'createdByMonth', label: 'month', value: 'count', kind: 'line' }],
   training: [{ title: 'Enrollments by status', key: 'byStatus', label: 'status', value: 'count', kind: 'bar' }, { title: 'Training participation by department', key: 'byDepartment', label: 'department', value: 'employees', kind: 'bar' }],
   onboarding: [{ title: 'Onboarding cases by status', key: 'byStatus', label: 'status', value: 'count', kind: 'bar' }, { title: 'Required tasks by status', key: 'requiredTasksByStatus', label: 'status', value: 'count', kind: 'bar' }],
+  offboarding: [{ title: 'Offboarding cases by status', key: 'byStatus', label: 'status', value: 'count', kind: 'bar' }, { title: 'Recorded separations over time', key: 'separationsByMonth', label: 'month', value: 'count', kind: 'line' }],
+  engagement: [{ title: 'Engagement communications by status', key: 'byStatus', label: 'status', value: 'count', kind: 'bar' }, { title: 'Engagement communications over time', key: 'createdByMonth', label: 'month', value: 'count', kind: 'line' }],
 };
 
 const PALETTE = ['#f26722', '#12bf62', '#2085e8', '#a344b7', '#e34a7b', '#e5a900', '#0c7184', '#7957d5'];
@@ -61,7 +63,19 @@ function Chart({ spec, data, index }: { spec: ChartSpec; data: Row; index: numbe
   </article>;
 }
 
-export function ReportVisualizations({ section, data }: Props) {
+export function ReportVisualizations({ section, data, reportTitle, reportRows }: Props) {
+  if (reportRows) {
+    const valueKeys = ['count', 'days', 'employees', 'grossEarnings', 'netPay', 'deductions', 'totalAmount', 'purchaseCount', 'completionRate', 'requiredTaskCount', 'completedTaskCount'];
+    const valueKey = valueKeys.find((key) => reportRows.some((row) => Number.isFinite(Number(row[key])) && row[key] !== null && row[key] !== undefined));
+    const labelKeys = ['month', 'date', 'status', 'type', 'name', 'department', 'designation', 'band', 'audience', 'category', 'priority'];
+    const labelKey = labelKeys.find((key) => reportRows.some((row) => row[key] !== null && row[key] !== undefined));
+    if (!valueKey || !labelKey) return null;
+    const values = reportRows.slice(0, 24).map((row, index) => ({ label: labelOf(row, labelKey), value: num(row[valueKey]), index }));
+    const maximum = Math.max(1, ...values.map((row) => row.value));
+    const trend = labelKey === 'month' || labelKey === 'date';
+    const points = values.map((row, index) => `${values.length < 2 ? 50 : index / (values.length - 1) * 90 + 5},${88 - row.value / maximum * 70}`).join(' ');
+    return <section aria-label={`${reportTitle ?? section} analytics`} className="rounded-2xl border border-border bg-card p-5 shadow-sm"><div className="mb-4"><p className="text-xs font-semibold uppercase tracking-wide text-primary">Filtered report analytics</p><h2 className="mt-1 font-semibold text-foreground">{reportTitle ?? 'Report distribution'}</h2></div>{trend ? <><svg role="img" aria-label={`${reportTitle ?? 'Report'} trend`} viewBox="0 0 100 100" preserveAspectRatio="none" className="h-44 w-full"><line x1="5" y1="88" x2="95" y2="88" stroke="currentColor" opacity=".2"/><polyline points={points} fill="none" stroke={PALETTE[0]} strokeWidth="2.5" vectorEffect="non-scaling-stroke"/></svg><div className="grid gap-2 text-xs text-muted-foreground" style={{ gridTemplateColumns: `repeat(${Math.min(values.length, 6)}, minmax(0, 1fr))` }}>{values.filter((_, index) => index === 0 || index === values.length - 1 || index % Math.max(1, Math.ceil(values.length / 5)) === 0).map((row, index) => <span key={`${row.label}-${index}`} className="truncate">{row.label}</span>)}</div></> : <div className="space-y-3">{values.map((row, index) => <div key={`${row.label}-${index}`}><div className="mb-1 flex justify-between gap-3 text-xs"><span className="truncate text-muted-foreground">{row.label}</span><span className="font-semibold text-foreground">{valueText(row.value)}</span></div><div className="h-2.5 overflow-hidden rounded-full bg-muted"><div className="h-full rounded-full" style={{ width: `${row.value ? Math.max(3, row.value / maximum * 100) : 0}%`, backgroundColor: PALETTE[index % PALETTE.length] }}/></div></div>)}</div>}</section>;
+  }
   const specs = SPECS[section];
   if (!specs) return <section className="rounded-2xl border border-dashed border-border p-8 text-center text-sm text-muted-foreground">Analytics are not available for this report category.</section>;
   return <section aria-label={`${section} analytics`} className="space-y-3"><div><p className="text-xs font-semibold uppercase tracking-[0.16em] text-primary">Analytics &amp; patterns</p><h2 className="mt-1 text-lg font-semibold">Data visualizations</h2></div><div className="grid gap-4 xl:grid-cols-2">{specs.map((spec, i) => <Chart key={spec.key} spec={spec} data={data} index={i}/>)}</div></section>;

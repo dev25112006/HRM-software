@@ -33,6 +33,8 @@ export class ReportsController {
   @Get('helpdesk') helpdesk(@Req() req: AuthenticatedRequest, @Query() query: ReportQueryDto) { return this.reports.helpdesk(req.user as JwtPayload, query); }
   @Get('training') training(@Req() req: AuthenticatedRequest, @Query() query: ReportQueryDto) { return this.reports.training(req.user as JwtPayload, query); }
   @Get('onboarding') onboarding(@Req() req: AuthenticatedRequest, @Query() query: ReportQueryDto) { return this.reports.onboarding(req.user as JwtPayload, query); }
+  @Get('offboarding') offboarding(@Req() req: AuthenticatedRequest, @Query() query: ReportQueryDto) { return this.reports.offboarding(req.user as JwtPayload, query); }
+  @Get('engagement') engagement(@Req() req: AuthenticatedRequest, @Query() query: ReportQueryDto) { return this.reports.engagement(req.user as JwtPayload, query); }
 
   @Get('platform') @UseGuards(PlatformGuard) @PlatformPermissions('platform.tenants.view')
   platform(@Req() req: AuthenticatedRequest, @Query() query: ReportQueryDto) { return this.reports.platform(req.user as JwtPayload, query); }

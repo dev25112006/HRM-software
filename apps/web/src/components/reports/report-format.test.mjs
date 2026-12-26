@@ -14,10 +14,15 @@ test('handles empty, null, primitive, date and array report values', () => {
   assert.equal(formatReportValue(null), '—');
   assert.equal(formatReportValue(42), '42');
   assert.equal(formatReportValue(['A', 'B']), 'A · B');
-  assert.equal(formatReportValue('2026-12-20'), '2026-12-20');
-  assert.equal(formatReportValue('2026-12-20T10:00:00.000Z'), '2026-12-20');
+  assert.equal(formatReportValue('2026-12-20'), '20 Dec 2026');
+  assert.match(formatReportValue('2026-12-20T10:00:00.000Z'), /20 Dec 2026, 10:00 AM/i);
+  assert.equal(formatReportValue('2026-12-20', 'hireDate'), '20 Dec 2026');
+  assert.equal(formatReportValue('2026-12-20T00:00:00.000Z', 'exitDate', 'Asia/Kolkata'), '20 Dec 2026');
+  assert.match(formatReportValue('2026-12-20T10:00:00.000Z', 'createdAt', 'Asia/Kolkata'), /20 Dec 2026, 03:30 PM/i);
+  assert.equal(formatReportValue('2026-12-20T10:00:00.000Z', 'checkOutAt', 'Asia/Kolkata'), '03:30 PM');
   assert.match(formatReportValue('2026-12-20T10:00:00.000Z', 'checkInAt'), /\d{1,2}:\d{2}\s?(AM|PM)/i);
   assert.match(formatReportValue(new Date('2026-12-20T10:00:00Z')), /2026/);
+  assert.equal(formatReportValue(555, 'actualWorkMinutes'), '9h 15m');
 });
 
 test('formats payroll amounts with their own reported currency', () => {

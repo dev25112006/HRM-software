@@ -37,3 +37,13 @@ test('platform and tenant route scopes cannot be crossed by role or path', () =>
   assert.equal(canOpenApplicationRoute('/platform/users', 'platform_admin', ['platform.users.manage']), true);
   assert.equal(canOpenApplicationRoute('/projects', 'employee', ['projects.view']), true);
 });
+
+test('expanded report categories resolve through permissions from their source modules', () => {
+  assert.equal(canOpenApplicationRoute('/reports/departments', 'hr_manager', ['attendance.view']), true);
+  assert.equal(canOpenApplicationRoute('/reports/departments', 'hr_manager', ['payroll.view']), false);
+  assert.equal(canOpenApplicationRoute('/reports/lifecycle', 'hr_manager', ['employees.view']), true);
+  assert.equal(canOpenApplicationRoute('/reports/recruitment-onboarding', 'hr_manager', ['lifecycle.view']), true);
+  assert.equal(canOpenApplicationRoute('/reports/offboarding', 'hr_manager', ['lifecycle.view']), true);
+  assert.equal(canOpenApplicationRoute('/reports/engagement', 'hr_manager', ['engagement.view']), true);
+  assert.equal(canOpenApplicationRoute('/reports/performance', 'hr_manager', ['reports.view']), true);
+});

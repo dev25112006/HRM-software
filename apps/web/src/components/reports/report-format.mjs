@@ -1,12 +1,46 @@
-export function formatReportValue(value, field = '') {
-  if (value == null) return '—';
-  if (value instanceof Date) return Number.isNaN(value.getTime()) ? '—' : /(?:checkInAt|checkOutAt|punchIn|punchOut|time)$/i.test(field) ? new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit', hour12: true }).format(value) : new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeZone: 'UTC' }).format(value);
-  if (typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value)) return value;
-  if (typeof value === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})$/.test(value)) {
-    if (/(?:checkInAt|checkOutAt|punchIn|punchOut|time)$/i.test(field)) return new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit', hour12: true }).format(new Date(value));
-    return value.slice(0, 10);
+const dateOnlyFields = new Set(['date', 'hireDate', 'startDate', 'endDate', 'effectiveDate', 'lastWorkingDate', 'probationEndDate', 'confirmationDate', 'exitDate', 'periodStart', 'periodEnd']);
+const punchFields = /(?:checkInAt|checkOutAt|punchIn|punchOut)$/i;
+
+function safeTimeZone(value) {
+  try {
+    const timeZone = typeof value === 'string' && value ? value : 'UTC';
+    new Intl.DateTimeFormat('en', { timeZone });
+    return timeZone;
+  } catch {
+    return 'UTC';
   }
-  if (Array.isArray(value)) return value.map((item) => formatReportValue(item)).join(' · ');
+}
+
+function dateText(date) {
+  return new Intl.DateTimeFormat('en-GB', { day: '2-digit', month: 'short', year: 'numeric', timeZone: 'UTC' }).format(date);
+}
+
+function timestampText(date, timeZone) {
+  return new Intl.DateTimeFormat('en-GB', { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit', hour12: true, timeZone }).format(date).replace(/\b(am|pm)\b/i, (meridiem) => meridiem.toUpperCase());
+}
+
+function punchText(date, timeZone) {
+  return new Intl.DateTimeFormat('en-US', { hour: '2-digit', minute: '2-digit', hour12: true, timeZone }).format(date);
+}
+
+function formatDate(value, field, timeZone) {
+  const date = value instanceof Date ? value : new Date(value);
+  if (!Number.isFinite(date.getTime())) return '—';
+  if (punchFields.test(field)) return punchText(date, timeZone);
+  return dateOnlyFields.has(field) ? dateText(date) : timestampText(date, timeZone);
+}
+
+export function formatReportValue(value, field = '', requestedTimeZone = 'UTC') {
+  if (value == null) return '—';
+  const timeZone = safeTimeZone(requestedTimeZone);
+  if (value instanceof Date) return formatDate(value, field, timeZone);
+  if (typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value)) return formatDate(value, 'date', 'UTC');
+  if (typeof value === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})$/.test(value)) return formatDate(value, field, timeZone);
+  if (field === 'actualWorkMinutes' && Number.isFinite(Number(value))) {
+    const minutes = Math.max(0, Math.round(Number(value)));
+    return `${Math.floor(minutes / 60)}h ${String(minutes % 60).padStart(2, '0')}m`;
+  }
+  if (Array.isArray(value)) return value.map((item) => formatReportValue(item, '', timeZone)).join(' · ');
   if (typeof value === 'object') {
     const entries = Object.entries(value);
     const firstName = entries.find(([key]) => key === 'firstName')?.[1];
@@ -19,10 +53,9 @@ export function formatReportValue(value, field = '') {
       .map(([key, child]) => {
         const formatted = currency && moneyFields.has(key) && child != null && Number.isFinite(Number(child))
           ? new Intl.NumberFormat(undefined, { style: 'currency', currency }).format(Number(child))
-          : formatReportValue(child, key);
+          : formatReportValue(child, key, timeZone);
         return `${key.replace(/([A-Z])/g, ' $1')}: ${formatted}`;
       })
-      .filter(Boolean)
       .join(' · ');
   }
   return String(value);

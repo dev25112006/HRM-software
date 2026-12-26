@@ -12,7 +12,7 @@ describe('ReportsService access boundaries', () => {
     organization: { findFirst: jest.fn().mockResolvedValue({ name: 'Example Org' }) },
     organizationMembership: { findFirst: jest.fn() },
     employeeProfile: { findFirst: jest.fn(), findMany: jest.fn().mockResolvedValue([]), count: jest.fn(), groupBy: jest.fn(), aggregate: jest.fn().mockResolvedValue({ _min: { hireDate: null } }) },
-    employmentRecord: { count: jest.fn() },
+    employmentRecord: { count: jest.fn(), groupBy: jest.fn().mockResolvedValue([]) },
     employeeLifecycleCase: { count: jest.fn(), groupBy: jest.fn(), findMany: jest.fn() },
     employeeLifecycleTask: { count: jest.fn(), groupBy: jest.fn() },
     department: { findMany: jest.fn() },
@@ -22,11 +22,14 @@ describe('ReportsService access boundaries', () => {
     leaveBalance: { findMany: jest.fn() },
     employeeDocument: { findMany: jest.fn() },
     documentRequirement: { findMany: jest.fn() },
-    payrollRecord: { findMany: jest.fn(), groupBy: jest.fn() },
+    payrollRecord: { findMany: jest.fn().mockResolvedValue([]), groupBy: jest.fn() },
     payrollPeriod: { groupBy: jest.fn(), findMany: jest.fn() },
     $queryRaw: jest.fn(),
     vendor: { count: jest.fn(), groupBy: jest.fn(), findMany: jest.fn() },
     vendorPurchase: { count: jest.fn(), aggregate: jest.fn(), groupBy: jest.fn().mockResolvedValue([]) },
+    hrAsset: { groupBy: jest.fn().mockResolvedValue([]), findMany: jest.fn().mockResolvedValue([]) },
+    hrAssetAssignment: { findMany: jest.fn().mockResolvedValue([]), groupBy: jest.fn().mockResolvedValue([]) },
+    engagementPost: { groupBy: jest.fn().mockResolvedValue([]), findMany: jest.fn().mockResolvedValue([]) },
   };
   let service: ReportsService;
   const branding = { resolve: jest.fn().mockResolvedValue({ organizationId: 'org-own', name: 'Example Org', addressLines: ['1 Example Road'], email: 'hr@example.test' }) };
@@ -95,6 +98,60 @@ describe('ReportsService access boundaries', () => {
     expect(JSON.stringify(result)).not.toContain('department-secret');
     expect(JSON.stringify(result)).not.toContain('designation-secret');
     expect(result.byDepartment).toEqual([{ name: 'People', count: 1 }]);
+    expect(result.rows[0]).toMatchObject({ employeeId: 'EMP-1', firstName: 'Asha', lastName: 'Rao', department: 'People', designation: 'HR' });
+    expect(result.rows[0]).not.toHaveProperty('employeeName');
+  });
+
+  it('returns tenant-scoped offboarding cases and clearance counts with separate employee names', async () => {
+    prisma.employeeLifecycleCase.groupBy.mockResolvedValue([{ status: 'IN_PROGRESS', _count: { _all: 1 } }]);
+    prisma.employeeLifecycleCase.findMany.mockResolvedValue([{ title: 'Exit checklist', status: 'IN_PROGRESS', separationType: 'RESIGNATION', effectiveDate: new Date('2026-12-20T00:00:00.000Z'), lastWorkingDate: new Date('2026-12-31T00:00:00.000Z'), completedAt: null, employeeProfile: { employeeId: 'EMP-1', department: { name: 'People' }, designation: { name: 'HR' }, user: { firstName: 'Asha', lastName: 'Rao' } }, tasks: [{ status: 'TODO' }] }]);
+    prisma.employeeLifecycleTask.count.mockResolvedValue(1);
+    prisma.employeeLifecycleTask.groupBy.mockResolvedValue([{ status: 'TODO', _count: { _all: 1 } }]);
+    prisma.employmentRecord.groupBy.mockResolvedValue([{ effectiveTo: new Date('2026-12-31T00:00:00.000Z'), _count: { _all: 1 } }]);
+    prisma.employeeProfile.findMany.mockResolvedValue([{ employeeId: 'EMP-1', employmentStatus: 'RESIGNED', hireDate: new Date('2020-01-01T00:00:00.000Z'), user: { firstName: 'Asha', lastName: 'Rao' }, department: { name: 'People' }, designation: { name: 'HR' }, profileDetails: { exitDate: new Date('2026-12-31T00:00:00.000Z') } }]);
+
+    const result = await service.offboarding({ ...actor, role: 'org_admin' }, { page: 1, limit: 25, from: '2026-12-01', to: '2026-12-31' } as never);
+
+    expect(prisma.employeeLifecycleCase.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({ organizationId: 'org-own', type: 'OFFBOARDING' }) }));
+    expect(prisma.employmentRecord.groupBy).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({ organizationId: 'org-own' }) }));
+    expect(prisma.employeeProfile.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({ organizationId: 'org-own', profileDetails: { is: { exitDate: expect.any(Object) } } }) }));
+    expect(result.rows[0]).toMatchObject({ employeeId: 'EMP-1', firstName: 'Asha', lastName: 'Rao', department: 'People', designation: 'HR', requiredTaskCount: 1, completedTaskCount: 0 });
+    expect(result.separationRows[0]).toMatchObject({ employeeId: 'EMP-1', employmentStatus: 'RESIGNED', firstName: 'Asha', lastName: 'Rao', department: 'People', designation: 'HR', exitDate: new Date('2026-12-31T00:00:00.000Z') });
+    expect(result.separationsByMonth).toEqual([{ month: '2026-12', count: 1 }]);
+  });
+
+  it('returns tenant-scoped engagement communication summaries without exposing post content', async () => {
+    prisma.tenantSubscription.findUnique.mockResolvedValue({ status: 'ACTIVE', endsAt: null, trialEndsAt: null, entitlements: { modules: ['employee-engagement'] }, plan: { isActive: true, entitlements: null } });
+    prisma.organization.findFirst.mockResolvedValue({ settings: { timezone: 'Asia/Kolkata' } } as never);
+    prisma.engagementPost.groupBy.mockImplementation(async (args: { by?: string[] }) => args.by?.[0] === 'status'
+      ? [{ status: 'PUBLISHED', _count: { _all: 1 } }]
+      : args.by?.[0] === 'type' ? [{ type: 'ANNOUNCEMENT', _count: { _all: 1 } }]
+        : [{ audienceType: 'ALL_EMPLOYEES', _count: { _all: 1 } }]);
+    prisma.engagementPost.findMany.mockResolvedValue([{ title: 'Quarterly update', type: 'ANNOUNCEMENT', status: 'PUBLISHED', audienceType: 'ALL_EMPLOYEES', publishAt: new Date('2026-12-26T09:00:00Z'), expiresAt: null, createdAt: new Date('2026-12-26T09:00:00Z'), updatedAt: new Date('2026-12-26T09:00:00Z'), createdBy: { firstName: 'Asha', lastName: 'Rao' } }]);
+    prisma.$queryRaw.mockResolvedValue([{ month: '2026-12', count: 1n }]);
+
+    const result = await service.engagement({ ...actor, role: 'org_admin' }, { page: 1, limit: 25, from: '2026-12-26', to: '2026-12-26' } as never);
+
+    expect(prisma.engagementPost.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({ organizationId: 'org-own', deletedAt: null, createdAt: { gte: new Date('2026-12-25T18:30:00.000Z'), lte: new Date('2026-12-26T18:29:59.999Z') } }) }));
+    expect(result.rows[0]).toMatchObject({ title: 'Quarterly update', createdByFirstName: 'Asha', createdByLastName: 'Rao' });
+    expect(result.rows[0]).not.toHaveProperty('content');
+    await expect(service.engagement(actor, {} as never)).rejects.toBeInstanceOf(ForbiddenException);
+  });
+
+  it('exports attendance date-only and punch-time columns in the organization timezone', async () => {
+    prisma.organization.findFirst.mockResolvedValue({ name: 'Example Org', settings: { timezone: 'Asia/Kolkata' } });
+    attendanceSummary.summarizeRange.mockResolvedValue([{ date: '2026-12-26', classifications: [{ eligible: true, status: 'PRESENT', attendanceStatus: 'PRESENT', employeeId: 'EMP-1', firstName: 'Asha', lastName: 'Rao', departmentName: 'People', designationName: 'HR', lateMinutes: 0, checkInAt: new Date('2026-12-26T03:45:00.000Z'), checkOutAt: new Date('2026-12-26T13:00:00.000Z'), productiveMinutes: 555, invalidRecord: false }], summary: { invalidRecords: 0 } }]);
+
+    const result = await service.exportReport({ ...actor, role: 'org_admin' }, 'attendance', { reportId: 'daily-register', from: '2026-12-26', to: '2026-12-26' } as never, 'csv');
+    const csv = result.body.toString('utf8');
+
+    expect(csv).toContain('First Name');
+    expect(csv).toContain('Last Name');
+    expect(csv).toContain('26 Dec 2026');
+    expect(csv).toContain('09:15 AM');
+    expect(csv).toContain('06:30 PM');
+    expect(csv).toContain('9h 15m');
+    expect(csv).not.toContain('2026-12-26, 09:15 AM');
   });
 
   it('keeps finalized payroll report totals separate by currency instead of summing incomparable amounts', async () => {
@@ -300,18 +357,22 @@ describe('ReportsService access boundaries', () => {
     if (format === 'csv') {
       const table = parseCsv(result.body.toString('utf8'));
       expect(table.headers).toContain('Hire Date');
-      expect(table.headers).toContain('Employee Name');
-      expect(table.rows[0]).toContain('2026-01-04');
-      expect(table.rows[0]?.join(' ')).toContain('Asha Rao');
+      expect(table.headers).toContain('First Name');
+      expect(table.headers).toContain('Last Name');
+      expect(table.rows[0]).toContain('04 Jan 2026');
+      expect(table.rows[0]).toContain('Asha');
+      expect(table.rows[0]).toContain('Rao');
       expect(result.body.toString('utf8')).not.toContain('firstName:');
       expect(result.body.toString('utf8')).not.toContain('lastName:');
       expect(result.body.toString('utf8')).not.toContain('department-1');
     } else if (format === 'xlsx') {
       const table = parseXlsx(result.body);
       expect(table.headers).toContain('Hire Date');
-      expect(table.headers).toContain('Employee Name');
-      expect(table.rows[0]).toContain('2026-01-04');
-      expect(table.rows[0]?.join(' ')).toContain('Asha Rao');
+      expect(table.headers).toContain('First Name');
+      expect(table.headers).toContain('Last Name');
+      expect(table.rows[0]).toContain('04 Jan 2026');
+      expect(table.rows[0]).toContain('Asha');
+      expect(table.rows[0]).toContain('Rao');
       expect(table.rows[0]?.join(' ')).not.toContain('firstName');
     } else {
       expect(result.body.subarray(0, 8).toString('latin1')).toContain('%PDF-1.4');
@@ -321,7 +382,8 @@ describe('ReportsService access boundaries', () => {
       expect(result.body.toString('latin1')).not.toContain('{"');
       expect(result.body.toString('latin1')).not.toContain('employee@example.test');
       expect(result.body.toString('latin1')).toContain('Organization administrator');
-      expect(result.body.toString('latin1')).toContain('Asha Rao');
+      expect(result.body.toString('latin1')).toContain('(Asha)');
+      expect(result.body.toString('latin1')).toContain('(Rao)');
       expect(result.body.toString('latin1')).not.toContain('firstName');
       expect(result.contentType).toBe('application/pdf');
       expect(branding.resolve).toHaveBeenCalledWith('org-own');

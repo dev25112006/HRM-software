@@ -38,8 +38,12 @@ export function canOpenApplicationRoute(pathname: string, role: ApplicationRole,
       workforce: 'employees.view', attendance: 'attendance.view', leave: 'leave.view', payroll: 'payroll.view',
       recruitment: 'recruitment.view.dashboard', documents: 'documents.view', vendors: 'vendors.view', projects: 'projects.view',
       assets: 'assets.manage', helpdesk: 'helpdesk.manage', training: 'training.manage', onboarding: 'lifecycle.view',
+      departments: 'employees.view', lifecycle: 'employees.view', 'recruitment-onboarding': 'recruitment.view.dashboard',
+      offboarding: 'lifecycle.view', performance: 'reports.view', engagement: 'engagement.view',
     };
     if (section === 'personal') return Boolean(permissions.length);
+    if (section === 'departments') return hasAny(permissions, ['employees.view', 'attendance.view', 'leave.view']);
+    if (section === 'recruitment-onboarding') return hasAny(permissions, ['recruitment.view.dashboard', 'lifecycle.view']);
     const required = sectionPermission[section];
     return required ? permissions.includes(required) || (section === 'projects' && permissions.includes('projects.manage')) : permissions.includes('reports.view');
   }
