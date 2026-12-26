@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { canCalculatePayroll, loadPayrollResource } from './payroll-resource-load.ts';
+import { canCalculatePayroll, loadPayrollResource, shouldShowPayrollInitialLoading } from './payroll-resource-load.ts';
 
 const loaded = await loadPayrollResource(Promise.resolve({ count: 3 }), 'Dashboard unavailable.');
 assert.deepEqual(loaded, { ok: true, value: { count: 3 } });
@@ -23,5 +23,10 @@ assert.equal(canCalculatePayroll({ requiredDataLoaded: false, preview: readyPrev
 assert.equal(canCalculatePayroll({ requiredDataLoaded: true, preview: null }), false);
 assert.equal(canCalculatePayroll({ requiredDataLoaded: true, preview: { summary: { selectedEmployees: 1, readyEmployees: 0, blockedEmployees: 1 } } }), false);
 assert.equal(canCalculatePayroll({ requiredDataLoaded: true, preview: { summary: { selectedEmployees: 0, readyEmployees: 0, blockedEmployees: 0 } } }), false);
+
+assert.equal(shouldShowPayrollInitialLoading(true, 'loading'), true);
+assert.equal(shouldShowPayrollInitialLoading(true, 'manager'), false);
+assert.equal(shouldShowPayrollInitialLoading(true, 'employee'), false);
+assert.equal(shouldShowPayrollInitialLoading(false, 'loading'), false);
 
 console.log('Payroll resource isolation tests passed.');

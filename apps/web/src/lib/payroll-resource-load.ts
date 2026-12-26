@@ -33,3 +33,10 @@ export function canCalculatePayroll(input: {
     && preview.summary.readyEmployees === preview.summary.selectedEmployees
     && preview.summary.blockedEmployees === 0;
 }
+
+export function shouldShowPayrollInitialLoading(
+  loading: boolean,
+  accessMode: 'loading' | 'manager' | 'employee' | 'denied',
+): boolean {
+  return loading && accessMode === 'loading';
+}

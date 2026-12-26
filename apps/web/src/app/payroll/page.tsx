@@ -12,7 +12,7 @@ import { fetchEmployeePayrollProfile, type EmployeePayrollProfile } from '@/lib/
 import { standardDepartmentOptions } from '@/lib/employees';
 import { initialPayrollPreviewState, payrollPreviewReducer, type PayrollPreviewState } from '@/lib/payroll-preview-state';
 import { buildPayrollStatutoryConfigurationPayload } from '@/lib/payroll-statutory-configuration';
-import { canCalculatePayroll, loadPayrollResource } from '@/lib/payroll-resource-load';
+import { canCalculatePayroll, loadPayrollResource, shouldShowPayrollInitialLoading } from '@/lib/payroll-resource-load';
 
 interface Employee { id: string; employeeId: string; hireDate: string; employmentStatus?: string; department: { id: string; name: string } | null; designation: { id: string; name: string } | null; user: { id: string; firstName: string; lastName: string; email: string; phone: string | null; avatarUrl: string | null }; }
 interface Component { id: string; code: string; name: string; type: string; calculation: string; }
@@ -506,8 +506,9 @@ export default function PayrollPage() {
     });
   }
 
-  async function previewPayrollForMonth() {
-    if (!permissions.includes('payroll.view') || !/^\d{4}-\d{2}$/.test(periodMonth)) return;
+  async function previewPayrollForMonth(): Promise<PayrollPreview | null> {
+    if (!permissions.includes('payroll.view') || !/^\d{4}-\d{2}$/.test(periodMonth)) return null;
+    setError('');
     dispatchPayrollPreview({ type: 'start', key: payrollPreviewKey });
     try {
       if (!periodsLoaded || !salaryAssignmentsLoaded || !employeesLoaded) {
@@ -520,15 +521,37 @@ export default function PayrollPage() {
       if (!period) throw new Error('Create a draft payroll period for this month before running a preview.');
       const result = await jsonRequest(`/payroll/periods/${period.id}/preview`, 'POST', canSelectPayrollEmployees ? { employeeProfileIds: selectedPayrollEmployeeIds } : {}) as PayrollPreview;
       dispatchPayrollPreview({ type: 'success', key: payrollPreviewKey, data: result });
+      return result;
     } catch (reason) {
-      dispatchPayrollPreview({ type: 'failure', key: payrollPreviewKey, message: reason instanceof Error ? reason.message : 'Payroll preview could not be loaded.' });
+      const message = reason instanceof Error ? reason.message : 'Payroll preview could not be loaded.';
+      dispatchPayrollPreview({ type: 'failure', key: payrollPreviewKey, message });
+      return null;
     }
   }
 
   async function startPayrollForMonth() {
     if (!permissions.includes('payroll.calculate') || !permissions.includes('payroll.manage.periods')) return;
-    if (!canCalculateCurrentPreview) {
-      setError('Calculation is blocked until organization settings, statutory configuration, periods, salary data, and employee data are available and a matching preview has no blocked employees.');
+    if (busy || payrollPreviewBusy) return;
+    if (!/^\d{4}-\d{2}$/.test(periodMonth)) {
+      setError('Choose a valid payroll month before calculating payroll.');
+      return;
+    }
+    if (canSelectPayrollEmployees && selectedPayrollEmployeeIds.length === 0) {
+      setError('Select at least one eligible employee before calculating payroll.');
+      return;
+    }
+    if (!payrollCalculationInputsLoaded) {
+      const unavailable = loadIssues.map((issue) => `${issue.resource}: ${issue.message}`).join(' ');
+      setError(`Calculation is blocked until all required payroll inputs load successfully.${unavailable ? ` ${unavailable}` : ''}`);
+      return;
+    }
+    const preview = currentPayrollPreview ?? await previewPayrollForMonth();
+    if (!preview) {
+      setError('Calculation did not run because payroll preview failed. Resolve the preview error and retry.');
+      return;
+    }
+    if (!canCalculatePayroll({ requiredDataLoaded: payrollCalculationInputsLoaded, preview })) {
+      setError('Calculation did not run because the preview contains blocked employees. Review the blocking issues, correct the source data, and preview again.');
       return;
     }
     const [yearText, monthText] = periodMonth.split('-');
@@ -699,10 +722,10 @@ export default function PayrollPage() {
     );
   }
 
-  if (loading) return <main aria-busy="true" className="p-6 text-sm text-muted-foreground">Loading payroll…</main>;
+  if (shouldShowPayrollInitialLoading(loading, accessMode)) return <main aria-busy="true" className="p-6 text-sm text-muted-foreground">Loading payroll…</main>;
 
   return (
-    <main className="space-y-6">
+    <main aria-busy={loading} className="space-y-6">
       <header className="flex flex-wrap items-end justify-between gap-4">
         <div>
         {accessMode !== 'manager' && <p className="text-sm text-muted-foreground">Home <span className="mx-2">›</span> Payroll <span className="mx-2">›</span> Payroll Dashboard</p>}
@@ -711,7 +734,8 @@ export default function PayrollPage() {
         {accessMode === 'manager' && permissions.includes('payroll.manage.salary') && <button type="button" onClick={() => setSalaryModalOpen(true)} className="h-10 rounded-lg bg-primary px-4 text-sm font-semibold text-primary-foreground hover:opacity-90">Add Salary</button>}
         {accessMode !== 'manager' && <p className="w-full text-xs text-muted-foreground">Organization defaults: {currencyLabel(currency)} · {organizationTimeZone}</p>}
       </header>
-      {error && <p role="alert" className="rounded-lg border border-danger/30 bg-danger/5 p-3 text-sm text-danger">{error}{accessMode !== 'employee' && <button type="button" onClick={() => void load()} className="ml-3 font-semibold underline">Retry loading payroll</button>}</p>}
+      {loading && accessMode !== 'loading' && <p role="status" className="text-sm text-muted-foreground">Refreshing payroll data…</p>}
+      {error && <p role="alert" className="rounded-lg border border-danger/30 bg-danger/5 p-3 text-sm text-danger">{error}{accessMode !== 'employee' && <button type="button" disabled={loading} onClick={() => void load()} className="ml-3 font-semibold underline disabled:opacity-50">Retry loading payroll</button>}</p>}
       {accessMode === 'manager' && loadIssues.length > 0 && <section role="status" aria-label="Payroll data availability" className="rounded-xl border border-warning/30 bg-warning/5 p-4">
         <div className="flex flex-wrap items-center justify-between gap-3"><div><h2 className="font-semibold">Some Payroll data is unavailable</h2><p className="mt-1 text-sm text-muted-foreground">Independent sections remain visible where their data loaded. Missing data is not treated as zero or as a saved configuration.</p></div><button type="button" onClick={() => void load()} disabled={loading} className="rounded-md border border-border px-3 py-2 text-sm font-medium disabled:opacity-50">Retry data loading</button></div>
         <ul className="mt-3 space-y-1 text-sm">{loadIssues.map((issue, index) => <li key={`${issue.resource}-${index}`}><strong>{issue.resource}:</strong> {issue.message}</li>)}</ul>
@@ -769,7 +793,7 @@ export default function PayrollPage() {
           {activePanel === 'dashboard' && <div className="space-y-5">
           <section className="overflow-hidden rounded-2xl bg-[#202427] p-5 text-white shadow-sm md:p-6" aria-label="Start payroll">
             <div className="flex flex-wrap items-center justify-between gap-4"><div><p className="text-sm text-white/65">Payroll workspace</p><h2 className="mt-1 text-xl font-semibold">Run payroll with confidence</h2><p className="mt-1 text-sm text-white/70">Choose a period, then validate, retrieve attendance and calculate pay using your configured rules.</p></div>
-              {permissions.includes('payroll.manage.periods') && permissions.includes('payroll.calculate') && <div className="flex flex-wrap items-center gap-2"><label className="sr-only" htmlFor="payroll-month">Payroll month</label><input id="payroll-month" required type="month" value={periodMonth} onChange={(event) => { setPeriodMonth(event.target.value); dispatchPayrollPreview({ type: 'reset' }); }} className="h-10 rounded-lg border border-white/20 bg-white px-3 text-sm text-slate-900"/>{canSelectPayrollEmployees && <><button type="button" onClick={() => { setPayrollSelection(null); dispatchPayrollPreview({ type: 'reset' }); }} className="h-10 rounded-lg border border-white/30 px-3 text-sm text-white">Select all eligible</button><button type="button" onClick={() => { setPayrollSelection([]); dispatchPayrollPreview({ type: 'reset' }); }} className="h-10 rounded-lg border border-white/30 px-3 text-sm text-white">Clear selection</button></>}<button type="button" disabled={payrollPreviewBusy || !periodsLoaded || !salaryAssignmentsLoaded || !employeesLoaded || (canSelectPayrollEmployees && !selectedPayrollEmployeeIds.length)} onClick={() => void previewPayrollForMonth()} className="h-10 rounded-lg border border-white/30 px-4 text-sm font-semibold text-white disabled:opacity-60">{payrollPreviewBusy ? 'Checking…' : 'Preview payroll'}</button><button type="button" disabled={busy || !periodMonth || !canCalculateCurrentPreview} onClick={() => void startPayrollForMonth()} className="h-10 rounded-lg bg-primary px-4 text-sm font-semibold text-primary-foreground disabled:opacity-60">{busy ? 'Calculating…' : canSelectPayrollEmployees ? `Calculate ${selectedPayrollEmployeeIds.length} selected` : 'Calculate all eligible'}</button></div>}
+              {permissions.includes('payroll.manage.periods') && permissions.includes('payroll.calculate') && <div className="flex flex-wrap items-center gap-2"><label className="sr-only" htmlFor="payroll-month">Payroll month</label><input id="payroll-month" required type="month" value={periodMonth} onChange={(event) => { setPeriodMonth(event.target.value); dispatchPayrollPreview({ type: 'reset' }); }} className="h-10 rounded-lg border border-white/20 bg-white px-3 text-sm text-slate-900"/>{canSelectPayrollEmployees && <><button type="button" onClick={() => { setPayrollSelection(null); dispatchPayrollPreview({ type: 'reset' }); }} className="h-10 rounded-lg border border-white/30 px-3 text-sm text-white">Select all eligible</button><button type="button" onClick={() => { setPayrollSelection([]); dispatchPayrollPreview({ type: 'reset' }); }} className="h-10 rounded-lg border border-white/30 px-3 text-sm text-white">Clear selection</button></>}<button type="button" disabled={payrollPreviewBusy || !periodsLoaded || !salaryAssignmentsLoaded || !employeesLoaded || (canSelectPayrollEmployees && !selectedPayrollEmployeeIds.length)} onClick={() => void previewPayrollForMonth()} className="h-10 rounded-lg border border-white/30 px-4 text-sm font-semibold text-white disabled:opacity-60">{payrollPreviewBusy ? 'Checking…' : 'Preview payroll'}</button><button type="button" disabled={busy || payrollPreviewBusy || !periodMonth || (canSelectPayrollEmployees && selectedPayrollEmployeeIds.length === 0)} title={payrollPreviewBusy ? 'A payroll preview is already running.' : !payrollCalculationInputsLoaded ? 'Calculation is blocked until required payroll data loads.' : currentPreviewHasBlockers ? 'Resolve preview blockers first.' : 'Calculate runs validation first and proceeds only when selected employees are ready.'} onClick={() => void startPayrollForMonth()} className="h-10 rounded-lg bg-primary px-4 text-sm font-semibold text-primary-foreground disabled:opacity-60">{busy ? 'Calculating…' : canSelectPayrollEmployees ? `Calculate ${selectedPayrollEmployeeIds.length} selected` : 'Calculate all eligible'}</button></div>}
             </div><p className="mt-4 border-t border-white/15 pt-3 text-xs text-white/60">Finalization creates payroll records and payslips. Bank transfer execution is not connected.</p>
           </section>
           {payrollPreviewError && <p role="alert" className="rounded-lg border border-danger/30 bg-danger/5 p-3 text-sm text-danger">{payrollPreviewError} <button type="button" onClick={() => void previewPayrollForMonth()} disabled={payrollPreviewBusy} className="ml-2 underline">Retry preview</button></p>}
