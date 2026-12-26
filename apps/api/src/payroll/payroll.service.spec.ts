@@ -489,6 +489,32 @@ describe('PayrollService', () => {
     await expect(enabled.service.calculatePayrollPeriod(user, 'period-1', ['employee-1'])).rejects.toThrow('Payroll generation is blocked');
   });
 
+  it('keeps all four unverified statutory decisions as readiness blockers and does not create payroll records', async () => {
+    const harness = createConcurrencyHarness(PayrollPeriodStatus.DRAFT, {
+      completeAttendance: true,
+      statutoryProfile: {
+        state: 'Uttar Pradesh', taxYear: '2026-27',
+        pfApplicable: false, pfApplicabilityStatus: 'UNVERIFIED', pfApplicabilityReason: null,
+        esiApplicable: false, esiApplicabilityStatus: 'UNVERIFIED', esiApplicabilityReason: null,
+        professionTaxApplicable: false, professionTaxApplicabilityStatus: 'UNVERIFIED', professionTaxApplicabilityReason: null,
+        tdsApplicable: false, tdsApplicabilityStatus: 'UNVERIFIED', tdsApplicabilityReason: null,
+      },
+    });
+
+    const preview = await harness.service.previewPayrollPeriod(user, 'period-1', ['employee-1']);
+    const blockingCodes = preview.employees[0]?.blockingIssues.map((issue: { code: string }) => issue.code) ?? [];
+    expect(blockingCodes).toEqual(expect.arrayContaining([
+      'PF_APPLICABILITY_UNVERIFIED',
+      'ESI_APPLICABILITY_UNVERIFIED',
+      'PT_APPLICABILITY_UNVERIFIED',
+      'TDS_APPLICABILITY_UNVERIFIED',
+    ]));
+
+    await expect(harness.service.calculatePayrollPeriod(user, 'period-1', ['employee-1']))
+      .rejects.toThrow('Payroll generation is blocked');
+    expect(harness.getLastTransaction()?.payrollRecord.createMany).not.toHaveBeenCalled();
+  });
+
   it('accepts a reasoned PT not-applicable status for Uttar Pradesh and leaves the PT deduction at zero', async () => {
     const harness = createConcurrencyHarness(PayrollPeriodStatus.DRAFT, {
       completeAttendance: true,
