@@ -114,20 +114,19 @@ function drawLogo(commands: string[], image: PdfImage | null) {
 
 function header(commands: string[], input: BrandedPdfInput, image: PdfImage | null): number {
   line(commands, LEFT, 808, RIGHT, 808, ACCENT, 2.2);
-  text(commands, 'PEOPLE PILOT HRM', RIGHT - 112, 797, 8, ACCENT, true);
   const branding = input.branding;
   const leftText = image ? LEFT + 60 : LEFT;
   drawLogo(commands, image);
   if (branding?.name) {
-    for (const [index, value] of wrap(branding.name, 38).slice(0, 2).entries()) text(commands, value, leftText, 785 - index * 18, 15, ACCENT, true);
+    for (const [index, value] of wrap(branding.name, 36).slice(0, 2).entries()) text(commands, value, leftText, 785 - index * 18, 15, ACCENT, true);
   }
-  const addressStart = 768 - Math.min(1, wrap(branding?.name, 38).length - 1) * 16;
-  branding?.addressLines.flatMap((value) => wrap(value, image ? 37 : 48)).slice(0, 2).forEach((value, index) => text(commands, value, leftText, addressStart - index * 11, 8, MUTED));
-  const contacts = [branding?.email, branding?.phone, branding?.website].filter((value): value is string => Boolean(value));
-  contacts.flatMap((value) => wrap(value, 31)).slice(0, 4).forEach((value, index) => {
-    const x = Math.max(LEFT + 300, RIGHT - value.length * 4.2);
-    text(commands, value, x, 785 - index * 11, 8, MUTED);
-  });
+  const nameLines = wrap(branding?.name, 36).slice(0, 2).length;
+  const addressStart = 768 - Math.max(0, nameLines - 1) * 16;
+  branding?.addressLines.flatMap((value) => wrap(value, 34)).slice(0, 2).forEach((value, index) => text(commands, value, leftText, addressStart - index * 11, 8, MUTED));
+  const contactX = RIGHT - 180;
+  text(commands, 'PEOPLE PILOT HRM', contactX, 797, 8, ACCENT, true);
+  const contacts = [branding?.phone, branding?.email, branding?.website].filter((value): value is string => Boolean(value));
+  contacts.flatMap((value) => wrap(value, 30)).slice(0, 4).forEach((value, index) => text(commands, value, contactX, 783 - index * 11, 8, MUTED));
   line(commands, LEFT, 730, RIGHT, 730, '0.76 0.79 0.77', 0.6);
   text(commands, input.title.toUpperCase(), LEFT, 702, 15, ACCENT, true);
   return 682;
@@ -138,10 +137,7 @@ function drawFooter(commands: string[], input: BrandedPdfInput, page: number, to
   const branding = input.branding;
   const organizationName = branding?.name || 'People Pilot HRM';
   text(commands, 'PEOPLE PILOT HRM', LEFT, 39, 7, ACCENT, true);
-  text(commands, `${organizationName} - CONFIDENTIAL`, LEFT + 105, 39, 7, MUTED);
-  const contacts = [branding?.email, branding?.phone, branding?.website].filter((value): value is string => Boolean(value));
-  const footer = contacts.join('  |  ');
-  wrap(footer, 75).slice(0, 1).forEach((value) => text(commands, value, LEFT, 27, 7, MUTED));
+  text(commands, `${wrap(organizationName, 84).slice(0, 1)[0] ?? organizationName} - CONFIDENTIAL`, LEFT + 105, 39, 7, MUTED);
   const generatedAt = input.metadata?.find(([label]) => label.toLowerCase() === 'generated at')?.[1];
   if (generatedAt) text(commands, `Generated ${generatedAt}`, LEFT, 16, 6.5, MUTED);
   const pageText = `${page} / ${total}`;

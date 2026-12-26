@@ -32,6 +32,8 @@ let authMutationQueue: Promise<void> = Promise.resolve();
 let authMutationCount = 0;
 let redirectingToLogin = false;
 const inFlightGets = new Map<string, Promise<Response>>();
+const inFlightGetSignalIds = new WeakMap<AbortSignal, number>();
+let nextInFlightGetSignalId = 0;
 const responseCache = new Map<string, { response: Response; expiresAt: number }>();
 let apiCacheScope = 'unresolved-session';
 // Keep permission-scoped browser data shorter-lived than the authoritative
@@ -101,7 +103,16 @@ export async function clearAuthSession(expectedGeneration?: number): Promise<boo
 async function fetchGetOnce(url: string, init: RequestInit): Promise<Response> {
   const headers = new Headers(init.headers);
   const headerKey = [...headers.entries()].sort(([left], [right]) => left.localeCompare(right)).map(([key, value]) => `${key}:${value}`).join('\n');
-  const key = `${authRequestGeneration}\n${url}\n${init.credentials ?? 'include'}\n${init.cache ?? ''}\n${headerKey}`;
+  let signalKey = 'shared';
+  if (init.signal) {
+    let id = inFlightGetSignalIds.get(init.signal);
+    if (id === undefined) {
+      id = ++nextInFlightGetSignalId;
+      inFlightGetSignalIds.set(init.signal, id);
+    }
+    signalKey = `signal-${id}`;
+  }
+  const key = `${authRequestGeneration}\n${url}\n${init.credentials ?? 'include'}\n${init.cache ?? ''}\n${headerKey}\n${signalKey}`;
   let pending = inFlightGets.get(key);
   if (!pending) {
     pending = fetch(url, { ...init, credentials: 'include' });

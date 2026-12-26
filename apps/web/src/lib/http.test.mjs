@@ -108,6 +108,32 @@ test('concurrent session checks share one /auth/me request', async () => {
   }
 });
 
+test('aborted report GETs do not cancel or poison a newer request for the same URL', async () => {
+  const originalFetch = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = async (_url, init) => {
+    calls += 1;
+    if (calls === 1) return await new Promise((_, reject) => {
+      init.signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true });
+    });
+    return Response.json({ result: 'fresh' });
+  };
+  const staleController = new AbortController();
+  const latestController = new AbortController();
+  try {
+    const staleRequest = apiFetch('/reports/workforce?from=2026-12-01&to=2026-12-31', { signal: staleController.signal });
+    await waitFor(() => calls === 1);
+    staleController.abort();
+    const latestRequest = apiFetch('/reports/workforce?from=2026-12-01&to=2026-12-31', { signal: latestController.signal });
+    await assert.rejects(staleRequest, (cause) => cause?.name === 'AbortError');
+    assert.deepEqual(await (await latestRequest).json(), { result: 'fresh' });
+    assert.equal(calls, 2);
+  } finally {
+    globalThis.fetch = originalFetch;
+    invalidateAuthRequests();
+  }
+});
+
 test('login does not cache the partial login response before authoritative plan modules load', async () => {
   const originalFetch = globalThis.fetch;
   const calls = [];

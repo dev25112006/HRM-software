@@ -2,21 +2,22 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { usePathname, useRouter } from 'next/navigation';
-import { ArrowLeft, Banknote, BarChart, Briefcase, Calendar, CheckCircle2, Clock3, Download, Filter, GraduationCap, Layers, LifeBuoy, Package, RefreshCw, Search, Users, Building2 } from 'lucide-react';
+import { ArrowLeft, ArrowRight, Banknote, BarChart, Briefcase, Calendar, CheckCircle2, Clock3, Download, Filter, GraduationCap, Layers, LifeBuoy, Package, RefreshCw, Search, Users, Building2 } from 'lucide-react';
 import { apiFetch } from '@/lib/http';
 import { formatCurrency } from '@/lib/currency';
 import { resolveReportSection } from './report-navigation';
 import { formatReportValue } from './report-format.mjs';
+import { runReportDownload } from './report-download.mjs';
 import { ReportVisualizations } from './ReportVisualizations';
 import ReportTable from './ReportTable';
-import { REPORT_CATEGORIES, reportCategory, reportDefinition, type ReportCategory, type ReportDataSection, type ReportDefinition } from './report-catalogue';
+import { REPORT_CATEGORIES, REPORT_CATEGORY_COLORS, reportCategory, reportDefinition, type ReportCategory, type ReportDataSection, type ReportDefinition } from './report-catalogue';
 
 type Row = Record<string, unknown>;
 type ReportPayload = Record<string, unknown> & { sections?: Record<string, Row>; generatedAt?: string };
 type Role = 'platform_admin' | 'org_admin' | 'hr_manager' | 'employee';
 
 const API_PATHS: Record<string, string> = {
-  overview: '/reports/overview', personal: '/reports/personal', platform: '/reports/platform',
+  personal: '/reports/personal', platform: '/reports/platform',
   workforce: '/reports/workforce', attendance: '/reports/attendance', leave: '/reports/leave', payroll: '/reports/payroll',
   recruitment: '/reports/recruitment', onboarding: '/reports/onboarding', offboarding: '/reports/offboarding', engagement: '/reports/engagement',
   projects: '/reports/projects', assets: '/reports/assets', helpdesk: '/reports/helpdesk', training: '/reports/training',
@@ -125,55 +126,6 @@ function reportTotal(report: ReportDefinition, data: Row, rows: Row[]): number {
   return key && typeof data[key] === 'number' ? data[key] as number : rows.length;
 }
 
-function categoryMetric(category: ReportCategory, sections: Record<string, Row>, timeZone: string): string {
-  const data = category.dataSections.map((section) => sections[section]).find((section) => section !== undefined) ?? {};
-  const statusRows = arrayRows(data.byStatus);
-  switch (category.id) {
-    case 'workforce': return `${number(data.total).toLocaleString()} employees`;
-    case 'attendance': return data.attendancePercent === undefined ? 'No attendance records' : `${number(data.attendancePercent)}% attendance`;
-    case 'leave': return `${number(data.total).toLocaleString()} requests`;
-    case 'payroll': return `${number((data.totals as Row | undefined)?.processedRecords).toLocaleString()} finalized records`;
-    case 'departments': {
-      const breakdown = [sections.workforce?.byDepartment, sections.attendance?.byDepartment, sections.leave?.byDepartment].map(arrayRows).find((items) => items.length > 0);
-      return breakdown ? `${breakdown.length.toLocaleString()} departments` : 'No department records';
-    }
-    case 'lifecycle': return `${arrayRows(sections.workforce?.probationRows).length.toLocaleString()} probation records in range`;
-    case 'recruitment-onboarding': return sections.recruitment
-      ? `${number(sections.recruitment.applicants).toLocaleString()} applications`
-      : `${number(sections.onboarding?.total).toLocaleString()} onboarding cases`;
-    case 'offboarding': return `${number(data.total).toLocaleString()} offboarding cases`;
-    case 'performance': return 'Review data unavailable';
-    case 'training': return `${number(data.totalEnrollments).toLocaleString()} enrollments`;
-    case 'assets': return `${number(data.total).toLocaleString()} assets`;
-    case 'helpdesk': return `${number(data.total).toLocaleString()} tickets`;
-    case 'engagement': return `${number(data.total).toLocaleString()} communications`;
-    case 'projects': return `${number(data.tasks).toLocaleString()} tasks`;
-    default: return statusRows.length ? `${statusRows.length.toLocaleString()} recorded statuses` : valueText(data.total, '', timeZone);
-  }
-}
-
-function overviewMetrics(sections: Record<string, Row>, timeZone: string): Array<[string, string]> {
-  const workforce = sections.workforce ?? {};
-  const attendance = sections.attendance ?? {};
-  const leave = sections.leave ?? {};
-  const recruitment = sections.recruitment ?? {};
-  const projects = sections.projects ?? {};
-  const support = sections.helpdesk ?? {};
-  const pendingLeaves = arrayRows(leave.byStatus).find((row) => row.status === 'PENDING')?.count;
-  const pendingTickets = arrayRows(support.byStatus).filter((row) => ['OPEN', 'PENDING'].includes(String(row.status))).reduce((sum, row) => sum + number(row.count), 0);
-  return [
-    ['Total employees', workforce.total],
-    ['Active employees', workforce.active],
-    ['Attendance rate', attendance.attendancePercent === undefined ? undefined : `${attendance.attendancePercent}%`],
-    ['Pending leave requests', pendingLeaves],
-    ['Open positions', recruitment.openPositions],
-    ['Projects tracked', projects.projects],
-    ['Pending tasks', projects.tasks === undefined ? undefined : Math.max(0, number(projects.tasks) - number(projects.completedTasks))],
-    ['Open support tickets', pendingTickets],
-    ['Finalized payroll records', (sections.payroll?.totals as Row | undefined)?.processedRecords],
-  ].filter((entry): entry is [string, string] => entry[1] !== undefined).map(([label, value]) => [label, typeof value === 'string' ? value : valueText(value, '', timeZone)]);
-}
-
 function selectedReportMetrics(report: ReportDefinition, data: Row): Array<[string, string]> {
   const statusRows = arrayRows(data.byStatus);
   const statusCount = (status: string) => number(statusRows.find((row) => String(row.status) === status)?.count);
@@ -251,8 +203,15 @@ export default function ReportsDashboard({ initialSection = 'overview' }: { init
   const pathname = usePathname();
   const routeSection = pathname?.startsWith('/reports/') ? pathname.slice('/reports/'.length).split('/')[0] || initialSection : initialSection;
   const requestId = useRef(0);
+  const activeRequestController = useRef<AbortController | null>(null);
+  const activeDataRequestKey = useRef('');
+  const loadedDataRequestKey = useRef('');
+  const payloadRef = useRef<ReportPayload | null>(null);
+  const downloadInProgress = useRef(false);
   const organizationRangeInitialized = useRef(false);
   const [role, setRole] = useState<Role | null>(null);
+  const [sessionLoaded, setSessionLoaded] = useState(false);
+  const [sessionRetryNonce, setSessionRetryNonce] = useState(0);
   const [permissions, setPermissions] = useState<string[]>([]);
   const [planModules, setPlanModules] = useState<string[] | null>(null);
   const [active, setActive] = useState(initialSection);
@@ -273,6 +232,9 @@ export default function ReportsDashboard({ initialSection = 'overview' }: { init
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
+  const [downloading, setDownloading] = useState(false);
+  const [downloadNotice, setDownloadNotice] = useState('');
+  const [generationDurationMs, setGenerationDurationMs] = useState<number | null>(null);
   const [exportFormat, setExportFormat] = useState<'csv' | 'xlsx' | 'pdf'>('csv');
   const [generatedAt, setGeneratedAt] = useState<Record<string, string>>({});
 
@@ -294,7 +256,33 @@ export default function ReportsDashboard({ initialSection = 'overview' }: { init
   }, [dateRange.from, dateRange.to, tablePage, departmentId, designationId, reportStatus, reportPriority]);
 
   useEffect(() => {
-    if (!role || role === 'employee' || role === 'platform_admin') return;
+    let current = true;
+    void (async () => {
+      try {
+        const response = await apiFetch('/auth/me');
+        if (!response.ok) throw new Error('Unable to load your account permissions.');
+        const me = await response.json() as { role?: Role; planModules?: string[] | null; permissions?: string[] };
+        if (!current) return;
+        setRole(me.role ?? null);
+        setPermissions(Array.isArray(me.permissions) ? me.permissions : []);
+        setPlanModules(Array.isArray(me.planModules) ? me.planModules : null);
+        setSessionLoaded(true);
+        if (!me.role) {
+          setError('Your account does not have access to Reports.');
+          setLoading(false);
+        }
+      } catch (cause) {
+        if (!current) return;
+        setError(cause instanceof Error ? cause.message : 'Unable to load your account permissions.');
+        setSessionLoaded(true);
+        setLoading(false);
+      }
+    })();
+    return () => { current = false; };
+  }, [sessionRetryNonce]);
+
+  useEffect(() => {
+    if (!sessionLoaded || !role || role === 'employee' || role === 'platform_admin' || active === 'overview') return;
     const controller = new AbortController();
     const params = new URLSearchParams();
     if (departmentId) params.set('departmentId', departmentId);
@@ -311,53 +299,85 @@ export default function ReportsDashboard({ initialSection = 'overview' }: { init
       }
     }).catch((cause) => { if (cause?.name !== 'AbortError') setFilterOptions((current) => ({ ...current, designations: [] })); });
     return () => controller.abort();
-  }, [role, departmentId]);
+  }, [active, departmentId, role, sessionLoaded]);
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (force = false) => {
+    if (!sessionLoaded || !role) return;
+    if (!['platform_admin', 'org_admin', 'hr_manager', 'employee'].includes(role)) {
+      setError('Your account does not have access to Reports.');
+      setLoading(false);
+      return;
+    }
+    const desired = resolveReportSection({ requested: routeSection !== 'overview' ? routeSection : undefined, initialSection, role, activeSection: active });
+    if (desired === 'overview') {
+      requestId.current += 1;
+      activeRequestController.current?.abort();
+      activeRequestController.current = null;
+      activeDataRequestKey.current = '';
+      const nextPayload: ReportPayload = { sections: {}, generatedAt: new Date().toISOString() };
+      payloadRef.current = nextPayload;
+      loadedDataRequestKey.current = 'overview';
+      setPayload(nextPayload);
+      setActive(desired);
+      setError('');
+      setLoading(false);
+      return;
+    }
+
+    const category = desired === 'personal' || desired === 'platform' ? undefined : reportCategory(desired);
+    if (desired !== 'personal' && desired !== 'platform' && !category) {
+      setError('This report category does not exist.');
+      setLoading(false);
+      return;
+    }
+    const available = category ? categoryReportList(category, role, permissions, planModules) : [];
+    const selected = available.find((report) => report.id === selectedReport);
+    const sections = category ? [...new Set(selected ? [selected.section] : available.map((report) => report.section))] : [];
+    const accessKey = `${role}:${[...permissions].sort().join(',')}:${planModules ? [...planModules].sort().join(',') : '*'}`;
+    const dataRequestKey = `${desired}|${queryDraft}|${accessKey}`;
+    if (category && !selected) {
+      requestId.current += 1;
+      activeRequestController.current?.abort();
+      activeRequestController.current = null;
+      activeDataRequestKey.current = '';
+      const categoryPayload: ReportPayload = { sections: {}, generatedAt: new Date().toISOString() };
+      payloadRef.current = categoryPayload;
+      loadedDataRequestKey.current = dataRequestKey;
+      setPayload(categoryPayload);
+      setActive(desired);
+      setError('');
+      setLoading(false);
+      return;
+    }
+    const previousPayload = payloadRef.current;
+    const hasCachedData = loadedDataRequestKey.current === dataRequestKey
+      && (category ? sections.every((section) => previousPayload?.sections?.[section] !== undefined) : previousPayload !== null);
+    if (!force && hasCachedData) {
+      setActive(desired);
+      setError('');
+      setLoading(false);
+      return;
+    }
+    if (!force && activeDataRequestKey.current === dataRequestKey) return;
+
     const currentRequest = ++requestId.current;
+    activeRequestController.current?.abort();
+    const controller = new AbortController();
+    activeRequestController.current = controller;
+    activeDataRequestKey.current = dataRequestKey;
     setLoading(true);
     setError('');
+    const requestStartedAt = performance.now();
     try {
-      let activeRole = role;
-      let activePermissions = permissions;
-      let activeModules = planModules;
-      if (!activeRole) {
-        const meResponse = await apiFetch('/auth/me');
-        if (!meResponse.ok) throw new Error('Unable to load your account permissions.');
-        const me = await meResponse.json() as { role?: Role; planModules?: string[] | null; permissions?: string[] };
-        activeRole = me.role ?? null;
-        activePermissions = Array.isArray(me.permissions) ? me.permissions : [];
-        activeModules = Array.isArray(me.planModules) ? me.planModules : null;
-        setRole(activeRole);
-        setPermissions(activePermissions);
-        setPlanModules(activeModules);
-      }
-      if (!activeRole || !['platform_admin', 'org_admin', 'hr_manager', 'employee'].includes(activeRole)) throw new Error('Your account does not have access to Reports.');
-      const desired = resolveReportSection({ requested: routeSection !== 'overview' ? routeSection : undefined, initialSection, role: activeRole, activeSection: active });
-      const sessionRole = activeRole;
-      const sessionPermissions = activePermissions;
-      const sessionModules = activeModules;
       let nextPayload: ReportPayload;
       if (desired === 'platform' || desired === 'personal') {
-        const response = await apiFetch(`${API_PATHS[desired]}?${queryDraft}`);
-        if (!response.ok) {
-          const body = await response.json().catch(() => null) as { message?: string | string[] } | null;
-          throw new Error(Array.isArray(body?.message) ? body.message.join(', ') : body?.message ?? `Reports request failed (${response.status}).`);
-        }
-        nextPayload = await response.json() as ReportPayload;
-      } else if (desired === 'overview') {
-        const response = await apiFetch(`${API_PATHS.overview}?${queryDraft}`);
+        const response = await apiFetch(`${API_PATHS[desired]}?${queryDraft}`, { signal: controller.signal });
         if (!response.ok) {
           const body = await response.json().catch(() => null) as { message?: string | string[] } | null;
           throw new Error(Array.isArray(body?.message) ? body.message.join(', ') : body?.message ?? `Reports request failed (${response.status}).`);
         }
         nextPayload = await response.json() as ReportPayload;
       } else {
-        const category = reportCategory(desired);
-        if (!category) throw new Error('This report category does not exist.');
-        const available = categoryReportList(category, sessionRole, sessionPermissions, sessionModules);
-        const selected = available.find((report) => report.id === selectedReport);
-        const sections = [...new Set(selected ? [selected.section] : available.map((report) => report.section))];
         const sectionResults = await Promise.all(sections.map(async (section) => {
           const params = new URLSearchParams(queryDraft);
           params.delete('status');
@@ -369,30 +389,40 @@ export default function ReportsDashboard({ initialSection = 'overview' }: { init
           } else {
             params.set('page', '1');
           }
-          const response = await apiFetch(`${API_PATHS[section]}?${params.toString()}`);
+          const response = await apiFetch(`${API_PATHS[section]}?${params.toString()}`, { signal: controller.signal });
           if (!response.ok) {
             const body = await response.json().catch(() => null) as { message?: string | string[] } | null;
-            throw new Error(Array.isArray(body?.message) ? body.message.join(', ') : body?.message ?? `${category.title} report request failed (${response.status}).`);
+            throw new Error(Array.isArray(body?.message) ? body.message.join(', ') : body?.message ?? `${category!.title} report request failed (${response.status}).`);
           }
           return [section, await response.json() as Row] as const;
         }));
-        nextPayload = { sections: Object.fromEntries(sectionResults), generatedAt: new Date().toISOString() };
+        const canMerge = loadedDataRequestKey.current === dataRequestKey;
+        nextPayload = {
+          sections: { ...(canMerge ? payloadRef.current?.sections ?? {} : {}), ...Object.fromEntries(sectionResults) },
+          generatedAt: new Date().toISOString(),
+        };
       }
       if (currentRequest !== requestId.current) return;
+      payloadRef.current = nextPayload;
+      loadedDataRequestKey.current = dataRequestKey;
+      setGenerationDurationMs(Math.max(0, Math.round(performance.now() - requestStartedAt)));
       setPayload(nextPayload);
       setActive(desired);
     } catch (cause) {
-      if (currentRequest === requestId.current) setError(cause instanceof Error ? cause.message : 'Unable to load report data.');
+      if (currentRequest === requestId.current && (cause as { name?: string })?.name !== 'AbortError') {
+        setError(cause instanceof Error ? cause.message : 'Unable to load report data.');
+      }
     } finally {
+      if (activeDataRequestKey.current === dataRequestKey) activeDataRequestKey.current = '';
+      if (activeRequestController.current === controller) activeRequestController.current = null;
       if (currentRequest === requestId.current) setLoading(false);
     }
-  }, [active, initialSection, permissions, planModules, queryDraft, reportPriority, reportStatus, role, routeSection, selectedReport]);
+  }, [active, initialSection, permissions, planModules, queryDraft, reportPriority, reportStatus, role, routeSection, selectedReport, sessionLoaded]);
 
   useEffect(() => {
-    if (filtersOpen) return;
-    const timeout = window.setTimeout(() => { void load(); }, 220);
-    return () => window.clearTimeout(timeout);
-  }, [filtersOpen, load]);
+    if (filtersOpen || !sessionLoaded) return;
+    void load();
+  }, [filtersOpen, load, sessionLoaded]);
 
   const currentCategory = reportCategory(active);
   const availableCategories = REPORT_CATEGORIES.filter((category) => {
@@ -408,7 +438,6 @@ export default function ReportsDashboard({ initialSection = 'overview' }: { init
   const totalPages = Math.max(1, Math.ceil(totalRows / 25));
   const visibleReports = availableReports.filter((report) => `${report.title} ${report.description} ${currentCategory?.title ?? ''}`.toLowerCase().includes(reportSearch.trim().toLowerCase()));
   const visibleCategories = availableCategories.filter((category) => `${category.title} ${category.description}`.toLowerCase().includes(reportSearch.trim().toLowerCase()));
-  const metrics = useMemo(() => overviewMetrics(sectionData, filterOptions.timeZone), [sectionData, filterOptions.timeZone]);
   const reportMetrics = selectedDefinition ? selectedReportMetrics(selectedDefinition, selectedData) : [];
   const monthCount = selectedMonth ? new Date(Date.UTC(selectedYear, Number(selectedMonth), 0)).getUTCDate() : 31;
   const firstWeekOffset = selectedMonth ? (new Date(Date.UTC(selectedYear, Number(selectedMonth) - 1, 1)).getUTCDay() + 6) % 7 : 0;
@@ -418,6 +447,13 @@ export default function ReportsDashboard({ initialSection = 'overview' }: { init
   const activeFilterCount = Number(Boolean(selectedMonth || selectedYear)) + Number(Boolean(departmentId)) + Number(Boolean(designationId)) + Number(Boolean(reportStatus)) + Number(Boolean(reportPriority)) + Number(Boolean(customFrom || customTo));
 
   const selectSection = (section: string) => {
+    requestId.current += 1;
+    activeRequestController.current?.abort();
+    activeRequestController.current = null;
+    activeDataRequestKey.current = '';
+    setLoading(true);
+    setError('');
+    setGenerationDurationMs(null);
     setSelectedReport('');
     setReportSearch('');
     setReportStatus('');
@@ -429,6 +465,15 @@ export default function ReportsDashboard({ initialSection = 'overview' }: { init
   };
 
   const selectReport = (report: ReportDefinition) => {
+    requestId.current += 1;
+    activeRequestController.current?.abort();
+    activeRequestController.current = null;
+    activeDataRequestKey.current = '';
+    setLoading(true);
+    setError('');
+    setDownloadNotice('');
+    setGenerationDurationMs(null);
+    setFiltersOpen(false);
     setSelectedReport(report.id);
     setTablePage(1);
     const defaultStatus = report.id === 'attendance.late' ? 'LATE'
@@ -457,15 +502,28 @@ export default function ReportsDashboard({ initialSection = 'overview' }: { init
   };
 
   const exportReport = async () => {
+    if (downloadInProgress.current) return;
     if (!selectedDefinition || !selectedRows.length) {
       setError('Generate a report with matching records before downloading.');
       return;
     }
-    try {
+    downloadInProgress.current = true;
+    const report = selectedDefinition;
+    const format = exportFormat;
+    const startedAt = performance.now();
+    let objectUrl: string | null = null;
+    let downloadTriggered = false;
+    await runReportDownload({
+      onStart: () => {
+        setDownloading(true);
+        setDownloadNotice('');
+        setError('');
+      },
+      fetchFile: async () => {
       const params = new URLSearchParams(queryDraft);
-      params.set('section', selectedDefinition.section);
-      params.set('reportId', selectedDefinition.exportId);
-      params.set('format', exportFormat);
+      params.set('section', report.section);
+      params.set('reportId', report.exportId);
+      params.set('format', format);
       const response = await apiFetch(`/reports/export?${params.toString()}`);
       if (!response.ok) {
         const body = await response.json().catch(() => null) as { message?: string | string[]; error?: string } | null;
@@ -473,20 +531,50 @@ export default function ReportsDashboard({ initialSection = 'overview' }: { init
         throw new Error(Array.isArray(message) ? message.join(', ') : message ?? `Report export failed (${response.status}).`);
       }
       const blob = await response.blob();
-      if (!blob.size) throw new Error('The report export was empty. No file was downloaded.');
-      const url = URL.createObjectURL(blob);
+      const responseType = response.headers.get('content-type')?.toLowerCase() ?? '';
+      const expectedType = format === 'pdf' ? 'application/pdf' : format === 'xlsx' ? 'spreadsheetml.sheet' : 'text/csv';
+      if (!responseType.includes(expectedType)) throw new Error(`The server returned an unexpected ${format.toUpperCase()} export.`);
+      const serverFileName = response.headers.get('content-disposition')?.match(/filename="([^"]+)"/i)?.[1];
+      return { blob, filename: serverFileName || `${report.id.replaceAll('.', '-')}-${dateRange.to}.${format}` };
+      },
+      triggerDownload: ({ blob, filename }) => {
+      objectUrl = URL.createObjectURL(blob);
       const link = document.createElement('a');
-      link.href = url;
-      link.download = `${selectedDefinition.id.replaceAll('.', '-')}-${dateRange.to}.${exportFormat}`;
+      link.href = objectUrl;
+      link.download = filename;
       document.body.appendChild(link);
-      link.click();
-      link.remove();
-      URL.revokeObjectURL(url);
-      setGeneratedAt((current) => ({ ...current, [selectedDefinition.id]: new Date().toISOString() }));
-      setError('');
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : 'Export failed.');
+      try {
+        link.click();
+        downloadTriggered = true;
+      } finally {
+        link.remove();
+      }
+      },
+      onSuccess: () => {
+      setGeneratedAt((current) => ({ ...current, [report.id]: new Date().toISOString() }));
+      setDownloadNotice(`Report downloaded successfully in ${Math.max(0, Math.round(performance.now() - startedAt))} ms.`);
+      },
+      onError: (cause) => setError(cause instanceof Error ? cause.message : 'Export failed.'),
+      onFinish: () => {
+      if (objectUrl) {
+        if (downloadTriggered) window.setTimeout(() => URL.revokeObjectURL(objectUrl!), 1000);
+        else URL.revokeObjectURL(objectUrl);
+      }
+      downloadInProgress.current = false;
+      setDownloading(false);
+      },
+    });
+  };
+
+  const retryReportLoad = () => {
+    if (role) {
+      void load(true);
+      return;
     }
+    setError('');
+    setLoading(true);
+    setSessionLoaded(false);
+    setSessionRetryNonce((current) => current + 1);
   };
 
   const canExport = Boolean(selectedDefinition && selectedRows.length && role !== 'employee');
@@ -495,16 +583,16 @@ export default function ReportsDashboard({ initialSection = 'overview' }: { init
   return <div className="space-y-6">
     {active === 'overview' ? <header className="flex flex-col gap-4 rounded-2xl border border-border bg-card p-5 shadow-sm lg:flex-row lg:items-end lg:justify-between">
       <div className="min-w-0"><p className="text-xs font-semibold uppercase tracking-[0.16em] text-primary">People Pilot HRM</p><h1 className="mt-1 text-2xl font-semibold tracking-tight text-foreground">Reports &amp; Analytics</h1><p className="mt-1 text-sm text-muted-foreground">Explore current workforce and business data within your organization access.</p></div>
-      <div className="flex w-full flex-col gap-2 sm:flex-row lg:w-auto"><label className="relative min-w-0 flex-1 sm:min-w-72"><Search aria-hidden="true" className="absolute left-3 top-2.5 h-4 w-4 text-muted-foreground"/><input aria-label="Search reports and categories" value={reportSearch} onChange={(event) => setReportSearch(event.target.value)} placeholder="Search reports or categories" className="h-10 w-full rounded-lg border border-input bg-background pl-9 pr-3 text-sm"/></label><button type="button" onClick={() => void load()} className="inline-flex h-10 items-center justify-center gap-2 rounded-lg border border-input px-3 text-sm font-medium hover:bg-muted"><RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`}/>Refresh</button></div>
+      <div className="flex w-full flex-col gap-2 sm:flex-row lg:w-auto"><label className="relative min-w-0 flex-1 sm:min-w-72"><Search aria-hidden="true" className="absolute left-3 top-2.5 h-4 w-4 text-muted-foreground"/><input aria-label="Search reports and categories" value={reportSearch} onChange={(event) => setReportSearch(event.target.value)} placeholder="Search reports or categories" className="h-10 w-full rounded-lg border border-input bg-background pl-9 pr-3 text-sm"/></label><button type="button" disabled={loading} onClick={() => void load(true)} className="inline-flex h-10 items-center justify-center gap-2 rounded-lg border border-input px-3 text-sm font-medium hover:bg-muted disabled:opacity-50"><RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`}/>Refresh</button></div>
     </header> : <header className="space-y-4 rounded-2xl border border-border bg-card p-5 shadow-sm">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-2">
           <button type="button" onClick={() => selectSection('overview')} className="inline-flex h-10 items-center gap-2 rounded-lg border border-border px-3 text-sm font-medium text-foreground hover:bg-muted"><ArrowLeft className="h-4 w-4"/>Reports</button>
-          {selectedDefinition && role !== 'employee' && role !== 'platform_admin' && <><select aria-label="Export format" value={exportFormat} onChange={(event) => setExportFormat(event.target.value as 'csv' | 'xlsx' | 'pdf')} className="h-10 rounded-lg border border-input bg-background px-3 text-sm"><option value="csv">CSV</option><option value="xlsx">Excel</option><option value="pdf">PDF</option></select><button type="button" disabled={!canExport || loading} onClick={() => void exportReport()} className="inline-flex h-10 items-center gap-2 rounded-lg bg-primary px-4 text-sm font-semibold text-primary-foreground shadow-sm hover:brightness-95 disabled:opacity-50"><Download className="h-4 w-4"/>Download</button></>}
+          {selectedDefinition && role !== 'employee' && role !== 'platform_admin' && <><select aria-label="Export format" value={exportFormat} onChange={(event) => setExportFormat(event.target.value as 'csv' | 'xlsx' | 'pdf')} className="h-10 rounded-lg border border-input bg-background px-3 text-sm"><option value="csv">CSV</option><option value="xlsx">Excel</option><option value="pdf">PDF</option></select><button type="button" disabled={!canExport || loading || downloading} aria-busy={downloading} onClick={() => void exportReport()} className="inline-flex h-10 items-center gap-2 rounded-lg bg-primary px-4 text-sm font-semibold text-primary-foreground shadow-sm hover:brightness-95 disabled:opacity-50"><Download className={`h-4 w-4 ${downloading ? 'animate-pulse' : ''}`}/>{downloading ? 'Downloading…' : 'Download'}</button></>}
         </div>
-        <div className="flex items-center gap-2"><button type="button" onClick={() => void load()} className="inline-flex h-10 items-center gap-2 rounded-lg border border-input px-3 text-sm font-medium hover:bg-muted"><RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`}/>Refresh</button>{showDateFilters && <button type="button" aria-expanded={filtersOpen} aria-controls="report-filters" onClick={() => setFiltersOpen((open) => !open)} className="inline-flex h-10 items-center gap-2 rounded-lg border border-input px-3 text-sm font-medium hover:bg-muted"><Filter className="h-4 w-4"/>Filters{activeFilterCount > 0 && <span className="rounded-full bg-primary px-2 py-0.5 text-xs text-primary-foreground">{activeFilterCount}</span>}</button>}</div>
+        <div className="flex items-center gap-2"><button type="button" disabled={loading} onClick={() => void load(true)} className="inline-flex h-10 items-center gap-2 rounded-lg border border-input px-3 text-sm font-medium hover:bg-muted disabled:opacity-50"><RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`}/>Refresh</button>{showDateFilters && <button type="button" aria-expanded={filtersOpen} aria-controls="report-filters" onClick={() => setFiltersOpen((open) => !open)} className="inline-flex h-10 items-center gap-2 rounded-lg border border-input px-3 text-sm font-medium hover:bg-muted"><Filter className="h-4 w-4"/>Filters{activeFilterCount > 0 && <span className="rounded-full bg-primary px-2 py-0.5 text-xs text-primary-foreground">{activeFilterCount}</span>}</button>}</div>
       </div>
-      <div><p className="text-xs font-semibold uppercase tracking-wide text-primary">Reports / {currentCategory?.title ?? (active === 'personal' ? 'My Reports' : 'Platform')}</p><h1 className="mt-1 text-xl font-semibold text-foreground">{selectedDefinition?.title ?? currentCategory?.title ?? (active === 'personal' ? 'My Reports' : 'Platform Reports')}</h1><p className="mt-1 text-sm text-muted-foreground">{selectedDefinition?.description ?? currentCategory?.description ?? 'Report data returned for your authorized scope.'}{showDateFilters ? ` · ${dateRange.from} to ${dateRange.to}` : ''}</p></div>
+      <div><p className="text-xs font-semibold uppercase tracking-wide text-primary">Reports / {currentCategory?.title ?? (active === 'personal' ? 'My Reports' : 'Platform')}</p><h1 className="mt-1 text-xl font-semibold text-foreground">{selectedDefinition?.title ?? currentCategory?.title ?? (active === 'personal' ? 'My Reports' : 'Platform Reports')}</h1><p className="mt-1 text-sm text-muted-foreground">{selectedDefinition?.description ?? currentCategory?.description ?? 'Report data returned for your authorized scope.'}{showDateFilters ? ` · ${dateRange.from} to ${dateRange.to}` : ''}{selectedDefinition && generationDurationMs !== null ? ` · Request completed in ${generationDurationMs} ms` : ''}</p></div>
     </header>}
 
     {showDateFilters && filtersOpen && <section id="report-filters" aria-label="Report filters" className="rounded-2xl border border-border bg-card p-4 shadow-sm">
@@ -524,15 +612,13 @@ export default function ReportsDashboard({ initialSection = 'overview' }: { init
       <div className="mt-4 flex flex-wrap justify-end gap-2 border-t border-border pt-3"><button type="button" onClick={resetFilters} className="h-9 rounded-lg border border-input px-3 text-sm hover:bg-muted">Reset filters</button><button type="button" disabled={!dateRange.valid || loading} onClick={() => { setTablePage(1); setFiltersOpen(false); }} className="h-9 rounded-lg bg-primary px-4 text-sm font-semibold text-primary-foreground disabled:opacity-50">Apply filters</button></div>
     </section>}
 
-    {error && <div role="alert" className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-800">{error}<button type="button" onClick={() => void load()} className="font-semibold underline">Retry</button></div>}
+    {error && <div role="alert" className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-800">{error}<button type="button" onClick={retryReportLoad} className="font-semibold underline">Retry</button></div>}
+    {downloadNotice && <div role="status" aria-live="polite" className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm font-medium text-emerald-900 dark:border-emerald-900 dark:bg-emerald-950/40 dark:text-emerald-100">{downloadNotice}</div>}
 
-    {loading && <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4" aria-label="Loading reports">{[1, 2, 3, 4].map((item) => <div key={item} className="h-28 animate-pulse rounded-2xl bg-muted" />)}</div>}
+    {loading && active !== 'overview' && <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4" aria-label="Loading report data">{[1, 2, 3, 4].map((item) => <div key={item} className="h-28 animate-pulse rounded-2xl bg-muted" />)}</div>}
 
     {!loading && payload && active === 'overview' && role !== 'employee' && role !== 'platform_admin' && <>
-      {metrics.length > 0 && <section className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4" aria-label="Report summary analytics">{metrics.map(([label, value], index) => <article key={label} className={`rounded-2xl border p-4 shadow-sm ${['border-primary/20 bg-primary/5', 'border-info/20 bg-info/5', 'border-success/20 bg-success/5', 'border-warning/20 bg-warning/5'][index % 4]}`}><p className="text-xs font-medium text-muted-foreground">{label}</p><p className="mt-2 text-2xl font-semibold tabular-nums text-foreground">{value}</p></article>)}</section>}
-      <section className="space-y-4"><div className="flex flex-wrap items-end justify-between gap-3"><div><h2 className="text-lg font-semibold text-foreground">Report categories</h2><p className="text-sm text-muted-foreground">Open a category to explore reports available to your role and plan.</p></div><span className="rounded-lg border border-border bg-card px-3 py-2 text-sm text-muted-foreground">{availableCategories.length} categories · {availableCategories.reduce((total, category) => total + categoryReportList(category, role, permissions, planModules).length, 0)} available reports</span></div>
-        {visibleCategories.length ? <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">{visibleCategories.map((category) => { const Icon = CATEGORY_ICONS[category.icon]; const reports = categoryReportList(category, role, permissions, planModules); return <button key={category.id} type="button" onClick={() => selectSection(category.id)} className="group rounded-2xl border border-border bg-card p-5 text-left shadow-sm transition hover:-translate-y-0.5 hover:border-primary/50 hover:shadow-md"><div className="flex items-start justify-between gap-3"><span className="inline-flex h-11 w-11 items-center justify-center rounded-xl bg-primary/10 text-primary"><Icon aria-hidden="true" className="h-5 w-5"/></span><span className="rounded-full bg-muted px-2.5 py-1 text-xs font-semibold text-muted-foreground">{reports.length} reports</span></div><h3 className="mt-4 font-semibold text-foreground">{category.title}</h3><p className="mt-1 min-h-10 text-sm text-muted-foreground">{category.description}</p><p className="mt-3 text-sm font-medium text-primary">{categoryMetric(category, sectionData, filterOptions.timeZone)}</p><span className="mt-4 inline-flex text-sm font-semibold text-foreground group-hover:text-primary">View reports <span aria-hidden="true" className="ml-1">→</span></span></button>; })}</div> : <div className="rounded-2xl border border-dashed border-border p-10 text-center text-sm text-muted-foreground">No report categories match your search or current access.</div>}
-      </section>
+      {visibleCategories.length ? <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">{visibleCategories.map((category) => { const Icon = CATEGORY_ICONS[category.icon]; const reports = categoryReportList(category, role, permissions, planModules); const tone = REPORT_CATEGORY_COLORS[category.id as keyof typeof REPORT_CATEGORY_COLORS]; return <button key={category.id} type="button" aria-label={`Open ${category.title}, ${reports.length} reports`} onClick={() => selectSection(category.id)} className={`group rounded-2xl border p-5 text-left shadow-sm transition duration-200 hover:-translate-y-0.5 hover:shadow-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-2 ${tone.card}`}><div className="flex items-start justify-between gap-3"><span className={`inline-flex h-11 w-11 items-center justify-center rounded-xl shadow-sm ${tone.icon}`}><Icon aria-hidden="true" className="h-5 w-5"/></span><span className={`rounded-full px-2.5 py-1 text-xs font-semibold ${tone.badge}`}>{reports.length} reports</span></div><h3 className="mt-4 font-semibold text-foreground">{category.title}</h3><p className="mt-1 min-h-10 text-sm text-foreground/75">{category.description}</p><span aria-hidden="true" className="mt-4 inline-flex h-8 w-8 items-center justify-center rounded-full bg-white/60 text-foreground shadow-sm transition-transform group-hover:translate-x-1 dark:bg-black/20"><ArrowRight className="h-4 w-4"/></span></button>; })}</div> : <div className="rounded-2xl border border-dashed border-border p-10 text-center text-sm text-muted-foreground">No report categories match your search or current access.</div>}
     </>}
 
     {!loading && payload && (active === 'personal' || active === 'platform') && <>
@@ -554,7 +640,7 @@ export default function ReportsDashboard({ initialSection = 'overview' }: { init
       {!selectedDefinition && currentCategory.dataSections.map((section) => sectionData[section] ? <ReportVisualizations key={section} section={section} data={sectionData[section]!}/> : null)}
 
       <section className="space-y-4 rounded-2xl border border-border bg-card p-5 shadow-sm"><div className="flex flex-wrap items-end justify-between gap-3"><div><p className="text-xs font-semibold uppercase tracking-wide text-primary">{currentCategory.title}</p><h2 className="mt-1 text-lg font-semibold text-foreground">Report library</h2><p className="mt-1 text-sm text-muted-foreground">Each report uses the selected period and its supported organization filters.</p></div><span className="text-sm text-muted-foreground">{visibleReports.length} available</span></div>
-        {visibleReports.length ? <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">{visibleReports.map((report) => <article key={report.id} className={`flex min-h-52 flex-col rounded-xl border p-4 transition ${selectedReport === report.id ? 'border-primary bg-primary/5 ring-1 ring-primary/30' : 'border-border bg-background hover:border-primary/40'}`}><div className="flex items-start justify-between gap-3"><span className="inline-flex h-9 w-9 items-center justify-center rounded-lg bg-muted text-primary"><BarChart aria-hidden="true" className="h-4 w-4"/></span><span className="rounded-full bg-muted px-2 py-1 text-[11px] font-medium text-muted-foreground">CSV · Excel · PDF</span></div><h3 className="mt-3 font-semibold text-foreground">{report.title}</h3><p className="mt-1 flex-1 text-sm text-muted-foreground">{report.description}</p>{generatedAt[report.id] && <p className="mt-2 text-xs text-muted-foreground">Last downloaded {valueText(generatedAt[report.id], 'createdAt', filterOptions.timeZone)}</p>}<button type="button" onClick={() => selectReport(report)} className="mt-4 self-start rounded-lg bg-primary px-3 py-2 text-sm font-semibold text-primary-foreground hover:brightness-95">{selectedReport === report.id ? 'Report generated' : 'Generate report'}</button></article>)}</div> : <div className="rounded-xl border border-dashed border-border p-8 text-center text-sm text-muted-foreground">No supported report matches your search.</div>}
+        {visibleReports.length ? <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">{visibleReports.map((report) => <article key={report.id} className={`flex min-h-52 flex-col rounded-xl border p-4 transition ${selectedReport === report.id ? 'border-primary bg-primary/5 ring-1 ring-primary/30' : 'border-border bg-background hover:border-primary/40'}`}><div className="flex items-start justify-between gap-3"><span className="inline-flex h-9 w-9 items-center justify-center rounded-lg bg-muted text-primary"><BarChart aria-hidden="true" className="h-4 w-4"/></span><span className="rounded-full bg-muted px-2 py-1 text-[11px] font-medium text-muted-foreground">CSV · Excel · PDF</span></div><h3 className="mt-3 font-semibold text-foreground">{report.title}</h3><p className="mt-1 flex-1 text-sm text-muted-foreground">{report.description}</p>{generatedAt[report.id] && <p className="mt-2 text-xs text-muted-foreground">Last downloaded {valueText(generatedAt[report.id], 'createdAt', filterOptions.timeZone)}</p>}<button type="button" disabled={loading} aria-busy={selectedReport === report.id && loading} onClick={() => selectReport(report)} className="mt-4 self-start rounded-lg bg-primary px-3 py-2 text-sm font-semibold text-primary-foreground hover:brightness-95 disabled:cursor-wait disabled:opacity-60">{selectedReport === report.id ? loading ? 'Generating…' : 'View report' : 'Generate report'}</button></article>)}</div> : <div className="rounded-xl border border-dashed border-border p-8 text-center text-sm text-muted-foreground">No supported report matches your search.</div>}
         {(currentCategory.unavailableReports ?? []).length > 0 && <div className="rounded-xl border border-dashed border-border bg-muted/30 p-4"><h3 className="text-sm font-semibold text-foreground">Reports unavailable in this application</h3><p className="mt-1 text-sm text-muted-foreground">These records are not stored by the current HRM modules, so the reports are not counted as functional.</p><ul className="mt-3 grid gap-1 text-sm text-muted-foreground sm:grid-cols-2">{currentCategory.unavailableReports!.map((name) => <li key={name}>· {name}</li>)}</ul></div>}
       </section>
 

@@ -12,8 +12,10 @@ import { PlatformGuard } from '../platform/platform.guard';
 import { PlatformPermissions } from '../platform/platform.decorator';
 import { ReportQueryDto } from './reports.dto';
 import { ReportsService } from './reports.service';
+import { ReportTimingInterceptor } from './report-timing.interceptor';
 
 @Controller('reports')
+@UseInterceptors(ReportTimingInterceptor)
 export class ReportsController {
   constructor(private readonly reports: ReportsService, private readonly employees: EmployeesService) {}
 
