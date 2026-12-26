@@ -8,6 +8,7 @@ import {
 } from 'react';
 
 import type { ReactNode } from 'react';
+import dynamic from 'next/dynamic';
 import { usePathname, useRouter } from 'next/navigation';
 
 import { Sidebar } from './Sidebar';
@@ -22,9 +23,8 @@ import {
 } from '@/lib/auth';
 
 import type { AuthUser } from '@/lib/auth';
-import { DashboardSubscriptionBar } from '@/components/dashboard/DashboardSubscriptionBar';
 import { apiFetch } from '@/lib/http';
-import { EnterpriseEmployeeChatbot } from '@/components/employee/EnterpriseEmployeeChatbot';
+import { Skeleton } from '@/components/ui/Skeleton';
 import {
   hasAccessibleEnterpriseEngagement,
   hasVerifiedEnterpriseLifecycleEntitlement,
@@ -34,6 +34,18 @@ import { DashboardFooter } from './DashboardFooter';
 import { canOpenApplicationRoute } from '@/lib/route-access';
 
 export type { AuthUser };
+
+// These optional tools are not needed to render the shared HRM shell. Keeping
+// them in deferred chunks reduces JavaScript downloaded on every authenticated
+// route, especially for users without AI reporting enabled.
+const DashboardSubscriptionBar = dynamic(
+  () => import('@/components/dashboard/DashboardSubscriptionBar').then((module) => module.DashboardSubscriptionBar),
+  { ssr: false, loading: () => null },
+);
+const EnterpriseEmployeeChatbot = dynamic(
+  () => import('@/components/employee/EnterpriseEmployeeChatbot').then((module) => module.EnterpriseEmployeeChatbot),
+  { ssr: false, loading: () => null },
+);
 
 /**
  * Public routes must not display the authenticated HRM shell.
@@ -412,8 +424,15 @@ export function AppShell({
 
         <main className="min-w-0 flex-1 px-4 py-6 sm:px-5 lg:px-6">
           {authLoading && !user ? (
-            <div className="w-full min-w-0 text-sm text-muted-foreground">
-              Checking session...
+            <div aria-busy="true" aria-label="Application content" className="w-full min-w-0 space-y-5">
+              <div className="flex items-center justify-between gap-4">
+                <Skeleton className="h-8 w-52" />
+                <Skeleton className="h-9 w-28" />
+              </div>
+              <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+                {Array.from({ length: 4 }, (_, index) => <Skeleton key={index} className="h-28 rounded-xl" />)}
+              </div>
+              <Skeleton className="h-72 rounded-xl" />
             </div>
           ) : (
             <div className="w-full min-w-0">

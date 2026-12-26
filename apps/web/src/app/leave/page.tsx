@@ -5,6 +5,7 @@ import Link from 'next/link';
 import { Badge } from '@/components/ui/Badge';
 import { Button } from '@/components/ui/Button';
 import * as L from '@/lib/leave';
+import { summarizeCurrentLeaveBalances } from '@/lib/leave-balance-summary';
 
 export default function LeavePage() {
   const [balances, setBalances] = useState<L.LeaveBalance[]>([]);
@@ -12,6 +13,8 @@ export default function LeavePage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [canRequest, setCanRequest] = useState(false);
+  const [canApprove, setCanApprove] = useState(false);
+  const [canManageTypes, setCanManageTypes] = useState(false);
 
   useEffect(() => {
     (async () => {
@@ -20,6 +23,8 @@ export default function LeavePage() {
         const currentUser = await fetchMe();
         const hasLeaveRequest = currentUser.permissions.includes('leave.request') && ['employee', 'org_admin', 'hr_manager'].includes(currentUser.role ?? '');
         setCanRequest(hasLeaveRequest);
+        setCanApprove(currentUser.role !== 'employee' && currentUser.permissions.includes('leave.approve'));
+        setCanManageTypes(currentUser.role !== 'employee' && currentUser.permissions.includes('leave.manage.types'));
         const [bals, apps] = await Promise.all([
           // The API scopes this query to the authenticated employee unless the
           // caller has organization-wide balance-management permission.
@@ -41,17 +46,8 @@ export default function LeavePage() {
     })();
   }, []);
 
-  const totals = balances.reduce(
-    (acc, b) => {
-      acc.entitlement += Number(b.entitlementDays || 0);
-      if (b.availableDays === null || b.balanceValid === false) { acc.invalid += 1; return acc; }
-      acc.available += Number(b.availableDays);
-      acc.used += Number(b.usedDays || 0);
-      acc.pending += Number(b.pendingDays || 0);
-      return acc;
-    },
-    { entitlement: 0, available: 0, used: 0, pending: 0, invalid: 0 },
-  );
+  const dateKey = new Date().toISOString().slice(0, 10);
+  const { currentBalances, totals } = summarizeCurrentLeaveBalances(balances, dateKey);
 
   if (loading) return <div className="px-4 py-8 text-sm text-muted-foreground">Loading leave…</div>;
   if (error) return <div className="rounded-lg border border-danger/30 bg-danger/5 px-3 py-2 text-sm text-danger">{error}</div>;
@@ -66,7 +62,7 @@ export default function LeavePage() {
 
       <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
         {[
-          ['Total entitlement', totals.entitlement],
+          ['Annual entitlement', totals.annualEntitlement],
           ['Available', totals.available],
           ['Used', totals.used],
           ['Pending', totals.pending],
@@ -87,15 +83,15 @@ export default function LeavePage() {
       <div className="grid gap-6 lg:grid-cols-2">
         <div className="rounded-2xl border border-border bg-card p-5 shadow-card">
           <h2 className="mb-4 text-base font-semibold text-foreground">Leave type breakdown</h2>
-          {balances.length === 0 ? (
+          {currentBalances.length === 0 ? (
             <p className="text-sm text-muted-foreground">No leave allocations are configured yet. An authorized administrator or HR Manager can create an allocation from the organization’s leave policy in Leave balances.</p>
           ) : (
             <div className="space-y-3">
-              {balances.map((b) => (
+              {currentBalances.map((b) => (
                 <div key={b.id} className="flex items-center justify-between rounded-lg border border-border px-3 py-2">
                   <div>
                     <p className="text-sm font-medium text-foreground">{b.leaveType?.name ?? b.leaveTypeId}</p>
-                    <p className="text-xs text-muted-foreground">{b.availableDays === null || b.balanceValid === false ? b.balanceIssue ?? 'Policy configuration required' : `Available ${Number(b.availableDays).toFixed(1)} / Used ${Number(b.usedDays).toFixed(1)}`}</p>
+                    <p className="text-xs text-muted-foreground">Annual entitlement {Number(b.annualEntitlementDays ?? b.entitlementDays ?? 0).toFixed(1)} · Accrued {Number(b.accruedDays || 0).toFixed(1)} · {b.availableDays === null || b.balanceValid === false ? b.balanceIssue ?? 'Policy configuration required' : `Available ${Number(b.availableDays).toFixed(1)} / Used ${Number(b.usedDays).toFixed(1)}`}</p>
                   </div>
                   <Badge variant="default">{Number(b.pendingDays).toFixed(1)} pending</Badge>
                 </div>
@@ -128,8 +124,8 @@ export default function LeavePage() {
       <div className="flex flex-wrap gap-3">
         {canRequest && <><Link href="/leave/apply"><Button>Apply for leave</Button></Link>
         <Link href="/leave/applications"><Button variant="outline">My applications</Button></Link></>}
-        <Link href="/leave/approvals"><Button variant="outline">Approvals</Button></Link>
-        <Link href="/leave/types"><Button variant="outline">Leave types</Button></Link>
+        {canApprove && <Link href="/leave/approvals"><Button variant="outline">Approvals</Button></Link>}
+        {canManageTypes && <Link href="/leave/types"><Button variant="outline">Leave types</Button></Link>}
         <Link href="/leave/balances"><Button variant="outline">Balances</Button></Link>
       </div>
     </div>

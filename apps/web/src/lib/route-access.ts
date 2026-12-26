@@ -1,6 +1,12 @@
 export type ApplicationRole = 'platform_admin' | 'org_admin' | 'hr_manager' | 'employee' | string | null | undefined;
 
 const hasAny = (permissions: readonly string[], required: readonly string[]) => required.some((permission) => permissions.includes(permission));
+const organizationManager = (role: ApplicationRole) => role === 'org_admin' || role === 'hr_manager';
+
+/** Employee creation is an organization-management action, even if a stale or custom grant leaks onto an employee role. */
+export function canManageEmployeeRecords(role: ApplicationRole, permissions: readonly string[]): boolean {
+  return organizationManager(role) && permissions.includes('employees.create');
+}
 
 /** Mirrors page-level access only. API guards and tenant/ownership checks remain authoritative. */
 export function canOpenApplicationRoute(pathname: string, role: ApplicationRole, permissions: readonly string[]): boolean {
@@ -9,6 +15,8 @@ export function canOpenApplicationRoute(pathname: string, role: ApplicationRole,
   if (pathname === '/dashboard') return role === 'org_admin' || role === 'hr_manager';
   if (pathname === '/hr' || pathname.startsWith('/hr/')) return role === 'org_admin' || role === 'hr_manager';
   if (pathname === '/employee' || pathname.startsWith('/employee/')) return role === 'employee';
+  if (/^\/employees\/new\/?$/.test(pathname)) return canManageEmployeeRecords(role, permissions);
+  if (/^\/employees\/[^/]+\/edit\/?$/.test(pathname)) return organizationManager(role) && permissions.includes('employees.update');
   if (pathname === '/employees' || pathname.startsWith('/employees/')) return hasAny(permissions, ['employees.view', 'employees.create', 'employees.update', 'employees.deactivate']);
   if (pathname === '/subscription' || pathname.startsWith('/subscription/')) return hasAny(permissions, ['subscriptions.view', 'subscriptions.billing.manage']);
   if (pathname === '/settings') return role === 'org_admin' || role === 'hr_manager' || hasAny(permissions, ['settings.organization.view', 'settings.hr.manage', 'roles.manage', 'settings.roles.manage']);
@@ -18,6 +26,10 @@ export function canOpenApplicationRoute(pathname: string, role: ApplicationRole,
 
   if (pathname === '/attendance/shifts' || pathname.startsWith('/attendance/shifts/')) return hasAny(permissions, ['attendance.manage']);
   if (pathname === '/attendance' || pathname.startsWith('/attendance/')) return hasAny(permissions, ['attendance.view', 'attendance.manage', 'attendance.checkin', 'attendance.checkout']);
+  if (pathname === '/leave/approvals' || pathname.startsWith('/leave/approvals/')) return organizationManager(role) && permissions.includes('leave.approve');
+  if (pathname === '/leave/types' || pathname.startsWith('/leave/types/')) return role !== 'employee' && hasAny(permissions, ['leave.view', 'leave.manage.types']);
+  if (pathname === '/leave/apply' || pathname.startsWith('/leave/apply/')) return ['employee', 'org_admin', 'hr_manager'].includes(role) && permissions.includes('leave.request');
+  if (pathname === '/leave/applications' || pathname.startsWith('/leave/applications/')) return hasAny(permissions, ['leave.request', 'leave.view', 'leave.approve']);
   if (pathname === '/leave' || pathname.startsWith('/leave/')) return hasAny(permissions, ['leave.view', 'leave.request', 'leave.approve']);
   if (pathname === '/payroll' || pathname.startsWith('/payroll/')) return role === 'employee' || hasAny(permissions, ['payroll.view', 'payroll.manage.salary']);
   if (pathname === '/documents' || pathname.startsWith('/documents/')) return role === 'platform_admin' ? permissions.includes('platform.documents.view') : hasAny(permissions, ['documents.view', 'documents.self', 'documents.upload']);

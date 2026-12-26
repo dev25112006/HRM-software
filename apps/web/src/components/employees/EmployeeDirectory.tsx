@@ -31,11 +31,13 @@ import { ConfirmDialog, Dialog } from '@/components/ui/Dialog';
 import { EmptyState } from '@/components/ui/EmptyState';
 import { ErrorState } from '@/components/ui/EmptyState';
 import { Pagination } from '@/components/ui/Pagination';
+import { Skeleton } from '@/components/ui/Skeleton';
 import { Dropdown } from '@/components/ui/Dropdown';
 import { IconUser, IconSearch, IconX } from '@/components/ui/icons';
 import { EmployeeCsvImport } from './EmployeeCsvImport';
 import { isCurrentEmployeeSearchRequest } from '@/lib/employee-search-state';
 import { fetchMe } from '@/lib/auth';
+import { canManageEmployeeRecords } from '@/lib/route-access';
 
 function IconEye({ className }: { className?: string }) {
   return (
@@ -94,6 +96,7 @@ export default function EmployeeDirectory() {
   const [statusActionNotice, setStatusActionNotice] = useState<string | null>(null);
   const [canManageLifecycle, setCanManageLifecycle] = useState(false);
   const [canDeleteEmployees, setCanDeleteEmployees] = useState(false);
+  const [canCreateEmployees, setCanCreateEmployees] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<Employee | null>(null);
   const [deleteIdentity, setDeleteIdentity] = useState('');
   const [deleteChecked, setDeleteChecked] = useState(false);
@@ -185,7 +188,7 @@ export default function EmployeeDirectory() {
 
   useEffect(() => {
     let active = true;
-    void fetchMe().then((user) => { if (active) { setCanManageLifecycle(user.permissions.includes('employees.deactivate')); setCanDeleteEmployees(user.role === 'org_admin' || user.permissions.includes('employees.delete')); } }).catch(() => { if (active) { setCanManageLifecycle(false); setCanDeleteEmployees(false); } });
+    void fetchMe().then((user) => { if (active) { setCanManageLifecycle(user.permissions.includes('employees.deactivate')); setCanDeleteEmployees(user.role === 'org_admin' || user.permissions.includes('employees.delete')); setCanCreateEmployees(canManageEmployeeRecords(user.role, user.permissions)); } }).catch(() => { if (active) { setCanManageLifecycle(false); setCanDeleteEmployees(false); setCanCreateEmployees(false); } });
     return () => { active = false; };
   }, []);
 
@@ -285,11 +288,11 @@ export default function EmployeeDirectory() {
               <button type="button" onClick={() => setViewMode('list')} aria-label="List view" aria-pressed={viewMode === 'list'} className={`grid h-8 w-8 place-items-center rounded ${viewMode === 'list' ? 'bg-[#fb6120] text-white' : 'text-muted-foreground hover:bg-muted'}`}><List className="h-4 w-4"/></button>
               <button type="button" onClick={() => setViewMode('grid')} aria-label="Grid view" aria-pressed={viewMode === 'grid'} className={`grid h-8 w-8 place-items-center rounded ${viewMode === 'grid' ? 'bg-[#fb6120] text-white' : 'text-muted-foreground hover:bg-muted'}`}><LayoutGrid className="h-4 w-4"/></button>
             </div>
-            <EmployeeCsvImport onComplete={() => { void Promise.all([load(), loadStats()]); }} />
+            {canCreateEmployees && <EmployeeCsvImport onComplete={() => { void Promise.all([load(), loadStats()]); }} />}
             {canManageLifecycle && <Button type="button" size="sm" variant="outline" aria-pressed={archivedView} onClick={() => { setArchivedView((v) => !v); setMeta((m) => ({ ...m, page: 1 })); }}>{archivedView ? 'View active records' : 'View archived records'}</Button>}
-            <Link href="/employees/new">
+            {canCreateEmployees && <Link href="/employees/new">
               <Button size="sm" className="bg-[#fb6120] hover:bg-[#e95313]">Add Employee</Button>
-            </Link>
+            </Link>}
           </div>
         }
       />
@@ -319,8 +322,17 @@ export default function EmployeeDirectory() {
       )}
 
       {loading && !error && data.length === 0 && (
-        <div className="rounded-xl border border-border bg-card px-4 py-8 text-center text-sm text-muted-foreground" role="status" aria-live="polite">
-          Loading employees…
+        <div className="space-y-4" role="status" aria-label="Employee list" aria-busy="true">
+          <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4" aria-hidden="true">
+            {Array.from({ length: 4 }, (_, index) => <Skeleton key={index} className="h-24 rounded-md" />)}
+          </div>
+          <Skeleton className="h-11 w-full rounded-md" />
+          <section className="overflow-hidden rounded-md border border-border bg-card p-4" aria-hidden="true">
+            <div className="flex items-center justify-between gap-4"><Skeleton className="h-5 w-36" /><Skeleton className="h-4 w-28" /></div>
+            <div className="mt-4 space-y-3">
+              {Array.from({ length: 6 }, (_, index) => <Skeleton key={index} className="h-10 w-full" />)}
+            </div>
+          </section>
         </div>
       )}
 

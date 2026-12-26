@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { canOpenApplicationRoute } from './route-access.ts';
+import { canManageEmployeeRecords, canOpenApplicationRoute } from './route-access.ts';
+import { summarizeCurrentLeaveBalances } from './leave-balance-summary.ts';
 
 test('organization roles can open routes only with the module permission', () => {
   assert.equal(canOpenApplicationRoute('/attendance', 'hr_manager', ['attendance.view']), true);
@@ -27,6 +28,23 @@ test('employee routes preserve self-service and reject management report section
   assert.equal(canOpenApplicationRoute('/reports/personal', 'employee', []), true);
   assert.equal(canOpenApplicationRoute('/reports/payroll', 'employee', ['payroll.view']), false);
   assert.equal(canOpenApplicationRoute('/employees', 'employee', ['employees.view']), true);
+  assert.equal(canOpenApplicationRoute('/employees/new', 'employee', ['employees.create']), false);
+  assert.equal(canOpenApplicationRoute('/employees/emp-1/edit', 'employee', ['employees.update']), false);
+  assert.equal(canOpenApplicationRoute('/leave/approvals', 'employee', ['leave.approve']), false);
+  assert.equal(canOpenApplicationRoute('/leave/types', 'employee', ['leave.view']), false);
+  assert.equal(canOpenApplicationRoute('/leave/apply', 'employee', ['leave.request']), true);
+});
+
+test('employee management routes require the organization role and the matching grant', () => {
+  assert.equal(canManageEmployeeRecords('employee', ['employees.create']), false);
+  assert.equal(canManageEmployeeRecords('org_admin', ['employees.create']), true);
+  assert.equal(canManageEmployeeRecords('hr_manager', ['employees.view']), false);
+  assert.equal(canOpenApplicationRoute('/employees/new', 'org_admin', ['employees.create']), true);
+  assert.equal(canOpenApplicationRoute('/employees/new', 'hr_manager', ['employees.create']), true);
+  assert.equal(canOpenApplicationRoute('/employees/new', 'hr_manager', ['employees.view']), false);
+  assert.equal(canOpenApplicationRoute('/employees/emp-1/edit', 'hr_manager', ['employees.update']), true);
+  assert.equal(canOpenApplicationRoute('/leave/approvals', 'hr_manager', ['leave.approve']), true);
+  assert.equal(canOpenApplicationRoute('/leave/types', 'hr_manager', ['leave.manage.types']), true);
 });
 
 test('platform and tenant route scopes cannot be crossed by role or path', () => {
@@ -46,4 +64,22 @@ test('expanded report categories resolve through permissions from their source m
   assert.equal(canOpenApplicationRoute('/reports/offboarding', 'hr_manager', ['lifecycle.view']), true);
   assert.equal(canOpenApplicationRoute('/reports/engagement', 'hr_manager', ['engagement.view']), true);
   assert.equal(canOpenApplicationRoute('/reports/performance', 'hr_manager', ['reports.view']), true);
+});
+
+test('leave overview uses the active period and annual entitlement instead of zero accrual bucket', () => {
+  const result = summarizeCurrentLeaveBalances([
+    { periodStart: '2025-01-01T00:00:00.000Z', periodEnd: '2025-12-31T00:00:00.000Z', entitlementDays: 20, accruedDays: 20, usedDays: 2, pendingDays: 1, availableDays: 17 },
+    { periodStart: '2026-01-01T00:00:00.000Z', periodEnd: '2026-12-31T00:00:00.000Z', entitlementDays: 0, annualEntitlementDays: 24, accruedDays: 23.5, usedDays: 0, pendingDays: 0, availableDays: 47.5 },
+  ], '2026-12-26');
+
+  assert.equal(result.currentBalances.length, 1);
+  assert.deepEqual(result.totals, { annualEntitlement: 24, available: 47.5, used: 0, pending: 0, invalid: 0 });
+});
+
+test('leave overview excludes invalid balances from available totals', () => {
+  const result = summarizeCurrentLeaveBalances([
+    { periodStart: '2026-01-01', periodEnd: '2026-12-31', entitlementDays: 0, accruedDays: 0, usedDays: 0, pendingDays: 0, availableDays: null, balanceValid: false },
+  ], '2026-12-26');
+
+  assert.deepEqual(result.totals, { annualEntitlement: 0, available: 0, used: 0, pending: 0, invalid: 1 });
 });

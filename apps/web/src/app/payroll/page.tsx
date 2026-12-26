@@ -7,6 +7,7 @@ import { fetchMe } from '@/lib/auth';
 import { COMMON_CURRENCIES, currencyLabel, formatCurrency } from '@/lib/currency';
 import { localDateInputValue, localMonthInputValue } from '@/lib/date-input';
 import { PrivateImage } from '@/components/PrivateImage';
+import { Skeleton } from '@/components/ui/Skeleton';
 import { resolveAvatarUrl } from '@/lib/http';
 import { fetchEmployeePayrollProfile, type EmployeePayrollProfile } from '@/lib/payroll';
 import { standardDepartmentOptions } from '@/lib/employees';
@@ -722,7 +723,26 @@ export default function PayrollPage() {
     );
   }
 
-  if (shouldShowPayrollInitialLoading(loading, accessMode)) return <main aria-busy="true" className="p-6 text-sm text-muted-foreground">Loading payroll…</main>;
+  if (shouldShowPayrollInitialLoading(loading, accessMode)) return <main aria-busy="true" aria-label="Payroll workspace" className="space-y-6">
+    <header className="space-y-3">
+      <Skeleton className="h-4 w-40" />
+      <Skeleton className="h-9 w-64" />
+      <Skeleton className="h-4 w-80 max-w-full" />
+    </header>
+    <section className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4" aria-hidden="true">
+      {Array.from({ length: 4 }, (_, index) => <Skeleton key={index} className="h-28 rounded-xl" />)}
+    </section>
+    <section className="grid gap-4 xl:grid-cols-3" aria-hidden="true">
+      <Skeleton className="h-64 rounded-xl xl:col-span-2" />
+      <Skeleton className="h-64 rounded-xl" />
+    </section>
+    <section className="rounded-xl border border-border bg-card p-5" aria-hidden="true">
+      <Skeleton className="h-7 w-52" />
+      <div className="mt-5 space-y-3">
+        {Array.from({ length: 5 }, (_, index) => <Skeleton key={index} className="h-10 w-full" />)}
+      </div>
+    </section>
+  </main>;
 
   return (
     <main aria-busy={loading} className="space-y-6">
@@ -950,7 +970,7 @@ export default function PayrollPage() {
               )}
               {ledgerRecordId && <div className="grid gap-5 border-t border-border p-5 xl:grid-cols-2">
                 <section className="space-y-3"><div><h3 className="font-semibold">Payment ledger</h3><p className="text-sm text-muted-foreground">Recording payment details does not transfer money.</p></div>
-                  {ledgerLoading ? <p className="text-sm text-muted-foreground">Loading payment history…</p> : paymentBalance && <p role="status" className="rounded-lg bg-muted/50 p-3 text-sm">{paymentBalance.status.replaceAll('_', ' ')} · paid {formatCurrency(paymentBalance.paidAmount, paymentBalance.currency)} · outstanding {formatCurrency(paymentBalance.outstandingAmount, paymentBalance.currency)}</p>}
+                  {ledgerLoading ? <div aria-busy="true" aria-label="Payment history" className="space-y-2 rounded-lg bg-muted/50 p-3"><Skeleton className="h-4 w-40" /><Skeleton className="h-4 w-64 max-w-full" /></div> : paymentBalance && <p role="status" className="rounded-lg bg-muted/50 p-3 text-sm">{paymentBalance.status.replaceAll('_', ' ')} · paid {formatCurrency(paymentBalance.paidAmount, paymentBalance.currency)} · outstanding {formatCurrency(paymentBalance.outstandingAmount, paymentBalance.currency)}</p>}
                   {permissions.includes('payroll.finalize') && paymentBalance && Number(paymentBalance.outstandingAmount) > 0 && <form onSubmit={recordPayment} className="grid gap-2 rounded-lg border border-border p-3"><h4 className="text-sm font-semibold">Record a payment</h4><input required min="0.01" step="0.01" type="number" value={paymentAmount} onChange={(event) => setPaymentAmount(event.target.value)} placeholder="Amount" className="rounded-md border px-3 py-2 text-sm"/><div className="grid gap-2 sm:grid-cols-2"><input required type="date" value={paymentDate} onChange={(event) => setPaymentDate(event.target.value)} className="rounded-md border px-3 py-2 text-sm"/><select value={paymentMethod} onChange={(event) => setPaymentMethod(event.target.value as typeof paymentMethod)} className="rounded-md border px-3 py-2 text-sm"><option value="BANK_TRANSFER">Bank transfer recorded</option><option value="CASH">Cash</option><option value="CHEQUE">Cheque</option><option value="OTHER">Other</option></select></div><input value={paymentReference} onChange={(event) => setPaymentReference(event.target.value)} placeholder="Reference number (optional)" className="rounded-md border px-3 py-2 text-sm"/><button disabled={busy} className="justify-self-start rounded-md bg-primary px-3 py-2 text-sm text-primary-foreground">Save payment record</button></form>}
                   <ul className="divide-y divide-border rounded-lg border border-border">{paymentHistory.map((payment) => <li key={payment.id} className="flex flex-wrap items-center justify-between gap-2 p-3 text-sm"><span>{formatCurrency(payment.amount, payment.currency)} · {payment.paymentDate.slice(0, 10)} · {payment.method.replaceAll('_', ' ')} · {payment.status}{payment.referenceNumber ? ` · ${payment.referenceNumber}` : ''}{payment.reversalReason ? ` · ${payment.reversalReason}` : ''}</span>{payment.status === 'RECORDED' && permissions.includes('payroll.finalize') && <button type="button" disabled={busy} onClick={() => void reversePayment(payment.id)} className="rounded border px-2 py-1 text-xs">Reverse</button>}</li>)}</ul>
                 </section>
@@ -1013,7 +1033,7 @@ export default function PayrollPage() {
                 <div className="rounded-xl bg-muted/40 p-3"><p className="text-xs text-muted-foreground">Recorded unpaid days</p><p className="mt-1 text-lg font-semibold">{recordSummary.unpaidDays.toLocaleString(undefined, { maximumFractionDigits: 2 })}</p></div>
               </div>
               {periodPaymentReport && <div className="flex flex-wrap gap-x-6 gap-y-2 border-b border-border px-4 pb-4 text-sm">{periodPaymentReport.totalsByCurrency.map((total) => <p key={total.currency}><strong>{total.currency} payment totals</strong> · adjusted {formatCurrency(total.adjustedAmount, total.currency)} · paid {formatCurrency(total.paidAmount, total.currency)} · outstanding {formatCurrency(total.outstandingAmount, total.currency)}</p>)}</div>}
-              {recordsLoading ? <p className="p-5 text-sm text-muted-foreground">Loading payroll records…</p> : periodRecords.length === 0 ? <p className="p-5 text-sm text-muted-foreground">No records for this period.</p> : visiblePayrollRecords.length === 0 ? <p className="p-5 text-sm text-muted-foreground">No employees match this search.</p> : (
+              {recordsLoading ? <div aria-busy="true" aria-label="Payroll records" className="space-y-3 p-5">{Array.from({ length: 6 }, (_, index) => <Skeleton key={index} className="h-10 w-full" />)}</div> : periodRecords.length === 0 ? <p className="p-5 text-sm text-muted-foreground">No records for this period.</p> : visiblePayrollRecords.length === 0 ? <p className="p-5 text-sm text-muted-foreground">No employees match this search.</p> : (
                 <div className="overflow-x-auto">
                   <table className="min-w-[760px] w-full text-left text-sm">
                     <thead className="bg-muted/50 text-muted-foreground"><tr><th className="p-3">Employee</th><th className="p-3">Gross</th><th className="p-3">Deductions</th><th className="p-3">Net</th><th className="p-3">Unpaid days</th><th className="p-3">Actions</th></tr></thead>
@@ -1075,7 +1095,7 @@ export default function PayrollPage() {
       {salaryDetailEmployeeId && <div role="dialog" aria-modal="true" aria-labelledby="salary-detail-title" className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto overscroll-contain bg-black/60 px-4 py-4 sm:items-center" onMouseDown={(event) => { if (event.target === event.currentTarget) { setSalaryDetailEmployeeId(''); setSalaryDetail(null); } }}>
         <section className="max-h-[calc(100dvh_-_2rem)] w-full min-w-0 max-w-3xl overflow-y-auto overscroll-contain rounded-xl border border-border bg-card shadow-2xl">
           <header className="flex items-center justify-between border-b border-border px-6 py-4"><div><p className="text-xs text-muted-foreground">Payroll / Employee Salary</p><h2 id="salary-detail-title" className="mt-1 text-xl font-semibold">Employee Salary Details</h2></div><button type="button" aria-label="Close salary details" onClick={() => { setSalaryDetailEmployeeId(''); setSalaryDetail(null); }} className="rounded-md border border-border px-3 py-1">Close</button></header>
-          {salaryDetailLoading ? <p className="p-6 text-sm text-muted-foreground">Loading salary details</p> : salaryDetail ? (() => { const employee = employees.find((item) => item.id === salaryDetailEmployeeId); const assignment = salaryDetail.assignments[0]; return <div className="space-y-5 p-6">
+          {salaryDetailLoading ? <div aria-busy="true" aria-label="Salary details" className="space-y-4 p-6"><Skeleton className="h-6 w-48" /><Skeleton className="h-24 w-full" /><Skeleton className="h-40 w-full" /></div> : salaryDetail ? (() => { const employee = employees.find((item) => item.id === salaryDetailEmployeeId); const assignment = salaryDetail.assignments[0]; return <div className="space-y-5 p-6">
             <div className="flex items-center gap-4">{employee?.user.avatarUrl ? <PrivateImage src={resolveAvatarUrl(employee.user.avatarUrl) ?? ''} alt="" className="h-14 w-14 rounded-full object-cover"/> : <div className="grid h-14 w-14 place-items-center rounded-full bg-primary/10 font-semibold text-primary">{employee?.user.firstName?.[0]}{employee?.user.lastName?.[0]}</div>}<div><h3 className="text-lg font-semibold">{employee?.user.firstName} {employee?.user.lastName}</h3><p className="text-sm text-muted-foreground">{employee?.employeeId} - {employee?.designation?.name ?? '?'} - {employee?.department?.name ?? '?'}</p><p className="text-xs text-muted-foreground">Joined {employee?.hireDate ? formatPayrollDate(employee.hireDate) : '?'}</p></div></div>
             {assignment ? <><div className="rounded-lg border border-border p-4"><div className="flex justify-between"><div><h3 className="font-semibold">{assignment.salaryStructure.name}</h3><p className="text-sm text-muted-foreground">Effective {formatPayrollDate(assignment.effectiveFrom)}</p></div><span className="text-sm font-semibold">{formatCurrency(assignment.salaryStructure.monthlyBaseSalary, assignment.salaryStructure.currency)} / month</span></div><div className="mt-4 divide-y divide-border border-t border-border">{assignment.salaryStructure.components?.map((component, index) => <div key={`${component.salaryComponent.code}-${index}`} className="flex justify-between py-3 text-sm"><span>{component.salaryComponent.name} <span className="text-xs text-muted-foreground">({component.salaryComponent.type.toLowerCase()})</span></span><span>{formatCurrency(component.amount, assignment.salaryStructure.currency)}</span></div>)}</div></div>
               <div><h3 className="font-semibold">Salary history</h3>{salaryDetail.latestFinalizedPayroll ? <p className="mt-2 rounded-lg bg-muted/40 p-3 text-sm">Latest finalized net pay: {formatCurrency(salaryDetail.latestFinalizedPayroll.netPay, salaryDetail.latestFinalizedPayroll.currency)}</p> : <p className="mt-2 text-sm text-muted-foreground">No finalized payroll history is available.</p>}</div>

@@ -87,6 +87,29 @@ describe('EmailService Brevo transport', () => {
     await expect(service.saveConfiguration({ ...admin, role: 'employee' }, { provider: 'BREVO', apiKey: 'x', senderEmail: 'hrm@mail.appmyr.com' })).rejects.toThrow();
   });
 
+  it('rejects SMTP URLs and invalid hostnames instead of handing them to Nodemailer', async () => {
+    await expect(service.saveConfiguration(admin, { provider: 'SMTP', host: 'https://gmail.com', port: 587, secure: false, username: 'user@gmail.com', password: 'app-password', senderEmail: 'user@gmail.com' })).rejects.toThrow('Enter the SMTP hostname only');
+    await expect(service.saveConfiguration(admin, { provider: 'SMTP', host: 'smtp..gmail.com', port: 587, secure: false, username: 'user@gmail.com', password: 'app-password', senderEmail: 'user@gmail.com' })).rejects.toThrow('Enter a valid SMTP hostname');
+    expect(prisma.emailConfiguration.upsert).not.toHaveBeenCalled();
+  });
+
+  it('enforces matching implicit TLS and STARTTLS settings for SMTP standard ports', async () => {
+    const input = { provider: 'SMTP' as const, host: 'smtp.gmail.com', username: 'user@gmail.com', password: 'app-password', senderEmail: 'user@gmail.com' };
+    await expect(service.saveConfiguration(admin, { ...input, port: 465, secure: false })).rejects.toThrow('Port 465 requires implicit TLS');
+    await expect(service.saveConfiguration(admin, { ...input, port: 587, secure: true })).rejects.toThrow('Port 587 requires STARTTLS');
+    await expect(service.saveConfiguration(admin, { ...input, port: 25, secure: false })).rejects.toThrow('SMTP port 25 is blocked');
+    expect((service as any).smtpTransportOptions({ host: 'smtp.example.test', port: 465, secure: true, auth: { user: 'user', pass: 'pass' } })).toMatchObject({ port: 465, secure: true, requireTLS: false });
+    expect((service as any).smtpTransportOptions({ host: 'smtp.example.test', port: 2525, secure: false, auth: { user: 'user', pass: 'pass' } })).toMatchObject({ port: 2525, secure: false, requireTLS: true });
+  });
+
+  it('shows that SMTP authentication does not by itself verify a sender address', async () => {
+    prisma.emailConfiguration.findUnique.mockResolvedValue({ senderEmail: 'hr@acme.example', senderName: 'Acme HR', username: 'login@acme.example', host: 'smtp.acme.example', port: 587, secure: false, encryptedPassword: (service as any).encryptSecret('smtp-secret'), notificationSettings: { __emailTransport: { provider: 'SMTP', providers: { SMTP: { host: 'smtp.acme.example', port: 587, secure: false, username: 'login@acme.example', encryptedPassword: (service as any).encryptSecret('smtp-secret') } } }, __emailReadiness: { provider: 'SMTP', senderDomain: 'acme.example', connectionVerifiedAt: new Date().toISOString() } } });
+    await expect(service.getConfiguration(admin)).resolves.toMatchObject({
+      diagnostics: { smtpHostValid: true, tlsMode: 'starttls_required', smtpUsernameMatchesSender: false },
+      readiness: { senderAuthorization: 'smtp_auth_does_not_verify_sender', spf: 'not_checked_smtp', dkim: 'not_checked_smtp', providerMessageId: null },
+    });
+  });
+
   it('checks API auth, exact sender authorization, domain verification and returns provider DNS values', async () => {
     const config = { senderEmail: 'hrm@mail.appmyr.com', senderName: 'MYR HRM', notificationSettings: { __emailTransport: { provider: 'BREVO', encryptedApiKey: (service as any).encryptSecret('api-secret') } } };
     prisma.emailConfiguration.findUnique.mockResolvedValue(config);
@@ -127,10 +150,11 @@ describe('EmailService Brevo transport', () => {
   it('accepts any valid external test recipient and records provider message id', async () => {
     jest.spyOn(service as any, 'organizationConfig').mockResolvedValue({ provider: 'BREVO', apiKey: 'api-secret', senderEmail: 'hrm@mail.appmyr.com' });
     jest.spyOn(service, 'verifyConnection').mockResolvedValue({ verified: true, message: 'verified', checks: [] } as any);
-    jest.spyOn(service as any, 'deliver').mockResolvedValue({ provider: 'BREVO', providerMessageId: '<brevo-id>', providerStatus: 201 });
+    const deliver = jest.spyOn(service as any, 'deliver').mockResolvedValue({ provider: 'BREVO', providerMessageId: '<brevo-id>', providerStatus: 201 });
     prisma.emailNotification.create.mockResolvedValue({ id: 'test-mail-1' });
     await expect(service.sendTest(admin, 'person@yahoo.test', 'test-request-0001')).resolves.toMatchObject({ accepted: true, delivered: false, provider: 'BREVO', providerMessageId: '<brevo-id>' });
-    expect(prisma.emailNotification.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ recipient: 'person@yahoo.test', category: 'SYSTEM_TEST' }) }));
+    expect(prisma.emailNotification.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ recipient: 'person@yahoo.test', category: 'SYSTEM_TEST', templateKey: 'system_test', subject: 'MYR HRM — Live SMTP Verification' }) }));
+    expect(deliver).toHaveBeenCalledWith('org-1', 'person@yahoo.test', expect.objectContaining({ subject: 'MYR HRM — Live SMTP Verification', text: expect.stringContaining('controlled live email test') }), expect.any(String));
   });
 
   it('persists accepted test-send readiness for the same provider and sender used by invitation dispatch', async () => {

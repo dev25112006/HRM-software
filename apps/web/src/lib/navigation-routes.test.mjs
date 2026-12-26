@@ -45,11 +45,12 @@ test('primary email settings remain linked from Settings without a duplicate sid
   assert.equal(hasRoutePage(appDir, ['settings', 'email']), true);
 });
 
-test('the sidebar waits for authenticated and tenant preference context before rendering modules', () => {
+test('the sidebar waits for authentication but does not hide role navigation while tenant preferences load', () => {
   const appShell = readFileSync(resolve(here, '../components/layout/AppShell.tsx'), 'utf8');
   const sidebar = readFileSync(resolve(here, '../components/layout/Sidebar.tsx'), 'utf8');
   assert.match(appShell, /loading=\{authLoading \|\| !user\}/);
-  assert.match(sidebar, /const navigationLoading = loading \|\| preferenceLoading/);
+  assert.match(sidebar, /const navigationLoading = loading/);
+  assert.doesNotMatch(sidebar, /const navigationLoading = loading \|\| preferenceLoading/);
   assert.match(sidebar, /Loading your permitted modules/);
   assert.match(sidebar, /navigationLoading \? \[\] : roleNavigation\.filter\(preferenceAllowed\)/);
 });

@@ -1,6 +1,7 @@
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, Logger, OnModuleDestroy, OnModuleInit, ServiceUnavailableException } from '@nestjs/common';
 import { EmailNotificationStatus, Prisma } from '@prisma/client';
 import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { isIP } from 'node:net';
 import nodemailer from 'nodemailer';
 import { PrismaService } from '../prisma/prisma.service';
 import { JwtPayload } from '../auth/crypto';
@@ -242,6 +243,46 @@ export class EmailService implements OnModuleInit, OnModuleDestroy {
     return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
   }
 
+  private smtpHostnameIssue(host: string) {
+    const normalizedHost = host.trim();
+    const labels = normalizedHost.split('.');
+    const validHostname = normalizedHost.length <= 253 && labels.every((label) => label.length > 0 && label.length <= 63 && /^[a-z\d](?:[a-z\d-]*[a-z\d])?$/i.test(label));
+    if (!normalizedHost) return 'SMTP hostname is required.';
+    if (/^[a-z][a-z\d+.-]*:\/\//i.test(normalizedHost) || /[\s/:?#@]/.test(normalizedHost)) return 'Enter the SMTP hostname only, without http:// or https://.';
+    if (!validHostname && isIP(normalizedHost) === 0) return 'Enter a valid SMTP hostname, such as smtp.gmail.com.';
+    return null;
+  }
+
+  private smtpConfigurationIssue(host: string, port: number, secure: boolean) {
+    const hostIssue = this.smtpHostnameIssue(host);
+    if (hostIssue) return hostIssue;
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return 'SMTP port must be an integer from 1 to 65535.';
+    if (port === 25) return 'SMTP port 25 is blocked by this Render deployment. Use a provider-supported port 465 or 587.';
+    if (port === 465 && !secure) return 'Port 465 requires implicit TLS.';
+    if (port === 587 && secure) return 'Port 587 requires STARTTLS with implicit TLS disabled.';
+    return null;
+  }
+
+  private smtpTransportOptions(config: { host?: string; port?: number; secure?: boolean; auth?: { user: string; pass: string } }) {
+    const host = config.host ?? '';
+    const port = config.port ?? 0;
+    const secure = Boolean(config.secure);
+    if (!config.auth?.user || !config.auth.pass) throw Object.assign(new Error('SMTP configuration is incomplete.'), { code: 'EMAIL_SMTP_CONFIGURATION_INVALID' });
+    const issue = this.smtpConfigurationIssue(host, port, secure);
+    if (issue) throw Object.assign(new Error(issue), { code: 'EMAIL_SMTP_CONFIGURATION_INVALID' });
+    return {
+      host: host.trim(),
+      port,
+      secure: port === 465 ? true : port === 587 ? false : secure,
+      requireTLS: !secure,
+      auth: config.auth,
+      connectionTimeout: 10000,
+      greetingTimeout: 10000,
+      socketTimeout: 20000,
+      tls: { minVersion: 'TLSv1.2' as const },
+    };
+  }
+
   private async persistReadiness(organizationId: string, patch: Partial<EmailReadiness>) {
     const stored = await this.organizationEmailConfiguration(this.prisma, organizationId);
     if (!stored) return;
@@ -313,10 +354,13 @@ export class EmailService implements OnModuleInit, OnModuleDestroy {
       const port = input.port ?? Number(previousProvider.port ?? 587);
       const username = input.username?.trim() || String(previousProvider.username ?? '');
       const password = input.password?.trim();
-      if (!host || !Number.isInteger(port) || port < 1 || port > 65535 || port === 25 || !username) throw new BadRequestException('SMTP host, valid port and username are required.');
+      const secure = input.secure ?? port === 465;
+      const issue = this.smtpConfigurationIssue(host, port, secure);
+      if (issue) throw new BadRequestException(issue);
+      if (!username) throw new BadRequestException('SMTP username is required.');
       if (password) previousProvider.encryptedPassword = this.encryptSecret(password);
       if (typeof previousProvider.encryptedPassword !== 'string') throw new BadRequestException('SMTP password is required.');
-      providerConfigs.SMTP = { ...previousProvider, host, port, secure: input.secure ?? port === 465, username };
+      providerConfigs.SMTP = { ...previousProvider, host, port, secure, username };
     }
     const notificationSettings = {
       ...previousSettings,
@@ -459,13 +503,16 @@ export class EmailService implements OnModuleInit, OnModuleDestroy {
       diagnostics: {
         transport: selectedProvider === 'SMTP' ? 'SMTP' : selectedProvider === 'UNCONFIGURED' ? source : 'HTTPS API',
         senderConfigured,
-        tlsMode: selectedProvider === 'SMTP' ? (organization?.port === 465 ? 'implicit_tls' : 'starttls') : 'https',
+        tlsMode: selectedProvider === 'SMTP' ? (organization?.secure ? 'implicit_tls' : 'starttls_required') : 'https',
         providerUrlConfigured: selectedProvider !== 'UNCONFIGURED',
         providerKeyConfigured: apiKeyConfigured,
         smtpHostConfigured: Boolean(organization?.host && selectedProvider === 'SMTP'),
         smtpPortConfigured: Boolean(organization?.port && selectedProvider === 'SMTP'),
         usernameConfigured: Boolean(organization?.username && selectedProvider === 'SMTP'),
         passwordConfigured: Boolean(organization?.encryptedPassword && selectedProvider === 'SMTP'),
+        smtpHostValid: selectedProvider === 'SMTP' && organization ? !this.smtpHostnameIssue(organization.host ?? '') : false,
+        smtpConfigurationIssue: selectedProvider === 'SMTP' && organization ? this.smtpConfigurationIssue(organization.host ?? '', organization.port ?? 0, organization.secure ?? false) : null,
+        smtpUsernameMatchesSender: selectedProvider === 'SMTP' && organization ? organization.username?.trim().toLowerCase() === organization.senderEmail?.trim().toLowerCase() : null,
         appUrlConfigured: Boolean(process.env.APP_URL?.trim() || process.env.PUBLIC_APP_URL?.trim()),
       },
       smtp: selectedProvider === 'SMTP' ? { host: organization?.host ?? '', port: organization?.port ?? 587, secure: organization?.secure ?? false, fromEmail: organization?.senderEmail ?? '', fromName: organization?.senderName, replyTo: typeof settings.__replyTo === 'string' ? settings.__replyTo : null, usernameConfigured: Boolean(organization?.username), passwordConfigured: Boolean(organization?.encryptedPassword) } : null,
@@ -477,7 +524,7 @@ export class EmailService implements OnModuleInit, OnModuleDestroy {
       },
       sender: organization ? { email: organization.senderEmail, name: organization.senderName, replyTo: typeof settings.__replyTo === 'string' ? settings.__replyTo : null } : null,
       notificationSettings: { employeeWelcome: true, accountAccess: true, interviewNotifications: true, payslipNotifications: true, ...Object.fromEntries(['employeeWelcome', 'accountAccess', 'interviewNotifications', 'payslipNotifications'].filter((key) => typeof settings[key] === 'boolean').map((key) => [key, settings[key]])) },
-      readiness: readiness ? { provider: selectedProvider, senderDomain: readiness.senderDomain ?? null, connectionVerifiedAt: readiness.connectionVerifiedAt ?? null, testAcceptedAt: readiness.testAcceptedAt ?? null, testDeliveredAt: readiness.testDeliveredAt ?? null, senderDomainVerified: Boolean(readiness.senderDomainVerified), spf: readiness.spfVerified ? 'verified' : 'not verified', dkim: readiness.dkimVerified ? 'verified' : 'not verified', dmarc: readiness.dmarcStatus ?? 'not_checked', providerMessageId: readiness.providerMessageId ?? null, dnsRecords: readinessRecord, readyForInvitations: Boolean(configured && readiness.connectionVerifiedAt && (selectedProvider === 'SMTP' || readiness.senderDomainVerified) && readiness.testAcceptedAt) } : null,
+      readiness: readiness ? { provider: selectedProvider, senderDomain: readiness.senderDomain ?? null, connectionVerifiedAt: readiness.connectionVerifiedAt ?? null, testAcceptedAt: readiness.testAcceptedAt ?? null, testDeliveredAt: readiness.testDeliveredAt ?? null, senderAuthorization: selectedProvider === 'SMTP' ? (readiness.testAcceptedAt ? 'from_accepted_in_test' : 'smtp_auth_does_not_verify_sender') : readiness.connectionVerifiedAt && readiness.senderDomainVerified ? 'verified_by_provider' : 'not_checked', senderDomainVerified: Boolean(readiness.senderDomainVerified), spf: readiness.spfVerified ? 'verified_by_provider' : selectedProvider === 'SMTP' ? 'not_checked_smtp' : 'not_checked', dkim: readiness.dkimVerified ? 'verified_by_provider' : selectedProvider === 'SMTP' ? 'not_checked_smtp' : 'not_checked', dmarc: readiness.dmarcStatus ?? 'not_checked', providerMessageId: readiness.providerMessageId ?? null, dnsRecords: readinessRecord, readyForInvitations: Boolean(configured && readiness.connectionVerifiedAt && (selectedProvider === 'SMTP' || readiness.senderDomainVerified) && readiness.testAcceptedAt) } : null,
       delivery: 'Provider acceptance is recorded as SENT; delivery status depends on authenticated provider feedback.',
     };
   }
@@ -500,7 +547,7 @@ export class EmailService implements OnModuleInit, OnModuleDestroy {
       const started = Date.now();
       try {
         if (!config.host || !config.auth?.user || !config.auth?.pass) throw new Error('SMTP configuration is incomplete.');
-        const transport = nodemailer.createTransport({ host: config.host, port: config.port, secure: config.port === 465 ? true : config.port === 587 ? false : config.secure, requireTLS: config.port === 587, auth: config.auth, connectionTimeout: 8000, greetingTimeout: 8000, socketTimeout: 15000, tls: { minVersion: 'TLSv1.2' } });
+        const transport = nodemailer.createTransport({ ...this.smtpTransportOptions(config), connectionTimeout: 8000, greetingTimeout: 8000, socketTimeout: 15000 });
         try { await transport.verify(); } finally { transport.close(); }
         checks.push({ check: 'smtp_connection_and_authentication', status: 'passed', elapsedMs: Date.now() - started });
       } catch (error) { const details = this.deliveryFailure(error); details.provider = 'SMTP'; checks.push({ check: 'smtp_connection_and_authentication', status: 'failed', elapsedMs: Date.now() - started, errorCode: details.errorCode, message: this.providerMessage(details), providerCode: details.providerCode }); }
@@ -568,16 +615,19 @@ export class EmailService implements OnModuleInit, OnModuleDestroy {
     const recentSends = (this.testSendWindow.get(windowKey) ?? []).filter((time) => nowMs - time < 60 * 60 * 1000);
     if (recentSends.length >= 5) throw new ConflictException('The organization test-email limit is 5 messages per hour. Try again later.');
     recentSends.push(nowMs); this.testSendWindow.set(windowKey, recentSends);
-    const org = await this.prisma.organization.findUnique({ where: { id: actor.orgId! }, select: { name: true } });
     const id = randomUUID();
-    const payload = this.render('account_access', { companyName: org?.name || 'People Pilot', employeeName: 'Administrator', loginEmail: normalizedRecipient, activationUrl: this.appUrl('/login'), loginUrl: this.appUrl('/login') });
+    const payload: RenderedEmail = {
+      subject: 'MYR HRM — Live SMTP Verification',
+      text: 'This is a controlled live email test from the MYR HRM staging application. It confirms that the configured email transport can send messages successfully.',
+      html: '<p>This is a controlled live email test from the MYR HRM staging application.</p><p>It confirms that the configured email transport can send messages successfully.</p>',
+    };
     const now = new Date();
-    const notification = await this.prisma.emailNotification.create({ data: { organizationId: actor.orgId!, recipient: normalizedRecipient, category: 'SYSTEM_TEST', templateKey: 'account_access', subject: payload.subject.slice(0, 255), relatedEntityType: 'EmailTest', relatedEntityId: id, idempotencyKey, encryptedPayload: '', status: EmailNotificationStatus.PROCESSING, attempts: 1, maxAttempts: 1, nextAttemptAt: now, lockedAt: now } });
+    const notification = await this.prisma.emailNotification.create({ data: { organizationId: actor.orgId!, recipient: normalizedRecipient, category: 'SYSTEM_TEST', templateKey: 'system_test', subject: payload.subject.slice(0, 255), relatedEntityType: 'EmailTest', relatedEntityId: id, idempotencyKey, encryptedPayload: '', status: EmailNotificationStatus.PROCESSING, attempts: 1, maxAttempts: 1, nextAttemptAt: now, lockedAt: now } });
     try {
       const providerResult = await this.deliver(actor.orgId!, normalizedRecipient, payload, idempotencyKey);
       await this.prisma.$transaction([
         this.prisma.emailNotification.update({ where: { idempotencyKey }, data: { status: EmailNotificationStatus.SENT, provider: providerResult.provider, providerMessageId: providerResult.providerMessageId, sentAt: new Date(), lockedAt: null } }),
-        this.prisma.emailDeliveryAttempt.create({ data: { emailNotificationId: notification.id, status: EmailNotificationStatus.SENT, provider: providerResult.provider, providerStatus: providerResult.providerStatus, providerCode: 'API_ACCEPTED', providerMessageId: providerResult.providerMessageId } }),
+        this.prisma.emailDeliveryAttempt.create({ data: { emailNotificationId: notification.id, status: EmailNotificationStatus.SENT, provider: providerResult.provider, providerStatus: providerResult.providerStatus, providerCode: providerResult.provider === 'SMTP' ? 'SMTP_ACCEPTED' : 'API_ACCEPTED', providerMessageId: providerResult.providerMessageId } }),
         this.prisma.auditLog.create({ data: { userId: actor.sub, organizationId: actor.orgId, action: 'email.test.accepted', entityType: 'EmailTest', entityId: id, newValues: { provider: providerResult.provider, providerMessageId: providerResult.providerMessageId ?? null } } }),
       ]);
       await this.persistReadiness(actor.orgId!, { testAcceptedAt: new Date().toISOString(), provider: providerResult.provider, providerMessageId: providerResult.providerMessageId });
@@ -785,10 +835,11 @@ export class EmailService implements OnModuleInit, OnModuleDestroy {
         if (!response.ok) throw Object.assign(new Error(`EMAIL_PROVIDER_HTTP_${response.status}`), { providerStatus: response.status, providerCode: typeof body.name === 'string' ? body.name : undefined, providerMessage: this.safeProviderText(body.message ?? responseText), providerRequestId: requestId, provider: 'RESEND' });
         return { provider: 'RESEND', providerMessageId: typeof body.id === 'string' ? body.id.slice(0, 255) : undefined, providerStatus: response.status, providerRequestId: requestId, providerResponse: 'Resend accepted the message.' };
       }
-      const transporter = nodemailer.createTransport({ host: config.host, port: config.port, secure: config.port === 465 ? true : config.port === 587 ? false : config.secure, requireTLS: config.port === 587, auth: config.auth, connectionTimeout: 10000, greetingTimeout: 10000, socketTimeout: 20000, tls: { minVersion: 'TLSv1.2' } });
+      const transporter = nodemailer.createTransport(this.smtpTransportOptions(config));
       try {
         const info = await transporter.sendMail({ from: config.from, to: recipient, ...(config.replyTo ? { replyTo: config.replyTo } : {}), subject: payload.subject, text: payload.text, html: payload.html, messageId: `<${idempotencyKey.replace(/[^a-zA-Z0-9._-]/g, '').slice(0, 180)}@hrm.local>` });
-        return { provider: 'SMTP', providerMessageId: info.messageId?.slice(0, 255), providerResponse: this.safeProviderText(info.response) };
+        if (!info.accepted?.some((address) => address.toLowerCase() === recipient.toLowerCase())) throw Object.assign(new Error('SMTP server did not accept the test recipient.'), { code: 'EMAIL_SMTP_RECIPIENT_NOT_ACCEPTED' });
+        return { provider: 'SMTP', providerMessageId: info.serverMessageId?.slice(0, 255), providerResponse: this.safeProviderText(info.response) };
       } finally { transporter.close(); }
     }
     if (organizationId && !config) throw new Error('EMAIL_TRANSPORT_NOT_CONFIGURED');
@@ -888,7 +939,7 @@ export class EmailService implements OnModuleInit, OnModuleDestroy {
         const baseBackoffSeconds = Math.min(21600, 30 * (2 ** Math.min(item.attempts - 1, 10)));
         const backoffSeconds = Math.min(21600, Math.ceil(baseBackoffSeconds * (0.8 + Math.random() * 0.4)));
         await this.prisma.$transaction([
-          this.prisma.emailDeliveryAttempt.create({ data: { emailNotificationId: item.id, status, errorCode, provider: (failureDetails as (typeof failureDetails & { provider?: string }) | undefined)?.provider ?? providerResult?.provider, providerStatus: failureDetails?.providerStatus ?? providerResult?.providerStatus, providerCode: failureDetails?.providerCode ?? (providerResult ? 'API_ACCEPTED' : undefined), failureMessage: failureDetails ? this.providerMessage(failureDetails).slice(0, 500) : null, providerMessageId: providerResult?.providerMessageId } }),
+          this.prisma.emailDeliveryAttempt.create({ data: { emailNotificationId: item.id, status, errorCode, provider: (failureDetails as (typeof failureDetails & { provider?: string }) | undefined)?.provider ?? providerResult?.provider, providerStatus: failureDetails?.providerStatus ?? providerResult?.providerStatus, providerCode: failureDetails?.providerCode ?? (providerResult ? providerResult.provider === 'SMTP' ? 'SMTP_ACCEPTED' : 'API_ACCEPTED' : undefined), failureMessage: failureDetails ? this.providerMessage(failureDetails).slice(0, 500) : null, providerMessageId: providerResult?.providerMessageId } }),
           this.prisma.emailNotification.update({ where: { id: item.id }, data: { status, provider: (failureDetails as (typeof failureDetails & { provider?: string }) | undefined)?.provider ?? providerResult?.provider, providerMessageId: providerResult?.providerMessageId, failureMessage: failureDetails ? this.providerMessage(failureDetails).slice(0, 500) : null, sentAt: status === EmailNotificationStatus.SENT ? new Date() : undefined, encryptedPayload: status === EmailNotificationStatus.SENT ? '' : undefined, failureReason: errorCode, nextAttemptAt: status === EmailNotificationStatus.RETRYING ? new Date(Date.now() + backoffSeconds * 1000) : undefined, lockedAt: null } }),
         ]);
         if (status === EmailNotificationStatus.SENT) {

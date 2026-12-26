@@ -73,6 +73,17 @@ describe('AttendanceService', () => {
     service.checkOut = ((...args: Parameters<AttendanceService['checkOut']>) => rawCheckOut(args[0], args[1], args[2] ?? testImage, args[3])) as AttendanceService['checkOut'];
   });
 
+  it('recomputes a stale 75h30 stored duration from the 1:21–4:51 PM punches as 3h30', () => {
+    const record = (service as any).attendanceOutput({
+      checkInAt: new Date('2026-12-20T07:51:00.000Z'),
+      checkOutAt: new Date('2026-12-20T11:21:00.000Z'),
+      actualWorkMinutes: 4530,
+      breaks: [],
+    });
+
+    expect(record).toMatchObject({ actualWorkMinutes: 210, invalidRecord: false });
+  });
+
   it('rejects duplicate check-in', async () => {
     prisma.attendanceRecord.findUnique.mockResolvedValue({ id: 'existing' });
     await expect(service.checkIn(user, { employeeId: 'emp-1' } as any)).rejects.toThrow('Attendance already recorded for this date');

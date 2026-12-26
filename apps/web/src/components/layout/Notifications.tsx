@@ -75,7 +75,12 @@ export function Notifications({
             <div className="max-h-96 overflow-y-auto">
               {error && <p role="alert" className="px-4 py-3 text-sm text-danger">{error}</p>}
               {loading ? (
-                <div aria-busy="true" className="px-4 py-8 text-center text-sm text-muted-foreground">Loading notifications…</div>
+                <div aria-busy="true" aria-label="Notifications" className="space-y-3 px-4 py-4">
+                  {Array.from({ length: 4 }, (_, index) => <div key={index} aria-hidden="true" className="flex gap-3 rounded-md border-b border-border py-2">
+                    <span className="h-2 w-2 shrink-0 animate-pulse motion-reduce:animate-none rounded-full bg-muted" />
+                    <span className="min-w-0 flex-1 space-y-2"><span className="block h-3 w-3/4 animate-pulse motion-reduce:animate-none rounded bg-muted" /><span className="block h-3 w-full animate-pulse motion-reduce:animate-none rounded bg-muted" /><span className="block h-2 w-1/3 animate-pulse motion-reduce:animate-none rounded bg-muted" /></span>
+                  </div>)}
+                </div>
               ) : notifications.length === 0 ? (
                 <div className="px-4 py-8 text-center text-sm text-muted-foreground">No notifications.</div>
               ) : (

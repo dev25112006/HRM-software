@@ -163,7 +163,7 @@ export class ReportsService {
       return modules.includes(required.module) && (!required.flag || entitlements[required.flag] !== false);
     }).map(([section]) => section);
     const results = await Promise.all(available.map(async (section) => [section, await this.section(actor, section, query)] as const));
-    return { scope: 'organization', organizationId: ctx.organizationId, organizationName: organization?.name ?? 'Organization', generatedAt: new Date(), range: this.range(query), sections: Object.fromEntries(results) };
+    return { scope: 'organization', organizationName: organization?.name ?? 'Organization', generatedAt: new Date(), range: this.range(query), sections: Object.fromEntries(results) };
   }
 
   async basicOverview(actor: Actor, query: ReportQueryDto) {
@@ -182,7 +182,7 @@ export class ReportsService {
     });
     const results = await Promise.all(available.map(async (section) => [section, await this.section(actor, section, query)] as const));
     const organization = await this.prisma.organization.findFirst({ where: { id: ctx.organizationId, deletedAt: null }, select: { name: true } });
-    return { scope: 'organization', organizationId: ctx.organizationId, organizationName: organization?.name ?? 'Organization', generatedAt: new Date(), range: this.range(query), sections: Object.fromEntries(results) };
+    return { scope: 'organization', organizationName: organization?.name ?? 'Organization', generatedAt: new Date(), range: this.range(query), sections: Object.fromEntries(results) };
   }
 
   private section(actor: Actor, section: string, query: ReportQueryDto) {

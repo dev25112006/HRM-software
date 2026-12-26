@@ -24,6 +24,7 @@ export default function LeaveTypesPage() {
   const [loading, setLoading] = useState(true);
 
   const [saving, setSaving] = useState(false);
+  const [deactivatingId, setDeactivatingId] = useState<string | null>(null);
 
   const [error, setError] = useState<string | null>(null);
 
@@ -52,7 +53,19 @@ export default function LeaveTypesPage() {
 
   const edit = (t: L.LeaveType) => { const p = t.policies?.[0]; setEditingId(t.id); setForm({ code: t.code, name: t.name, description: t.description ?? '', paid: String(t.paid) as 'true' | 'false', annualEntitlementDays: String(p?.annualEntitlementDays ?? t.annualEntitlementDays), carryForwardDays: t.carryForwardDays, maxConsecutiveDays: t.maxConsecutiveDays == null ? '' : String(t.maxConsecutiveDays), advanceNoticeDays: t.advanceNoticeDays, requiresDocument: t.requiresDocument, isActive: t.isActive, effectiveFrom: '', accrualFrequency: p?.accrualFrequency ?? '', monthlyAccrualPostingDay: p?.monthlyAccrualPostingDay == null ? '' : String(p.monthlyAccrualPostingDay), annualAccrualMonth: p?.annualAccrualMonth == null ? '' : String(p.annualAccrualMonth), annualAccrualDay: p?.annualAccrualDay == null ? '' : String(p.annualAccrualDay), joinerProrationRule: p?.joinerProrationRule ?? '', exitProrationRule: p?.exitProrationRule ?? '', prorationRounding: p?.prorationRounding ?? '', effectiveDateRule: p?.effectiveDateRule ?? '', carryForwardEligible: p ? String(p.carryForwardEligible) as 'true' | 'false' : '', carryForwardCapDays: p ? String(p.carryForwardCapDays) : '', carryForwardExpiryMonths: p?.carryForwardExpiryMonths == null ? '' : String(p.carryForwardExpiryMonths), dayCountingMode: p?.dayCountingMode ?? '', countWeekends: p ? String(p.countWeekends) as 'true' | 'false' : '', countWeeklyOffs: p ? String(p.countWeeklyOffs) as 'true' | 'false' : '', countHolidays: p ? String(p.countHolidays) as 'true' | 'false' : '', weeklyOffDays: p?.weeklyOffDays.join(',') ?? '', partialDayAllowed: p ? String(p.partialDayAllowed) as 'true' | 'false' : '' }); };
 
-  const remove = async (id: string) => { if (!confirm('Deactivate this leave type?')) return; try { await L.deleteLeaveType(id); setMessage('Leave type deactivated.'); load(); } catch (err) { setError(err instanceof Error ? err.message : 'Delete failed'); } };
+  const remove = async (id: string) => {
+    if (!canManage || deactivatingId || !window.confirm('Deactivate this leave type? Existing leave requests and balances will be retained.')) return;
+    setDeactivatingId(id); setError(null); setMessage(null);
+    try {
+      await L.updateLeaveType(id, { isActive: false });
+      setMessage('Leave type deactivated. Existing leave history was retained.');
+      await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Leave type could not be deactivated.');
+    } finally {
+      setDeactivatingId(null);
+    }
+  };
 
   if (loading) return <div className="px-4 py-8 text-sm text-slate-500">Loading…</div>;
 
@@ -158,7 +171,7 @@ export default function LeaveTypesPage() {
 
                       <Button variant="outline" size="sm" onClick={() => edit(t)}>Edit</Button>
 
-                      {t.isActive ? <Button variant="outline" size="sm" onClick={() => remove(t.id)}>Deactivate</Button> : <Button variant="outline" size="sm" onClick={async () => { try { await L.updateLeaveType(t.id, { isActive: true }); setMessage('Leave type activated.'); load(); } catch (err) { setError(err instanceof Error ? err.message : 'Activation failed'); } }}>Activate</Button>}
+                      {t.isActive ? <Button variant="outline" size="sm" disabled={deactivatingId === t.id} onClick={() => void remove(t.id)}>{deactivatingId === t.id ? 'Deactivating…' : 'Deactivate'}</Button> : <Button variant="outline" size="sm" onClick={async () => { try { await L.updateLeaveType(t.id, { isActive: true }); setMessage('Leave type activated.'); await load(); } catch (err) { setError(err instanceof Error ? err.message : 'Activation failed'); } }}>Activate</Button>}
 
                     </td>}
 

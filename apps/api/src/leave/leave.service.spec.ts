@@ -104,6 +104,17 @@ describe('LeaveService', () => {
     expect(prisma.leaveType.update).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ isActive: false }) }));
   });
 
+  it('deactivates a leave type without deleting it or changing existing history', async () => {
+    prisma.leaveType.findFirst.mockResolvedValue(leaveType);
+    prisma.leaveType.update.mockResolvedValue({ ...leaveType, isActive: false });
+
+    await expect(service.updateLeaveType({ ...user, permissions: ['leave.manage.types'] }, 'lt-1', { isActive: false })).resolves.toMatchObject({ id: 'lt-1', isActive: false });
+
+    expect(prisma.leaveType.update).toHaveBeenCalledWith({ where: { id: 'lt-1' }, data: expect.objectContaining({ isActive: false }) });
+    expect(prisma.leaveApplication.count).not.toHaveBeenCalled();
+    expect(prisma.auditLog.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ action: 'leave.type.update', entityId: 'lt-1' }) }));
+  });
+
   it('updates department allocations while preserving used, pending, and adjustment days', async () => {
     prisma.leaveType.findFirst.mockResolvedValue(leaveType);
     prisma.employeeProfile.findMany.mockResolvedValue([{ id: 'emp-1' }]);

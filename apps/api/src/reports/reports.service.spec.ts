@@ -245,7 +245,7 @@ describe('ReportsService access boundaries', () => {
     const result = await service.overview({ ...actor, role: 'hr_manager', permissions: ['reports.view', 'employees.view'] }, { organizationId: 'org-other' } as never);
 
     expect(result.scope).toBe('organization');
-    expect(result.organizationId).toBe('org-own');
+    expect(result).not.toHaveProperty('organizationId');
     expect(Object.keys(result.sections)).toEqual(['workforce']);
     expect(prisma.employeeProfile.count).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({ organizationId: 'org-own' }) }));
   });
@@ -262,6 +262,30 @@ describe('ReportsService access boundaries', () => {
     expect(prisma.employeeProfile.count).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({ organizationId: 'org-own' }) }));
     expect(prisma.employeeProfile.count).not.toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({ organizationId: 'org-other' }) }));
     expect(prisma.employeeProfile.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({ organizationId: 'org-own' }), take: 8 }));
+  });
+
+  it('omits internal tenant UUIDs and employee email addresses from customer overview exports', async () => {
+    prisma.tenantSubscription.findUnique.mockResolvedValue({
+      status: 'ACTIVE', endsAt: null, trialEndsAt: null,
+      entitlements: { modules: ['employees'] },
+      plan: { isActive: true, entitlements: { modules: ['employees'] } },
+    });
+    prisma.employeeProfile.count.mockResolvedValue(1);
+    prisma.employeeProfile.groupBy.mockResolvedValue([]);
+    prisma.employeeProfile.findMany.mockResolvedValue([{ employeeId: 'EMP-1', hireDate: new Date('2026-01-04T00:00:00.000Z'), user: { firstName: 'Asha', lastName: 'Rao', email: 'asha@example.test' }, department: { name: 'People' }, designation: { name: 'HR' } }]);
+    prisma.department.findMany.mockResolvedValue([]);
+    prisma.designation.findMany.mockResolvedValue([]);
+    prisma.employmentRecord.count.mockResolvedValue(0);
+    const result = await service.exportReport(
+      { ...actor, role: 'hr_manager', permissions: ['reports.view', 'employees.view'] },
+      'overview',
+      {} as never,
+      'csv',
+    );
+    const csv = result.body.toString('utf8');
+    expect(csv).toContain('Example Org');
+    expect(csv).not.toContain('org-own');
+    expect(csv).not.toContain('asha@example.test');
   });
 
   it('counts pending onboarding tasks through the scoped case relation without a preceding case-id query', async () => {

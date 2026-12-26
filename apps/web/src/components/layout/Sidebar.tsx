@@ -136,8 +136,10 @@ export function Sidebar({
         : []),
       ];
   const modulePreferences = modulePreferenceState?.scope === preferenceScope ? modulePreferenceState.value : null;
-  const preferenceLoading = Boolean(user && ['org_admin', 'hr_manager'].includes(user.role ?? '') && (modulePreferenceState?.scope !== preferenceScope || !modulePreferenceState.loaded));
-  const navigationLoading = loading || preferenceLoading;
+  // User role, permissions, and subscription modules are already resolved by
+  // AppShell. Tenant preferences only hide optional links, so they must not
+  // block the first role-correct navigation render.
+  const navigationLoading = loading;
   const preferenceAllowed = (item: NavItem) => {
     if (!modulePreferences) return true;
     const routePreference: Record<string, string[]> = { '/employees': ['employees'], '/projects': ['projects'], '/reports': ['reports'], '/recruitment': ['leads', 'pipeline'], '/engagement': ['activities'], '/payroll': ['accounting'] };
@@ -182,9 +184,9 @@ export function Sidebar({
           </button>
         </div>
 
-        <nav aria-label="Primary navigation" aria-busy={navigationLoading} className={`sidebar-scroll flex min-h-0 flex-1 flex-col overflow-x-hidden overflow-y-auto overscroll-contain py-2 ${collapsed ? 'px-3 md:px-2' : 'px-3'}`}>
+        <nav aria-label={navigationLoading ? 'Loading your permitted modules' : 'Primary navigation'} aria-busy={navigationLoading} className={`sidebar-scroll flex min-h-0 flex-1 flex-col overflow-x-hidden overflow-y-auto overscroll-contain py-2 ${collapsed ? 'px-3 md:px-2' : 'px-3'}`}>
           <ul className="space-y-1">
-            {navigationLoading ? <li role="status" className="rounded-lg px-3 py-3 text-xs text-slate-400">Loading your permitted modules...</li> : navigation.map((item) => {
+            {navigationLoading ? Array.from({ length: 7 }, (_, index) => <li key={`navigation-skeleton-${index}`} aria-hidden="true" className={`flex h-10 items-center rounded-lg ${collapsed ? 'px-3' : 'gap-3 px-3'}`}><span className="h-5 w-5 shrink-0 animate-pulse motion-reduce:animate-none rounded bg-white/10" />{!collapsed && <span className="h-3 w-24 animate-pulse motion-reduce:animate-none rounded bg-white/10" />}</li>) : navigation.map((item) => {
               const active = isActive(item.href, navigation);
               const Icon = item.icon;
               return (

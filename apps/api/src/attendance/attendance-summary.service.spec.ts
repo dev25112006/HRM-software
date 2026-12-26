@@ -25,6 +25,19 @@ describe('AttendanceSummaryService', () => {
     expect(prisma.attendanceRecord.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({ organizationId: 'org-safe' }) }));
     expect(prisma.organizationHoliday.findMany).toHaveBeenCalledTimes(1);
   });
+  it('counts five eligible employees with no attendance records as absent on a scheduled workday', async () => {
+    prisma.employeeProfile.findMany.mockResolvedValue(Array.from({ length: 5 }, (_, index) => ({
+      id: `emp-${index + 1}`, employeeId: `E${index + 1}`, userId: `u-${index + 1}`,
+      user: { firstName: `Employee${index + 1}`, lastName: 'Test' },
+      hireDate: new Date('2025-01-01T00:00:00Z'), departmentId: null, branchId: null,
+      department: null, designation: null, profileDetails: null,
+    })));
+    prisma.attendanceRecord.findMany.mockResolvedValue([]);
+
+    const result = await new AttendanceSummaryService(prisma).summarizeRange('org-safe', '2026-12-14', '2026-12-14');
+
+    expect(result[0]?.summary).toMatchObject({ totalEmployees: 5, absent: 5, present: 0, onLeave: 0 });
+  });
   it('excludes future, weekly-off, and holiday dates from absence totals', async () => {
     const future = await new AttendanceSummaryService(prisma).summarizeRange('org-safe', '2099-12-14', '2099-12-14');
     expect(future[0]?.summary).toMatchObject({ totalEmployees: 0, absent: 0, future: 2 });

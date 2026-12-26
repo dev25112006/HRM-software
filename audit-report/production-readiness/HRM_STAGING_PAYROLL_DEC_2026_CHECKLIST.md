@@ -184,3 +184,21 @@ The current Payroll UI also says bank transfer execution is not connected. The a
 - These are local checks only. The actual staging Payroll page and API still use the deployed `0d80785` build, so the staging database errors above remain.
 - The owner-provided sanitized staging database identity and migration ledger output is still required. Do not infer either migration's status from local SQL. No migration was applied and no database was changed.
 - A Render configuration discrepancy remains: repository `render.yaml` says automatic deploy is off, while previous Render Events showed a commit-triggered deployment. Do not push this work until the owner confirms the target service and safe deployment workflow.
+
+## Full continuation verification and access status
+
+- Workspace was confirmed on branch `staging-deploy-fix-20261212`, HEAD `4a49ea8ae61bdae42242a76a0b40061469c3ef5a`, matching `origin/staging-deploy-fix-20261212` at the time of this check. Existing unrelated reports, QA artifacts, and nested checkout changes remained untouched.
+- `pnpm install --frozen-lockfile` exited successfully; no lockfile change was observed.
+- API TypeScript check passed.
+- Full API Jest suite passed: 104 suites, 1,166 tests.
+- Web TypeScript check passed.
+- Full web test suite passed, including Payroll resource isolation and calculation-readiness tests.
+- API build passed; its Prisma wrapper reported the generated client current and skipped generation.
+- Web production build passed with one-time build-only dummy origins; it generated the Payroll route and all 85 static pages. No staging requests or deploy occurred during the build.
+- API lint completed with 0 errors and 622 existing warnings. Web lint completed with 0 errors and 50 existing warnings. No warning-suppression or unrelated lint fixes were made.
+- `git diff --check` passed.
+- Prisma schema validation remains blocked: Prisma 6.19.3 attempted to download the Windows schema-engine checksum, and the configured proxy returned `ECONNREFUSED 127.0.0.1:9`. A dummy validation URL was used only for local schema validation; no database connection was attempted.
+- The current process has no `DATABASE_URL`, and the repository wrapper's prior local status attempt also found none after loading the repository-root `.env`. This is not a staging migration result.
+- The browser access host is unavailable for Render dashboard inspection. The live API service ID, current deployed commit, database binding, database/schema identity, and both migration-ledger states remain unverified. No SQL was run and no migration was applied.
+- The local migration files statically define the `OvertimeRequest` table and `OrganizationPayrollStatutoryProfile` applicability enum/columns/reason constraints described above. This does not prove their presence or ledger state in staging.
+- No payroll settings, employee or salary records, payroll periods, approvals, finalizations, payments, bank exports, emails, or notifications were changed or performed.
