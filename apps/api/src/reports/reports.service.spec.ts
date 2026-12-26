@@ -138,20 +138,33 @@ describe('ReportsService access boundaries', () => {
     await expect(service.engagement(actor, {} as never)).rejects.toBeInstanceOf(ForbiddenException);
   });
 
-  it('exports attendance date-only and punch-time columns in the organization timezone', async () => {
+  it.each(['csv', 'xlsx', 'pdf'] as const)('exports attendance as structured date-only and punch-time columns in %s', async (format) => {
     prisma.organization.findFirst.mockResolvedValue({ name: 'Example Org', settings: { timezone: 'Asia/Kolkata' } });
     attendanceSummary.summarizeRange.mockResolvedValue([{ date: '2026-12-26', classifications: [{ eligible: true, status: 'PRESENT', attendanceStatus: 'PRESENT', employeeId: 'EMP-1', firstName: 'Asha', lastName: 'Rao', departmentName: 'People', designationName: 'HR', lateMinutes: 0, checkInAt: new Date('2026-12-26T03:45:00.000Z'), checkOutAt: new Date('2026-12-26T13:00:00.000Z'), productiveMinutes: 555, invalidRecord: false }], summary: { invalidRecords: 0 } }]);
 
-    const result = await service.exportReport({ ...actor, role: 'org_admin' }, 'attendance', { reportId: 'daily-register', from: '2026-12-26', to: '2026-12-26' } as never, 'csv');
-    const csv = result.body.toString('utf8');
-
-    expect(csv).toContain('First Name');
-    expect(csv).toContain('Last Name');
-    expect(csv).toContain('26 Dec 2026');
-    expect(csv).toContain('09:15 AM');
-    expect(csv).toContain('06:30 PM');
-    expect(csv).toContain('9h 15m');
-    expect(csv).not.toContain('2026-12-26, 09:15 AM');
+    const result = await service.exportReport({ ...actor, role: 'org_admin' }, 'attendance', { reportId: 'daily-register', from: '2026-12-26', to: '2026-12-26' } as never, format);
+    expect(result.filename).toMatch(new RegExp(`\\.${format}$`));
+    if (format === 'csv') {
+      const table = parseCsv(result.body.toString('utf8'));
+      expect(table.headers).toEqual(['Employee ID', 'First Name', 'Last Name', 'Department', 'Designation', 'Date', 'Status', 'Late Minutes', 'Punch In', 'Punch Out', 'Invalid Record', 'Working Hours']);
+      expect(table.rows).toHaveLength(1);
+      expect(table.rows[0]).toEqual(['EMP-1', 'Asha', 'Rao', 'People', 'HR', '26 Dec 2026', 'PRESENT', '0', '09:15 AM', '06:30 PM', 'false', '9h 15m']);
+    } else if (format === 'xlsx') {
+      const table = parseXlsx(result.body);
+      expect(table.headers).toEqual(['Employee ID', 'First Name', 'Last Name', 'Department', 'Designation', 'Date', 'Status', 'Late Minutes', 'Punch In', 'Punch Out', 'Invalid Record', 'Working Hours']);
+      expect(table.rows).toHaveLength(1);
+      expect(table.rows[0]).toEqual(['EMP-1', 'Asha', 'Rao', 'People', 'HR', '26 Dec 2026', 'PRESENT', '0', '09:15 AM', '06:30 PM', 'FALSE', '9h 15m']);
+    } else {
+      const pdf = result.body.toString('latin1');
+      expect(pdf).toContain('/MediaBox [0 0 842 595]');
+      expect(pdf).toContain('Employee ID');
+      expect(pdf).toContain('First Name');
+      expect(pdf).toContain('Punch In');
+      expect(pdf).toContain('Punch Out');
+      expect(pdf).toContain('09:15 AM');
+      expect(pdf).toContain('06:30 PM');
+      expect(pdf).not.toContain('[object Object]');
+    }
   });
 
   it('keeps finalized payroll report totals separate by currency instead of summing incomparable amounts', async () => {
@@ -283,7 +296,7 @@ describe('ReportsService access boundaries', () => {
       'csv',
     );
     const csv = result.body.toString('utf8');
-    expect(csv).toContain('Example Org');
+    expect(csv).toContain('Section');
     expect(csv).not.toContain('org-own');
     expect(csv).not.toContain('asha@example.test');
   });
@@ -406,6 +419,9 @@ describe('ReportsService access boundaries', () => {
       expect(result.body.toString('latin1')).not.toContain('{"');
       expect(result.body.toString('latin1')).not.toContain('employee@example.test');
       expect(result.body.toString('latin1')).toContain('Organization administrator');
+      expect(result.body.toString('latin1')).toContain('/MediaBox [0 0 842 595]');
+      expect(result.body.toString('latin1')).toContain('Department');
+      expect(result.body.toString('latin1')).toContain('Designation');
       expect(result.body.toString('latin1')).toContain('(Asha)');
       expect(result.body.toString('latin1')).toContain('(Rao)');
       expect(result.body.toString('latin1')).not.toContain('firstName');

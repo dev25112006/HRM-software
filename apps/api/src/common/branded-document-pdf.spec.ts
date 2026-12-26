@@ -29,11 +29,25 @@ describe('renderBrandedDocumentPdf', () => {
     expect(pdf).toContain('Record 140');
   });
 
+  it('renders wide report tables in landscape and repeats their table header across pages', () => {
+    const headers = ['Employee ID', 'First Name', 'Last Name', 'Department', 'Designation', 'Date', 'Status', 'Late Minutes', 'Punch In', 'Punch Out', 'Invalid Record', 'Working Hours'];
+    const rows = Array.from({ length: 120 }, (_, index) => [`EMP-${index + 1}`, 'Asha', 'Rao', 'People', 'HR', '26 Dec 2026', 'PRESENT', '0', '09:15 AM', '06:30 PM', 'false', '9h 15m']);
+    const pdf = renderBrandedDocumentPdf({ title: 'Attendance Report', orientation: 'landscape', sections: [{ title: 'REPORT DATA', headers, rows }] }).toString('ascii');
+    expect(pdf).toContain('/MediaBox [0 0 842 595]');
+    expect(Number(/\/Count (\d+)/.exec(pdf)?.[1])).toBeGreaterThan(1);
+    expect(pdf.match(/\(Employee ID\) Tj ET/g)?.length).toBeGreaterThan(1);
+  });
+
   it('omits missing optional organization details without rendering placeholders', () => {
     const pdf = renderBrandedDocumentPdf({ title: 'Simple Report', branding: { organizationId: 'org-c', name: 'Gamma', addressLines: [] }, sections: [{ rows: [['Ready']] }] }).toString('ascii');
     expect(pdf).toContain('Gamma');
     expect(pdf).not.toContain('undefined');
     expect(pdf).not.toContain('null');
+  });
+
+  it('keeps the report empty-value dash visible in PDF cells', () => {
+    const pdf = renderBrandedDocumentPdf({ title: 'Empty Cells', sections: [{ headers: ['Punch In'], rows: [['—']] }] }).toString('latin1');
+    expect(pdf).toContain(String.fromCharCode(0x97));
   });
 
   it('aligns report brand, phone and email on one fixed header column', () => {

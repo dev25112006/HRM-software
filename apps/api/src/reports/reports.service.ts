@@ -3,7 +3,7 @@ import { AttendanceStatus, Prisma } from '@prisma/client';
 import { JwtPayload } from '../auth/crypto';
 import { PrismaService } from '../prisma/prisma.service';
 import { ReportQueryDto } from './reports.dto';
-import { renderCsv, renderXlsx, Table } from '../common/tabular-files';
+import { renderCsv, renderXlsx } from '../common/tabular-files';
 import { renderBrandedDocumentPdf } from '../common/branded-document-pdf';
 import { OrganizationBrandingService } from '../documents/organization-branding.service';
 import { AttendanceSummaryService } from '../attendance/attendance-summary.service';
@@ -11,23 +11,11 @@ import type { DailyAttendanceClassification } from '../attendance/attendance-sum
 import { calculateProductiveMinutes } from '../attendance/attendance-calculation';
 import { LeaveService } from '../leave/leave.service';
 import { organizationWallTimeToUtc } from '../common/organization-timezone';
+import { createOverviewExportTable, createPersonalExportTable, createPlatformExportTable, createReportExportTable, reportExportSchema } from './report-export-schema';
 
 type Actor = JwtPayload;
 type Context = { organizationId: string; roleKey: string; permissions: string[] };
 type AttendanceReportHistory = { date: Date; status: string; lateMinutes: number; checkInAt: Date | null; checkOutAt: Date | null; invalidRecord: boolean; actualWorkMinutes: number | null; employeeId: string; firstName: string; lastName: string; department: string; designation: string };
-const reportCell = (value: unknown): string => {
-  if (value == null) return '';
-  if (value instanceof Date) return value.toISOString().slice(0, 10);
-  if (Array.isArray(value)) return value.map(reportCell).join('; ');
-  if (typeof value === 'object') {
-    const record = value as Record<string, unknown>;
-    const firstName = typeof record.firstName === 'string' ? record.firstName.trim() : '';
-    const lastName = typeof record.lastName === 'string' ? record.lastName.trim() : '';
-    if (firstName || lastName) return [firstName, lastName].filter(Boolean).join(' ');
-    return Object.values(record).map(reportCell).filter(Boolean).join('; ');
-  }
-  return String(value);
-};
 const PERMISSION: Record<string, string> = {
   workforce: 'employees.view', attendance: 'attendance.view', leave: 'leave.view', payroll: 'payroll.view',
   recruitment: 'recruitment.view.dashboard', documents: 'documents.view', vendors: 'vendors.view',
@@ -39,22 +27,6 @@ const REPORT_MODULE_ENTITLEMENT: Record<string, { module: string; flag?: string 
   documents: { module: 'documents' }, vendors: { module: 'vendors' }, projects: { module: 'projects' }, assets: { module: 'asset-management', flag: 'assetManagement' },
   helpdesk: { module: 'employee-helpdesk', flag: 'employeeHelpdesk' }, training: { module: 'training-development', flag: 'trainingDevelopment' }, onboarding: { module: 'onboarding-offboarding' },
   offboarding: { module: 'onboarding-offboarding' }, engagement: { module: 'employee-engagement' },
-};
-const REPORT_EXPORT_FIELDS: Record<string, Record<string, string | string[]>> = {
-  workforce: { headcount: ['total', 'active', 'inactive'], directory: 'rows', 'employee-status': 'byStatus', department: 'byDepartment', designation: 'byDesignation', 'employment-type': 'byEmploymentType', joiners: 'joinersByMonth', 'joiner-register': 'recentJoiners', 'exit-summary': 'exits', 'probation-status': 'probationRows', 'confirmation-due': 'confirmationDueRows', tenure: 'tenureByBand' },
-  attendance: { 'daily-register': 'history', 'status-summary': 'byStatus', department: 'byDepartment', 'late-arrivals': 'history', absenteeism: 'history', 'monthly-summary': 'trendByStatus', 'early-departures': 'history' },
-  leave: { 'leave-register': 'recentApplications', status: 'byStatus', type: 'byType', department: 'byDepartment', balances: 'balanceSummary', 'monthly-trends': 'byMonthAndType' },
-  payroll: { register: 'rows', summary: 'totals', 'period-status': 'byStatus', 'monthly-cost': 'byMonth', 'department-cost': 'byDepartment' },
-  recruitment: { pipeline: 'applicationsByStage', 'application-register': 'applicationRows', 'opening-status': 'jobsByStatus', 'application-trend': 'applicationsByMonth', 'hiring-activity': 'hiringActivity' },
-  documents: { verification: 'currentVersionsByStatus', department: 'byDepartment', 'completion-summary': 'completion' },
-  vendors: { register: 'rows', status: 'byStatus', category: 'byCategory', purchases: 'purchases', 'purchases-by-vendor': 'purchasesByVendor' },
-  projects: { tasks: 'rows', 'task-status': 'byTaskStatus', 'project-status': 'byProjectStatus', 'overdue-tasks': 'overdueRows' },
-  assets: { inventory: 'rows', status: 'byStatus', category: 'byCategory', 'assignment-status': 'assignmentsByStatus', 'active-assignments': 'activeAssignments', 'assignment-history': 'historyRows' },
-  helpdesk: { register: 'rows', status: 'byStatus', priority: 'byPriority', category: 'byCategory', 'monthly-trend': 'createdByMonth' },
-  training: { programs: 'rows', completion: 'byStatus', department: 'byDepartment', 'completion-summary': 'trainingSummary' },
-  onboarding: { cases: 'rows', status: 'byStatus', 'task-status': 'requiredTasksByStatus' },
-  offboarding: { 'case-register': 'rows', 'employee-separation': 'separationRows', 'separation-trend': 'separationsByMonth', 'clearance-status': 'requiredTasksByStatus', 'pending-clearance': 'pendingTasks' },
-  engagement: { status: 'byStatus', type: 'byType', audience: 'byAudience', trend: 'createdByMonth' },
 };
 
 @Injectable()
@@ -746,129 +718,64 @@ export class ReportsService {
   }
 
   async exportReport(actor: Actor, section: string, query: ReportQueryDto, format: 'csv' | 'xlsx' | 'pdf' = 'csv') {
-    const allowed = ['overview', 'personal', 'workforce', 'attendance', 'leave', 'payroll', 'recruitment', 'documents', 'vendors', 'projects', 'assets', 'helpdesk', 'training', 'onboarding', 'offboarding', 'engagement', 'platform'];
+    const specialSections = ['overview', 'personal', 'platform'];
+    const allowed = [...specialSections, 'workforce', 'attendance', 'leave', 'payroll', 'recruitment', 'documents', 'vendors', 'projects', 'assets', 'helpdesk', 'training', 'onboarding', 'offboarding', 'engagement'];
     if (!allowed.includes(section)) throw new BadRequestException('Unsupported report section');
-    const reportFields = query.reportId ? REPORT_EXPORT_FIELDS[section]?.[query.reportId] : undefined;
-    if (query.reportId && !reportFields) throw new BadRequestException('This report is not available for export');
+    if (specialSections.includes(section) && query.reportId) throw new BadRequestException('A report ID is not valid for this summary export.');
+    if (!specialSections.includes(section) && !query.reportId) throw new BadRequestException('Select a report before exporting.');
+    if (!specialSections.includes(section)) reportExportSchema(section, query.reportId!);
     const exportQuery = { ...query, page: 1, limit: 10_000 };
-    const data = section === 'platform' ? await this.platform(actor, query) : section === 'personal' ? await this.personal(actor, exportQuery) : section === 'overview' ? await this.overview(actor, query) : await this.section(actor, section, exportQuery);
-    const reportData = reportFields
-      ? Array.isArray(reportFields)
-        ? Object.fromEntries(reportFields.map((field) => [field, (data as Record<string, unknown>)[field]]))
-        : (data as Record<string, unknown>)[reportFields]
-      : data;
-    const exportRows = reportData && typeof reportData === 'object' && !Array.isArray(reportData) ? Object.values(reportData as Record<string, unknown>) : reportData;
-    if (Array.isArray(exportRows) && exportRows.length >= 10_000) throw new BadRequestException('This report exceeds the 10,000-row export limit. Narrow the filters and try again.');
-    const reportTitle = query.reportId ? query.reportId.replace(/-/g, ' ').replace(/\b\w/g, (letter) => letter.toUpperCase()) : `${section} report`;
+    const data = section === 'overview'
+      ? await this.overview(actor, query)
+      : section === 'personal'
+        ? await this.personal(actor, exportQuery)
+        : section === 'platform'
+          ? await this.platform(actor, query)
+          : await this.section(actor, section, exportQuery);
+    const schema = specialSections.includes(section) ? undefined : reportExportSchema(section, query.reportId!);
+    const reportData = schema
+      ? Array.isArray(schema.dataKey)
+        ? schema.dataKey.map((key) => (data as Record<string, unknown>)[key])
+        : (data as Record<string, unknown>)[schema.dataKey]
+      : undefined;
+    if (schema?.mode === 'records' && Array.isArray(reportData) && reportData.length >= 10_000) {
+      throw new BadRequestException('This report exceeds the 10,000-row export limit. Narrow the filters and try again.');
+    }
+
+    const reportTitle = query.reportId?.replace(/-/g, ' ').replace(/\b\w/g, (letter) => letter.toUpperCase())
+      ?? (section === 'personal' ? 'Personal Reports' : section === 'platform' ? 'Platform Reports' : 'Organization Overview');
     const generatedAt = new Date();
-    let organizationName = 'All organizations';
+    let organizationName = section === 'platform' ? 'All organizations' : 'Organization';
     let reportTimeZone = 'UTC';
     if (actor.orgId) {
       const organization = await this.prisma.organization.findFirst({ where: { id: actor.orgId, deletedAt: null }, select: { name: true, settings: true } });
-      organizationName = organization?.name ?? 'Organization';
+      organizationName = organization?.name ?? organizationName;
       const settings = organization?.settings && typeof organization.settings === 'object' && !Array.isArray(organization.settings) ? organization.settings as Record<string, unknown> : {};
-      const candidateTimeZone = typeof settings.timezone === 'string' ? settings.timezone : 'UTC';
-      try { new Intl.DateTimeFormat('en', { timeZone: candidateTimeZone }); reportTimeZone = candidateTimeZone; } catch { reportTimeZone = 'UTC'; }
-    } else if (section === 'platform' && query.organizationId) {
-      const organization = await this.prisma.organization.findFirst({ where: { id: query.organizationId, deletedAt: null }, select: { name: true } });
-      organizationName = organization?.name ?? 'Selected organization';
+      const candidate = typeof settings.timezone === 'string' ? settings.timezone : 'UTC';
+      try { new Intl.DateTimeFormat('en', { timeZone: candidate }); reportTimeZone = candidate; } catch { reportTimeZone = 'UTC'; }
     }
-    if (Array.isArray(reportData) && reportData.length === 0) throw new BadRequestException('No report records match the selected filters.');
-    const dateOnlyFields = new Set(['date', 'hireDate', 'startDate', 'endDate', 'effectiveDate', 'lastWorkingDate', 'probationEndDate', 'confirmationDate', 'exitDate', 'periodStart', 'periodEnd']);
-    const punchTimeFields = /(?:checkInAt|checkOutAt|punchIn|punchOut)$/i;
-    const displayValue = (value: unknown, field = ''): string => {
-      if (value == null) return '';
-      const formatDateOnly = (date: Date) => new Intl.DateTimeFormat('en-GB', { day: '2-digit', month: 'short', year: 'numeric', timeZone: 'UTC' }).format(date);
-      const formatTimestamp = (date: Date) => new Intl.DateTimeFormat('en-GB', { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit', hour12: true, timeZone: reportTimeZone }).format(date).replace(/\b(am|pm)\b/i, (meridiem) => meridiem.toUpperCase());
-      const formatPunch = (date: Date) => new Intl.DateTimeFormat('en-US', { hour: '2-digit', minute: '2-digit', hour12: true, timeZone: reportTimeZone }).format(date);
-      const formatDuration = (minutes: number) => `${Math.floor(minutes / 60)}h ${minutes % 60}m`;
-      if (typeof value === 'number' && Number.isFinite(value) && field === 'actualWorkMinutes') return formatDuration(value);
-      if (value instanceof Date) return Number.isFinite(value.getTime()) ? punchTimeFields.test(field) ? formatPunch(value) : dateOnlyFields.has(field) ? formatDateOnly(value) : formatTimestamp(value) : '';
-      if (typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value)) {
-        const date = new Date(`${value}T00:00:00.000Z`);
-        return Number.isFinite(date.getTime()) ? formatDateOnly(date) : '';
-      }
-      if (typeof value === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})$/.test(value)) {
-        const date = new Date(value);
-        return Number.isFinite(date.getTime()) ? punchTimeFields.test(field) ? formatPunch(date) : dateOnlyFields.has(field) ? formatDateOnly(date) : formatTimestamp(date) : '';
-      }
-      if (Array.isArray(value)) return value.map((item) => displayValue(item, field)).join('; ');
-      if (typeof value === 'object') return reportCell(value);
-      return String(value);
-    };
-    const titleCase = (field: string) => field.replace(/([a-z0-9])([A-Z])/g, '$1 $2').replace(/^./, (letter) => letter.toUpperCase());
-    const recordRows = Array.isArray(reportData) && reportData.every((row) => row && typeof row === 'object' && !Array.isArray(row) && !(row instanceof Date)) ? (reportData as Record<string, unknown>[]).map((row) => {
-      const normalized = { ...row };
-      const employee = normalized.employeeProfile;
-      if (employee && typeof employee === 'object' && !Array.isArray(employee)) {
-        const profile = employee as Record<string, unknown>;
-        const user = profile.user && typeof profile.user === 'object' && !Array.isArray(profile.user) ? profile.user as Record<string, unknown> : {};
-        if (normalized.employeeId === undefined) normalized.employeeId = profile.employeeId;
-        if (normalized.firstName === undefined) normalized.firstName = user.firstName;
-        if (normalized.lastName === undefined) normalized.lastName = user.lastName;
-        const department = profile.department && typeof profile.department === 'object' && !Array.isArray(profile.department) ? (profile.department as Record<string, unknown>).name : undefined;
-        const designation = profile.designation && typeof profile.designation === 'object' && !Array.isArray(profile.designation) ? (profile.designation as Record<string, unknown>).name : undefined;
-        if (normalized.department === undefined) normalized.department = department ?? 'Unassigned';
-        if (normalized.designation === undefined) normalized.designation = designation ?? 'Unassigned';
-        delete normalized.employeeProfile;
-      }
-      const creator = normalized.createdBy;
-      if (creator && typeof creator === 'object' && !Array.isArray(creator)) {
-        const user = creator as Record<string, unknown>;
-        normalized.createdByFirstName ??= user.firstName;
-        normalized.createdByLastName ??= user.lastName;
-        delete normalized.createdBy;
-      }
-      return normalized;
-    }) : null;
-    const recordKeys = recordRows?.length ? [...new Set(recordRows.flatMap((row) => Object.keys(row)))] : [];
-    const headers = ['Report', 'Organization', 'Generated at', 'Selected filters', ...(recordRows?.length ? recordKeys.map(titleCase) : ['Metric', 'Value'])];
-    const rows = recordRows?.length
-      ? recordRows.map((row) => recordKeys.map((key) => displayValue(row[key], key)))
-      : (() => {
-          const entries: string[][] = [];
-          const flatten = (value: unknown, prefix = '') => {
-            if (Array.isArray(value)) value.forEach((item, index) => flatten(item, `${prefix} ${index + 1}`.trim()));
-            else if (value && typeof value === 'object' && !(value instanceof Date)) for (const [key, child] of Object.entries(value as Record<string, unknown>)) flatten(child, prefix ? `${prefix} ${titleCase(key)}` : titleCase(key));
-            else entries.push([prefix, displayValue(value, prefix)]);
-          };
-          flatten(reportData);
-          return entries.length ? entries : [['Result', '(no records)']];
-        })();
-    const filters = [query.reportId && `Report: ${reportTitle}`, query.from && `From: ${query.from}`, query.to && `To: ${query.to}`, query.departmentId && 'Department filter: applied', query.designationId && 'Designation filter: applied', query.employmentType && `Employment type: ${query.employmentType}`, query.status && `Status: ${query.status}`, query.priority && `Priority: ${query.priority}`, section === 'platform' && query.organizationId && 'Organization filter: applied', section === 'platform' && query.planId && 'Plan filter: applied'].filter(Boolean).join('; ') || 'None';
-    const formattedGeneratedAt = displayValue(generatedAt, 'generatedAt');
-    const table: Table = { headers, rows: rows.map((row) => [reportTitle, organizationName, formattedGeneratedAt, filters, ...row]) };
-    const base = `${section}-${query.reportId ?? 'report'}-${generatedAt.toISOString().slice(0, 10)}`;
-    if (format === 'xlsx') return { filename: `${base}.xlsx`, contentType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', body: renderXlsx(table, 'HRM Report') };
+    const filters = [
+      query.from && `From: ${query.from}`,
+      query.to && `To: ${query.to}`,
+      query.departmentId && 'Department filter: applied',
+      query.designationId && 'Designation filter: applied',
+      query.employmentType && `Employment type: ${query.employmentType}`,
+      query.status && `Status: ${query.status}`,
+      query.priority && `Priority: ${query.priority}`,
+    ].filter(Boolean).join('; ') || 'None';
+    const formattedGeneratedAt = new Intl.DateTimeFormat('en-GB', { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit', hour12: true, timeZone: reportTimeZone }).format(generatedAt).replace(/\b(am|pm)\b/i, (meridiem) => meridiem.toUpperCase());
+    const reportTable = section === 'overview'
+      ? createOverviewExportTable(data as Record<string, unknown>)
+      : section === 'personal'
+        ? createPersonalExportTable(data as Record<string, unknown>, reportTimeZone)
+        : section === 'platform'
+          ? createPlatformExportTable(data as Record<string, unknown>)
+          : createReportExportTable(section, query.reportId!, data as Record<string, unknown>, reportTimeZone);
+    const table = reportTable;
+    const base = `${section}-${query.reportId ?? section}-${query.from ?? 'all'}-${query.to ?? generatedAt.toISOString().slice(0, 10)}`;
+    if (format === 'xlsx') return { filename: `${base}.xlsx`, contentType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', body: renderXlsx(table, reportTitle) };
     if (format === 'pdf') {
-      const brandingOrganizationId = actor.orgId ?? (section === 'platform' && actor.role === 'platform_admin' ? query.organizationId : undefined);
-      const branding = brandingOrganizationId && this.organizationBranding ? await this.organizationBranding.resolve(brandingOrganizationId) : undefined;
-      const pdfCell = reportCell;
-      const pdfSections: Array<{ title: string; headers: string[]; rows: string[][] }> = [];
-      const summaryRows: string[][] = [];
-      const detailEntries: Array<[string, unknown[]]> = [];
-      if (Array.isArray(reportData)) detailEntries.push([reportTitle, reportData]);
-      else if (reportData && typeof reportData === 'object') {
-        for (const [key, value] of Object.entries(reportData as Record<string, unknown>)) {
-          if (Array.isArray(value)) detailEntries.push([key, value]);
-          else if (value === null || typeof value !== 'object') summaryRows.push([key.replace(/([A-Z])/g, ' $1'), pdfCell(value)]);
-          else if (key === 'totals' || key === 'balanceSummary') {
-            for (const [metric, total] of Object.entries(value as Record<string, unknown>)) summaryRows.push([metric.replace(/([A-Z])/g, ' $1'), pdfCell(total)]);
-          }
-        }
-      }
-      if (summaryRows.length) pdfSections.push({ title: 'REPORT SUMMARY', headers: ['Metric', 'Value'], rows: summaryRows });
-      for (const [title, values] of detailEntries) {
-        const records = values.filter((value): value is Record<string, unknown> => Boolean(value) && typeof value === 'object' && !Array.isArray(value));
-        if (records.length) {
-          const allKeys = [...new Set(records.flatMap((record) => Object.keys(record)))];
-          const keys = allKeys.slice(0, 5);
-          const headers = [...keys.map((key) => key.replace(/([A-Z])/g, ' $1')), ...(allKeys.length > 5 ? ['Additional details'] : [])];
-          const detailRows = records.map((record) => [...keys.map((key) => displayValue(record[key], key)), ...(allKeys.length > 5 ? [allKeys.slice(5).filter((key) => record[key] !== undefined).map((key) => `${titleCase(key)}: ${displayValue(record[key], key)}`).join('; ')] : [])]);
-          pdfSections.push({ title: title.replace(/([A-Z])/g, ' $1').toUpperCase(), headers, rows: detailRows });
-        } else if (values.length) pdfSections.push({ title: title.toUpperCase(), headers: ['Value'], rows: values.map((value) => [pdfCell(value)]) });
-      }
-      if (!pdfSections.length) pdfSections.push({ title: 'REPORT DETAILS', headers: ['Metric / record', 'Value'], rows: [['Result', '(no records match the selected filters)']] });
+      const branding = actor.orgId && this.organizationBranding ? await this.organizationBranding.resolve(actor.orgId) : undefined;
       return {
         filename: `${base}.pdf`, contentType: 'application/pdf',
         body: renderBrandedDocumentPdf({
@@ -879,7 +786,8 @@ export class ReportsService {
             ['Report category', section], ['Reporting period', `${query.from ?? 'Start of available records'} – ${query.to ?? 'Generated date'}`],
             ['Generated at', formattedGeneratedAt], ['Generated by', actor.role === 'org_admin' ? 'Organization administrator' : 'Authorized report user'], ['Selected filters', filters],
           ],
-          sections: pdfSections,
+          orientation: reportTable.headers.length > 6 ? 'landscape' : 'portrait',
+          sections: [{ title: 'REPORT DATA', headers: reportTable.headers, rows: reportTable.rows.map((row) => row.map((cell) => String(cell ?? ''))) }],
         }),
       };
     }

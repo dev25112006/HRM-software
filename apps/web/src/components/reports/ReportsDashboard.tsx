@@ -97,6 +97,24 @@ function categoryReportList(category: ReportCategory, role: Role | null, permiss
 
 function rowsForReport(report: ReportDefinition, data: Row): Row[] {
   const value = data[report.dataKey];
+  if (report.id === 'leave.balance' && value && typeof value === 'object' && !Array.isArray(value)) {
+    const summary = value as Row;
+    const rows: Row[] = [{
+      leaveType: 'All Leave Types',
+      availableDays: summary.availableDays,
+      usedDays: summary.usedDays,
+      pendingDays: summary.pendingDays,
+      invalidBalances: summary.invalidBalances,
+    }];
+    for (const balance of arrayRows(summary.byLeaveType)) rows.push({
+      leaveType: balance.type,
+      availableDays: balance.availableDays,
+      usedDays: balance.usedDays,
+      pendingDays: balance.pendingDays,
+      invalidBalances: undefined,
+    });
+    return rows;
+  }
   let rows = Array.isArray(value)
     ? arrayRows(value)
     : value && typeof value === 'object'

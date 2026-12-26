@@ -10,6 +10,14 @@ describe('tabular report files', () => {
     expect(csv).toContain("'=cmd()");
   });
 
+  it('round-trips commas, quotes, line breaks and numeric negatives without changing cell count', () => {
+    const input = { headers: ['Department', 'Note', 'Amount'], rows: [['People, HR', 'Says "approved"\nwith notes', -12] as (string | number)[]] };
+    const parsed = parseCsv(renderCsv(input).toString('utf8'));
+    expect(parsed.headers).toEqual(input.headers);
+    expect(parsed.rows).toEqual([['People, HR', 'Says "approved"\nwith notes', '-12']]);
+    expect(parsed.rows[0]).toHaveLength(input.headers.length);
+  });
+
   it('writes a valid XLSX container that can be parsed back', () => {
     const xlsx = renderXlsx(table);
     expect(xlsx.readUInt32LE(0)).toBe(0x04034b50);

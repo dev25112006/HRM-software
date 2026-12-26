@@ -13,6 +13,7 @@ export type BrandedPdfInput = {
   branding?: OrganizationBranding;
   metadata?: Array<[string, string]>;
   sections: BrandedPdfSection[];
+  orientation?: 'portrait' | 'landscape';
 };
 
 type PdfImage = { width: number; height: number; data: Buffer; filter: 'FlateDecode' | 'DCTDecode'; alpha?: Buffer };
@@ -21,12 +22,11 @@ const PAGE_WIDTH = 595;
 const PAGE_HEIGHT = 842;
 const LEFT = 48;
 const RIGHT = PAGE_WIDTH - LEFT;
-const BODY_BOTTOM = 66;
 const ACCENT = '0.16 0.27 0.24';
 const MUTED = '0.35 0.39 0.37';
 
 function pdfText(value: unknown): string {
-  return String(value ?? '').normalize('NFKD').replace(/[^\x20-\x7E]/g, '').replace(/[()\\]/g, '\\$&');
+  return String(value ?? '').normalize('NFKD').replace(/—/g, '\x97').replace(/[^\x20-\x7E\x97]/g, '').replace(/[()\\]/g, '\\$&');
 }
 
 function pngImage(buffer: Buffer): PdfImage | null {
@@ -105,35 +105,34 @@ function line(commands: string[], x1: number, y1: number, x2: number, y2: number
   commands.push(`q ${color} RG ${width} w ${x1.toFixed(2)} ${y1.toFixed(2)} m ${x2.toFixed(2)} ${y2.toFixed(2)} l S Q`);
 }
 
-function drawLogo(commands: string[], image: PdfImage | null) {
-  if (!image) return;
-  const scale = Math.min(48 / image.width, 48 / image.height);
-  const width = image.width * scale; const height = image.height * scale;
-  commands.push(`q ${width.toFixed(2)} 0 0 ${height.toFixed(2)} ${LEFT} 754 cm /OrgLogo Do Q`);
-}
-
-function header(commands: string[], input: BrandedPdfInput, image: PdfImage | null): number {
-  line(commands, LEFT, 808, RIGHT, 808, ACCENT, 2.2);
+function header(commands: string[], input: BrandedPdfInput, image: PdfImage | null, pageWidth: number, pageHeight: number): number {
+  const right = pageWidth - LEFT;
+  line(commands, LEFT, pageHeight - 34, right, pageHeight - 34, ACCENT, 2.2);
   const branding = input.branding;
   const leftText = image ? LEFT + 60 : LEFT;
-  drawLogo(commands, image);
+  if (image) {
+    const scale = Math.min(48 / image.width, 48 / image.height);
+    const width = image.width * scale; const height = image.height * scale;
+    commands.push(`q ${width.toFixed(2)} 0 0 ${height.toFixed(2)} ${LEFT} ${(pageHeight - 88).toFixed(2)} cm /OrgLogo Do Q`);
+  }
   if (branding?.name) {
-    for (const [index, value] of wrap(branding.name, 36).slice(0, 2).entries()) text(commands, value, leftText, 785 - index * 18, 15, ACCENT, true);
+    for (const [index, value] of wrap(branding.name, 36).slice(0, 2).entries()) text(commands, value, leftText, pageHeight - 57 - index * 18, 15, ACCENT, true);
   }
   const nameLines = wrap(branding?.name, 36).slice(0, 2).length;
-  const addressStart = 768 - Math.max(0, nameLines - 1) * 16;
+  const addressStart = pageHeight - 74 - Math.max(0, nameLines - 1) * 16;
   branding?.addressLines.flatMap((value) => wrap(value, 34)).slice(0, 2).forEach((value, index) => text(commands, value, leftText, addressStart - index * 11, 8, MUTED));
-  const contactX = RIGHT - 180;
-  text(commands, 'PEOPLE PILOT HRM', contactX, 797, 8, ACCENT, true);
+  const contactX = right - 180;
+  text(commands, 'PEOPLE PILOT HRM', contactX, pageHeight - 45, 8, ACCENT, true);
   const contacts = [branding?.phone, branding?.email, branding?.website].filter((value): value is string => Boolean(value));
-  contacts.flatMap((value) => wrap(value, 30)).slice(0, 4).forEach((value, index) => text(commands, value, contactX, 783 - index * 11, 8, MUTED));
-  line(commands, LEFT, 730, RIGHT, 730, '0.76 0.79 0.77', 0.6);
-  text(commands, input.title.toUpperCase(), LEFT, 702, 15, ACCENT, true);
-  return 682;
+  contacts.flatMap((value) => wrap(value, 30)).slice(0, 4).forEach((value, index) => text(commands, value, contactX, pageHeight - 59 - index * 11, 8, MUTED));
+  line(commands, LEFT, pageHeight - 112, right, pageHeight - 112, '0.76 0.79 0.77', 0.6);
+  text(commands, input.title.toUpperCase(), LEFT, pageHeight - 140, 15, ACCENT, true);
+  return pageHeight - 160;
 }
 
-function drawFooter(commands: string[], input: BrandedPdfInput, page: number, total: number) {
-  line(commands, LEFT, 52, RIGHT, 52, '0.76 0.79 0.77', 0.6);
+function drawFooter(commands: string[], input: BrandedPdfInput, page: number, total: number, pageWidth: number) {
+  const right = pageWidth - LEFT;
+  line(commands, LEFT, 52, right, 52, '0.76 0.79 0.77', 0.6);
   const branding = input.branding;
   const organizationName = branding?.name || 'People Pilot HRM';
   text(commands, 'PEOPLE PILOT HRM', LEFT, 39, 7, ACCENT, true);
@@ -141,7 +140,7 @@ function drawFooter(commands: string[], input: BrandedPdfInput, page: number, to
   const generatedAt = input.metadata?.find(([label]) => label.toLowerCase() === 'generated at')?.[1];
   if (generatedAt) text(commands, `Generated ${generatedAt}`, LEFT, 16, 6.5, MUTED);
   const pageText = `${page} / ${total}`;
-  text(commands, pageText, RIGHT - pageText.length * 4, 16, 7, MUTED);
+  text(commands, pageText, right - pageText.length * 4, 16, 7, MUTED);
 }
 
 function drawPayslipFooter(commands: string[], branding: OrganizationBranding, page: number, total: number) {
@@ -154,15 +153,19 @@ function drawPayslipFooter(commands: string[], branding: OrganizationBranding, p
 
 export function renderBrandedDocumentPdf(input: BrandedPdfInput): Buffer {
   const image = imageFromBranding(input.branding);
+  const pageWidth = input.orientation === 'landscape' ? PAGE_HEIGHT : PAGE_WIDTH;
+  const pageHeight = input.orientation === 'landscape' ? PAGE_WIDTH : PAGE_HEIGHT;
+  const right = pageWidth - LEFT;
+  const bodyBottom = 66;
   const pages: PdfPage[] = [];
   let page!: PdfPage;
   let y!: number;
   const newPage = () => {
     page = { commands: [] };
     pages.push(page);
-    y = header(page.commands, input, image);
+    y = header(page.commands, input, image, pageWidth, pageHeight);
   };
-  const ensureSpace = (height: number) => { if (y - height < BODY_BOTTOM) newPage(); };
+  const ensureSpace = (height: number) => { if (y - height < bodyBottom) newPage(); };
   newPage();
 
   for (const [label, value] of input.metadata ?? []) {
@@ -182,7 +185,7 @@ export function renderBrandedDocumentPdf(input: BrandedPdfInput): Buffer {
   const drawTableHeader = (headers: string[], widths: number[]) => {
     const height = 20;
     ensureSpace(height + 8);
-    rect(page.commands, LEFT, y - height + 4, RIGHT - LEFT, height, ACCENT);
+    rect(page.commands, LEFT, y - height + 4, right - LEFT, height, ACCENT);
     let x = LEFT + 7;
     headers.forEach((value, index) => { text(page.commands, wrap(value, Math.max(8, Math.floor(widths[index]! / 5.2)))[0], x, y - 9, 7.5, '1 1 1', true); x += widths[index]!; });
     y -= height;
@@ -193,7 +196,7 @@ export function renderBrandedDocumentPdf(input: BrandedPdfInput): Buffer {
     if (section.title) drawSectionHeading(section.title);
     const headers = section.headers?.length ? section.headers : [];
     const columns = Math.max(1, headers.length || section.rows[0]?.length || 1);
-    const availableWidth = RIGHT - LEFT;
+    const availableWidth = right - LEFT;
     const widths = columns === 2 ? [availableWidth * 0.64, availableWidth * 0.36] : Array.from({ length: columns }, () => availableWidth / columns);
     if (headers.length) drawTableHeader(headers, widths);
     let rowIndex = 0;
@@ -203,7 +206,7 @@ export function renderBrandedDocumentPdf(input: BrandedPdfInput): Buffer {
       let start = 0;
       while (start < Math.max(...wrapped.map((lines) => lines.length))) {
         const remaining = Math.max(...wrapped.map((lines) => lines.length)) - start;
-        const availableLines = Math.floor((y - BODY_BOTTOM - 5) / 10);
+        const availableLines = Math.floor((y - bodyBottom - 5) / 10);
         if (availableLines < 1) { newPage(); if (section.title) { text(page.commands, `${section.title} (continued)`, LEFT, y, 9, ACCENT, true); y -= 14; } if (headers.length) drawTableHeader(headers, widths); continue; }
         const count = Math.min(remaining, availableLines);
         const height = count * 10 + 6;
@@ -213,7 +216,7 @@ export function renderBrandedDocumentPdf(input: BrandedPdfInput): Buffer {
           for (let index = 0; index < count; index++) text(page.commands, wrapped[column]![start + index] ?? '', x, y - 9 - index * 10, 7.5, '0.12 0.14 0.13', start === 0 && column === 0);
           x += widths[column]!;
         });
-        line(page.commands, LEFT, y - height + 1, RIGHT, y - height + 1, '0.86 0.88 0.86', 0.35);
+        line(page.commands, LEFT, y - height + 1, right, y - height + 1, '0.86 0.88 0.86', 0.35);
         y -= height;
         start += count;
         if (start < Math.max(...wrapped.map((lines) => lines.length))) { newPage(); if (section.title) text(page.commands, `${section.title} (continued)`, LEFT, y, 9, ACCENT, true); y -= section.title ? 14 : 0; if (headers.length) drawTableHeader(headers, widths); }
@@ -222,7 +225,7 @@ export function renderBrandedDocumentPdf(input: BrandedPdfInput): Buffer {
     }
   }
 
-  pages.forEach((item, index) => drawFooter(item.commands, input, index + 1, pages.length));
+  pages.forEach((item, index) => drawFooter(item.commands, input, index + 1, pages.length, pageWidth));
   const pageTreeId = 2;
   const firstPageId = 3;
   const fontRegularId = 3 + pages.length * 2;
@@ -236,7 +239,7 @@ export function renderBrandedDocumentPdf(input: BrandedPdfInput): Buffer {
   pages.forEach((item, index) => {
     const pageId = firstPageId + index * 2; const contentId = pageId + 1;
     const imageResource = image && logoId ? `/XObject << /OrgLogo ${logoId} 0 R >>` : '';
-    addObject(`<< /Type /Page /Parent ${pageTreeId} 0 R /MediaBox [0 0 ${PAGE_WIDTH} ${PAGE_HEIGHT}] /Resources << /Font << /F1 ${fontRegularId} 0 R /F2 ${fontBoldId} 0 R >> ${imageResource} >> /Contents ${contentId} 0 R >>`);
+    addObject(`<< /Type /Page /Parent ${pageTreeId} 0 R /MediaBox [0 0 ${pageWidth} ${pageHeight}] /Resources << /Font << /F1 ${fontRegularId} 0 R /F2 ${fontBoldId} 0 R >> ${imageResource} >> /Contents ${contentId} 0 R >>`);
     const data = Buffer.from(item.commands.join('\n'), 'ascii');
     addObject(Buffer.concat([Buffer.from(`<< /Length ${data.length} >>\nstream\n`, 'ascii'), data, Buffer.from('\nendstream', 'ascii')]));
   });
