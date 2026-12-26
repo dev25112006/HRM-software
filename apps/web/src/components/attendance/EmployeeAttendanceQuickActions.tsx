@@ -8,6 +8,7 @@ import { AttendanceProofCapture } from './AttendanceProofCapture';
 type Today = {
   status: string;
   date: string;
+  timeZone: string;
   calculatedAt: string;
   elapsedSeconds: number;
   productiveSeconds: number;
@@ -46,6 +47,10 @@ function formatDuration(seconds: number) {
   const minutes = Math.floor((safe % 3600) / 60);
   const remainder = safe % 60;
   return `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}:${String(remainder).padStart(2, '0')}`;
+}
+
+function formatPunchTime(value: string, timeZone: string) {
+  return new Intl.DateTimeFormat('en-US', { hour: '2-digit', minute: '2-digit', hour12: true, timeZone }).format(new Date(value));
 }
 
 async function readResponse(response: Response) {
@@ -132,7 +137,7 @@ export function EmployeeAttendanceQuickActions({ centerOnMobile = false, role, c
       <div className="flex items-start justify-between gap-3 border-b border-border bg-primary/5 px-5 py-4 sm:px-6">
         <div>
           <h2 className="font-semibold tracking-tight">Attendance</h2>
-          <p className="mt-1 text-xs text-muted-foreground">{today ? new Date(`${today.date.slice(0, 10)}T00:00:00`).toLocaleDateString(undefined, { weekday: 'long', month: 'short', day: 'numeric' }) : 'Today'}</p>
+          <p className="mt-1 text-xs text-muted-foreground">{today ? new Intl.DateTimeFormat(undefined, { weekday: 'long', month: 'short', day: 'numeric', timeZone: 'UTC' }).format(new Date(`${today.date.slice(0, 10)}T00:00:00.000Z`)) : 'Today'}</p>
         </div>
         <Calendar className="mt-0.5 h-5 w-5 shrink-0 text-primary" aria-hidden="true" />
       </div>
@@ -142,7 +147,7 @@ export function EmployeeAttendanceQuickActions({ centerOnMobile = false, role, c
         </p>
         {today?.record?.checkInAt && (
           <p className={`mt-1 text-xs text-muted-foreground ${align}`}>
-            Punched in at {new Date(today.record.checkInAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+            Punched in at {formatPunchTime(today.record.checkInAt, today.timeZone)}
             {today.shift?.name ? ` · ${today.shift.name}` : ''}
           </p>
         )}

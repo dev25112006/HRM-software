@@ -41,6 +41,7 @@ export interface MyAttendanceRecord {
 
 export interface AttendanceSummary {
   date: string;
+  timeZone?: string;
   totalEmployees: number;
   totalRecords: number;
   present: number;

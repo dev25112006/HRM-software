@@ -177,6 +177,39 @@ describe('AttendanceService', () => {
     expect(prisma.attendanceRecord.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({ organizationId: 'org-1', employeeProfileId: { in: ['emp-2'] } }) }));
   });
 
+  it('does not attach an old open punch to the selected attendance date', async () => {
+    jest.useFakeTimers({ now: new Date('2026-12-26T12:00:00.000Z') });
+    try {
+      prisma.employeeProfile.findMany.mockResolvedValue([{ id: 'emp-2', employeeId: 'E-2', departmentId: null, user: { firstName: 'John', lastName: 'Smith', email: 'john@example.com' }, department: null }]);
+      prisma.attendanceRecord.findMany.mockResolvedValue([{ id: 'old-open', employeeProfileId: 'emp-2', date: new Date('2026-12-20T00:00:00.000Z'), checkInAt: new Date('2026-12-20T11:00:00.000Z'), checkOutAt: null, shift: null }]);
+      const roster = await service.adminRoster(user, { date: '2026-12-26', page: 1, pageSize: 25 } as any);
+      expect(roster.data[0]?.attendance).toBeNull();
+      expect(prisma.attendanceRecord.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({ OR: [
+        { date: new Date('2026-12-26T00:00:00.000Z') },
+        { date: new Date('2026-12-25T00:00:00.000Z'), checkInAt: { not: null }, checkOutAt: null },
+      ] }) }));
+    } finally { jest.useRealTimers(); }
+  });
+
+  it('keeps a still-active scheduled overnight punch visible on the next organization date', async () => {
+    jest.useFakeTimers({ now: new Date('2026-12-26T05:30:00.000Z') });
+    try {
+      prisma.employeeProfile.findMany.mockResolvedValue([{ id: 'emp-2', employeeId: 'E-2', departmentId: null, user: { firstName: 'John', lastName: 'Smith', email: 'john@example.com' }, department: null }]);
+      prisma.attendanceRecord.findMany.mockResolvedValue([{ id: 'overnight-open', employeeProfileId: 'emp-2', date: new Date('2026-12-25T00:00:00.000Z'), checkInAt: new Date('2026-12-25T22:00:00.000Z'), checkOutAt: null, shift: { endTime: '06:00', crossesMidnight: true } }]);
+      const roster = await service.adminRoster(user, { date: '2026-12-26', page: 1, pageSize: 25 } as any);
+      expect(roster.data[0]?.attendance?.id).toBe('overnight-open');
+    } finally { jest.useRealTimers(); }
+  });
+
+  it('refuses quick punch-out for a stale open record from an earlier attendance date', async () => {
+    jest.useFakeTimers({ now: new Date('2026-12-26T12:00:00.000Z') });
+    try {
+      prisma.attendanceRecord.findFirst.mockResolvedValue({ id: 'stale-open', date: new Date('2026-12-20T00:00:00.000Z'), checkInAt: new Date('2026-12-20T11:00:00.000Z'), checkOutAt: null, shiftId: null });
+      await expect(service.adminPunch(user, 'emp-2', 'PUNCH_OUT')).rejects.toThrow('This punch belongs to an earlier attendance date');
+      expect(prisma.attendanceRecord.updateMany).not.toHaveBeenCalled();
+    } finally { jest.useRealTimers(); }
+  });
+
   it('returns per-employee results for a mixed bulk punch without rolling back successful records', async () => {
     prisma.employeeProfile.findMany.mockResolvedValue([{ id: 'emp-1', employeeId: 'E-1' }, { id: 'emp-2', employeeId: 'E-2' }]);
     prisma.attendanceRecord.findUnique.mockImplementation(async ({ where }: any) => where.organizationId_employeeProfileId_date.employeeProfileId === 'emp-1' ? { id: 'already-punched' } : null);

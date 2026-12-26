@@ -146,7 +146,7 @@ export class AttendanceService {
       } catch { invalidRecord = true; status = 'NEEDS_CORRECTION'; }
     }
     return {
-      date, status, record, shift, calculatedAt: now.toISOString(), elapsedSeconds, productiveSeconds, invalidRecord,
+      date, timeZone, status, record, shift, calculatedAt: now.toISOString(), elapsedSeconds, productiveSeconds, invalidRecord,
       breakPolicy: { permittedShortBreaks: policy.permittedShortBreaks, maxShortBreakMinutes: policy.maxShortBreakMinutes, totalShortBreakMinutes: policy.totalShortBreakMinutes, remainingTodayMinutes: availableBreakMinutes },
       lunch: { startTime: policy.lunchStartTime, endTime: policy.lunchEndTime, durationMinutes: policy.lunchDurationMinutes, flexible: policy.lunchFlexible },
       activeBreak: activeBreak ? {
@@ -353,13 +353,22 @@ export class AttendanceService {
       this.prisma.employeeProfile.findMany({ where, orderBy: [{ user: { firstName: 'asc' } }, { employeeId: 'asc' }], skip: (page - 1) * pageSize, take: pageSize, select: { id: true, employeeId: true, departmentId: true, user: { select: { firstName: true, lastName: true, email: true } }, department: { select: { id: true, name: true } } } }),
       this.prisma.employeeProfile.count({ where }),
     ]);
+    const previousDate = new Date(`${date}T00:00:00.000Z`);
+    previousDate.setUTCDate(previousDate.getUTCDate() - 1);
+    const previousDateKey = previousDate.toISOString().slice(0, 10);
     const records = employees.length ? await this.prisma.attendanceRecord.findMany({ where: { organizationId, employeeProfileId: { in: employees.map((employee) => employee.id) }, OR: [
       { date: new Date(`${date}T00:00:00.000Z`) },
-      ...(date === organizationDate ? [{ checkInAt: { not: null }, checkOutAt: null } as Prisma.AttendanceRecordWhereInput] : []),
-    ] }, orderBy: { date: 'desc' } }) : [];
-    return { date, organizationDate, timeZone, data: employees.map((employee) => ({ ...employee, attendance: records.find((record) => record.employeeProfileId === employee.id && record.date.toISOString().slice(0, 10) === date)
-      ?? (date === organizationDate ? records.find((record) => record.employeeProfileId === employee.id && record.checkInAt && !record.checkOutAt) : undefined)
-      ?? null })), page, pageSize, total, totalPages: Math.ceil(total / pageSize) };
+      ...(date === organizationDate ? [{ date: previousDate, checkInAt: { not: null }, checkOutAt: null } as Prisma.AttendanceRecordWhereInput] : []),
+    ] }, include: { shift: { select: { endTime: true, crossesMidnight: true } } }, orderBy: { date: 'desc' } }) : [];
+    const now = new Date();
+    return { date, organizationDate, timeZone, data: employees.map((employee) => {
+      const sameDate = records.find((record) => record.employeeProfileId === employee.id && record.date.toISOString().slice(0, 10) === date);
+      const overnight = date === organizationDate ? records.find((record) => {
+        if (record.employeeProfileId !== employee.id || record.date.toISOString().slice(0, 10) !== previousDateKey || !record.checkInAt || record.checkOutAt || !record.shift?.crossesMidnight) return false;
+        try { return now <= this.zonedWallToUtc(date, record.shift.endTime, timeZone); } catch { return false; }
+      }) : undefined;
+      return { ...employee, attendance: sameDate ?? overnight ?? null };
+    }), page, pageSize, total, totalPages: Math.ceil(total / pageSize) };
   }
 
   async adminPunch(user: JwtPayload, employeeId: string, action: 'PUNCH_IN' | 'PUNCH_OUT') {
@@ -409,12 +418,22 @@ export class AttendanceService {
 
     const openRecord = await this.prisma.attendanceRecord.findFirst({ where: { organizationId, employeeProfileId: employee.id, checkInAt: { not: null }, checkOutAt: null, source: { not: AttendanceSource.IMPORT } }, orderBy: { date: 'desc' } });
     if (!openRecord?.checkInAt) throw new BadRequestException('Punch in is required before punch out.');
+    const recordDate = openRecord.date.toISOString().slice(0, 10);
+    const shift = openRecord.shiftId
+      ? await this.prisma.shift.findFirst({ where: { id: openRecord.shiftId, organizationId } })
+      : await this.activeShift(organizationId, employee.id, recordDate);
+    if (recordDate !== date) {
+      const previousDate = new Date(`${date}T00:00:00.000Z`);
+      previousDate.setUTCDate(previousDate.getUTCDate() - 1);
+      let validOvernightSession = false;
+      if (recordDate === previousDate.toISOString().slice(0, 10) && shift?.crossesMidnight) {
+        try { validOvernightSession = now <= this.zonedWallToUtc(date, shift.endTime, timeZone); } catch { validOvernightSession = false; }
+      }
+      if (!validOvernightSession) throw new ConflictException('This punch belongs to an earlier attendance date. Use Manage attendance to review it with verified evidence.');
+    }
     const checkInAt = openRecord.checkInAt;
     if (now <= checkInAt) throw new BadRequestException('Punch out must be after punch in.');
     if (await this.prisma.attendanceBreak.findFirst({ where: { organizationId, attendanceRecordId: openRecord.id, endedAt: null }, select: { id: true } })) throw new BadRequestException('Employee has an active break; resume work before punching out.');
-    const shift = openRecord.shiftId
-      ? await this.prisma.shift.findFirst({ where: { id: openRecord.shiftId, organizationId } })
-      : await this.activeShift(organizationId, employee.id, openRecord.date.toISOString().slice(0, 10));
     const breaks = await this.prisma.attendanceBreak.findMany({ where: { organizationId, attendanceRecordId: openRecord.id, endedAt: { not: null } }, select: { startedAt: true, endedAt: true, durationMinutes: true } });
     const actualWorkMinutes = this.productiveMinutes(checkInAt, now, breaks.map((item) => ({ startedAt: item.startedAt, endedAt: item.endedAt })));
     let status = openRecord.status;
@@ -918,7 +937,7 @@ export class AttendanceService {
     if (this.attendanceSummary) {
       const [result] = await this.attendanceSummary.summarizeRange(orgId, targetDate, targetDate, employee ? { employeeProfileId: employee.id } : {});
       if (!result) throw new NotFoundException('Attendance summary is unavailable for this date');
-      return { date: targetDate, ...result.summary };
+      return { date: targetDate, timeZone, ...result.summary };
     }
     const dateValue = new Date(`${targetDate}T00:00:00Z`);
     const where: Prisma.AttendanceRecordWhereInput = {
@@ -936,6 +955,7 @@ export class AttendanceService {
     const counts = Object.fromEntries(groupedCounts.map((record) => [record.status, record._count._all]));
     return {
       date: targetDate,
+      timeZone,
       totalEmployees,
       totalRecords: groupedCounts.reduce((sum, record) => sum + record._count._all, 0),
       present: counts.PRESENT || 0,
