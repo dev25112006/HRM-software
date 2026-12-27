@@ -1,6 +1,10 @@
 import { calculateLeaveBalance } from './leave-balance-calculation';
 
 describe('calculateLeaveBalance', () => {
+  it('returns a valid zero balance when every component is zero', () => {
+    expect(calculateLeaveBalance({ entitlementDays: 0, accruedDays: 0, usedDays: 0, pendingDays: 0, adjustmentDays: 0 })).toMatchObject({ availableDays: 0, entitlementDays: 0, adjustmentDays: 0, valid: true });
+  });
+
   it('computes an accrued balance and reserves pending days', () => {
     expect(calculateLeaveBalance({ entitlementDays: 20, accruedDays: 5, usedDays: 4, pendingDays: 1, adjustmentDays: 2 })).toMatchObject({ availableDays: 22, valid: true });
   });
@@ -10,6 +14,9 @@ describe('calculateLeaveBalance', () => {
   });
   it('includes only unexpired carry-forward and auditable adjustments', () => {
     expect(calculateLeaveBalance({ entitlementDays: 20, accruedDays: 0, carryForwardDays: 5, expiredCarryForwardDays: 2, usedDays: 4, pendingDays: 0, adjustmentDays: 1 }).availableDays).toBe(20);
+  });
+  it('keeps an adjustment separate from entitlement when it supplies the available balance', () => {
+    expect(calculateLeaveBalance({ entitlementDays: 0, accruedDays: 0, openingBalanceDays: 0, carryForwardDays: 0, usedDays: 0, pendingDays: 0, adjustmentDays: 48 })).toMatchObject({ entitlementDays: 0, adjustmentDays: 48, availableDays: 48, valid: true });
   });
   it('drops a 5 day carry-forward after expiry: 20 entitlement - 2 used = 18 available', () => {
     const balance = calculateLeaveBalance({ entitlementDays: 20, accruedDays: 0, carryForwardDays: 5, carryForwardExpiresAt: new Date('2026-12-20T00:00:00Z'), asOf: new Date('2026-12-21T00:00:00Z'), usedDays: 2, pendingDays: 0, adjustmentDays: 0 });

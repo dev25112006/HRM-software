@@ -121,7 +121,7 @@ export class AttendanceService implements OnModuleInit, OnModuleDestroy {
       const reason = `System-estimated auto-closure at scheduled shift end; employee departure was not verified. Threshold: 16 hours. Timezone: ${timeZone}.`;
       const appendedNotes = [record.notes?.trim(), reason].filter(Boolean).join('\n');
       const didClose = await this.prisma.$transaction(async (tx) => {
-        const changed = await tx.attendanceRecord.updateMany({ where: { id: record.id, organizationId: record.organizationId, checkOutAt: null, correctionReason: null }, data: { checkOutAt: estimatedCheckOutAt, actualWorkMinutes, correctionReason: reason, correctedById: null, notes: appendedNotes } });
+        const changed = await tx.attendanceRecord.updateMany({ where: { id: record.id, organizationId: record.organizationId, checkInAt, checkOutAt: null, correctionReason: null, notes: record.notes }, data: { checkOutAt: estimatedCheckOutAt, actualWorkMinutes, correctionReason: reason, correctedById: null, notes: appendedNotes } });
         if (changed.count !== 1) return false;
         await tx.auditLog.create({ data: { organizationId: record.organizationId, userId: null, action: 'attendance.system.stale_punch_auto_close', entityType: 'AttendanceRecord', entityId: record.id,
           oldValues: { checkInAt: checkInAt.toISOString(), checkOutAt: null, status: record.status, source: record.source, correctionReason: null, notes: record.notes },
@@ -993,38 +993,10 @@ export class AttendanceService implements OnModuleInit, OnModuleDestroy {
     const employee = canViewOrganization ? undefined : (await this.resolveEmployee(user)).employee;
     const timeZone = await this.organizationTimeZone(orgId);
     const targetDate = date || this.toDateOnly(new Date(), timeZone);
-    if (this.attendanceSummary) {
-      const [result] = await this.attendanceSummary.summarizeRange(orgId, targetDate, targetDate, employee ? { employeeProfileId: employee.id } : {});
-      if (!result) throw new NotFoundException('Attendance summary is unavailable for this date');
-      return { date: targetDate, timeZone, ...result.summary };
-    }
-    const dateValue = new Date(`${targetDate}T00:00:00Z`);
-    const where: Prisma.AttendanceRecordWhereInput = {
-      organizationId: orgId,
-      date: dateValue,
-      ...(employee ? { employeeProfileId: employee.id } : {}),
-    };
-    const [groupedCounts, checkedInCount, totalEmployees] = await Promise.all([
-      this.prisma.attendanceRecord.groupBy({ by: ['status'], where, _count: { _all: true } }),
-      this.prisma.attendanceRecord.count({ where: { ...where, checkInAt: { not: null } } }),
-      employee
-        ? Promise.resolve(1)
-        : this.prisma.employeeProfile.count({ where: { organizationId: orgId, deletedAt: null } }),
-    ]);
-    const counts = Object.fromEntries(groupedCounts.map((record) => [record.status, record._count._all]));
-    return {
-      date: targetDate,
-      timeZone,
-      totalEmployees,
-      totalRecords: groupedCounts.reduce((sum, record) => sum + record._count._all, 0),
-      present: counts.PRESENT || 0,
-      late: counts.LATE || 0,
-      absent: counts.ABSENT || 0,
-      onLeave: counts.ON_LEAVE || 0,
-      halfDay: counts.HALF_DAY || 0,
-      earlyLeave: counts.EARLY_LEAVE || 0,
-      notCheckedIn: Math.max(0, totalEmployees - checkedInCount),
-    };
+    if (!this.attendanceSummary) throw new ConflictException('Shared attendance aggregation is unavailable.');
+    const [result] = await this.attendanceSummary.summarizeRange(orgId, targetDate, targetDate, employee ? { employeeProfileId: employee.id } : {});
+    if (!result) throw new NotFoundException('Attendance summary is unavailable for this date');
+    return { date: targetDate, timeZone, ...result.summary };
   }
 
   async mySummaryRange(user: JwtPayload, from: string, to: string) {

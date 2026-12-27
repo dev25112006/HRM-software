@@ -53,6 +53,29 @@ describe('AttendanceSummaryService', () => {
     expect(Object.values(result[0]!.summary.statusCounts).reduce((sum, count) => sum + count, 0)).toBe(result[0]?.summary.total);
   });
 
+  it('counts Sunday as a scheduled workday when the organization policy includes it', async () => {
+    prisma.organization.findUnique.mockResolvedValue({ settings: { timezone: 'Asia/Kolkata', attendancePolicy: { workdays: [0] } } });
+    prisma.employeeProfile.findMany.mockResolvedValue([{ id: 'emp-sun', employeeId: 'S', userId: 'u-sun', user: { firstName: 'S', lastName: 'One' }, hireDate: new Date('2025-01-01T00:00:00Z'), departmentId: null, branchId: null, department: null, designation: null, profileDetails: null }]);
+    prisma.attendanceRecord.findMany.mockResolvedValue([]);
+
+    const result = await new AttendanceSummaryService(prisma).summarizeRange('org-safe', '2026-12-20', '2026-12-20');
+
+    expect(result[0]?.summary).toMatchObject({ total: 1, totalEmployees: 1, absent: 1, notScheduled: 0 });
+  });
+
+  it('uses the organization local date at timezone boundaries when deciding future employee-days', async () => {
+    jest.useFakeTimers().setSystemTime(new Date('2026-12-20T19:00:00.000Z'));
+    try {
+      prisma.organization.findUnique.mockResolvedValue({ settings: { timezone: 'Asia/Kolkata', attendancePolicy: { workdays: [0, 1, 2, 3, 4, 5, 6] } } });
+      prisma.employeeProfile.findMany.mockResolvedValue([{ id: 'emp-zone', employeeId: 'Z', userId: 'u-zone', user: { firstName: 'Z', lastName: 'One' }, hireDate: new Date('2025-01-01T00:00:00Z'), departmentId: null, branchId: null, department: null, designation: null, profileDetails: null }]);
+      prisma.attendanceRecord.findMany.mockResolvedValue([]);
+      const result = await new AttendanceSummaryService(prisma).summarizeRange('org-safe', '2026-12-20', '2026-12-22');
+
+      expect(result.map((item) => item.summary.future)).toEqual([0, 0, 1]);
+      expect(result.map((item) => item.summary.absent)).toEqual([1, 1, 0]);
+    } finally { jest.useRealTimers(); }
+  });
+
   it('counts approved unpaid half-day leave in its own fields and once in the employee-day denominator', async () => {
     prisma.organization.findUnique.mockResolvedValue({ settings: { attendancePolicy: { workdays: [0] } } });
     prisma.employeeProfile.findMany.mockResolvedValue([{ id: 'emp-a', employeeId: 'A', userId: 'u-a', user: { firstName: 'A', lastName: 'One' }, hireDate: new Date('2025-01-01T00:00:00Z'), departmentId: null, branchId: null, department: null, designation: null, profileDetails: null }]);

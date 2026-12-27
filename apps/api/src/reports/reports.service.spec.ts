@@ -352,13 +352,17 @@ describe('ReportsService access boundaries', () => {
     }] as never);
     const result = await service.attendance({ ...actor, role: 'org_admin' }, { from: '2026-12-14', to: '2026-12-14', page: 1, limit: 25 } as never);
     expect(attendanceSummary.summarizeRange).toHaveBeenCalledWith('org-own', '2026-12-14', '2026-12-14', { departmentId: undefined, designationId: undefined });
-    expect(result).toMatchObject({ totalRecords: 9, present: 3, late: 1, halfDay: 1, earlyLeave: 1, absent: 2, attendancePercent: 67, byStatus: expect.arrayContaining([{ status: 'HALF_DAY', count: 1 }, { status: 'EARLY_LEAVE', count: 1 }]), byDepartment: [{ department: 'HR', count: 9 }] });
+    expect(result).toMatchObject({ totalRecords: 9, present: 3, late: 1, halfDay: 1, earlyLeave: 1, absent: 2, attendancePercent: 67, attendanceRateNumeratorEmployeeDays: 6, attendancePercentDenominatorEmployeeDays: 9, trend: [{ date: '2026-12-14', count: 9 }], byStatus: expect.arrayContaining([{ status: 'HALF_DAY', count: 1 }, { status: 'EARLY_LEAVE', count: 1 }]), byDepartment: [{ department: 'HR', count: 9 }] });
+    expect(result.trend[0]?.count).toBe(Object.values(result.byStatus).reduce((sum, item) => sum + item.count, 0));
+
+    const filtered = await service.attendance({ ...actor, role: 'org_admin' }, { from: '2026-12-14', to: '2026-12-14', status: 'PRESENT', page: 1, limit: 25 } as never);
+    expect(filtered).toMatchObject({ totalRecords: 3, attendancePercent: 67, attendancePercentDenominatorEmployeeDays: 9, trend: [{ date: '2026-12-14', count: 3 }] });
   });
 
   it('derives the personal profile from the session user and active organization', async () => {
     prisma.organizationMembership.findFirst.mockResolvedValue({ role: { key: 'employee', permissions: [] } });
     prisma.employeeProfile.findFirst.mockResolvedValue({ id: 'profile-own' });
-    prisma.attendanceRecord.groupBy.mockResolvedValue([]);
+    attendanceSummary.summarizeRange.mockResolvedValue([{ summary: { totalEmployees: 4, present: 1, late: 1, absent: 2 } }] as never);
     prisma.leaveApplication.groupBy.mockResolvedValue([]);
     prisma.leaveApplication.findMany.mockResolvedValue([]);
     prisma.leaveBalance.findMany.mockResolvedValue([]);
@@ -376,7 +380,9 @@ describe('ReportsService access boundaries', () => {
     }]);
     const result = await service.personal(actor, { employeeId: 'profile-other' } as never);
     expect(prisma.employeeProfile.findFirst).toHaveBeenCalledWith({ where: { organizationId: 'org-own', userId: 'user-own', deletedAt: null }, select: { id: true, departmentId: true, designationId: true, employmentType: true } });
-    expect(prisma.attendanceRecord.groupBy).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({ organizationId: 'org-own', employeeProfileId: 'profile-own' }) }));
+    expect(attendanceSummary.summarizeRange).toHaveBeenCalledWith('org-own', expect.any(String), expect.any(String), { employeeProfileId: 'profile-own' });
+    expect(prisma.attendanceRecord.groupBy).not.toHaveBeenCalled();
+    expect(result.attendance).toMatchObject({ total: 4, present: 1, late: 1, absent: 2, percent: 50 });
     expect(result.attendance.history[0]?.actualWorkMinutes).toBe(480);
   });
 
