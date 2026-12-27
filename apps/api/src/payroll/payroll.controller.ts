@@ -10,10 +10,13 @@ import {
   Req,
   Res,
   StreamableFile,
+  UseGuards,
 } from '@nestjs/common';
 import type { Response } from 'express';
 import { AuthenticatedRequest } from '../auth/auth.types';
 import { JwtPayload } from '../auth/crypto';
+import { RolesGuard } from '../auth/roles.guard';
+import { Roles } from '../auth/roles.decorator';
 import { Permissions } from '../auth/decorators/permissions.decorator';
 import {
   AddSalaryStructureComponentDto,
@@ -36,6 +39,7 @@ import { PayrollStatutoryConfigurationDto } from './dto/payroll-statutory-config
 import { PayrollService } from './payroll.service';
 
 @Controller('payroll')
+@UseGuards(RolesGuard)
 export class PayrollController {
   constructor(private readonly service: PayrollService) {}
 
@@ -186,12 +190,14 @@ export class PayrollController {
 
   @Post('periods/:id/approve')
   @Permissions('payroll.approve')
+  @Roles('org_admin')
   approvePayrollPeriod(@Req() req: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string) {
     return this.service.transitionPayrollPeriod(req.user as JwtPayload, id, 'APPROVED');
   }
 
   @Post('periods/:id/finalize')
   @Permissions('payroll.finalize')
+  @Roles('org_admin')
   finalizePayrollPeriod(@Req() req: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string) {
     return this.service.transitionPayrollPeriod(req.user as JwtPayload, id, 'FINALIZED');
   }
@@ -210,6 +216,7 @@ export class PayrollController {
 
   @Post('records/:id/payments')
   @Permissions('payroll.finalize')
+  @Roles('org_admin')
   recordPayrollPayment(@Req() req: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string, @Body() dto: RecordPayrollPaymentDto) {
     return this.service.recordPayrollPayment(req.user as JwtPayload, id, dto);
   }
@@ -222,6 +229,7 @@ export class PayrollController {
 
   @Post('payments/:id/reverse')
   @Permissions('payroll.finalize')
+  @Roles('org_admin')
   reversePayrollPayment(@Req() req: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string, @Body() dto: ReversePayrollPaymentDto) {
     return this.service.reversePayrollPayment(req.user as JwtPayload, id, dto);
   }
@@ -240,12 +248,14 @@ export class PayrollController {
 
   @Post('adjustments/:id/approve')
   @Permissions('payroll.approve')
+  @Roles('org_admin')
   approvePayrollAdjustment(@Req() req: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string, @Body() dto: ReviewPayrollAdjustmentDto) {
     return this.service.reviewPayrollAdjustment(req.user as JwtPayload, id, true, dto);
   }
 
   @Post('adjustments/:id/reject')
   @Permissions('payroll.approve')
+  @Roles('org_admin')
   rejectPayrollAdjustment(@Req() req: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string, @Body() dto: ReviewPayrollAdjustmentDto) {
     return this.service.reviewPayrollAdjustment(req.user as JwtPayload, id, false, dto);
   }

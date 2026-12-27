@@ -76,6 +76,59 @@ test('a successful mutation invalidates cached reference responses', async () =>
   }
 });
 
+test('create, update and delete mutations all invalidate only after success', async () => {
+  const originalFetch = globalThis.fetch;
+  let calls = 0;
+  let mutationStatus = 204;
+  globalThis.fetch = async (_url, init) => {
+    if (init?.method && init.method !== 'GET') return new Response(null, { status: mutationStatus });
+    calls += 1;
+    return Response.json([{ call: calls }]);
+  };
+  try {
+    setApiCacheScope('user-a:org-a:org_admin:employees.view');
+    await apiFetch('/employees/departments');
+    mutationStatus = 409;
+    await apiFetch('/employees/departments', { method: 'POST' });
+    await apiFetch('/employees/departments');
+    assert.equal(calls, 1, 'failed create keeps the valid reference response');
+    for (const method of ['POST', 'PATCH', 'DELETE']) {
+      mutationStatus = 204;
+      await apiFetch('/employees/departments', { method });
+      await apiFetch('/employees/departments');
+    }
+    assert.equal(calls, 4);
+  } finally {
+    globalThis.fetch = originalFetch;
+    invalidateAuthRequests();
+  }
+});
+
+test('a reference GET started before a successful mutation is re-read before returning', async () => {
+  const originalFetch = globalThis.fetch;
+  const staleResponse = deferred();
+  let getCalls = 0;
+  globalThis.fetch = async (_url, init) => {
+    if (init?.method === 'PATCH') return new Response(null, { status: 204 });
+    getCalls += 1;
+    if (getCalls === 1) return staleResponse.promise;
+    return Response.json([{ id: 'fresh' }]);
+  };
+  try {
+    setApiCacheScope('user-a:org-a:org_admin:employees.view');
+    const oldRead = apiFetch('/employees/departments');
+    await waitFor(() => getCalls === 1);
+    await apiFetch('/employees/departments', { method: 'PATCH' });
+    staleResponse.resolve(Response.json([{ id: 'stale' }]));
+    assert.deepEqual(await (await oldRead).json(), [{ id: 'fresh' }]);
+    assert.deepEqual(await (await apiFetch('/employees/departments')).json(), [{ id: 'fresh' }]);
+    assert.equal(getCalls, 2);
+  } finally {
+    globalThis.fetch = originalFetch;
+    invalidateAuthRequests();
+  }
+});
+
 test('concurrent session checks share one /auth/me request', async () => {
   const originalFetch = globalThis.fetch;
   const meResponse = deferred();

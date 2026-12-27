@@ -9,6 +9,20 @@ function responseMessage(body: unknown): string | undefined {
   return undefined;
 }
 
+export class ApiResponseError extends Error {
+  readonly status: number;
+  readonly code?: string;
+  readonly details?: unknown;
+
+  constructor(message: string, status: number, code?: string, details?: unknown) {
+    super(message);
+    this.name = 'ApiResponseError';
+    this.status = status;
+    this.code = code;
+    this.details = details;
+  }
+}
+
 /** Read API JSON without allowing an HTML proxy/error page to crash callers. */
 export async function readJsonResponse<T = unknown>(response: Response, fallback: string): Promise<T> {
   const contentType = response.headers.get('content-type')?.toLowerCase() ?? '';
@@ -31,7 +45,13 @@ export async function readJsonResponse<T = unknown>(response: Response, fallback
   }
 
   if (!response.ok) {
-    throw new Error(responseMessage(body) ?? `${fallback} (status ${response.status})`);
+    const errorBody = body && typeof body === 'object' ? body as Record<string, unknown> : {};
+    throw new ApiResponseError(
+      responseMessage(body) ?? `${fallback} (status ${response.status})`,
+      response.status,
+      typeof errorBody.code === 'string' ? errorBody.code : undefined,
+      errorBody.details,
+    );
   }
   if (body === undefined) throw new Error(`The API returned an empty or invalid response (status ${response.status}).`);
   return body as T;

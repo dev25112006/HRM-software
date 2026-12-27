@@ -8,6 +8,7 @@ import {
   Query,
   ParseUUIDPipe,
   Req,
+  UseGuards,
   UseInterceptors,
   UploadedFile,
   Delete,
@@ -26,6 +27,8 @@ import { UpdateOwnProfileDto } from './dto/update-own-profile.dto';
 import { CreateBranchDto, CreateDesignationDto, UpdateBranchDto } from './dto/employee-profile-details.dto';
 import { CreateEmployeeProfileOptionDto } from './dto/employee-profile-option.dto';
 import { Permissions } from '../auth/decorators/permissions.decorator';
+import { Roles } from '../auth/roles.decorator';
+import { RolesGuard } from '../auth/roles.guard';
 
 @Controller('employees')
 export class EmployeesController {
@@ -41,6 +44,14 @@ export class EmployeesController {
   @Permissions('employees.view')
   getStats(@Req() req: AuthenticatedRequest) {
     return this.service.getStats(req.user as JwtPayload);
+  }
+
+  @Get('data-quality')
+  @Permissions('employees.view')
+  @Roles('org_admin', 'hr_manager')
+  @UseGuards(RolesGuard)
+  getDataQualityReport(@Req() req: AuthenticatedRequest) {
+    return this.service.getDataQualityReport(req.user as JwtPayload);
   }
 
   // The service binds this lookup to the authenticated user and organization;

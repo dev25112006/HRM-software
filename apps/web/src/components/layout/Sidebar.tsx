@@ -10,6 +10,7 @@ import { useLocale } from '@/components/providers/LocaleProvider';
 import { useTheme } from '@/app/theme-provider';
 import { apiFetch } from '@/lib/http';
 import { isActiveNavigationPath } from '@/lib/navigation-state';
+import { canOpenApplicationRoute } from '@/lib/route-access';
 import { ClipboardCheck, Building2, GraduationCap, LifeBuoy, Laptop, Briefcase } from 'lucide-react';
 import {
   IconDashboard,
@@ -127,7 +128,7 @@ export function Sidebar({
     || (item.href === '/lifecycle' && user?.permissions.some((permission) => ['lifecycle.view', 'lifecycle.self', 'lifecycle.approve.manager', 'lifecycle.approve.hr', 'lifecycle.offboarding.initiate', 'lifecycle.manage', 'lifecycle.tasks.manage', 'lifecycle.templates.manage'].includes(permission)))
     || (item.href === '/reports' && user?.role === 'platform_admin' && user.permissions.includes('platform.tenants.view'))
     || (item.href === '/company' && user?.role === 'org_admin');
-  const visibleSettingsNavigation = settingsNav.filter((item) => (!item.module || entitled(item.module)) && hasNavigationPermission(item));
+  const visibleSettingsNavigation = settingsNav.filter((item) => (!item.module || entitled(item.module)) && hasNavigationPermission(item) && canOpenApplicationRoute(item.href, user?.role, user?.permissions ?? []));
   const roleNavigation = user?.role === 'employee'
     ? employeePrimaryNav.filter((item) => hasNavigationPermission(item) && (item.href !== '/lifecycle' || (lifecycleEnabled && user.permissions.includes('lifecycle.self'))) && (item.href !== '/engagement' || engagementEnabled) && (!item.module || entitled(item.module)))
       : [...mainNav.filter((item) => (item.href !== '/lifecycle' || lifecycleEnabled) && (item.href !== '/engagement' || engagementEnabled) && hasNavigationPermission(item) && (!item.module || item.href === '/policies' || entitled(item.module))),
@@ -263,7 +264,7 @@ export function Sidebar({
                   </span>
                   <div className={`min-w-0 flex-1 ${collapsed ? 'md:hidden' : ''}`}>
                         <p className="truncate text-sm font-medium text-white">{displayName ?? 'Not signed in'}</p>
-                        <p className="truncate text-xs text-slate-400">{user?.role ?? 'Guest'}</p>
+                        <p className="truncate text-xs text-slate-400">{loading ? ' ' : user?.role ?? 'Guest'}</p>
                   </div>
                   </>
                 );

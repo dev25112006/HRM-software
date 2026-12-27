@@ -87,6 +87,7 @@ describe('EmployeesService', () => {
         count: jest.fn(),
         delete: jest.fn().mockResolvedValue({}),
       },
+      employeeSalaryAssignment: { findMany: jest.fn().mockResolvedValue([]) },
       employeeProfileDetails: {
         create: jest.fn().mockImplementation(({ data }: any) => Promise.resolve({ id: 'details-1', ...data })),
         findUnique: jest.fn().mockResolvedValue(null),
@@ -155,6 +156,25 @@ describe('EmployeesService', () => {
   it('lists detailed location records only for the authenticated organization management route', async () => {
     await expect(service.listBranchDetails(user)).resolves.toEqual([]);
     expect(prisma.branch.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: { organizationId: 'org-1', deletedAt: null }, select: expect.objectContaining({ address: true, email: true }) }));
+  });
+
+  it('builds a tenant-scoped, read-only data-quality report without returning contact details', async () => {
+    prisma.employeeProfile.findMany.mockResolvedValueOnce([{
+      id: 'profile-1', employeeId: 'EMP-0001', hireDate: new Date('2024-01-01T00:00:00.000Z'), employmentStatus: 'ACTIVE', deletedAt: null,
+      departmentId: 'department-1', department: { id: 'department-1', organizationId: 'org-1' }, managerId: null, profileDetails: { exitDate: null },
+      user: { email: 'employee@example.test', phone: '+91 99999 88888' },
+    }]);
+    prisma.employeeSalaryAssignment.findMany.mockResolvedValueOnce([]);
+
+    const report = await service.getDataQualityReport(user);
+
+    expect(prisma.employeeProfile.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: { organizationId: 'org-1' } }));
+    expect(prisma.employeeSalaryAssignment.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: { organizationId: 'org-1' } }));
+    expect(report).toMatchObject({ dryRun: true, tenantId: 'org-1', employeeCount: 1, issueCount: 0, issues: [] });
+    expect(JSON.stringify(report)).not.toContain('employee@example.test');
+    expect(JSON.stringify(report)).not.toContain('+91 99999 88888');
+    expect(prisma.employeeProfile.create).not.toHaveBeenCalled();
+    expect(prisma.employeeProfile.update).not.toHaveBeenCalled();
   });
 
   afterEach(() => jest.restoreAllMocks());

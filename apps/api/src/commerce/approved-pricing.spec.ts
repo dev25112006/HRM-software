@@ -53,9 +53,15 @@ describe('approved per-employee pricing', () => {
     expect(calculateProratedMonthlyCharge(35_900, 1, 12, start, end, new Date('2026-12-31T12:00:00Z')).amountMinor).toBe(590);
   });
 
-  it('rejects fewer than 10 employees and unsupported international half-year cycle', () => {
-    for (const employees of [0, 1]) expect(() => calculateApprovedTotal('essential', 'IN', 'YEARLY', employees)).toThrow('MINIMUM_EMPLOYEE_COUNT_IS_10');
-    expect(() => calculateApprovedTotal('essential', 'IN', 'YEARLY', 9)).toThrow('MINIMUM_EMPLOYEE_COUNT_IS_10');
+  it.each([[0, 10], [1, 10], [9, 10], [10, 10], [11, 11]] as const)('bills max(10, active employees): %s active -> %s billable', (activeEmployees, billableEmployees) => {
+    const total = calculateApprovedTotal('essential', 'IN', 'YEARLY', activeEmployees);
+    expect(total.activeEmployees).toBe(activeEmployees);
+    expect(total.billableEmployees).toBe(billableEmployees);
+    expect(total.amountMinor).toBe(19_900 * 12 * billableEmployees);
+  });
+
+  it('rejects invalid employee counts and unsupported international half-year cycle', () => {
+    for (const employees of [-1, 0.5, Number.NaN]) expect(() => calculateApprovedTotal('essential', 'IN', 'YEARLY', employees)).toThrow('INVALID_EMPLOYEE_COUNT');
     expect(() => getApprovedPrice('essential', 'SA', 'SIX_MONTHLY')).toThrow('UNSUPPORTED_PRICING_COMBINATION');
   });
 

@@ -8,19 +8,19 @@ import { IconUser, IconChevronDown, IconLogOut, IconMail } from '@/components/ui
 import { Avatar } from '@/components/ui/Avatar';
 import { useLocale } from '@/components/providers/LocaleProvider';
 
-export function ProfileMenu({ user, onLogout }: { user?: AuthUser | null; onLogout?: () => void }) {
+export function ProfileMenu({ user, loading = false, onLogout }: { user?: AuthUser | null; loading?: boolean; onLogout?: () => void }) {
   const { t, locale, availableLocales, languageSwitcherEnabled, setLocale } = useLocale();
   const [open, setOpen] = useState(false);
   const [languageError, setLanguageError] = useState('');
   const ref = useRef<HTMLDivElement>(null);
 
-  const displayName = user
+  const displayName = loading ? '' : user
     ? user.firstName
       ? `${user.firstName} ${user.lastName}`.trim()
       : user.email.split('@')[0] ?? 'Guest'
     : 'Guest';
   const email = user?.email ?? '';
-  const role = user ? user.role ?? 'Member' : 'Guest';
+  const role = loading ? '' : user ? user.role ?? 'Member' : 'Guest';
   const organization = user?.organization;
 
   useEffect(() => {
@@ -34,15 +34,9 @@ export function ProfileMenu({ user, onLogout }: { user?: AuthUser | null; onLogo
     return () => document.removeEventListener('mousedown', handler);
   }, [open]);
 
-  const initials = displayName
-    .split(' ')
-    .map((part) => part.charAt(0))
-    .join('')
-    .slice(0, 2)
-    .toUpperCase();
-
   return (
     <div className="relative" ref={ref} aria-label="User profile">
+      {loading ? <div aria-busy="true" aria-label="Loading account" className="flex h-10 items-center gap-2 px-1.5"><span className="h-8 w-8 animate-pulse rounded-full bg-muted"/><span className="hidden h-3 w-20 animate-pulse rounded bg-muted sm:block"/></div> : <>
       <button
         type="button"
         className="flex items-center gap-2 rounded-lg px-1.5 py-1 text-sm text-foreground transition-colors hover:bg-muted focus-visible:ring-2 focus-visible:ring-primary/40"
@@ -102,6 +96,7 @@ export function ProfileMenu({ user, onLogout }: { user?: AuthUser | null; onLogo
           </div>
         </div>
       )}
+      </>}
     </div>
   );
 }

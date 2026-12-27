@@ -21,12 +21,14 @@ const API = process.env.NEXT_PUBLIC_API_BASE_URL?.replace(/\/$/, '') ?? 'http://
 export function Topbar({
   onMenuClick,
   user,
+  authLoading = false,
   onLogout,
   lifecycleEnabled = false,
   engagementEnabled = false,
 }: {
   onMenuClick: () => void;
   user?: AuthUser | null;
+  authLoading?: boolean;
   onLogout?: () => void;
   lifecycleEnabled?: boolean;
   engagementEnabled?: boolean;
@@ -159,7 +161,7 @@ export function Topbar({
             error={notificationError}
             loading={notificationsLoading}
           />
-          <ProfileMenu user={user} onLogout={onLogout} />
+          <ProfileMenu user={user} loading={authLoading && !user} onLogout={onLogout} />
         </div>
       </header>
       <GlobalSearch open={searchOpen} onClose={() => setSearchOpen(false)} user={user} lifecycleEnabled={lifecycleEnabled} engagementEnabled={engagementEnabled} />

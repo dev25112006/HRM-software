@@ -19,7 +19,7 @@ export function canOpenApplicationRoute(pathname: string, role: ApplicationRole,
   if (/^\/employees\/[^/]+\/edit\/?$/.test(pathname)) return organizationManager(role) && permissions.includes('employees.update');
   if (pathname === '/employees' || pathname.startsWith('/employees/')) return hasAny(permissions, ['employees.view', 'employees.create', 'employees.update', 'employees.deactivate']);
   if (pathname === '/subscription' || pathname.startsWith('/subscription/')) return hasAny(permissions, ['subscriptions.view', 'subscriptions.billing.manage']);
-  if (pathname === '/settings') return role === 'org_admin' || role === 'hr_manager' || hasAny(permissions, ['settings.organization.view', 'settings.hr.manage', 'roles.manage', 'settings.roles.manage']);
+  if (pathname === '/settings') return role !== 'employee' && (role === 'org_admin' || role === 'hr_manager' || hasAny(permissions, ['settings.organization.view', 'settings.hr.manage', 'roles.manage', 'settings.roles.manage']));
   if (pathname === '/profile' || pathname.startsWith('/profile/')) return Boolean(role);
 
   if (pathname === '/hub' || pathname.startsWith('/hub/') || pathname === '/company' || pathname.startsWith('/company/')) return role === 'org_admin' || hasAny(permissions, ['policies.manage', 'policies.view', 'policies.employee.view', 'policies.acknowledge', 'documents.view', 'documents.self', 'documents.upload', 'platform.documents.view', 'engagement.view', 'engagement.manage']);

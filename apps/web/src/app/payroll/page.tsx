@@ -1,8 +1,8 @@
 'use client';
 
-import { FormEvent, useCallback, useEffect, useMemo, useReducer, useState } from 'react';
+import { FormEvent, useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import { apiFetch } from '@/lib/http';
-import { readJsonResponse } from '@/lib/http-response';
+import { ApiResponseError, readJsonResponse } from '@/lib/http-response';
 import { fetchMe } from '@/lib/auth';
 import { COMMON_CURRENCIES, currencyLabel, formatCurrency } from '@/lib/currency';
 import { localDateInputValue, localMonthInputValue } from '@/lib/date-input';
@@ -92,6 +92,12 @@ interface PayrollPreview {
   mutating: false;
 }
 interface PayrollLoadIssue { resource: string; message: string; }
+interface SalaryAssignmentConflict {
+  id?: string;
+  effectiveFrom?: string;
+  effectiveTo?: string | null;
+  salaryStructureName?: string;
+}
 
 function formatPayrollDate(value: string) {
   const dateOnly = value.slice(0, 10);
@@ -173,6 +179,10 @@ export default function PayrollPage() {
   const [periodPaymentReport, setPeriodPaymentReport] = useState<PeriodPaymentReport | null>(null);
   const [paymentStatusFilter, setPaymentStatusFilter] = useState('ALL');
   const [endingAssignment, setEndingAssignment] = useState<Assignment | null>(null);
+  const [salaryConflict, setSalaryConflict] = useState<SalaryAssignmentConflict | null>(null);
+  const salaryConflictCloseRef = useRef<HTMLButtonElement>(null);
+  const salaryConflictDialogRef = useRef<HTMLElement>(null);
+  const salaryConflictReturnFocusRef = useRef<HTMLElement | null>(null);
   const [assignmentEndDate, setAssignmentEndDate] = useState('');
   const [reversingPaymentId, setReversingPaymentId] = useState('');
   const [paymentReversalReason, setPaymentReversalReason] = useState('');
@@ -444,10 +454,41 @@ export default function PayrollPage() {
       success();
       await load();
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : 'Payroll request failed.');
+      if (reason instanceof ApiResponseError && reason.code === 'SALARY_ASSIGNMENT_DATE_OVERLAP') {
+        salaryConflictReturnFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+        const details = reason.details && typeof reason.details === 'object' ? reason.details as Record<string, unknown> : {};
+        const assignment = details.conflictingAssignment && typeof details.conflictingAssignment === 'object' ? details.conflictingAssignment as Record<string, unknown> : {};
+        setSalaryConflict({
+          id: typeof assignment.id === 'string' ? assignment.id : undefined,
+          effectiveFrom: typeof assignment.effectiveFrom === 'string' ? assignment.effectiveFrom : undefined,
+          effectiveTo: typeof assignment.effectiveTo === 'string' ? assignment.effectiveTo : null,
+          salaryStructureName: typeof assignment.salaryStructureName === 'string' ? assignment.salaryStructureName : undefined,
+        });
+      } else setError(reason instanceof Error ? reason.message : 'Payroll request failed.');
     } finally {
       setBusy(false);
     }
+  }
+
+  useEffect(() => {
+    if (!salaryConflict) return;
+    salaryConflictCloseRef.current?.focus();
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') { closeSalaryConflict(); return; }
+      if (event.key !== 'Tab' || !salaryConflictDialogRef.current) return;
+      const focusable = [...salaryConflictDialogRef.current.querySelectorAll<HTMLElement>('button:not([disabled]), a[href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])')];
+      if (focusable.length === 0) { event.preventDefault(); return; }
+      const first = focusable[0]!; const last = focusable[focusable.length - 1]!;
+      if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
+      else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [salaryConflict]);
+
+  function closeSalaryConflict() {
+    setSalaryConflict(null);
+    requestAnimationFrame(() => salaryConflictReturnFocusRef.current?.focus());
   }
 
   async function createStructure(event: FormEvent<HTMLFormElement>) {
@@ -1126,6 +1167,7 @@ export default function PayrollPage() {
           </div>; })() : <p className="p-6 text-sm text-muted-foreground">Salary details unavailable.</p>}
         </section>
       </div>}
+      {salaryConflict && <div className="fixed inset-0 z-[60] flex items-center justify-center overflow-y-auto bg-black/60 p-4" onMouseDown={(event) => { if (event.target === event.currentTarget) closeSalaryConflict(); }}><section ref={salaryConflictDialogRef} tabIndex={-1} role="alertdialog" aria-modal="true" aria-labelledby="salary-overlap-title" aria-describedby="salary-overlap-description" className="my-auto w-full max-w-lg space-y-4 rounded-xl border border-border bg-card p-5 shadow-2xl"><div><p className="text-xs font-semibold uppercase tracking-widest text-amber-700">Date conflict</p><h2 id="salary-overlap-title" className="mt-1 text-lg font-semibold">Salary assignment overlaps</h2><p id="salary-overlap-description" className="mt-2 text-sm text-muted-foreground">This employee already has a salary assignment during the effective period you selected. No new assignment was saved.</p></div><dl className="grid gap-2 rounded-lg border border-border bg-muted/30 p-3 text-sm sm:grid-cols-2"><div><dt className="text-xs text-muted-foreground">Existing structure</dt><dd className="font-medium">{salaryConflict.salaryStructureName ?? 'Salary structure details unavailable'}</dd></div><div><dt className="text-xs text-muted-foreground">Existing dates</dt><dd className="font-medium">{salaryConflict.effectiveFrom ? formatPayrollDate(salaryConflict.effectiveFrom) : 'Start unavailable'} – {salaryConflict.effectiveTo ? formatPayrollDate(salaryConflict.effectiveTo) : 'Open-ended'}</dd></div>{salaryConflict.id && <div className="sm:col-span-2"><dt className="text-xs text-muted-foreground">Assignment reference</dt><dd className="font-mono text-xs">{salaryConflict.id}</dd></div>}</dl><p className="text-sm text-muted-foreground">Choose a start date after the existing assignment ends, or end the existing assignment on the day before the replacement starts. Adjacent date ranges are allowed.</p><div className="flex justify-end"><button ref={salaryConflictCloseRef} type="button" onClick={closeSalaryConflict} className="rounded-md bg-primary px-4 py-2 text-sm font-semibold text-primary-foreground">Review dates</button></div></section></div>}
       {reversingPaymentId && <div role="dialog" aria-modal="true" aria-labelledby="reverse-payment-title" className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"><form onSubmit={reversePayment} className="w-full max-w-md space-y-4 rounded-xl border border-border bg-card p-5 shadow-xl"><div><h2 id="reverse-payment-title" className="text-lg font-semibold">Reverse payment record</h2><p className="mt-1 text-sm text-muted-foreground">This corrects the payment ledger only. It does not initiate or reverse a bank transfer.</p></div><label className="grid gap-1 text-sm font-medium">Reason<textarea required minLength={3} maxLength={500} value={paymentReversalReason} onChange={(event) => setPaymentReversalReason(event.target.value)} className="min-h-24 rounded-md border border-border bg-background px-3 py-2"/></label>{error && <p role="alert" className="text-sm text-danger">{error}</p>}<div className="flex justify-end gap-2"><button type="button" disabled={busy} onClick={() => { setReversingPaymentId(String()); setError(String()); }} className="rounded-md border border-border px-3 py-2 text-sm disabled:opacity-50">Cancel</button><button type="submit" disabled={busy || paymentReversalReason.trim().length < 3} className="rounded-md bg-danger px-3 py-2 text-sm font-semibold text-white disabled:opacity-50">{busy ? 'Saving…' : 'Reverse payment record'}</button></div></form></div>}      {endingAssignment && <div role="dialog" aria-modal="true" aria-labelledby="end-assignment-title" className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"><form onSubmit={endAssignment} className="w-full max-w-md space-y-4 rounded-xl border border-border bg-card p-5 shadow-xl"><div><h2 id="end-assignment-title" className="text-lg font-semibold">End salary assignment</h2><p className="mt-1 text-sm text-muted-foreground">{endingAssignment.employeeProfile.employeeId} · {endingAssignment.employeeProfile.user.firstName} {endingAssignment.employeeProfile.user.lastName}</p><p className="text-xs text-muted-foreground">The selected date remains part of this assignment.</p></div><label className="grid gap-1 text-sm font-medium">Last effective date<input required type="date" min={endingAssignment.effectiveFrom.slice(0, 10)} value={assignmentEndDate} onChange={(event) => setAssignmentEndDate(event.target.value)} className="h-10 rounded-md border border-border bg-background px-3"/></label>{error && <p role="alert" className="text-sm text-danger">{error}</p>}<div className="flex justify-end gap-2"><button type="button" disabled={busy} onClick={() => { setEndingAssignment(null); setError(''); }} className="rounded-md border border-border px-3 py-2 text-sm disabled:opacity-50">Cancel</button><button type="submit" disabled={busy || !assignmentEndDate} className="rounded-md bg-primary px-3 py-2 text-sm font-semibold text-primary-foreground disabled:opacity-50">{busy ? 'Saving…' : 'Save end date'}</button></div></form></div>}
       {previewRecord && <div role="dialog" aria-modal="true" aria-labelledby="payslip-title" className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-black/60 p-3 print:static print:block print:bg-white print:p-0"><section className="my-auto max-h-[95vh] w-full max-w-5xl overflow-y-auto rounded-xl bg-white text-slate-900 shadow-2xl print:max-h-none print:max-w-none print:overflow-visible print:rounded-none print:shadow-none"><div className="flex justify-end gap-2 border-b border-slate-200 p-3 print:hidden"><button type="button" onClick={() => void downloadPayslip(previewRecord.id).catch((reason) => setError(reason instanceof Error ? reason.message : 'Payslip download failed.'))} className="rounded-md bg-primary px-4 py-2 text-sm font-semibold text-primary-foreground">Download PDF</button><button type="button" onClick={() => window.print()} className="rounded-md border border-slate-300 px-4 py-2 text-sm">Print Payslip</button><button type="button" onClick={() => setPreviewRecord(null)} className="rounded-md border border-slate-300 px-4 py-2 text-sm">Close</button></div><div className="p-7 sm:p-10"><header className="flex items-start justify-between border-b border-slate-200 pb-5"><div className="flex items-center gap-3">{organizationProfile.companyLogoRef && <PrivateImage src="/settings/organization/logo" alt="Company logo" className="h-12 w-12 object-contain"/>}<div><h2 id="payslip-title" className="text-2xl font-bold">{organizationProfile.companyName ?? 'Organization'}</h2><p className="mt-1 whitespace-pre-line text-sm text-slate-500">{organizationProfile.companyAddress ?? ''}</p><p className="text-sm text-slate-500">{organizationProfile.companyEmail ?? ''} {organizationProfile.companyPhone ?? ''}</p></div></div><div className="text-right text-sm"><p className="font-semibold">Payslip #{previewRecord.id.slice(-8).toUpperCase()}</p><p>{new Intl.DateTimeFormat(undefined, { month: 'long', year: 'numeric', timeZone: 'UTC' }).format(new Date(previewRecord.payrollPeriod.startDate))}</p><p className="mt-1 text-xs text-slate-500">{previewRecord.payrollPeriod.status} - {formatPayrollDate(previewRecord.payrollPeriod.startDate)} to {formatPayrollDate(previewRecord.payrollPeriod.endDate)}</p></div></header>
           {(() => { const employee = employees.find((item) => item.id === previewRecord.employeeProfile?.id); const earnings = previewRecord.calculationDetails?.components?.filter((item) => item.type === 'EARNING') ?? []; const deductions = previewRecord.calculationDetails?.components?.filter((item) => item.type === 'DEDUCTION') ?? []; return <><div className="grid gap-6 border-b border-slate-200 py-6 sm:grid-cols-2"><div><p className="text-xs font-semibold uppercase tracking-wider text-slate-500">From</p><p className="mt-2 font-semibold">{organizationProfile.companyName ?? 'Organization'}</p><p className="whitespace-pre-line text-sm text-slate-500">{organizationProfile.companyAddress ?? ''}</p><p className="text-sm text-slate-500">{organizationProfile.companyEmail ?? ''}</p><p className="text-sm text-slate-500">{organizationProfile.companyPhone ?? ''}</p></div><div><p className="text-xs font-semibold uppercase tracking-wider text-slate-500">To</p><p className="mt-2 font-semibold">{previewRecord.employeeProfile?.user.firstName} {previewRecord.employeeProfile?.user.lastName}</p><p className="text-sm text-slate-500">{employee?.designation?.name ?? 'Employee'} - {previewRecord.employeeProfile?.employeeId}</p><p className="text-sm text-slate-500">{employee?.user.email ?? previewRecord.employeeProfile?.user.email ?? ''}</p><p className="text-sm text-slate-500">{employee?.user.phone ?? ''}</p></div></div><h3 className="py-5 text-center text-lg font-semibold">Payslip for the selected payroll period</h3><div className="grid gap-5 md:grid-cols-2"><div className="overflow-hidden rounded-lg border border-slate-200"><h4 className="bg-slate-50 px-4 py-3 font-semibold">Earnings</h4>{earnings.map((item, index) => <div key={`${item.code}-${index}`} className="flex justify-between border-t border-slate-200 px-4 py-3 text-sm"><span>{item.code}</span><span>{formatCurrency(item.amount, previewRecord.currency)}</span></div>)}<div className="flex justify-between border-t border-slate-200 px-4 py-3 font-semibold"><span>Total Earnings</span><span>{formatCurrency(previewRecord.grossEarnings, previewRecord.currency)}</span></div></div><div className="overflow-hidden rounded-lg border border-slate-200"><h4 className="bg-slate-50 px-4 py-3 font-semibold">Deductions</h4>{deductions.map((item, index) => <div key={`${item.code}-${index}`} className="flex justify-between border-t border-slate-200 px-4 py-3 text-sm"><span>{item.code}</span><span>{formatCurrency(item.amount, previewRecord.currency)}</span></div>)}<div className="flex justify-between border-t border-slate-200 px-4 py-3 font-semibold"><span>Total Deductions</span><span>{formatCurrency(previewRecord.totalDeductions, previewRecord.currency)}</span></div></div></div><div className="mt-6 flex flex-wrap justify-between gap-3 rounded-lg bg-slate-50 p-4"><span>Total earnings: <strong>{formatCurrency(previewRecord.grossEarnings, previewRecord.currency)}</strong></span><span>Total deductions: <strong>{formatCurrency(previewRecord.totalDeductions, previewRecord.currency)}</strong></span><span>Net payable: <strong>{formatCurrency(previewRecord.netPay, previewRecord.currency)}</strong></span></div></>; })()}</div></section></div>}

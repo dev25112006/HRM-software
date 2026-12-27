@@ -288,7 +288,7 @@ export class EmployeeExperienceService {
 
   async manageAssets(user: JwtPayload) {
     this.permission(user, 'assets.manage'); const orgId = this.organization(user);
-    return this.query(this.prisma, Prisma.sql`SELECT a."id", a."name", a."category", a."tagNumber", a."serialNumber", a."condition", a."status", x."employeeProfileId", ep."employeeId", u."firstName", u."lastName", x."assignedAt" FROM "HrAsset" a LEFT JOIN "HrAssetAssignment" x ON x."assetId" = a."id" AND x."organizationId" = a."organizationId" AND x."status" = 'ASSIGNED' LEFT JOIN "EmployeeProfile" ep ON ep."id" = x."employeeProfileId" AND ep."organizationId" = x."organizationId" LEFT JOIN "User" u ON u."id" = ep."userId" WHERE a."organizationId" = ${orgId} ORDER BY a."status", a."category", a."name"`);
+    return this.query(this.prisma, Prisma.sql`SELECT a."id", a."name", a."category", a."tagNumber", a."serialNumber", a."condition", a."status", x."employeeProfileId", ep."employeeId", u."firstName", u."lastName", x."assignedAt" FROM "HrAsset" a LEFT JOIN LATERAL (SELECT assignment."employeeProfileId", assignment."assignedAt" FROM "HrAssetAssignment" assignment WHERE assignment."assetId" = a."id" AND assignment."organizationId" = a."organizationId" AND assignment."status" = 'ASSIGNED' ORDER BY assignment."assignedAt" DESC, assignment."id" DESC LIMIT 1) x ON TRUE LEFT JOIN "EmployeeProfile" ep ON ep."id" = x."employeeProfileId" AND ep."organizationId" = a."organizationId" LEFT JOIN "User" u ON u."id" = ep."userId" WHERE a."organizationId" = ${orgId} ORDER BY a."status", a."category", a."name"`);
   }
 
   async assetEmployeeOptions(user: JwtPayload) {

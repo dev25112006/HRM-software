@@ -344,7 +344,7 @@ export class CommerceService implements OnModuleInit, OnModuleDestroy {
     if (!/^[A-Z]{2}$/.test(country) || country !== 'IN') throw new BadRequestException('PAYU_CHECKOUT_SUPPORTS_CONFIRMED_INDIA_BILLING_ONLY');
     if (input.billingCycle === 'SIX_MONTHLY' && region !== 'IN') throw new BadRequestException('INTERNATIONAL_BILLING_IS_ANNUAL_ONLY');
     let total: ReturnType<typeof calculateApprovedTotal>;
-    try { total = calculateApprovedTotal(input.plan, region, input.billingCycle, Math.max(10, input.employeeCount)); }
+    try { total = calculateApprovedTotal(input.plan, region, input.billingCycle, input.employeeCount); }
     catch (error) { throw new BadRequestException(error instanceof Error ? error.message : 'INVALID_APPROVED_PRICING_SELECTION'); }
     if (input.employeeCount < 0 || !Number.isSafeInteger(input.employeeCount)) throw new BadRequestException('INVALID_EMPLOYEE_COUNT');
     if (total.currency !== 'INR') throw new BadRequestException('PAYU_SUPPORTS_INR_ONLY');

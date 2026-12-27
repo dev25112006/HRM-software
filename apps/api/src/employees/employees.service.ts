@@ -34,6 +34,7 @@ import { CreateEmployeeProfileOptionDto } from "./dto/employee-profile-option.dt
 import { CommerceService } from "../commerce/commerce.service";
 import { EmailService } from "../email/email.service";
 import { standardDepartmentLabel } from "./department-standards";
+import { buildEmployeeDataQualityReport } from "./employee-data-quality";
 
 type EmployeeProfileDetailsData = Omit<
   Prisma.EmployeeProfileDetailsUncheckedCreateInput,
@@ -1101,6 +1102,42 @@ export class EmployeesService {
     );
 
     return { total, active, onLeave, newJoiners };
+  }
+
+  async getDataQualityReport(user: JwtPayload) {
+    const organizationId = this.getOrgId(user);
+    return this.prisma.$transaction(async (tx) => {
+      const [profiles, assignments] = await Promise.all([
+        tx.employeeProfile.findMany({
+          where: { organizationId },
+          select: {
+            id: true,
+            employeeId: true,
+            hireDate: true,
+            employmentStatus: true,
+            deletedAt: true,
+            departmentId: true,
+            department: { select: { id: true, organizationId: true } },
+            managerId: true,
+            profileDetails: { select: { exitDate: true } },
+            user: { select: { email: true, phone: true } },
+          },
+        }),
+        tx.employeeSalaryAssignment.findMany({
+          where: { organizationId },
+          select: {
+            id: true,
+            organizationId: true,
+            employeeProfileId: true,
+            effectiveFrom: true,
+            effectiveTo: true,
+            salaryStructureId: true,
+            salaryStructure: { select: { id: true, organizationId: true } },
+          },
+        }),
+      ]);
+      return buildEmployeeDataQualityReport(organizationId, profiles, assignments);
+    });
   }
 
   async create(user: JwtPayload, dto: CreateEmployeeDto, requestId?: string) {

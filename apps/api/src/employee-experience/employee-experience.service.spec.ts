@@ -19,6 +19,15 @@ describe('EmployeeExperienceService authorization and tenant scope', () => {
     expect(prisma.$queryRaw).not.toHaveBeenCalled();
   });
 
+  it('returns at most one inventory row per asset when assignment history has duplicate active rows', async () => {
+    const manager = { ...employee, role: 'org_admin', permissions: ['assets.manage'] };
+    await expect(service.manageAssets(manager)).resolves.toEqual([]);
+    const query = prisma.$queryRaw.mock.calls[0][0] as Prisma.Sql;
+    expect(query.sql).toContain('LEFT JOIN LATERAL');
+    expect(query.sql).toContain('ORDER BY assignment."assignedAt" DESC, assignment."id" DESC LIMIT 1');
+    expect(query.sql).toContain('a."organizationId"');
+  });
+
   it('scopes employee assets and requests to the authenticated profile and organization', async () => {
     prisma.$queryRaw
       .mockResolvedValueOnce([{ id: 'profile-a' }])

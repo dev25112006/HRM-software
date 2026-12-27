@@ -36,11 +36,12 @@ export function getApprovedPrice(plan: PricingPlan, region: PricingRegion, cycle
 }
 
 export function calculateApprovedTotal(plan: PricingPlan, region: PricingRegion, cycle: PricingCycle, employees: number) {
-  if (!Number.isSafeInteger(employees) || employees < MINIMUM_EMPLOYEES) throw new Error('MINIMUM_EMPLOYEE_COUNT_IS_10');
+  if (!Number.isSafeInteger(employees) || employees < 0) throw new Error('INVALID_EMPLOYEE_COUNT');
   const price = getApprovedPrice(plan, region, cycle);
-  const amountMinor = BigInt(price.monthlyMinor) * BigInt(price.months) * BigInt(employees);
+  const billableEmployees = Math.max(MINIMUM_EMPLOYEES, employees);
+  const amountMinor = BigInt(price.monthlyMinor) * BigInt(price.months) * BigInt(billableEmployees);
   if (amountMinor > BigInt(Number.MAX_SAFE_INTEGER)) throw new Error('PRICE_EXCEEDS_SAFE_INTEGER');
-  return { ...price, employees, amountMinor: Number(amountMinor) };
+  return { ...price, activeEmployees: employees, billableEmployees, employees: billableEmployees, amountMinor: Number(amountMinor) };
 }
 
 export function getApprovedAddOnPrice(plan: PricingPlan, region: PricingRegion, cycle: PricingCycle) {

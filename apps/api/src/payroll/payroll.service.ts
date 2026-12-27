@@ -481,9 +481,13 @@ export class PayrollService {
           effectiveFrom: { lte: effectiveTo ?? new Date('9999-12-31T00:00:00.000Z') },
           OR: [{ effectiveTo: null }, { effectiveTo: { gte: effectiveFrom } }],
         },
-        select: { id: true },
+        select: { id: true, effectiveFrom: true, effectiveTo: true, salaryStructure: { select: { name: true } } },
       });
-      if (overlaps) throw new ConflictException({ code: 'SALARY_ASSIGNMENT_DATE_OVERLAP', message: 'This employee already has a salary assignment covering part of the selected effective period. Choose a non-overlapping date range.' });
+      if (overlaps) throw new ConflictException({
+        code: 'SALARY_ASSIGNMENT_DATE_OVERLAP',
+        message: 'This employee already has a salary assignment covering part of the selected effective period. Choose a non-overlapping date range.',
+        details: { conflictingAssignment: { id: overlaps.id, effectiveFrom: overlaps.effectiveFrom, effectiveTo: overlaps.effectiveTo, salaryStructureName: overlaps.salaryStructure.name } },
+      });
       const assignment = await tx.employeeSalaryAssignment.create({
         data: {
           organizationId,

@@ -36,6 +36,7 @@ const inFlightGetSignalIds = new WeakMap<AbortSignal, number>();
 let nextInFlightGetSignalId = 0;
 const responseCache = new Map<string, { response: Response; expiresAt: number }>();
 let apiCacheScope = 'unresolved-session';
+let apiCacheGeneration = 0;
 // Keep permission-scoped browser data shorter-lived than the authoritative
 // session cache; no sensitive employee/payroll responses are admitted here.
 const API_REFERENCE_CACHE_TTL_MS = 15_000;
@@ -53,10 +54,11 @@ export function setApiCacheScope(scope: string | null) {
   const nextScope = scope ?? 'unresolved-session';
   if (nextScope === apiCacheScope) return;
   apiCacheScope = nextScope;
-  responseCache.clear();
+  invalidateApiResponseCache();
 }
 
 export function invalidateApiResponseCache() {
+  apiCacheGeneration += 1;
   responseCache.clear();
 }
 
@@ -177,7 +179,7 @@ const NO_REFRESH_PATHS = [
 ];
 const NO_REDIRECT_PATHS = [...NO_REFRESH_PATHS, '/auth/me'];
 
-export async function apiFetch(path: string, init: RequestInit = {}, retry = true): Promise<Response> {
+export async function apiFetch(path: string, init: RequestInit = {}, retry = true, invalidationRetry = 0): Promise<Response> {
   const requestGeneration = authRequestGeneration;
   // Requests started during a login/logout must not observe the cookies between
   // the old and new identity operations.
@@ -197,6 +199,7 @@ export async function apiFetch(path: string, init: RequestInit = {}, retry = tru
     headers,
   };
   const cacheKey = `${requestGeneration}\n${apiCacheScope}\n${url}\n${request.credentials ?? 'include'}\n${[...headers.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([key, value]) => `${key}:${value}`).join('\n')}`;
+  const cacheGeneration = apiCacheGeneration;
   const cached = cacheTtl ? responseCache.get(cacheKey) : undefined;
   if (cached && cached.expiresAt > Date.now()) return cached.response.clone();
   if (cached) responseCache.delete(cacheKey);
@@ -211,7 +214,7 @@ export async function apiFetch(path: string, init: RequestInit = {}, retry = tru
   const isAuthEndpoint = NO_REFRESH_PATHS.some((prefix) => path.startsWith(prefix));
   if (res.status === 401 && !isAuthEndpoint) {
     const refreshOutcome = retry ? await refreshSession() : 'unavailable';
-    if (refreshOutcome === 'refreshed') return apiFetch(path, init, false);
+    if (refreshOutcome === 'refreshed') return apiFetch(path, init, false, invalidationRetry);
     // The refresh can finish after a login or account switch. In that case its
     // 401 belongs to the previous identity and must not clear the new cookies.
     if (refreshOutcome !== 'unauthorized' || requestGeneration !== authRequestGeneration) return res;
@@ -219,10 +222,16 @@ export async function apiFetch(path: string, init: RequestInit = {}, retry = tru
     if (cleared && !NO_REDIRECT_PATHS.some((prefix) => path.startsWith(prefix))) redirectToLogin();
   }
 
-  if (cacheTtl && res.ok && requestGeneration === authRequestGeneration) {
+  if (isGet && requestGeneration === authRequestGeneration && cacheGeneration !== apiCacheGeneration && invalidationRetry < 2 && !request.signal?.aborted) {
+    // A GET that raced a successful mutation must not publish stale list state.
+    // Re-read after the invalidation, with a small retry bound under continuous writes.
+    return apiFetch(path, init, retry, invalidationRetry + 1);
+  }
+
+  if (cacheTtl && res.ok && requestGeneration === authRequestGeneration && cacheGeneration === apiCacheGeneration) {
     responseCache.set(cacheKey, { response: res.clone(), expiresAt: Date.now() + cacheTtl });
     while (responseCache.size > 100) responseCache.delete(responseCache.keys().next().value!);
-  } else if (!isGet) {
+  } else if (!isGet && res.ok) {
     // Mutation effects cross module boundaries, so clear the small reference cache
     // conservatively until endpoint-specific invalidation contracts exist.
     invalidateApiResponseCache();

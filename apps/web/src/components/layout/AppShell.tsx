@@ -280,13 +280,13 @@ export function AppShell({
   // Logout.
   const handleLogout = useCallback(() => {
     void (async () => {
+      setUser(null);
       try {
         await apiLogout();
       } catch {
         // Clear local state even if the API request fails.
       }
 
-      setUser(null);
       router.replace('/login');
     })();
   }, [router]);
@@ -401,6 +401,7 @@ export function AppShell({
             setSidebarOpen((value) => !value)
           }
           user={user}
+          authLoading={authLoading}
           onLogout={handleLogout}
           lifecycleEnabled={lifecycleEntitlement === 'allowed'}
           engagementEnabled={engagementEntitlement === 'allowed'}

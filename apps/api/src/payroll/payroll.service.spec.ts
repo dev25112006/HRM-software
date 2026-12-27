@@ -543,7 +543,7 @@ describe('PayrollService', () => {
     const tx = {
       $queryRaw: jest.fn().mockResolvedValue([{ id: 'employee-1' }]),
       salaryStructure: { findFirst: jest.fn().mockResolvedValue({ id: 'structure-1' }) },
-      employeeSalaryAssignment: { findFirst: jest.fn().mockResolvedValue({ id: 'existing-assignment' }) },
+      employeeSalaryAssignment: { findFirst: jest.fn().mockResolvedValue({ id: 'existing-assignment', effectiveFrom: new Date('2024-02-01T00:00:00.000Z'), effectiveTo: new Date('2024-02-28T00:00:00.000Z'), salaryStructure: { name: 'Existing salary' } }) },
     };
     const prisma = { $transaction: jest.fn((callback: (client: typeof tx) => Promise<unknown>) => callback(tx)) } as unknown as PrismaService;
     const service = new PayrollService(prisma);
@@ -552,7 +552,7 @@ describe('PayrollService', () => {
       await service.assignSalaryStructure(user, { employeeProfileId: 'employee-1', salaryStructureId: 'structure-1', effectiveFrom: '2024-02-15', salaryType: 'MONTHLY', salaryAmount: '1000' } as never);
     } catch (error) { failure = error; }
     expect(failure).toBeInstanceOf(ConflictException);
-    expect((failure as ConflictException).getResponse()).toMatchObject({ code: 'SALARY_ASSIGNMENT_DATE_OVERLAP', message: expect.stringContaining('Choose a non-overlapping date range') });
+    expect((failure as ConflictException).getResponse()).toMatchObject({ code: 'SALARY_ASSIGNMENT_DATE_OVERLAP', message: expect.stringContaining('Choose a non-overlapping date range'), details: { conflictingAssignment: { id: 'existing-assignment', effectiveFrom: new Date('2024-02-01T00:00:00.000Z'), effectiveTo: new Date('2024-02-28T00:00:00.000Z'), salaryStructureName: 'Existing salary' } } });
   });
 
   it('does not silently skip an employee with no eligible employment days', async () => {
