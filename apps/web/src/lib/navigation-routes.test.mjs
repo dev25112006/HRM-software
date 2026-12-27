@@ -55,12 +55,21 @@ test('the sidebar waits for authentication but does not hide role navigation whi
   assert.match(sidebar, /navigationLoading \? \[\] : roleNavigation\.filter\(preferenceAllowed\)/);
 });
 
+test('organization setup remains reachable without taking over the dashboard', () => {
+  const appShell = readFileSync(resolve(here, '../components/layout/AppShell.tsx'), 'utf8');
+  const topbar = readFileSync(resolve(here, '../components/layout/Topbar.tsx'), 'utf8');
+  assert.doesNotMatch(appShell, /router\.replace\(['"]\/setup['"]\)/);
+  assert.match(topbar, /href="\/setup"/);
+  assert.equal(hasRoutePage(appDir, ['setup']), true);
+});
+
 test('attendance shifts stay nested and company features share one hub entry', () => {
   const sidebar = readFileSync(resolve(here, '../components/layout/Sidebar.tsx'), 'utf8');
   assert.match(sidebar, /href: '\/company', label: 'Company Hub'/);
   assert.doesNotMatch(sidebar, /href: '\/attendance\/shifts'/);
   assert.doesNotMatch(sidebar, /href: '\/policies'|href: '\/engagement'|href: '\/documents'/);
   assert.equal(hasRoutePage(appDir, ['company']), true);
+  assert.equal(hasRoutePage(appDir, ['hub']), true);
   assert.equal(hasRoutePage(appDir, ['attendance', 'shifts']), true);
   const documentRoute = readFileSync(resolve(appDir, 'documents/page.tsx'), 'utf8');
   assert.match(documentRoute, /documentSection/);

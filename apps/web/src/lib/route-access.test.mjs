@@ -17,6 +17,11 @@ test('organization roles can open routes only with the module permission', () =>
   assert.equal(canOpenApplicationRoute('/subscription', 'hr_manager', ['subscriptions.view']), true);
   assert.equal(canOpenApplicationRoute('/company', 'hr_manager', ['documents.view']), true);
   assert.equal(canOpenApplicationRoute('/company', 'hr_manager', ['reports.view']), false);
+  assert.equal(canOpenApplicationRoute('/hub', 'hr_manager', ['documents.view']), true);
+  assert.equal(canOpenApplicationRoute('/hub', 'hr_manager', ['reports.view']), false);
+  assert.equal(canOpenApplicationRoute('/hub', 'employee', ['documents.self']), true);
+  assert.equal(canOpenApplicationRoute('/hub', 'org_admin', []), true);
+  assert.equal(canOpenApplicationRoute('/hub', 'platform_admin', ['platform.documents.view']), true);
 });
 
 test('employee routes preserve self-service and reject management report sections', () => {

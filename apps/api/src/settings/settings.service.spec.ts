@@ -106,6 +106,9 @@ describe('SettingsService role boundaries', () => {
     const setup = await service.getSetupWizard('org-a', 'admin-a', 'org_admin');
     expect(setup).toMatchObject({ organizationId: 'org-a', currentStep: 3, skippedSteps: [2], complete: false, payrollEntitled: false });
     expect(setup.completedSteps).not.toContain(2);
+    expect(setup.items[1]).toMatchObject({ required: true, complete: false, href: '/settings/locations' });
+    expect(setup.items[1]?.missing.join(' ')).toContain('helpdesk routing');
+    expect(setup.items[4]).toMatchObject({ required: false, complete: true });
     expect(prisma.organization.findFirst).toHaveBeenCalledWith(expect.objectContaining({ where: { id: 'org-a', deletedAt: null } }));
   });
 

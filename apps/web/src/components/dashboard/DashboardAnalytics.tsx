@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { Component, Fragment, useEffect, useMemo, useRef, useState, type ErrorInfo } from 'react';
 import Link from 'next/link';
 import {
   Briefcase,
@@ -38,6 +38,26 @@ type ProjectTask = { id: string; title: string; status: string; priority: string
 type VendorFinancials = { purchases: { count: number; totalAmount: number }; note: string };
 type LoadState<T> = { value: T | null; error: string; loading: boolean };
 
+class DashboardWidgetBoundary extends Component<{ name: string; children: React.ReactNode }, { error: Error | null; retryKey: number }> {
+  override state = { error: null as Error | null, retryKey: 0 };
+
+  static getDerivedStateFromError(error: Error) { return { error }; }
+
+  override componentDidCatch(error: Error, info: ErrorInfo) {
+    console.error('[dashboard-widget-error]', {
+      widget: this.props.name,
+      message: error.message,
+      stack: error.stack,
+      componentStack: info.componentStack,
+    });
+  }
+
+  override render() {
+    if (this.state.error) return <div role="alert" className="flex min-h-36 flex-col items-center justify-center gap-3 rounded-lg border border-danger/30 bg-danger/5 p-4 text-center text-sm"><span>{this.props.name} could not be displayed. Other dashboard sections remain available.</span><button type="button" onClick={() => this.setState((state) => ({ error: null, retryKey: state.retryKey + 1 }))} className="rounded-md border border-border bg-card px-3 py-1.5 text-xs font-medium hover:bg-muted">Retry section</button></div>;
+    return <Fragment key={this.state.retryKey}>{this.props.children}</Fragment>;
+  }
+}
+
 const employmentStatusColors: Record<string, string> = {
   ACTIVE: 'var(--success)',
   PROBATION: 'var(--info)',
@@ -65,7 +85,7 @@ async function fetchReport<T>(path: string, query: string): Promise<T> {
 }
 
 function Card({ title, subtitle, action, children, className = '' }: { title: string; subtitle?: string; action?: React.ReactNode; children: React.ReactNode; className?: string }) {
-  return <article className={`min-w-0 overflow-hidden rounded-md border border-border bg-card shadow-[0_1px_2px_rgba(15,23,42,.12)] ${className}`}><div className="flex min-h-14 items-center justify-between gap-3 border-b border-border px-5 py-3"><div><h2 className="text-sm font-semibold">{title}</h2>{subtitle && <p className="mt-1 text-xs text-muted-foreground">{subtitle}</p>}</div>{action}</div><div className="p-5">{children}</div></article>;
+  return <article className={`min-w-0 overflow-hidden rounded-md border border-border bg-card shadow-[0_1px_2px_rgba(15,23,42,.12)] ${className}`}><div className="flex min-h-14 items-center justify-between gap-3 border-b border-border px-5 py-3"><div><h2 className="text-sm font-semibold">{title}</h2>{subtitle && <p className="mt-1 text-xs text-muted-foreground">{subtitle}</p>}</div>{action}</div><div className="p-5"><DashboardWidgetBoundary name={title}>{children}</DashboardWidgetBoundary></div></article>;
 }
 
 function ReferenceEmpty({ children }: { children: React.ReactNode }) { return <div className="flex min-h-36 items-center justify-center rounded-md border border-dashed border-border bg-muted/20 px-5 py-6 text-center text-sm text-muted-foreground">{children}</div>; }
@@ -166,17 +186,18 @@ function TrendChart({ points, area = false }: { points: Point[]; area?: boolean 
 
 function useWidget<T>(path: string, query: string, enabled = true, waiting = false) {
   const [state, setState] = useState<LoadState<T>>({ value: null, error: '', loading: enabled || waiting });
-  useEffect(() => { let active = true; if (!enabled) { setState({ value: null, error: '', loading: waiting }); return () => { active = false; }; } setState((old) => ({ ...old, loading: true, error: '' })); void fetchReport<T>(path, query).then((value) => { if (active) setState({ value, error: '', loading: false }); }).catch((cause) => { if (active) setState({ value: null, error: cause instanceof Error ? cause.message : 'Unable to load report', loading: false }); }); return () => { active = false; }; }, [path, query, enabled, waiting]);
-  return state;
+  const [attempt, setAttempt] = useState(0);
+  useEffect(() => { let active = true; if (!enabled) { setState({ value: null, error: '', loading: waiting }); return () => { active = false; }; } setState((old) => ({ ...old, loading: true, error: '' })); void fetchReport<T>(path, query).then((value) => { if (active) setState({ value, error: '', loading: false }); }).catch((cause) => { if (active) setState({ value: null, error: cause instanceof Error ? cause.message : 'Unable to load report', loading: false }); }); return () => { active = false; }; }, [path, query, enabled, waiting, attempt]);
+  return { ...state, retry: () => setAttempt((value) => value + 1) };
 }
 
 function useDeferredWidget<T>(path: string, query: string, eligible: boolean, ready: boolean) {
   return useWidget<T>(path, query, eligible && ready, eligible && !ready);
 }
 
-function WidgetContent<T>({ state, children }: { state: LoadState<T>; children: (value: T) => React.ReactNode }) {
+function WidgetContent<T>({ state, children }: { state: LoadState<T> & { retry?: () => void }; children: (value: T) => React.ReactNode }) {
   if (state.loading) return <div aria-busy="true" className="h-48 animate-pulse rounded-lg bg-muted" />;
-  if (state.error) return <div role="alert" className="flex min-h-48 flex-col items-center justify-center gap-3 rounded-lg border border-border bg-muted/50 p-4 text-center text-sm text-muted-foreground"><span>This report could not be loaded. Your other dashboard sections are still available.</span><button type="button" onClick={() => window.location.reload()} className="rounded-md border border-border bg-card px-3 py-1.5 text-xs font-medium text-foreground hover:bg-muted">Retry dashboard data</button></div>;
+  if (state.error) return <div role="alert" className="flex min-h-48 flex-col items-center justify-center gap-3 rounded-lg border border-border bg-muted/50 p-4 text-center text-sm text-muted-foreground"><span>This report could not be loaded. Your other dashboard sections are still available.</span><button type="button" onClick={state.retry} className="rounded-md border border-border bg-card px-3 py-1.5 text-xs font-medium text-foreground hover:bg-muted">Retry report</button></div>;
   return state.value ? <>{children(state.value)}</> : <EmptyChart text="No data available." />;
 }
 
