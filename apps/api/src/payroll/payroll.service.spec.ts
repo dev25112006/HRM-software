@@ -353,6 +353,12 @@ describe('PayrollService', () => {
       },
       payrollRecord: { findMany: jest.fn().mockResolvedValue([{ employeeProfileId: 'employee-1', calculationDetails: { attendanceIssues: [{ date: '2024-02-01', reason: 'MISSING_ATTENDANCE' }] } }]) },
       organization: { findUnique: jest.fn().mockResolvedValue({ settings: { timezone: 'UTC' } }) },
+      organizationPayrollStatutoryProfile: { findUnique: jest.fn().mockResolvedValue({
+        pfApplicable: false, pfApplicabilityStatus: 'NOT_APPLICABLE', pfApplicabilityReason: 'Reviewed',
+        esiApplicable: false, esiApplicabilityStatus: 'NOT_APPLICABLE', esiApplicabilityReason: 'Reviewed',
+        professionTaxApplicable: false, professionTaxApplicabilityStatus: 'NOT_APPLICABLE', professionTaxApplicabilityReason: 'Reviewed',
+        tdsApplicable: false, tdsApplicabilityStatus: 'NOT_APPLICABLE', tdsApplicabilityReason: 'Reviewed',
+      }) },
       auditLog: { create: jest.fn() },
     };
     const prisma = { $transaction: jest.fn((callback: (client: typeof tx) => Promise<unknown>) => callback(tx)) } as unknown as PrismaService;
@@ -431,6 +437,29 @@ describe('PayrollService', () => {
         timeZone: 'Asia/Kolkata',
       });
       await expect(harness.service.transitionPayrollPeriod(user, 'period-1', 'FINALIZED')).rejects.toThrow(/before the payroll period has ended/i);
+      expect(harness.getStatus()).toBe(PayrollPeriodStatus.APPROVED);
+      expect(harness.getLastTransaction()?.payrollPeriod.update).not.toHaveBeenCalled();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('blocks finalization if statutory applicability is unverified even after the period ends', async () => {
+    jest.useFakeTimers().setSystemTime(new Date('2026-12-27T12:00:00.000Z'));
+    try {
+      const harness = createConcurrencyHarness(PayrollPeriodStatus.APPROVED, {
+        periodStart: new Date('2026-11-01T00:00:00.000Z'),
+        periodEnd: new Date('2026-11-30T00:00:00.000Z'),
+        timeZone: 'Asia/Kolkata',
+        statutoryProfile: {
+          state: 'Unspecified state', taxYear: '2026-27',
+          pfApplicable: false, pfApplicabilityStatus: 'UNVERIFIED', pfApplicabilityReason: null,
+          esiApplicable: false, esiApplicabilityStatus: 'NOT_APPLICABLE', esiApplicabilityReason: 'Evidence reviewed',
+          professionTaxApplicable: false, professionTaxApplicabilityStatus: 'NOT_APPLICABLE', professionTaxApplicabilityReason: 'Evidence reviewed',
+          tdsApplicable: false, tdsApplicabilityStatus: 'NOT_APPLICABLE', tdsApplicabilityReason: 'Evidence reviewed',
+        },
+      });
+      await expect(harness.service.transitionPayrollPeriod(user, 'period-1', 'FINALIZED')).rejects.toThrow(/PF applicability is unverified/i);
       expect(harness.getStatus()).toBe(PayrollPeriodStatus.APPROVED);
       expect(harness.getLastTransaction()?.payrollPeriod.update).not.toHaveBeenCalled();
     } finally {

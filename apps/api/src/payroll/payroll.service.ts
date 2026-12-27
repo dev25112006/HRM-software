@@ -1244,6 +1244,35 @@ export class PayrollService {
         }
       }
       if (next === 'FINALIZED') {
+        const statutoryProfile = await tx.organizationPayrollStatutoryProfile.findUnique({
+          where: { organizationId },
+          select: {
+            state: true, taxYear: true,
+            pfApplicable: true, pfApplicabilityStatus: true, pfApplicabilityReason: true,
+            esiApplicable: true, esiApplicabilityStatus: true, esiApplicabilityReason: true,
+            professionTaxApplicable: true, professionTaxApplicabilityStatus: true, professionTaxApplicabilityReason: true,
+            tdsApplicable: true, tdsApplicabilityStatus: true, tdsApplicabilityReason: true,
+          },
+        });
+        const statutoryIssues: string[] = [];
+        if (!statutoryProfile) {
+          statutoryIssues.push('organization statutory applicability is not configured');
+        } else {
+          const schemes = [
+            { name: 'PF', status: profileApplicabilityStatus(statutoryProfile.pfApplicabilityStatus, statutoryProfile.pfApplicable), reason: statutoryProfile.pfApplicabilityReason },
+            { name: 'ESI', status: profileApplicabilityStatus(statutoryProfile.esiApplicabilityStatus, statutoryProfile.esiApplicable), reason: statutoryProfile.esiApplicabilityReason },
+            { name: 'PT', status: profileApplicabilityStatus(statutoryProfile.professionTaxApplicabilityStatus, statutoryProfile.professionTaxApplicable), reason: statutoryProfile.professionTaxApplicabilityReason },
+            { name: 'TDS', status: profileApplicabilityStatus(statutoryProfile.tdsApplicabilityStatus, statutoryProfile.tdsApplicable), reason: statutoryProfile.tdsApplicabilityReason },
+          ];
+          for (const scheme of schemes) {
+            if (scheme.status === PayrollApplicabilityStatus.UNVERIFIED) statutoryIssues.push(`${scheme.name} applicability is unverified`);
+            else if (scheme.status === PayrollApplicabilityStatus.APPLICABLE) statutoryIssues.push(`${scheme.name} has no verified effective-dated calculation rule`);
+            else if (!scheme.reason?.trim()) statutoryIssues.push(`${scheme.name} non-applicability has no reason`);
+          }
+        }
+        if (statutoryIssues.length) {
+          throw new ConflictException(`Payroll cannot be finalized: ${statutoryIssues.join('; ')}.`);
+        }
         const records = await tx.payrollRecord.findMany({
           where: { organizationId, payrollPeriodId: id },
           select: { employeeProfileId: true, calculationDetails: true },

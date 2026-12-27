@@ -97,6 +97,9 @@ describe('SettingsService role boundaries', () => {
 
     prisma.organizationMembership.findFirst.mockResolvedValue({ role: { key: 'org_admin', permissions: [] }, organization: { id: 'org-us', name: 'US Org', settings: { companyCountry: 'United States' } } });
     await expect(service.getOrganizationSettings('org-us', 'admin-us', 'org_admin')).resolves.toMatchObject({ currency: 'USD', timezone: 'UTC' });
+
+    prisma.organizationMembership.findFirst.mockResolvedValue({ role: { key: 'org_admin', permissions: [] }, organization: { id: 'org-in-custom', name: 'India Org with explicit settings', settings: { companyCountry: 'India', currency: 'EUR', timezone: 'Asia/Dubai' } } });
+    await expect(service.getOrganizationSettings('org-in-custom', 'admin-in', 'org_admin')).resolves.toMatchObject({ currency: 'EUR', timezone: 'Asia/Dubai' });
   });
 
   it('returns tenant-scoped setup readiness without treating skipped steps as completed', async () => {
