@@ -204,7 +204,7 @@ export class PayrollService {
   }
 
   async updateStatutoryConfiguration(user: JwtPayload, dto: PayrollStatutoryConfigurationDto) {
-    const organizationId = this.getOrgId(user);
+    const organizationId = this.requireOrganizationPayrollAdmin(user);
     const state = dto.state.trim();
     if (!state) throw new BadRequestException('Organization state is required');
     const pf = resolveApplicability(dto.pfApplicabilityStatus, dto.pfApplicable, 'PF', dto.pfApplicabilityReason);

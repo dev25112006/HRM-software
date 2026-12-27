@@ -54,6 +54,7 @@ describe('approved per-employee pricing', () => {
   });
 
   it('rejects fewer than 10 employees and unsupported international half-year cycle', () => {
+    for (const employees of [0, 1]) expect(() => calculateApprovedTotal('essential', 'IN', 'YEARLY', employees)).toThrow('MINIMUM_EMPLOYEE_COUNT_IS_10');
     expect(() => calculateApprovedTotal('essential', 'IN', 'YEARLY', 9)).toThrow('MINIMUM_EMPLOYEE_COUNT_IS_10');
     expect(() => getApprovedPrice('essential', 'SA', 'SIX_MONTHLY')).toThrow('UNSUPPORTED_PRICING_COMBINATION');
   });

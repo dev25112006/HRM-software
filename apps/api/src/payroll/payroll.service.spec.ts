@@ -1,6 +1,5 @@
-import { ConflictException } from '@nestjs/common';
 import { PayrollPeriodStatus, Prisma } from '@prisma/client';
-import { ForbiddenException } from '@nestjs/common';
+import { ConflictException, ForbiddenException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { JwtPayload } from '../auth/crypto';
 import { PayrollService } from './payroll.service';
@@ -369,6 +368,7 @@ describe('PayrollService', () => {
     const hrManager = { ...user, role: 'hr_manager', permissions: [...user.permissions, 'payroll.approve'] };
 
     await expect(service.transitionPayrollPeriod(hrManager, 'period-1', 'APPROVED')).rejects.toBeInstanceOf(ForbiddenException);
+    await expect(service.updateStatutoryConfiguration(hrManager, {} as never)).rejects.toBeInstanceOf(ForbiddenException);
     expect(prisma.$transaction).not.toHaveBeenCalled();
   });
 
@@ -507,7 +507,23 @@ describe('PayrollService', () => {
     await expect(gap.service.previewPayrollPeriod(user, 'period-1', ['employee-1'])).resolves.toMatchObject({ employees: [{ status: 'BLOCKED', blockingIssues: [expect.objectContaining({ code: 'SALARY_ASSIGNMENT_COVERAGE_GAP' })] }] });
 
     const overlap = createConcurrencyHarness(PayrollPeriodStatus.DRAFT, { salaryAssignments: [assignment('first', '2024-02-01', '2024-02-20'), assignment('second', '2024-02-15', null)] });
-    await expect(overlap.service.previewPayrollPeriod(user, 'period-1', ['employee-1'])).resolves.toMatchObject({ employees: [{ status: 'BLOCKED', blockingIssues: [expect.objectContaining({ code: 'SALARY_ASSIGNMENT_OVERLAP' })] }] });
+    await expect(overlap.service.previewPayrollPeriod(user, 'period-1', ['employee-1'])).resolves.toMatchObject({ employees: [{ status: 'BLOCKED', blockingIssues: [expect.objectContaining({ code: 'SALARY_ASSIGNMENT_DATE_OVERLAP' })] }] });
+  });
+
+  it('returns a stable salary assignment overlap code and correction message', async () => {
+    const tx = {
+      $queryRaw: jest.fn().mockResolvedValue([{ id: 'employee-1' }]),
+      salaryStructure: { findFirst: jest.fn().mockResolvedValue({ id: 'structure-1' }) },
+      employeeSalaryAssignment: { findFirst: jest.fn().mockResolvedValue({ id: 'existing-assignment' }) },
+    };
+    const prisma = { $transaction: jest.fn((callback: (client: typeof tx) => Promise<unknown>) => callback(tx)) } as unknown as PrismaService;
+    const service = new PayrollService(prisma);
+    let failure: unknown;
+    try {
+      await service.assignSalaryStructure(user, { employeeProfileId: 'employee-1', salaryStructureId: 'structure-1', effectiveFrom: '2024-02-15', salaryType: 'MONTHLY', salaryAmount: '1000' } as never);
+    } catch (error) { failure = error; }
+    expect(failure).toBeInstanceOf(ConflictException);
+    expect((failure as ConflictException).getResponse()).toMatchObject({ code: 'SALARY_ASSIGNMENT_DATE_OVERLAP', message: expect.stringContaining('Choose a non-overlapping date range') });
   });
 
   it('does not silently skip an employee with no eligible employment days', async () => {
