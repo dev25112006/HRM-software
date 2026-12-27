@@ -36,6 +36,7 @@ import { EmployeeTaxDeclarationDto } from './dto/employee-tax-declaration.dto';
 import { PayrollApplicabilityStatusDto, PayrollStatutoryConfigurationDto } from './dto/payroll-statutory-configuration.dto';
 import { EmailService } from '../email/email.service';
 import { dateOnlyInTimeZone, payrollEmployeeDateWindow, payrollPeriodIsProjected, payrollWindowDateKeys } from './payroll-attendance-window';
+import { calculateStatutoryDeductions, selectStatutoryRuleVersion, StatutoryRuleError, type StatutoryRuleVersion, type StatutoryScheme } from './statutory-rule-engine';
 
 type Tx = Prisma.TransactionClient;
 type PeriodTransition = Exclude<PayrollPeriodStatus, 'DRAFT' | 'CALCULATED'>;
@@ -800,7 +801,7 @@ export class PayrollService {
         throw new BadRequestException('Payroll periods must cover one complete calendar month');
       }
       const daysInPeriod = calendarDays(period.startDate, period.endDate);
-      const organizationSettings = await tx.organization.findUnique({ where: { id: organizationId }, select: { settings: true } });
+      const organizationSettings = await tx.organization.findUnique({ where: { id: organizationId }, select: { settings: true, syntheticPayrollTestOnly: true } });
       const organizationSettingsJson = organizationSettings?.settings && typeof organizationSettings.settings === 'object' && !Array.isArray(organizationSettings.settings)
         ? organizationSettings.settings as Record<string, unknown> : {};
       const calculationTimeZone = typeof organizationSettingsJson.timezone === 'string' && organizationSettingsJson.timezone.trim() ? organizationSettingsJson.timezone.trim() : 'UTC';
@@ -832,19 +833,29 @@ export class PayrollService {
       const configuredWorkdays = Array.isArray(attendancePolicy.workdays) && attendancePolicy.workdays.every((day) => Number.isInteger(day) && day >= 0 && day <= 6) ? attendancePolicy.workdays as number[] : [1, 2, 3, 4, 5];
       const statutoryProfile = await tx.organizationPayrollStatutoryProfile.findUnique({ where: { organizationId }, select: { state: true, taxYear: true, pfApplicable: true, pfApplicabilityStatus: true, pfApplicabilityReason: true, esiApplicable: true, esiApplicabilityStatus: true, esiApplicabilityReason: true, professionTaxApplicable: true, professionTaxApplicabilityStatus: true, professionTaxApplicabilityReason: true, tdsApplicable: true, tdsApplicabilityStatus: true, tdsApplicabilityReason: true } });
       const statutoryConfigurationIssues: Array<{ code: string; message: string }> = [];
+      const selectedStatutoryRules: Partial<Record<StatutoryScheme, StatutoryRuleVersion>> = {};
       if (!statutoryProfile) statutoryConfigurationIssues.push({ code: 'ORGANIZATION_STATUTORY_CONFIGURATION_MISSING', message: 'Set the organization state, tax year and applicability for PF, ESI, profession tax and TDS before payroll can be finalized.' });
       if (statutoryProfile) {
         const schemes = [
-          { label: 'PF', code: 'PF', status: profileApplicabilityStatus(statutoryProfile.pfApplicabilityStatus, statutoryProfile.pfApplicable), reason: statutoryProfile.pfApplicabilityReason, rulesMessage: 'PF applies, but this organization has no verified effective-dated PF rule version configured. PF cannot be calculated.' },
-          { label: 'ESI', code: 'ESI', status: profileApplicabilityStatus(statutoryProfile.esiApplicabilityStatus, statutoryProfile.esiApplicable), reason: statutoryProfile.esiApplicabilityReason, rulesMessage: 'ESI applies, but this organization has no verified effective-dated ESI rule version configured. ESI cannot be calculated.' },
-          { label: 'profession tax', code: 'PT', status: profileApplicabilityStatus(statutoryProfile.professionTaxApplicabilityStatus, statutoryProfile.professionTaxApplicable), reason: statutoryProfile.professionTaxApplicabilityReason, rulesMessage: `Profession tax applies in ${statutoryProfile.state}, but no verified effective-dated jurisdiction rule is configured. PT cannot be calculated.` },
-          { label: 'salary TDS', code: 'TDS', status: profileApplicabilityStatus(statutoryProfile.tdsApplicabilityStatus, statutoryProfile.tdsApplicable), reason: statutoryProfile.tdsApplicabilityReason, rulesMessage: `Salary TDS applies for tax year ${statutoryProfile.taxYear}, but no verified effective-dated tax rule version is configured. TDS cannot be calculated.` },
+          { label: 'PF', code: 'PF' as const, status: profileApplicabilityStatus(statutoryProfile.pfApplicabilityStatus, statutoryProfile.pfApplicable), reason: statutoryProfile.pfApplicabilityReason },
+          { label: 'ESI', code: 'ESI' as const, status: profileApplicabilityStatus(statutoryProfile.esiApplicabilityStatus, statutoryProfile.esiApplicable), reason: statutoryProfile.esiApplicabilityReason },
+          { label: 'profession tax', code: 'PT' as const, status: profileApplicabilityStatus(statutoryProfile.professionTaxApplicabilityStatus, statutoryProfile.professionTaxApplicable), reason: statutoryProfile.professionTaxApplicabilityReason },
+          { label: 'salary TDS', code: 'TDS' as const, status: profileApplicabilityStatus(statutoryProfile.tdsApplicabilityStatus, statutoryProfile.tdsApplicable), reason: statutoryProfile.tdsApplicabilityReason },
         ];
         for (const scheme of schemes) {
           if (scheme.status === PayrollApplicabilityStatus.UNVERIFIED) {
             statutoryConfigurationIssues.push({ code: `${scheme.code}_APPLICABILITY_UNVERIFIED`, message: `Verify and record whether ${scheme.label} applies to this organization before payroll can be calculated.` });
           } else if (scheme.status === PayrollApplicabilityStatus.APPLICABLE) {
-            statutoryConfigurationIssues.push({ code: `${scheme.code}_VERIFIED_RULES_UNAVAILABLE`, message: scheme.rulesMessage });
+            const execution = process.env.NODE_ENV === 'production' ? 'production' : process.env.NODE_ENV === 'test' ? 'test' : 'non_test';
+            try {
+              const versions = await tx.payrollStatutoryRuleVersion.findMany({ where: { organizationId, scheme: scheme.code, jurisdiction: statutoryProfile.state } });
+              const selected = selectStatutoryRuleVersion(versions as never[], { organizationId, scheme: scheme.code, jurisdiction: statutoryProfile.state, periodStart: period.startDate, periodEnd: period.endDate, syntheticOrganization: organizationSettings?.syntheticPayrollTestOnly === true, execution });
+              selectedStatutoryRules[scheme.code] = selected;
+            } catch (error) {
+              const code = error instanceof StatutoryRuleError ? error.code : 'RULE_SELECTION_FAILED';
+              const message = error instanceof Error ? error.message : `No verified effective ${scheme.code} rule version is available.`;
+              statutoryConfigurationIssues.push({ code: `${scheme.code}_${code}`, message });
+            }
           } else if (!scheme.reason?.trim()) {
             statutoryConfigurationIssues.push({ code: `${scheme.code}_NOT_APPLICABLE_REASON_MISSING`, message: `Add the reason for marking ${scheme.label} not applicable before payroll can be calculated.` });
           }
@@ -1048,6 +1059,41 @@ export class PayrollService {
         const structure = segments[0]!.assignment.salaryStructure;
         grossEarnings = roundMoney(grossEarnings);
         totalDeductions = roundMoney(totalDeductions);
+        const syntheticCalculation = process.env.NODE_ENV === 'test' && organizationSettings?.syntheticPayrollTestOnly === true;
+        const pfApplies = statutoryProfile && profileApplicabilityStatus(statutoryProfile.pfApplicabilityStatus, statutoryProfile.pfApplicable) === PayrollApplicabilityStatus.APPLICABLE;
+        const esiApplies = statutoryProfile && profileApplicabilityStatus(statutoryProfile.esiApplicabilityStatus, statutoryProfile.esiApplicable) === PayrollApplicabilityStatus.APPLICABLE;
+        const tdsApplies = statutoryProfile && profileApplicabilityStatus(statutoryProfile.tdsApplicabilityStatus, statutoryProfile.tdsApplicable) === PayrollApplicabilityStatus.APPLICABLE;
+        const privateDetailsRecord = !syntheticCalculation && (pfApplies || esiApplies || tdsApplies)
+          ? await tx.employeePayrollPrivateDetails.findUnique({ where: { employeeProfileId_organizationId: { employeeProfileId: employee.id, organizationId } }, select: { encryptedDetails: true } }) : null;
+        const privateDetails = privateDetailsRecord ? this.decryptPayrollDetails(organizationId, employee.id, privateDetailsRecord.encryptedDetails) : {};
+        const componentAmounts = lines.reduce<Record<string, number>>((result, line) => {
+          if (line.type === 'EARNING') result[line.code] = Math.round(((result[line.code] ?? 0) + Number(line.amount) + Number.EPSILON) * 100) / 100;
+          return result;
+        }, {});
+        // The payroll base is the employee's BASIC pay when the salary structure stores it separately from components.
+        if (componentAmounts.BASIC === undefined) componentAmounts.BASIC = basePay.toNumber();
+        let statutoryCalculation: ReturnType<typeof calculateStatutoryDeductions> | null = null;
+        try {
+          const employeeRules = { ...selectedStatutoryRules };
+          if (!syntheticCalculation) {
+            if (privateDetails.pfMembershipStatus !== 'VERIFIED_MEMBER') delete employeeRules.PF;
+            if (privateDetails.esiCoverageStatus !== 'VERIFIED_MEMBER') delete employeeRules.ESI;
+            if (!privateDetails.annualProjectedTaxableIncome) delete employeeRules.TDS;
+          }
+          statutoryCalculation = calculateStatutoryDeductions(employeeRules, { gross: grossEarnings.toNumber(), components: componentAmounts, periodMonths: 1, ...(privateDetails.annualProjectedTaxableIncome ? { annualizedTaxableEarnings: Number(privateDetails.annualProjectedTaxableIncome) } : {}) });
+          for (const scheme of ['PF', 'ESI', 'PT', 'TDS'] as const) {
+            const amount = statutoryCalculation.employeeContributions[scheme];
+            if (amount > 0) {
+              totalDeductions = totalDeductions.plus(amount);
+              lines.push({ code: `STATUTORY_${scheme}`, type: 'DEDUCTION', calculation: 'RULE_VERSION', amount: amount.toFixed(2), effectiveFrom: period.startDate.toISOString().slice(0, 10), effectiveTo: period.endDate.toISOString().slice(0, 10), salaryStructure: structure.name });
+            }
+          }
+          totalDeductions = roundMoney(totalDeductions);
+        } catch (error) {
+          const message = error instanceof Error ? error.message : 'Statutory rule calculation failed.';
+          statutoryConfigurationIssues.push({ code: 'STATUTORY_CALCULATION_INVALID', message });
+          if (!preview) throw new ConflictException(`Payroll generation is blocked: ${message}`);
+        }
         const netPay = roundMoney(grossEarnings.minus(totalDeductions));
         if (netPay.isNegative()) {
           throw new BadRequestException(`Configured deductions exceed gross earnings for employee ${employee.employeeId}`);
@@ -1086,6 +1132,12 @@ export class PayrollService {
               includedInBasePayProration: true,
             },
             components: lines,
+            statutory: statutoryCalculation ? {
+              ruleVersions: Object.fromEntries(Object.entries(selectedStatutoryRules).map(([scheme, version]) => [scheme, { id: version?.id, classification: version?.classification, jurisdiction: version?.jurisdiction, effectiveFrom: version?.effectiveFrom.toISOString().slice(0, 10), effectiveTo: version?.effectiveTo?.toISOString().slice(0, 10) ?? null }])),
+              employeeContributions: statutoryCalculation.employeeContributions,
+              employerContributions: statutoryCalculation.employerContributions,
+              calculation: { currency: structure.currency, grossEarnings: grossEarnings.toFixed(2), periodMonths: 1, roundedTo: '0.01', ruleClassification: Object.values(selectedStatutoryRules)[0]?.classification ?? null },
+            } : null,
             approvedOvertime: {
               minutes: approvedOvertime.reduce((sum, item) => sum + item.requestedMinutes, 0),
               entries: approvedOvertime.map((item) => ({ date: item.date.toISOString().slice(0, 10), minutes: item.requestedMinutes })),
@@ -1109,12 +1161,7 @@ export class PayrollService {
         });
         {
           const employeeStatutoryIssues: Array<{ code: string; message: string }> = [];
-          const pfApplies = statutoryProfile && profileApplicabilityStatus(statutoryProfile.pfApplicabilityStatus, statutoryProfile.pfApplicable) === PayrollApplicabilityStatus.APPLICABLE;
-          const esiApplies = statutoryProfile && profileApplicabilityStatus(statutoryProfile.esiApplicabilityStatus, statutoryProfile.esiApplicable) === PayrollApplicabilityStatus.APPLICABLE;
-          const tdsApplies = statutoryProfile && profileApplicabilityStatus(statutoryProfile.tdsApplicabilityStatus, statutoryProfile.tdsApplicable) === PayrollApplicabilityStatus.APPLICABLE;
-          if (pfApplies || esiApplies || tdsApplies) {
-            const privateDetailsRecord = await tx.employeePayrollPrivateDetails.findUnique({ where: { employeeProfileId_organizationId: { employeeProfileId: employee.id, organizationId } }, select: { encryptedDetails: true } });
-            const privateDetails = privateDetailsRecord ? this.decryptPayrollDetails(organizationId, employee.id, privateDetailsRecord.encryptedDetails) : {};
+          if ((pfApplies || esiApplies || tdsApplies) && !syntheticCalculation) {
             if (pfApplies) {
               if (!privateDetails.pfMembershipStatus || privateDetails.pfMembershipStatus === 'UNVERIFIED') employeeStatutoryIssues.push({ code: 'EMPLOYEE_PF_MEMBERSHIP_UNVERIFIED', message: 'Verify this employee’s PF membership and eligibility before payroll; no PF deduction is calculated while it is unverified.' });
               if (privateDetails.pfMembershipStatus === 'VERIFIED_MEMBER' && !privateDetails.uan?.trim()) employeeStatutoryIssues.push({ code: 'EMPLOYEE_PF_UAN_MISSING', message: 'Record the employee’s real UAN before calculating PF.' });
@@ -1232,7 +1279,7 @@ export class PayrollService {
       `;
       const existing = await tx.payrollPeriod.findFirst({
         where: { id, organizationId },
-        select: { id: true, status: true, endDate: true },
+        select: { id: true, status: true, startDate: true, endDate: true },
       });
       if (!existing) throw new NotFoundException('Payroll period not found');
       if (existing.status !== requiredPrevious[next]) {
@@ -1240,7 +1287,7 @@ export class PayrollService {
       }
       if (next === 'FINALIZED') {
         if (!(existing.endDate instanceof Date)) throw new ConflictException('Payroll period end date is unavailable; finalization is blocked.');
-        const org = await tx.organization.findUnique({ where: { id: organizationId }, select: { settings: true } });
+        const org = await tx.organization.findUnique({ where: { id: organizationId }, select: { settings: true, syntheticPayrollTestOnly: true } });
         const settings = org?.settings && typeof org.settings === 'object' && !Array.isArray(org.settings) ? org.settings as Record<string, unknown> : {};
         const timeZone = typeof settings.timezone === 'string' && settings.timezone.trim() ? settings.timezone.trim() : 'UTC';
         if (dateOnlyInTimeZone(new Date(), timeZone) <= dateOnly(existing.endDate.toISOString())) {
@@ -1248,6 +1295,7 @@ export class PayrollService {
         }
       }
       if (next === 'FINALIZED') {
+        const organizationBoundary = await tx.organization.findUnique({ where: { id: organizationId }, select: { syntheticPayrollTestOnly: true } });
         const statutoryProfile = await tx.organizationPayrollStatutoryProfile.findUnique({
           where: { organizationId },
           select: {
@@ -1259,28 +1307,41 @@ export class PayrollService {
           },
         });
         const statutoryIssues: string[] = [];
+        const finalizationRules: Partial<Record<StatutoryScheme, string>> = {};
         if (!statutoryProfile) {
           statutoryIssues.push('organization statutory applicability is not configured');
         } else {
           const schemes = [
-            { name: 'PF', status: profileApplicabilityStatus(statutoryProfile.pfApplicabilityStatus, statutoryProfile.pfApplicable), reason: statutoryProfile.pfApplicabilityReason },
-            { name: 'ESI', status: profileApplicabilityStatus(statutoryProfile.esiApplicabilityStatus, statutoryProfile.esiApplicable), reason: statutoryProfile.esiApplicabilityReason },
-            { name: 'PT', status: profileApplicabilityStatus(statutoryProfile.professionTaxApplicabilityStatus, statutoryProfile.professionTaxApplicable), reason: statutoryProfile.professionTaxApplicabilityReason },
-            { name: 'TDS', status: profileApplicabilityStatus(statutoryProfile.tdsApplicabilityStatus, statutoryProfile.tdsApplicable), reason: statutoryProfile.tdsApplicabilityReason },
+            { name: 'PF', code: 'PF' as const, status: profileApplicabilityStatus(statutoryProfile.pfApplicabilityStatus, statutoryProfile.pfApplicable), reason: statutoryProfile.pfApplicabilityReason },
+            { name: 'ESI', code: 'ESI' as const, status: profileApplicabilityStatus(statutoryProfile.esiApplicabilityStatus, statutoryProfile.esiApplicable), reason: statutoryProfile.esiApplicabilityReason },
+            { name: 'PT', code: 'PT' as const, status: profileApplicabilityStatus(statutoryProfile.professionTaxApplicabilityStatus, statutoryProfile.professionTaxApplicable), reason: statutoryProfile.professionTaxApplicabilityReason },
+            { name: 'TDS', code: 'TDS' as const, status: profileApplicabilityStatus(statutoryProfile.tdsApplicabilityStatus, statutoryProfile.tdsApplicable), reason: statutoryProfile.tdsApplicabilityReason },
           ];
           for (const scheme of schemes) {
             if (scheme.status === PayrollApplicabilityStatus.UNVERIFIED) statutoryIssues.push(`${scheme.name} applicability is unverified`);
-            else if (scheme.status === PayrollApplicabilityStatus.APPLICABLE) statutoryIssues.push(`${scheme.name} has no verified effective-dated calculation rule`);
+            else if (scheme.status === PayrollApplicabilityStatus.APPLICABLE) {
+              try {
+                const versions = await tx.payrollStatutoryRuleVersion.findMany({ where: { organizationId, scheme: scheme.code, jurisdiction: statutoryProfile.state } });
+                const selected = selectStatutoryRuleVersion(versions as never[], { organizationId, scheme: scheme.code, jurisdiction: statutoryProfile.state, periodStart: existing.startDate, periodEnd: existing.endDate, syntheticOrganization: organizationBoundary?.syntheticPayrollTestOnly === true, execution: process.env.NODE_ENV === 'production' ? 'production' : process.env.NODE_ENV === 'test' ? 'test' : 'non_test' });
+                finalizationRules[scheme.code] = selected.id;
+              } catch (error) { statutoryIssues.push(`${scheme.name}: ${error instanceof Error ? error.message : 'effective verified calculation rule is unavailable'}`); }
+            }
             else if (!scheme.reason?.trim()) statutoryIssues.push(`${scheme.name} non-applicability has no reason`);
+          }
+        }
+        const records = await tx.payrollRecord.findMany({ where: { organizationId, payrollPeriodId: id }, select: { employeeProfileId: true, calculationDetails: true } });
+        for (const record of records) {
+          const details = record.calculationDetails && typeof record.calculationDetails === 'object' && !Array.isArray(record.calculationDetails) ? record.calculationDetails as Record<string, unknown> : {};
+          const statutory = details.statutory && typeof details.statutory === 'object' && !Array.isArray(details.statutory) ? details.statutory as Record<string, unknown> : {};
+          const ruleVersions = statutory.ruleVersions && typeof statutory.ruleVersions === 'object' && !Array.isArray(statutory.ruleVersions) ? statutory.ruleVersions as Record<string, unknown> : {};
+          for (const [scheme, id] of Object.entries(finalizationRules)) {
+            const snapshot = ruleVersions[scheme] && typeof ruleVersions[scheme] === 'object' ? ruleVersions[scheme] as Record<string, unknown> : {};
+            if (snapshot.id !== id) statutoryIssues.push(`${scheme} rule version snapshot is missing or stale for employee ${record.employeeProfileId}`);
           }
         }
         if (statutoryIssues.length) {
           throw new ConflictException(`Payroll cannot be finalized: ${statutoryIssues.join('; ')}.`);
         }
-        const records = await tx.payrollRecord.findMany({
-          where: { organizationId, payrollPeriodId: id },
-          select: { employeeProfileId: true, calculationDetails: true },
-        });
         const unresolved = records.flatMap((record) => {
           const details = record.calculationDetails && typeof record.calculationDetails === 'object' && !Array.isArray(record.calculationDetails)
             ? record.calculationDetails as Record<string, unknown> : {};

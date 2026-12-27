@@ -199,6 +199,11 @@ enum PayrollStatutoryScheme {
   TDS
 }
 
+enum PayrollStatutoryRuleClassification {
+  OFFICIAL
+  SYNTHETIC_TEST_ONLY
+}
+
 enum PayrollApplicabilityStatus {
   UNVERIFIED
   APPLICABLE
@@ -274,6 +279,8 @@ model Organization {
   email    String?
   status   OrganizationStatus @default(ACTIVE)
   settings Json               @default("{}")
+  // Trusted, explicit boundary for isolated synthetic payroll tests. Never set from org name/settings.
+  syntheticPayrollTestOnly Boolean @default(false)
 
   createdAt DateTime  @default(now())
   updatedAt DateTime  @updatedAt
@@ -3212,6 +3219,7 @@ model PayrollStatutoryRuleVersion {
   scheme         PayrollStatutoryScheme
   jurisdiction   String                 @db.VarChar(80)
   taxYear        String                 @db.VarChar(12)
+  classification PayrollStatutoryRuleClassification @default(OFFICIAL)
   effectiveFrom  DateTime               @db.Date
   effectiveTo    DateTime?              @db.Date
   sourceUrl      String                 @db.VarChar(500)

@@ -37,6 +37,8 @@ function createConcurrencyHarness(
     failSalaryAssignmentQuery?: boolean;
     completeAttendance?: boolean;
     statutoryProfile?: Record<string, unknown> | null;
+    syntheticPayrollTestOnly?: boolean;
+    statutoryRuleVersions?: Array<Record<string, unknown>>;
     periodStart?: Date;
     periodEnd?: Date;
     timeZone?: string;
@@ -69,7 +71,7 @@ function createConcurrencyHarness(
       return ids ? allEmployees.filter((employee) => ids.includes(String(employee.id))) : allEmployees;
     }),
   };
-  const organization = { findUnique: jest.fn().mockResolvedValue({ settings: { ...(options.timeZone ? { timezone: options.timeZone } : {}) } }) };
+  const organization = { findUnique: jest.fn().mockResolvedValue({ settings: { ...(options.timeZone ? { timezone: options.timeZone } : {}) }, syntheticPayrollTestOnly: options.syntheticPayrollTestOnly ?? false }) };
   const organizationHoliday = { findMany: jest.fn().mockResolvedValue([]) };
   const employeeSalaryAssignment = {
     findMany: jest.fn().mockImplementation(async ({ where }: { where: { employeeProfileId: string } }) => {
@@ -132,6 +134,7 @@ function createConcurrencyHarness(
         employeeProfile,
         organization,
         organizationPayrollStatutoryProfile: { findUnique: jest.fn().mockResolvedValue(options.statutoryProfile === undefined ? { state: 'Test State', taxYear: '2026-27', pfApplicable: false, pfApplicabilityStatus: 'NOT_APPLICABLE', pfApplicabilityReason: 'Test organization is not covered', esiApplicable: false, esiApplicabilityStatus: 'NOT_APPLICABLE', esiApplicabilityReason: 'Test organization is not covered', professionTaxApplicable: false, professionTaxApplicabilityStatus: 'NOT_APPLICABLE', professionTaxApplicabilityReason: 'Test jurisdiction does not levy PT', tdsApplicable: false, tdsApplicabilityStatus: 'NOT_APPLICABLE', tdsApplicabilityReason: 'Test TDS profile is not applicable' } : options.statutoryProfile) },
+        payrollStatutoryRuleVersion: { findMany: jest.fn().mockImplementation(async ({ where }: { where: { scheme: string; jurisdiction: string } }) => (options.statutoryRuleVersions ?? []).filter((item) => item.scheme === where.scheme && item.jurisdiction === where.jurisdiction)) },
         employeePayrollPrivateDetails: { findUnique: jest.fn().mockResolvedValue(null) },
         organizationHoliday,
         employeeShiftAssignment: { findMany: jest.fn().mockResolvedValue([]) },
@@ -467,6 +470,13 @@ describe('PayrollService', () => {
     }
   });
 
+  it('blocks finalization when an applicable scheme has no effective verified rule version', async () => {
+    const applicable = { state: 'REAL-STATE', taxYear: '2023-24', pfApplicable: true, pfApplicabilityStatus: 'APPLICABLE', pfApplicabilityReason: 'verified applicability', esiApplicable: false, esiApplicabilityStatus: 'NOT_APPLICABLE', esiApplicabilityReason: 'not applicable', professionTaxApplicable: false, professionTaxApplicabilityStatus: 'NOT_APPLICABLE', professionTaxApplicabilityReason: 'not applicable', tdsApplicable: false, tdsApplicabilityStatus: 'NOT_APPLICABLE', tdsApplicabilityReason: 'not applicable' };
+    const harness = createConcurrencyHarness(PayrollPeriodStatus.APPROVED, { statutoryProfile: applicable });
+    await expect(harness.service.transitionPayrollPeriod(user, 'period-1', 'FINALIZED')).rejects.toThrow(/PF: No effective PF rule version covers this payroll period/i);
+    expect(harness.getStatus()).toBe(PayrollPeriodStatus.APPROVED);
+  });
+
   it('blocks payroll calculation with a clear error when mandatory workday attendance is missing', async () => {
     const harness = createConcurrencyHarness(PayrollPeriodStatus.DRAFT, { employeeHireDate: new Date('2024-02-01T00:00:00.000Z') });
     await expect(harness.service.calculatePayrollPeriod(user, 'period-1')).rejects.toThrow(/missing attendance.*Resolve attendance before calculating payroll/i);
@@ -581,7 +591,7 @@ describe('PayrollService', () => {
 
     const enabled = createConcurrencyHarness(PayrollPeriodStatus.DRAFT, { statutoryProfile: { state: 'Unspecified state', taxYear: '2026-27', pfApplicable: true, esiApplicable: true, professionTaxApplicable: true, tdsApplicable: true } });
     const enabledResult = await enabled.service.previewPayrollPeriod(user, 'period-1', ['employee-1']);
-    expect(enabledResult.employees[0]?.blockingIssues.map((issue: { code: string }) => issue.code)).toEqual(expect.arrayContaining(['PF_VERIFIED_RULES_UNAVAILABLE', 'ESI_VERIFIED_RULES_UNAVAILABLE', 'PT_VERIFIED_RULES_UNAVAILABLE', 'TDS_VERIFIED_RULES_UNAVAILABLE', 'EMPLOYEE_PF_MEMBERSHIP_UNVERIFIED', 'EMPLOYEE_ESI_COVERAGE_UNVERIFIED', 'EMPLOYEE_TAX_REGIME_MISSING', 'EMPLOYEE_PROJECTED_TAXABLE_INCOME_MISSING']));
+    expect(enabledResult.employees[0]?.blockingIssues.map((issue: { code: string }) => issue.code)).toEqual(expect.arrayContaining(['PF_MISSING_RULE_VERSION', 'ESI_MISSING_RULE_VERSION', 'PT_MISSING_RULE_VERSION', 'TDS_MISSING_RULE_VERSION', 'EMPLOYEE_PF_MEMBERSHIP_UNVERIFIED', 'EMPLOYEE_ESI_COVERAGE_UNVERIFIED', 'EMPLOYEE_TAX_REGIME_MISSING', 'EMPLOYEE_PROJECTED_TAXABLE_INCOME_MISSING']));
     await expect(enabled.service.calculatePayrollPeriod(user, 'period-1', ['employee-1'])).rejects.toThrow('Payroll generation is blocked');
   });
 
@@ -879,5 +889,29 @@ describe('PayrollService', () => {
       if (previousKey === undefined) delete process.env.FILE_STORAGE_ENCRYPTION_KEY;
       else process.env.FILE_STORAGE_ENCRYPTION_KEY = previousKey;
     }
+  });
+
+  it('uses isolated synthetic versions in the real payroll calculation path and stores selected IDs and contribution metadata', async () => {
+    const pfProfile = { state: 'TEST-UP', taxYear: '2024-test', pfApplicable: true, pfApplicabilityStatus: 'APPLICABLE', pfApplicabilityReason: 'synthetic fixture', esiApplicable: true, esiApplicabilityStatus: 'APPLICABLE', esiApplicabilityReason: 'synthetic fixture', professionTaxApplicable: true, professionTaxApplicabilityStatus: 'APPLICABLE', professionTaxApplicabilityReason: 'synthetic fixture', tdsApplicable: true, tdsApplicabilityStatus: 'APPLICABLE', tdsApplicabilityReason: 'synthetic fixture' };
+    const mkRule = (id: string, scheme: string, rules: Record<string, unknown>) => ({ id, organizationId: 'org-1', scheme, jurisdiction: 'TEST-UP', sourceUrl: 'synthetic-test-fixture', classification: 'SYNTHETIC_TEST_ONLY', effectiveFrom: new Date('2024-02-01T00:00:00.000Z'), effectiveTo: new Date('2025-01-31T00:00:00.000Z'), verifiedAt: null, verifiedById: null, rules });
+    const harness = createConcurrencyHarness(PayrollPeriodStatus.DRAFT, {
+      statutoryProfile: pfProfile,
+      syntheticPayrollTestOnly: true,
+      statutoryRuleVersions: [
+        mkRule('synthetic-pf', 'PF', { wageCap: 20000, employeeRate: 10, employerRate: 10, wageComponents: ['BASIC', 'DA'] }),
+        mkRule('synthetic-esi', 'ESI', { grossEligibilityThreshold: 25000, employeeRate: 1, employerRate: 2 }),
+        mkRule('synthetic-pt', 'PT', { slabs: [{ minimumGross: 0, maximumGross: 15000, amount: 0 }, { minimumGross: 15000.01, maximumGross: 25000, amount: 100 }, { minimumGross: 25000.01, maximumGross: null, amount: 200 }] }),
+        mkRule('synthetic-tds', 'TDS', { flatRate: 5 }),
+      ],
+      salaryAssignments: [{ id: 'assignment-a', effectiveFrom: new Date('2024-02-01T00:00:00.000Z'), effectiveTo: null, monthlyBaseSalaryOverride: null, salaryStructure: { id: 'structure-a', name: 'Synthetic A', currency: 'INR', monthlyBaseSalary: new Prisma.Decimal('20000.00'), components: [{ amount: new Prisma.Decimal('5000'), salaryComponent: { code: 'DA', type: 'EARNING', calculation: 'FIXED' } }, { amount: new Prisma.Decimal('5000'), salaryComponent: { code: 'HRA', type: 'EARNING', calculation: 'FIXED' } }] } }],
+    });
+    const result = await harness.service.calculatePayrollPeriod(user, 'period-1');
+    expect(result.recordCount).toBe(1);
+    const record = harness.getRecords().at(-1)!;
+    const details = record.calculationDetails as { statutory: { ruleVersions: Record<string, { id: string }>; employeeContributions: Record<string, number>; employerContributions: Record<string, number> } };
+    expect(Object.values(details.statutory.ruleVersions).map((item) => item.id)).toEqual(['synthetic-pf', 'synthetic-esi', 'synthetic-pt', 'synthetic-tds']);
+    expect(details.statutory.employeeContributions).toEqual({ PF: 2000, ESI: 0, PT: 200, TDS: 1500 });
+    expect(details.statutory.employerContributions).toEqual({ PF: 2000, ESI: 0, PT: 0, TDS: 0 });
+    expect(record.totalDeductions?.toString()).toBe('3700');
   });
 });
