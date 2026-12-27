@@ -1,5 +1,5 @@
 import { AttendanceStatus } from '@prisma/client';
-import { classifyDailyAttendance, summarizeDailyClassifications } from './attendance-summary';
+import { classifyDailyAttendance, proposeStalePunchClosure, summarizeAttendanceRange, summarizeDailyClassifications } from './attendance-summary';
 
 const employee = { id: 'emp-1', hireDate: new Date('2026-01-01T00:00:00Z'), exitDate: null, departmentId: 'dep-1', branchId: null };
 const day = '2026-12-20';
@@ -18,6 +18,7 @@ describe('classifyDailyAttendance', () => {
     expect(classifyDailyAttendance({ ...base, employee: { ...employee, hireDate: new Date('2026-12-21T00:00:00Z') } }).eligible).toBe(false);
     expect(classifyDailyAttendance({ ...base, employee: { ...employee, exitDate: new Date('2026-12-19T00:00:00Z') } }).eligible).toBe(false);
     expect(classifyDailyAttendance({ ...base, employee: { ...employee, employmentStatus: 'TERMINATED' } }).eligible).toBe(false);
+    expect(classifyDailyAttendance({ ...base, employee: { ...employee, employmentStatus: 'RESIGNED' } }).eligible).toBe(false);
   });
   it('separates incomplete and invalid sessions from valid presence', () => {
     expect(classifyDailyAttendance({ ...base, attendance: { status: AttendanceStatus.PRESENT, checkInAt: new Date('2026-12-20T08:00:00Z'), checkOutAt: null, lateMinutes: 0, breaks: [] } }).status).toBe('INCOMPLETE');
@@ -41,5 +42,36 @@ describe('classifyDailyAttendance', () => {
     const summary = summarizeDailyClassifications(results);
     expect(summary).toMatchObject({ totalEmployees: 3, absent: 1, onLeave: 1, late: 1, present: 0, incomplete: 0 });
     expect(summary.present + summary.late + summary.absent + summary.onLeave + summary.incomplete).toBe(summary.totalEmployees);
+    expect(summary.total).toBe(Object.values(summary.statusCounts).reduce((sum, count) => sum + count, 0));
+  });
+
+  it('aggregates daily status buckets as employee-days with an explicit denominator', () => {
+    const first = summarizeDailyClassifications([classifyDailyAttendance(base), classifyDailyAttendance({ ...base, employee: { ...employee, id: 'emp-2' }, approvedLeave: true })]);
+    const second = summarizeDailyClassifications([classifyDailyAttendance({ ...base, date: '2026-12-21', employee: { ...employee, id: 'emp-3' }, attendance: { status: AttendanceStatus.HALF_DAY, checkInAt: new Date('2026-12-21T08:00:00Z'), checkOutAt: new Date('2026-12-21T12:00:00Z'), lateMinutes: 0, breaks: [] } })]);
+    const range = summarizeAttendanceRange([{ summary: first }, { summary: second }]);
+    expect(range).toMatchObject({ total: 3, absent: 1, onLeave: 1, halfDay: 1, totalEmployees: 3 });
+    expect(range.total).toBe(Object.values(range.statusCounts).reduce((sum, count) => sum + count, 0));
+  });
+
+  it('preserves half-day and unpaid approved-leave semantics without double-counting the employee-day', () => {
+    const item = classifyDailyAttendance({ ...base, approvedLeave: true, approvedLeavePaid: false, approvedLeaveHalfDay: true, approvedLeaveDays: 0.5 });
+    const summary = summarizeDailyClassifications([item]);
+    expect(item).toMatchObject({ status: 'APPROVED_LEAVE', approvedLeavePaid: false, approvedLeaveHalfDay: true, approvedLeaveDays: 0.5 });
+    expect(summary).toMatchObject({ total: 1, onLeave: 1, unpaidLeaveDays: 0.5, halfDayLeaveCount: 1 });
+  });
+
+  it('waits for the 16-hour threshold and estimates a normal shift end without claiming verified departure', () => {
+    const checkInAt = new Date('2026-12-26T03:30:00.000Z');
+    const shift = { startTime: '09:00', endTime: '17:00', crossesMidnight: false };
+    expect(proposeStalePunchClosure({ checkInAt, attendanceDate: '2026-12-26', shift, timeZone: 'Asia/Kolkata', now: new Date('2026-12-26T19:29:59.000Z') })).toEqual({ autoCloseAt: null, manualReviewReason: null });
+    expect(proposeStalePunchClosure({ checkInAt, attendanceDate: '2026-12-26', shift, timeZone: 'Asia/Kolkata', now: new Date('2026-12-26T19:30:01.000Z') })).toEqual({ autoCloseAt: new Date('2026-12-26T11:30:00.000Z'), manualReviewReason: null });
+  });
+
+  it('preserves a valid overnight shift and requires review for long or unconfigured shifts', () => {
+    const checkInAt = new Date('2026-12-26T22:00:00.000Z');
+    const now = new Date('2026-12-27T14:01:00.000Z');
+    expect(proposeStalePunchClosure({ checkInAt, attendanceDate: '2026-12-26', shift: { startTime: '22:00', endTime: '06:00', crossesMidnight: true }, timeZone: 'Asia/Kolkata', now }).autoCloseAt).toEqual(new Date('2026-12-27T00:30:00.000Z'));
+    expect(proposeStalePunchClosure({ checkInAt, attendanceDate: '2026-12-26', shift: { startTime: '07:00', endTime: '01:00', crossesMidnight: true }, timeZone: 'Asia/Kolkata', now }).manualReviewReason).toMatch(/exceeds the 16-hour/i);
+    expect(proposeStalePunchClosure({ checkInAt, attendanceDate: '2026-12-26', shift: null, timeZone: 'Asia/Kolkata', now }).manualReviewReason).toMatch(/no assigned shift/i);
   });
 });

@@ -1,4 +1,4 @@
-import { Injectable, NotFoundException, BadRequestException, ForbiddenException, ConflictException, Optional } from '@nestjs/common';
+import { Injectable, NotFoundException, BadRequestException, ForbiddenException, ConflictException, Optional, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { JwtPayload } from '../auth/crypto';
 import { CheckInDto } from './dto/check-in.dto';
@@ -16,6 +16,7 @@ import { UploadedFile } from '../common/uploaded-file';
 import { NotificationsService } from '../notifications/notifications.service';
 import { calculateProductiveMinutes } from './attendance-calculation';
 import { AttendanceSummaryService } from './attendance-summary.service';
+import { proposeStalePunchClosure, summarizeAttendanceRange } from './attendance-summary';
 import { organizationLocalDate, organizationWallTimeToUtc } from '../common/organization-timezone';
 import { CreateAttendanceRegularisationDto } from './dto/attendance-regularisation.dto';
 import { CreateOvertimeRequestDto } from './dto/overtime.dto';
@@ -25,8 +26,18 @@ import { CreateOvertimeRequestDto } from './dto/overtime.dto';
 const DEFAULT_MAX_GPS_ACCURACY_METERS = 200;
 
 @Injectable()
-export class AttendanceService {
+export class AttendanceService implements OnModuleInit, OnModuleDestroy {
+  private readonly logger = new Logger(AttendanceService.name);
+  private stalePunchTimer?: ReturnType<typeof setInterval>;
   constructor(private readonly prisma: PrismaService, private readonly evidence: AttendanceEvidenceStorage, private readonly notifications: NotificationsService, @Optional() private readonly attendanceSummary?: AttendanceSummaryService) {}
+
+  onModuleInit() {
+    if (process.env.ATTENDANCE_STALE_PUNCH_AUTO_CLOSE_ENABLED !== 'true') return;
+    this.stalePunchTimer = setInterval(() => void this.autoCloseStaleOpenPunches().catch((error: unknown) => this.logger.error('Stale attendance auto-closure failed', error instanceof Error ? error.stack : undefined)), 15 * 60 * 1000);
+    this.stalePunchTimer.unref?.();
+  }
+
+  onModuleDestroy() { if (this.stalePunchTimer) clearInterval(this.stalePunchTimer); }
 
   private async lockEmployeeAttendance(tx: Prisma.TransactionClient, organizationId: string, employeeProfileId: string): Promise<void> {
     const locked = await tx.$queryRaw<Array<{ id: string }>>(Prisma.sql`SELECT "id" FROM "EmployeeProfile" WHERE "id" = ${employeeProfileId} AND "organizationId" = ${organizationId} AND "deletedAt" IS NULL AND "employmentStatus" = 'ACTIVE' FOR UPDATE`);
@@ -76,6 +87,50 @@ export class AttendanceService {
       officialStartTime: typeof policy.officialStartTime === 'string' ? policy.officialStartTime : null,
       gracePeriodMinutes: typeof policy.gracePeriodMinutes === 'number' ? policy.gracePeriodMinutes : null,
     };
+  }
+
+  /** Idempotent system correction. The original check-in and source remain untouched; the estimated end is never presented as verified. */
+  async autoCloseStaleOpenPunches(now = new Date()) {
+    const cutoff = new Date(now.getTime() - 16 * 60 * 60 * 1000);
+    const candidates = await this.prisma.attendanceRecord.findMany({
+      where: { checkInAt: { lte: cutoff }, checkOutAt: null, correctionReason: null, source: { not: AttendanceSource.IMPORT } },
+      select: { id: true, organizationId: true, employeeProfileId: true, date: true, checkInAt: true, checkOutAt: true, status: true, source: true, notes: true, breaks: { select: { startedAt: true, endedAt: true } }, shift: { select: { startTime: true, endTime: true, crossesMidnight: true } } },
+      orderBy: { checkInAt: 'asc' },
+      take: 1000,
+    });
+    if (!candidates.length) return { examined: 0, closed: 0, skipped: 0 };
+    const organizationIds = [...new Set(candidates.map((record) => record.organizationId))];
+    const organizations = await this.prisma.organization.findMany({ where: { id: { in: organizationIds } }, select: { id: true, settings: true } });
+    const zones = new Map((organizations as Array<{ id: string; settings: unknown }>).map((organization) => {
+      const settings = organization.settings && typeof organization.settings === 'object' && !Array.isArray(organization.settings) ? organization.settings as Record<string, unknown> : {};
+      const candidate = typeof settings.timezone === 'string' && settings.timezone.trim() ? settings.timezone.trim() : 'UTC';
+      try { new Intl.DateTimeFormat('en-US', { timeZone: candidate }); return [organization.id, candidate] as const; }
+      catch { return [organization.id, 'UTC'] as const; }
+    }));
+    let closed = 0; let skipped = 0;
+    for (const record of candidates) {
+      const checkInAt = record.checkInAt;
+      if (!checkInAt || record.checkOutAt || record.breaks.some((item) => !item.endedAt)) { skipped += 1; continue; }
+      const timeZone = zones.get(record.organizationId) ?? 'UTC';
+      const proposal = proposeStalePunchClosure({ checkInAt, attendanceDate: record.date.toISOString().slice(0, 10), shift: record.shift, timeZone, now });
+      const estimatedCheckOutAt = proposal.autoCloseAt;
+      if (!estimatedCheckOutAt) { skipped += 1; continue; }
+      let actualWorkMinutes: number;
+      try { actualWorkMinutes = this.productiveMinutes(checkInAt, estimatedCheckOutAt, record.breaks); }
+      catch { skipped += 1; continue; }
+      const reason = `System-estimated auto-closure at scheduled shift end; employee departure was not verified. Threshold: 16 hours. Timezone: ${timeZone}.`;
+      const appendedNotes = [record.notes?.trim(), reason].filter(Boolean).join('\n');
+      const didClose = await this.prisma.$transaction(async (tx) => {
+        const changed = await tx.attendanceRecord.updateMany({ where: { id: record.id, organizationId: record.organizationId, checkOutAt: null, correctionReason: null }, data: { checkOutAt: estimatedCheckOutAt, actualWorkMinutes, correctionReason: reason, correctedById: null, notes: appendedNotes } });
+        if (changed.count !== 1) return false;
+        await tx.auditLog.create({ data: { organizationId: record.organizationId, userId: null, action: 'attendance.system.stale_punch_auto_close', entityType: 'AttendanceRecord', entityId: record.id,
+          oldValues: { checkInAt: checkInAt.toISOString(), checkOutAt: null, status: record.status, source: record.source, correctionReason: null, notes: record.notes },
+          newValues: { checkInAt: checkInAt.toISOString(), estimatedCheckOutAt: estimatedCheckOutAt.toISOString(), verifiedEmployeeDeparture: false, actualWorkMinutes, status: record.status, source: record.source, correctionReason: reason, systemActor: 'attendance-stale-punch-closure' } } });
+        return true;
+      }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+      if (didClose) closed += 1; else skipped += 1;
+    }
+    return { examined: candidates.length, closed, skipped };
   }
 
   async myStatus(user: JwtPayload) {
@@ -361,13 +416,17 @@ export class AttendanceService {
       ...(date === organizationDate ? [{ date: previousDate, checkInAt: { not: null }, checkOutAt: null } as Prisma.AttendanceRecordWhereInput] : []),
     ] }, include: { shift: { select: { endTime: true, crossesMidnight: true } } }, orderBy: { date: 'desc' } }) : [];
     const now = new Date();
+    const dailyClassifications = employees.length && this.attendanceSummary
+      ? (await this.attendanceSummary.summarizeRange(organizationId, date, date, { employeeProfileIds: employees.map((employee) => employee.id) }))[0]?.classifications ?? []
+      : [];
+    const classificationByEmployee = new Map(dailyClassifications.map((item) => [item.employeeProfileId, item]));
     return { date, organizationDate, timeZone, data: employees.map((employee) => {
       const sameDate = records.find((record) => record.employeeProfileId === employee.id && record.date.toISOString().slice(0, 10) === date);
       const overnight = date === organizationDate ? records.find((record) => {
         if (record.employeeProfileId !== employee.id || record.date.toISOString().slice(0, 10) !== previousDateKey || !record.checkInAt || record.checkOutAt || !record.shift?.crossesMidnight) return false;
         try { return now <= this.zonedWallToUtc(date, record.shift.endTime, timeZone); } catch { return false; }
       }) : undefined;
-      return { ...employee, attendance: sameDate ?? overnight ?? null };
+      return { ...employee, attendance: sameDate ?? overnight ?? null, dailyClassification: classificationByEmployee.get(employee.id) ?? null };
     }), page, pageSize, total, totalPages: Math.ceil(total / pageSize) };
   }
 
@@ -968,6 +1027,20 @@ export class AttendanceService {
     };
   }
 
+  async mySummaryRange(user: JwtPayload, from: string, to: string) {
+    if (!this.attendanceSummary) throw new ConflictException('Shared attendance aggregation is unavailable.');
+    const { orgId, employee } = await this.resolveEmployee(user);
+    const days = await this.attendanceSummary.summarizeRange(orgId, from, to, { employeeProfileId: employee.id });
+    return { from, to, timeZone: await this.organizationTimeZone(orgId), summary: summarizeAttendanceRange(days), days };
+  }
+
+  async reconciliationReport(user: JwtPayload, from?: string, to?: string) {
+    if (!user.permissions?.includes('attendance.manage')) throw new ForbiddenException('Attendance management permission is required.');
+    if (!from || !to) throw new BadRequestException('Provide dateFrom and dateTo for a bounded, read-only reconciliation report.');
+    if (!this.attendanceSummary) throw new ConflictException('Shared attendance aggregation is unavailable.');
+    return this.attendanceSummary.reconciliationReport(this.getOrgId(user), from, to);
+  }
+
   async employeeHistory(user: JwtPayload, employeeId: string, query: QueryAttendanceDto) {
     const { orgId, employee } = await this.resolveEmployee(user, employeeId, 'attendance.manage');
     const page = query.page ?? 1;
@@ -1011,6 +1084,7 @@ export class AttendanceService {
           status: true,
           checkInAt: true,
           checkOutAt: true,
+          correctionReason: true,
           lateMinutes: true,
           actualWorkMinutes: true,
           shift: { select: { name: true, startTime: true, endTime: true } },

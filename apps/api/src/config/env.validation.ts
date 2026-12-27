@@ -25,6 +25,7 @@ const envSchema = z.object({
   DATABASE_CONNECT_RETRY_BASE_MS: z.coerce.number().int().min(100).max(30_000).default(1_000),
   READINESS_CACHE_TTL_MS: z.coerce.number().int().min(5_000).max(10_000).default(5_000),
   READINESS_DEPENDENCY_TIMEOUT_MS: z.coerce.number().int().min(100).max(5_000).default(1_500),
+  ATTENDANCE_STALE_PUNCH_AUTO_CLOSE_ENABLED: z.enum(['true', 'false']).default('false'),
   JWT_SECRET: z.string().min(32, 'JWT_SECRET must be at least 32 characters'),
   LOG_LEVEL: z.string().default('info'),
   PAYMENT_PROVIDER_MODE: z.enum(['sandbox', 'payu', 'disabled']).default('sandbox'),

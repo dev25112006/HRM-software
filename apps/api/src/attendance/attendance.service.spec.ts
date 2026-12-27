@@ -32,7 +32,7 @@ describe('AttendanceService', () => {
       employeeProfile: { findFirst: jest.fn(), findMany: jest.fn(), count: jest.fn().mockResolvedValue(2) },
       attendanceRegularisationRequest: { findFirst: jest.fn(), findMany: jest.fn().mockResolvedValue([]), create: jest.fn(), updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
       overtimeRequest: { findFirst: jest.fn(), findMany: jest.fn().mockResolvedValue([]), create: jest.fn(), updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
-      organization: { findUnique: jest.fn().mockResolvedValue({ settings: {} }) },
+      organization: { findUnique: jest.fn().mockResolvedValue({ settings: {} }), findMany: jest.fn().mockResolvedValue([]) },
       attendanceBreak: { findFirst: jest.fn(), findMany: jest.fn().mockResolvedValue([]), create: jest.fn(), updateMany: jest.fn() },
       organizationMembership: { findMany: jest.fn().mockResolvedValue([]) },
       employeeShiftAssignment: {
@@ -219,6 +219,28 @@ describe('AttendanceService', () => {
       await expect(service.adminPunch(user, 'emp-2', 'PUNCH_OUT')).rejects.toThrow('This punch belongs to an earlier attendance date');
       expect(prisma.attendanceRecord.updateMany).not.toHaveBeenCalled();
     } finally { jest.useRealTimers(); }
+  });
+
+  it('auto-closes a stale punch at scheduled shift end, preserves punch-in/source, and audits estimated departure', async () => {
+    const now = new Date('2026-12-27T06:30:00.000Z');
+    const checkInAt = new Date('2026-12-26T03:30:00.000Z');
+    prisma.attendanceRecord.findMany.mockResolvedValueOnce([{
+      id: 'stale-open', organizationId: 'org-1', employeeProfileId: 'emp-1', date: new Date('2026-12-26T00:00:00.000Z'),
+      checkInAt, checkOutAt: null, status: AttendanceStatus.PRESENT, source: AttendanceSource.SELF_SERVICE,
+      notes: 'Original device punch', breaks: [], shift: { startTime: '09:00', endTime: '17:00', crossesMidnight: false },
+    }]).mockResolvedValueOnce([]);
+    prisma.organization.findMany.mockResolvedValue([{ id: 'org-1', settings: { timezone: 'Asia/Kolkata' } }]);
+
+    await expect(service.autoCloseStaleOpenPunches(now)).resolves.toEqual({ examined: 1, closed: 1, skipped: 0 });
+    expect(prisma.attendanceRecord.updateMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: { id: 'stale-open', organizationId: 'org-1', checkOutAt: null, correctionReason: null },
+      data: expect.objectContaining({ checkOutAt: new Date('2026-12-26T11:30:00.000Z'), correctedById: null, correctionReason: expect.stringContaining('not verified') }),
+    }));
+    const update = prisma.attendanceRecord.updateMany.mock.calls[0]?.[0];
+    expect(update.data).not.toHaveProperty('checkInAt');
+    expect(update.data).not.toHaveProperty('source');
+    expect(prisma.auditLog.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ userId: null, action: 'attendance.system.stale_punch_auto_close', oldValues: expect.objectContaining({ checkInAt: checkInAt.toISOString(), source: AttendanceSource.SELF_SERVICE }), newValues: expect.objectContaining({ verifiedEmployeeDeparture: false, systemActor: 'attendance-stale-punch-closure' }) }) }));
+    await expect(service.autoCloseStaleOpenPunches(now)).resolves.toEqual({ examined: 0, closed: 0, skipped: 0 });
   });
 
   it('returns per-employee results for a mixed bulk punch without rolling back successful records', async () => {
@@ -597,6 +619,15 @@ describe('AttendanceService', () => {
       }),
     );
     expect(prisma.employeeProfile.count).not.toHaveBeenCalled();
+  });
+
+  it('builds employee month totals from the shared, employee-scoped aggregation', async () => {
+    const day = { date: '2026-12-01', summary: { total: 1, totalEmployees: 1, statusCounts: { PRESENT: 1, LATE: 0, HALF_DAY: 0, EARLY_LEAVE: 0, ABSENT: 0, APPROVED_LEAVE: 0, INCOMPLETE: 0 }, present: 1, late: 0, halfDay: 0, earlyLeave: 0, absent: 0, onLeave: 0, incomplete: 0, notScheduled: 0, future: 0, totalRecords: 1, totalProductiveMinutes: 480, unpaidLeaveDays: 0, halfDayLeaveCount: 0, attendanceDuringApprovedLeave: 0 }, classifications: [] };
+    const shared = { summarizeRange: jest.fn().mockResolvedValue([day]) };
+    const rangeService = new AttendanceService(prisma as unknown as PrismaService, evidence as unknown as AttendanceEvidenceStorage, notifications as unknown as NotificationsService, shared as unknown as import('./attendance-summary.service').AttendanceSummaryService);
+    const result = await rangeService.mySummaryRange({ ...user, role: 'employee', permissions: ['attendance.checkin'] }, '2026-12-01', '2026-12-31');
+    expect(result.summary).toMatchObject({ total: 1, present: 1, statusCounts: { PRESENT: 1 } });
+    expect(shared.summarizeRange).toHaveBeenCalledWith('org-1', '2026-12-01', '2026-12-31', { employeeProfileId: 'emp-1' });
   });
 
   it('counts personal check-in state rather than treating any record as checked in', async () => {

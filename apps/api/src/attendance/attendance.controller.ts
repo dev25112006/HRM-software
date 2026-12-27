@@ -107,6 +107,12 @@ export class AttendanceController {
     return this.service.myHistory(this.getUser(req), query);
   }
 
+  @Get('my/summary')
+  @Permissions('attendance.checkin')
+  mySummaryRange(@Req() req: AuthenticatedRequest, @Query() query: QueryAttendanceDto) {
+    return this.service.mySummaryRange(this.getUser(req), query.dateFrom ?? '', query.dateTo ?? '');
+  }
+
   @Post('break/start')
   @Permissions('attendance.checkin')
   startBreak(@Req() req: AuthenticatedRequest) {
@@ -179,6 +185,14 @@ export class AttendanceController {
     const user = this.getUser(req);
     this.requireAnyPermission(user, 'attendance.manage');
     return this.service.adminRoster(user, query);
+  }
+
+  @Get('admin/reconciliation')
+  @Permissions('attendance.manage')
+  reconciliationReport(@Req() req: AuthenticatedRequest, @Query() query: QueryAttendanceDto) {
+    const user = this.getUser(req);
+    this.requireAnyPermission(user, 'attendance.manage');
+    return this.service.reconciliationReport(user, query.dateFrom, query.dateTo);
   }
 
   @Post('admin/manual')

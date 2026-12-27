@@ -16,6 +16,7 @@ export interface AttendanceRecord {
   invalidRecord?: boolean;
   source: string;
   notes?: string | null;
+  correctionReason?: string | null;
   employeeProfile?: {
     id: string;
     employeeId?: string;
@@ -32,6 +33,7 @@ export interface MyAttendanceRecord {
   status: AttendanceStatus;
   checkInAt: string | null;
   checkOutAt: string | null;
+  correctionReason?: string | null;
   lateMinutes: number;
   actualWorkMinutes: number | null;
   invalidRecord?: boolean;
@@ -51,6 +53,26 @@ export interface AttendanceSummary {
   halfDay: number;
   earlyLeave: number;
   notCheckedIn: number;
+  incomplete?: number;
+  notScheduled?: number;
+  future?: number;
+  unpaidLeaveDays?: number;
+  halfDayLeaveCount?: number;
+  attendanceDuringApprovedLeave?: number;
+  total?: number;
+  statusCounts?: Record<string, number>;
+}
+
+export interface AttendanceRangeSummary {
+  from: string;
+  to: string;
+  timeZone: string;
+  summary: {
+    total: number; totalEmployees: number; totalRecords: number; statusCounts: Record<string, number>;
+    present: number; late: number; halfDay: number; earlyLeave: number; absent: number; onLeave: number;
+    incomplete: number; notScheduled: number; future: number; totalProductiveMinutes: number;
+    unpaidLeaveDays: number; halfDayLeaveCount: number;
+  };
 }
 
 export interface AdminAttendanceEmployee {
@@ -133,6 +155,11 @@ export async function fetchMyAttendanceHistory(params: Record<string, string | n
 export async function fetchAttendanceSummary(date?: string) {
   const query = date ? `?date=${encodeURIComponent(date)}` : '';
   return request<AttendanceSummary>(`/attendance/summary${query}`);
+}
+
+export async function fetchMyAttendanceRangeSummary(from: string, to: string) {
+  const query = new URLSearchParams({ dateFrom: from, dateTo: to });
+  return request<AttendanceRangeSummary>(`/attendance/my/summary?${query}`);
 }
 
 export async function fetchAdminAttendanceRoster(params: { date?: string; departmentId?: string; search?: string; page?: number; pageSize?: number }) {

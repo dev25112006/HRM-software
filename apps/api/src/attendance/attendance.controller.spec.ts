@@ -7,6 +7,8 @@ describe('AttendanceController authorization', () => {
     checkOut: jest.fn(),
     findAll: jest.fn(),
     summary: jest.fn(),
+    mySummaryRange: jest.fn(),
+    reconciliationReport: jest.fn(),
     myHistory: jest.fn(),
     listShiftAssignments: jest.fn(),
     adminRoster: jest.fn(),
@@ -46,6 +48,17 @@ describe('AttendanceController authorization', () => {
     const query: any = { page: 1, pageSize: 31 };
     controller.myHistory(req, query);
     expect(service.myHistory).toHaveBeenCalledWith(req.user, query);
+  });
+
+  it('scopes range summaries to check-in users and reconciliation reports to attendance managers', () => {
+    const employee: any = { user: { sub: 'employee-1', orgId: 'org-1', permissions: ['attendance.checkin'] } };
+    controller.mySummaryRange(employee, { dateFrom: '2026-12-01', dateTo: '2026-12-31' } as any);
+    expect(service.mySummaryRange).toHaveBeenCalledWith(employee.user, '2026-12-01', '2026-12-31');
+
+    const manager: any = { user: { sub: 'hr-1', orgId: 'org-1', permissions: ['attendance.manage'] } };
+    controller.reconciliationReport(manager, { dateFrom: '2026-12-01', dateTo: '2026-12-31' } as any);
+    expect(service.reconciliationReport).toHaveBeenCalledWith(manager.user, '2026-12-01', '2026-12-31');
+    expect(() => controller.reconciliationReport(employee, {} as any)).toThrow(ForbiddenException);
   });
 
   it('allows attendance viewers to list shift assignments and rejects unrelated roles', () => {
