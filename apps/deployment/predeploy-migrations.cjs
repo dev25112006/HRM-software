@@ -33,7 +33,16 @@ const migrationStatus = runPrisma('status', { capture: true });
 const reportsPending = /following migration(?:\(s\)|s)? have not yet been applied:/i.test(migrationStatus.output);
 const reportsUninitialized = /no migration found in database|migration table.*(?:does not exist|not found|missing)/i.test(migrationStatus.output);
 const reportsConflict = /history.*(?:different|diverg)|failed migration|applied.*(?:missing|not found)/i.test(migrationStatus.output);
-if (migrationStatus.status !== 0 && (!(reportsPending || reportsUninitialized) || reportsConflict)) process.exit(migrationStatus.status);
+if (reportsConflict) process.exit(migrationStatus.status || 1);
+if (migrationStatus.status !== 0 && !(reportsPending || reportsUninitialized)) process.exit(migrationStatus.status);
+
+// A clean migration status means this deployment has no database work to do.
+// Keep the reviewed-commit gate for pending or uninitialized databases, where
+// `migrate deploy` could change the schema.
+if (migrationStatus.status === 0) {
+  console.log('Database schema is up to date; skipping migration deployment.');
+  process.exit(0);
+}
 
 const deployCommit = process.env.RENDER_GIT_COMMIT?.trim();
 const reviewedCommit = process.env.RENDER_MIGRATION_REVIEWED_COMMIT?.trim();
