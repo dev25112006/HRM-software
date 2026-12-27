@@ -53,6 +53,7 @@ export class CreateEmployeeDto {
   @IsOptional()
   @IsString()
   @MaxLength(40)
+  @Matches(/^(?=(?:\D*\d){7,15}\D*$)\+?[\d\s().-]{7,40}$/)
   phone?: string;
 
   @IsOptional()

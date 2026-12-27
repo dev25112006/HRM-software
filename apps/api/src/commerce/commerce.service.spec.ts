@@ -637,11 +637,11 @@ describe('CommerceService payment webhook', () => {
   });
 
   it.each([
-    ['professional', 'MONTHLY', 269900, 4900, 15, 15, 343400],
-    ['enterprise', 'MONTHLY', 899900, 5900, 60, 60, 1253900],
-    ['professional', 'YEARLY', 2966600, 4900, 15, 15, 3848600],
-    ['enterprise', 'YEARLY', 9898900, 5900, 60, 60, 14146900],
-  ])('uses backend registered-user count for %s %s subscription checkout', async (planKey, interval, flat, perUser, limit, users, expected) => {
+    ['professional', 'MONTHLY', 269900, 4900, 15, 15, 3, 318900],
+    ['enterprise', 'MONTHLY', 899900, 5900, 60, 60, 60, 1253900],
+    ['professional', 'YEARLY', 2966600, 4900, 15, 15, 3, 3554600],
+    ['enterprise', 'YEARLY', 9898900, 5900, 60, 60, 60, 14146900],
+  ])('uses active employee quantity with the minimum floor for %s %s checkout', async (planKey, interval, flat, perUser, limit, users, activeEmployees, expected) => {
     const envKeys = ['PAYMENT_PROVIDER_MODE', 'PAYU_ENV', 'PAYU_MERCHANT_KEY', 'PAYU_MERCHANT_SALT', 'PAYU_SUCCESS_URL', 'PAYU_FAILURE_URL'];
     const previous = Object.fromEntries(envKeys.map((key) => [key, process.env[key]]));
     Object.assign(process.env, { PAYMENT_PROVIDER_MODE: 'payu', PAYU_ENV: 'test', PAYU_MERCHANT_KEY: 'merchant-test', PAYU_MERCHANT_SALT: 'merchant-salt', PAYU_SUCCESS_URL: 'https://app.example.test/return', PAYU_FAILURE_URL: 'https://app.example.test/failure' });
@@ -649,6 +649,7 @@ describe('CommerceService payment webhook', () => {
       prisma.organization = { findFirst: jest.fn().mockResolvedValue({ id: 'org-1', name: 'Acme', slug: 'acme', status: 'ACTIVE' }) };
       prisma.tenantSubscription = { findUnique: jest.fn().mockResolvedValue(null) };
       prisma.organizationMembership = { count: jest.fn().mockResolvedValue(users) };
+      prisma.employeeProfile = { count: jest.fn().mockResolvedValue(activeEmployees) };
       prisma.planPrice = { findFirst: jest.fn().mockResolvedValue({ id: 'price-1', planId: 'plan-1', amountMinor: flat, currency: 'INR', billingInterval: interval }) };
       prisma.subscriptionPlan.findFirst.mockResolvedValue({ id: 'plan-1', key: planKey, name: planKey, tierRank: planKey === 'professional' ? 1 : 2, entitlements: { maxUsers: limit, maxEmployees: planKey === 'professional' ? 15 : 60, perUserMonthlyFeeMinor: perUser }, product: { id: 'product-1', slug: 'hrm' } });
       prisma.user.findUnique.mockResolvedValue({ firstName: 'A', lastName: 'Admin', email: 'admin@example.test' });
@@ -663,7 +664,7 @@ describe('CommerceService payment webhook', () => {
       );
       expect(prisma.organizationMembership.count).toHaveBeenCalledWith({ where: { organizationId: 'org-1', user: { deletedAt: null, platformRoleId: null } } });
       expect(tx.commerceOrder.create.mock.calls[0][0].data.amountMinor).toBe(expected);
-      expect(tx.commerceOrder.create.mock.calls[0][0].data.planSnapshot).toMatchObject({ amountMinor: expected, billableUsers: users, perUserMonthlyFeeMinor: perUser, billingInterval: interval, catalogAmountMinor: flat });
+      expect(tx.commerceOrder.create.mock.calls[0][0].data.planSnapshot).toMatchObject({ amountMinor: expected, billableUsers: users, activeEmployeeCount: activeEmployees, billableEmployees: Math.max(10, activeEmployees), pricingFormulaVersion: 2, perUserMonthlyFeeMinor: perUser, billingInterval: interval, catalogAmountMinor: flat });
       expect(result.action).toBe('SUBSCRIBE');
     } finally {
       envKeys.forEach((key) => previous[key] === undefined ? delete process.env[key] : process.env[key] = previous[key]);

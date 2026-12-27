@@ -34,7 +34,7 @@ let redirectingToLogin = false;
 const inFlightGets = new Map<string, Promise<Response>>();
 const inFlightGetSignalIds = new WeakMap<AbortSignal, number>();
 let nextInFlightGetSignalId = 0;
-const responseCache = new Map<string, { response: Response; expiresAt: number }>();
+const responseCache = new Map<string, { response: Response; expiresAt: number; path: string; scope: string }>();
 let apiCacheScope = 'unresolved-session';
 let apiCacheGeneration = 0;
 // Keep permission-scoped browser data shorter-lived than the authoritative
@@ -60,6 +60,20 @@ export function setApiCacheScope(scope: string | null) {
 export function invalidateApiResponseCache() {
   apiCacheGeneration += 1;
   responseCache.clear();
+}
+
+function invalidateReferenceCacheAfterMutation(mutationPath: string) {
+  const pathname = mutationPath.split('?', 1)[0] ?? mutationPath;
+  const affected = pathname.startsWith('/employees/') || pathname === '/employees'
+    ? new Set(['/employees/departments', '/employees/branches', '/employees/designations', '/employees/profile-options'])
+    : pathname === '/attendance/shifts' || pathname.startsWith('/attendance/shifts/')
+      ? new Set(['/attendance/shifts'])
+      : pathname === '/documents/types' || pathname.startsWith('/documents/types/')
+        ? new Set(['/documents/types'])
+        : new Set<string>();
+  if (affected.size === 0) return;
+  apiCacheGeneration += 1;
+  for (const [key, entry] of responseCache) if (entry.scope === apiCacheScope && affected.has(entry.path)) responseCache.delete(key);
 }
 
 /** Fence cached/in-flight requests when this browser changes authenticated identity. */
@@ -229,12 +243,10 @@ export async function apiFetch(path: string, init: RequestInit = {}, retry = tru
   }
 
   if (cacheTtl && res.ok && requestGeneration === authRequestGeneration && cacheGeneration === apiCacheGeneration) {
-    responseCache.set(cacheKey, { response: res.clone(), expiresAt: Date.now() + cacheTtl });
+    responseCache.set(cacheKey, { response: res.clone(), expiresAt: Date.now() + cacheTtl, path: normalizedPath.split('?', 1)[0] ?? normalizedPath, scope: apiCacheScope });
     while (responseCache.size > 100) responseCache.delete(responseCache.keys().next().value!);
   } else if (!isGet && res.ok) {
-    // Mutation effects cross module boundaries, so clear the small reference cache
-    // conservatively until endpoint-specific invalidation contracts exist.
-    invalidateApiResponseCache();
+    invalidateReferenceCacheAfterMutation(normalizedPath);
   }
 
   return res;

@@ -850,6 +850,15 @@ describe('PayrollService', () => {
     expect(privateDetails.findUnique).not.toHaveBeenCalled();
   });
 
+  it('denies HR access to employee bank and tax detail services even with payroll view permission', async () => {
+    const prisma = { employeeProfile: { findFirst: jest.fn() }, employeePayrollPrivateDetails: { findUnique: jest.fn() } } as unknown as PrismaService;
+    const service = new PayrollService(prisma);
+    const hrUser = { ...user, role: 'hr_manager' };
+    await expect(service.findEmployeePayrollPrivateDetails(hrUser, 'employee-1')).rejects.toThrow(/HR does not have access to private bank/i);
+    await expect(service.getEmployeePayrollProfile(hrUser, 'employee-1')).rejects.toThrow(/HR does not have access to private payroll/i);
+    expect(prisma.employeeProfile.findFirst).not.toHaveBeenCalled();
+  });
+
   it('encrypts bank and tax details at rest and decrypts them only through the payroll service', async () => {
     const previousKey = process.env.FILE_STORAGE_ENCRYPTION_KEY;
     process.env.FILE_STORAGE_ENCRYPTION_KEY = 'c'.repeat(64);

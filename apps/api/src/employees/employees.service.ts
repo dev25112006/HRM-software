@@ -35,6 +35,7 @@ import { CommerceService } from "../commerce/commerce.service";
 import { EmailService } from "../email/email.service";
 import { standardDepartmentLabel } from "./department-standards";
 import { buildEmployeeDataQualityReport } from "./employee-data-quality";
+import { employeeDateValidationIssue, normalizeEmployeeEmail } from "./employee-validation";
 
 type EmployeeProfileDetailsData = Omit<
   Prisma.EmployeeProfileDetailsUncheckedCreateInput,
@@ -1143,7 +1144,9 @@ export class EmployeesService {
   async create(user: JwtPayload, dto: CreateEmployeeDto, requestId?: string) {
     if (Boolean(dto.initialPassword) !== Boolean(dto.confirmPassword) || (dto.initialPassword && dto.initialPassword !== dto.confirmPassword)) throw new BadRequestException('PASSWORDS_DO_NOT_MATCH');
     const orgId = this.getOrgId(user);
-    const email = dto.workEmail.trim().toLowerCase();
+    const email = normalizeEmployeeEmail(dto.workEmail);
+    const dateIssue = employeeDateValidationIssue({ hireDate: dto.hireDate, dateOfBirth: dto.dateOfBirth, exitDate: dto.profileDetails?.exitDate, contractStartDate: dto.profileDetails?.contractStartDate, contractEndDate: dto.profileDetails?.contractEndDate });
+    if (dateIssue) throw new BadRequestException({ code: dateIssue, message: 'Employee dates must be valid and chronologically consistent.' });
     const transactionInvocationStartedAt = performance.now();
     const diagnostics: EmployeeCreateDiagnostics = {
       currentPhase: "transaction_acquisition",
@@ -1794,9 +1797,18 @@ export class EmployeesService {
           deletedAt: null,
           ...(scope.userId ? { userId: scope.userId } : {}),
         },
-        include: { user: true },
+        include: { user: true, profileDetails: true },
       });
       if (!existing) throw new NotFoundException("Employee not found");
+
+      const dateIssue = employeeDateValidationIssue({
+        hireDate: dto.hireDate ?? existing.hireDate,
+        dateOfBirth: dto.dateOfBirth === undefined ? existing.dateOfBirth : dto.dateOfBirth,
+        exitDate: dto.profileDetails?.exitDate === undefined ? existing.profileDetails?.exitDate : dto.profileDetails.exitDate,
+        contractStartDate: dto.profileDetails?.contractStartDate === undefined ? existing.profileDetails?.contractStartDate : dto.profileDetails.contractStartDate,
+        contractEndDate: dto.profileDetails?.contractEndDate === undefined ? existing.profileDetails?.contractEndDate : dto.profileDetails.contractEndDate,
+      });
+      if (dateIssue) throw new BadRequestException({ code: dateIssue, message: 'Employee dates must be valid and chronologically consistent.' });
 
       if (dto.departmentId !== undefined) {
         await this.requireDepartmentWhenConfigured(tx, orgId, dto.departmentId);
@@ -1817,8 +1829,9 @@ export class EmployeesService {
       );
 
       if (dto.workEmail !== undefined) {
+        const normalizedEmail = normalizeEmployeeEmail(dto.workEmail);
         const existingUser = await tx.user.findFirst({
-          where: { email: dto.workEmail, NOT: { id: existing.userId } },
+          where: { email: { equals: normalizedEmail, mode: 'insensitive' }, NOT: { id: existing.userId } },
         });
         if (existingUser) throw new BadRequestException("Email already in use");
       }
@@ -1861,7 +1874,7 @@ export class EmployeesService {
       if (dto.firstName !== undefined) userData.firstName = dto.firstName;
       if (dto.lastName !== undefined) userData.lastName = dto.lastName;
       if (dto.workEmail !== undefined)
-        userData.email = dto.workEmail.trim().toLowerCase();
+        userData.email = normalizeEmployeeEmail(dto.workEmail);
       if (dto.phone !== undefined) userData.phone = dto.phone;
 
       if (Object.keys(userData).length > 0) {

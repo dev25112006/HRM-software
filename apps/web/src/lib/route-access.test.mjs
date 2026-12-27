@@ -11,6 +11,8 @@ test('organization roles can open routes only with the module permission', () =>
   assert.equal(canOpenApplicationRoute('/settings/email', 'hr_manager', ['settings.hr.manage']), true);
   assert.equal(canOpenApplicationRoute('/settings/email', 'hr_manager', ['reports.view']), false);
   assert.equal(canOpenApplicationRoute('/settings', 'employee', ['settings.hr.manage']), false);
+  assert.equal(canOpenApplicationRoute('/settings/organization', 'employee', ['settings.organization.view']), false);
+  assert.equal(canOpenApplicationRoute('/settings/account-access', 'employee', ['settings.hr.manage']), false);
   assert.equal(canOpenApplicationRoute('/settings', 'hr_manager', []), true);
   assert.equal(canOpenApplicationRoute('/settings', 'org_admin', []), true);
   assert.equal(canOpenApplicationRoute('/dashboard', 'employee', ['employees.view']), false);
@@ -50,7 +52,7 @@ test('employee routes preserve self-service and reject management report section
   assert.equal(canOpenApplicationRoute('/reports', 'employee', []), true);
   assert.equal(canOpenApplicationRoute('/reports/personal', 'employee', []), true);
   assert.equal(canOpenApplicationRoute('/reports/payroll', 'employee', ['payroll.view']), false);
-  assert.equal(canOpenApplicationRoute('/employees', 'employee', ['employees.view']), true);
+  assert.equal(canOpenApplicationRoute('/employees', 'employee', ['employees.view']), false);
   assert.equal(canOpenApplicationRoute('/employees/new', 'employee', ['employees.create']), false);
   assert.equal(canOpenApplicationRoute('/employees/emp-1/edit', 'employee', ['employees.update']), false);
   assert.equal(canOpenApplicationRoute('/leave/approvals', 'employee', ['leave.approve']), false);

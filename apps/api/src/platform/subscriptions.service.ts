@@ -3,7 +3,6 @@ import { PrismaService } from '../prisma/prisma.service';
 import { getSubscriptionLifecycle } from '../auth/subscription-lifecycle';
 import { calculateBillingTotalMinor, calculateMonthlyTotalMinor, getConfiguredEmployeeLimit, getConfiguredUserLimit, getPerUserMonthlyFeeMinor } from './subscription-billing';
 import { findLatestPlanChange, parseScheduledDowngrade } from './scheduled-plan-change';
-import { billableEmployeeMembershipWhere } from '../services/plan-entitlement.service';
 
 @Injectable()
 export class SubscriptionsService {
@@ -27,7 +26,7 @@ export class SubscriptionsService {
     });
     const [billableUsers, employeeCount, organization] = await Promise.all([
       this.prisma.organizationMembership.count({ where: { organizationId: orgId, user: { deletedAt: null, platformRoleId: null } } }),
-      this.prisma.organizationMembership.count({ where: billableEmployeeMembershipWhere(orgId) }),
+      this.prisma.employeeProfile.count({ where: { organizationId: orgId, deletedAt: null, employmentStatus: { notIn: ['TERMINATED', 'RESIGNED', 'RETIRED', 'INACTIVE'] } } }),
       this.prisma.organization.findUnique({ where: { id: orgId }, select: { settings: true } }),
     ]);
     const settings = organization?.settings && typeof organization.settings === 'object' && !Array.isArray(organization.settings)
@@ -65,10 +64,10 @@ export class SubscriptionsService {
     const configuredPerUserFee = entitlements.perUserMonthlyFeeMinor;
     const perUserMonthlyFeeMinor = typeof configuredPerUserFee === 'number' && Number.isSafeInteger(configuredPerUserFee) && configuredPerUserFee >= 0 ? configuredPerUserFee : null;
     const flatMonthlyFeeMinor = subscription.price?.billingInterval === 'MONTHLY' ? subscription.price.amountMinor : null;
-    const monthlyTotalMinor = flatMonthlyFeeMinor === null || perUserMonthlyFeeMinor === null ? null : calculateMonthlyTotalMinor(flatMonthlyFeeMinor, perUserMonthlyFeeMinor, billableUsers);
+    const monthlyTotalMinor = flatMonthlyFeeMinor === null || perUserMonthlyFeeMinor === null ? null : calculateMonthlyTotalMinor(flatMonthlyFeeMinor, perUserMonthlyFeeMinor, employeeCount);
     const billingInterval = subscription.price?.billingInterval === 'YEARLY' ? 'YEARLY' : subscription.price?.billingInterval === 'MONTHLY' ? 'MONTHLY' : null;
     const billingTotalMinor = subscription.price && billingInterval && perUserMonthlyFeeMinor !== null
-      ? calculateBillingTotalMinor(subscription.price.amountMinor, perUserMonthlyFeeMinor, billableUsers, billingInterval)
+      ? calculateBillingTotalMinor(subscription.price.amountMinor, perUserMonthlyFeeMinor, employeeCount, billingInterval)
       : null;
     const latestChange = await findLatestPlanChange(this.prisma, orgId, subscription.id);
     const scheduledChange = parseScheduledDowngrade(latestChange);
@@ -108,7 +107,7 @@ export class SubscriptionsService {
       const registeredUsers = await tx.organizationMembership.count({ where: { organizationId: orgId, user: { deletedAt: null, platformRoleId: null } } });
       const seatLimit = getConfiguredUserLimit(target.entitlements);
       if (seatLimit !== null && registeredUsers > seatLimit) throw new BadRequestException(`This workspace has ${registeredUsers} registered users, above the ${target.name} limit of ${seatLimit}. Remove memberships before scheduling or renewing on this plan. No users or data will be deleted automatically.`);
-      const employeeCount = await tx.organizationMembership.count({ where: billableEmployeeMembershipWhere(orgId) });
+      const employeeCount = await tx.employeeProfile.count({ where: { organizationId: orgId, deletedAt: null, employmentStatus: { notIn: ['TERMINATED', 'RESIGNED', 'RETIRED', 'INACTIVE'] } } });
       const employeeLimit = getConfiguredEmployeeLimit(target.entitlements);
       if (employeeLimit !== null && employeeCount > employeeLimit) throw new BadRequestException(`This workspace has ${employeeCount} employees, above the ${target.name} limit of ${employeeLimit}. Remove or deactivate employee records before scheduling or renewing on this plan.`);
       const previous = await findLatestPlanChange(tx, orgId, current.id);
@@ -171,7 +170,7 @@ export class SubscriptionsService {
     return Promise.all(subscriptions.map(async (subscription) => {
       const [registeredUsers, employees] = await Promise.all([
         this.prisma.organizationMembership.count({ where: { organizationId: subscription.organizationId, user: { deletedAt: null, platformRoleId: null } } }),
-        this.prisma.organizationMembership.count({ where: billableEmployeeMembershipWhere(subscription.organizationId) }),
+        this.prisma.employeeProfile.count({ where: { organizationId: subscription.organizationId, deletedAt: null, employmentStatus: { notIn: ['TERMINATED', 'RESIGNED', 'RETIRED', 'INACTIVE'] } } }),
       ]);
       const entitlements = subscription.entitlements && typeof subscription.entitlements === 'object' && !Array.isArray(subscription.entitlements)
         ? subscription.entitlements as Record<string, unknown>
@@ -183,9 +182,9 @@ export class SubscriptionsService {
       const perUserMonthlyFeeMinor = getPerUserMonthlyFeeMinor(entitlements);
       const flatMonthlyFeeMinor = subscription.price?.billingInterval === 'MONTHLY' ? subscription.price.amountMinor : null;
       const billingInterval = subscription.price?.billingInterval === 'YEARLY' ? 'YEARLY' : subscription.price?.billingInterval === 'MONTHLY' ? 'MONTHLY' : null;
-      const billingTotalMinor = subscription.price && billingInterval ? calculateBillingTotalMinor(subscription.price.amountMinor, perUserMonthlyFeeMinor, registeredUsers, billingInterval) : null;
+      const billingTotalMinor = subscription.price && billingInterval ? calculateBillingTotalMinor(subscription.price.amountMinor, perUserMonthlyFeeMinor, employees, billingInterval) : null;
       const latest = await findLatestPlanChange(this.prisma, subscription.organizationId, subscription.id);
-      return { ...subscription, scheduledChange: parseScheduledDowngrade(latest), usage: { registeredUsers, seatLimit: limit, availableSeats: limit === null ? null : Math.max(0, limit - registeredUsers), employees, employeeLimit, availableEmployees: employeeLimit === null ? null : Math.max(0, employeeLimit - employees), flatMonthlyFeeMinor, perUserMonthlyFeeMinor, monthlyTotalMinor: flatMonthlyFeeMinor === null ? null : calculateMonthlyTotalMinor(flatMonthlyFeeMinor, perUserMonthlyFeeMinor, registeredUsers), billingTotalMinor, billingInterval } };
+      return { ...subscription, scheduledChange: parseScheduledDowngrade(latest), usage: { registeredUsers, seatLimit: limit, availableSeats: limit === null ? null : Math.max(0, limit - registeredUsers), employees, employeeLimit, availableEmployees: employeeLimit === null ? null : Math.max(0, employeeLimit - employees), flatMonthlyFeeMinor, perUserMonthlyFeeMinor, monthlyTotalMinor: flatMonthlyFeeMinor === null ? null : calculateMonthlyTotalMinor(flatMonthlyFeeMinor, perUserMonthlyFeeMinor, employees), billingTotalMinor, billingInterval } };
     }));
   }
 

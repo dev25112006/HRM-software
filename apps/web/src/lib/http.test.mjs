@@ -104,6 +104,62 @@ test('create, update and delete mutations all invalidate only after success', as
   }
 });
 
+test('successful mutations refresh dependent references and tenant switches never reuse another scope cache', async () => {
+  const originalFetch = globalThis.fetch;
+  const counts = new Map();
+  globalThis.fetch = async (url, init) => {
+    const path = endpoint(url);
+    if (init?.method && init.method !== 'GET') return new Response(null, { status: 204 });
+    counts.set(path, (counts.get(path) ?? 0) + 1);
+    return Response.json({ path, call: counts.get(path) });
+  };
+  try {
+    setApiCacheScope('user-a:org-a:org_admin');
+    await apiFetch('/employees/departments');
+    await apiFetch('/employees/designations');
+    setApiCacheScope('user-b:org-b:org_admin');
+    await apiFetch('/employees/departments');
+    await apiFetch('/employees/designations');
+    await apiFetch('/employees/departments/dep-1', { method: 'PATCH' });
+    await apiFetch('/employees/departments');
+    await apiFetch('/employees/designations');
+    assert.equal(counts.get('/employees/departments'), 3, 'the current tenant sees fresh employee references');
+    assert.equal(counts.get('/employees/designations'), 3, 'dependent employee references refresh together');
+    setApiCacheScope('user-a:org-a:org_admin');
+    await apiFetch('/employees/departments');
+    await apiFetch('/employees/designations');
+    assert.equal(counts.get('/employees/departments'), 4, 'switching back fetches for the newly authenticated scope');
+    assert.equal(counts.get('/employees/designations'), 4, 'dependent reference data does not cross tenant scopes');
+  } finally {
+    globalThis.fetch = originalFetch;
+    invalidateAuthRequests();
+  }
+});
+
+test('attendance shift mutation invalidates shift references without invalidating employee references', async () => {
+  const originalFetch = globalThis.fetch;
+  const counts = new Map();
+  globalThis.fetch = async (url, init) => {
+    const path = endpoint(url);
+    if (init?.method && init.method !== 'GET') return new Response(null, { status: 204 });
+    counts.set(path, (counts.get(path) ?? 0) + 1);
+    return Response.json({ path, call: counts.get(path) });
+  };
+  try {
+    setApiCacheScope('user-a:org-a:hr_manager');
+    await apiFetch('/attendance/shifts');
+    await apiFetch('/employees/departments');
+    await apiFetch('/attendance/shifts/shift-1', { method: 'PATCH' });
+    await apiFetch('/attendance/shifts');
+    await apiFetch('/employees/departments');
+    assert.equal(counts.get('/attendance/shifts'), 2);
+    assert.equal(counts.get('/employees/departments'), 1);
+  } finally {
+    globalThis.fetch = originalFetch;
+    invalidateAuthRequests();
+  }
+});
+
 test('a reference GET started before a successful mutation is re-read before returning', async () => {
   const originalFetch = globalThis.fetch;
   const staleResponse = deferred();

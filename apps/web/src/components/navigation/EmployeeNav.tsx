@@ -22,7 +22,6 @@ export function EmployeeNav() {
     { href: '/leave', label: 'Leave' },
     { href: '/payroll', label: 'Payslips' },
     { href: '/documents', label: 'Documents' },
-    { href: '/settings', label: 'Settings' },
   ];
 
   return (

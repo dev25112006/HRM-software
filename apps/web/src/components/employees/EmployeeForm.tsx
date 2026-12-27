@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import Link from 'next/link';
 import { currencyLabel, formatCurrency } from '@/lib/currency';
 import { useRouter } from 'next/navigation';
@@ -297,6 +297,7 @@ function Field({
 
 export function EmployeeForm({ mode, initial, onSave, onCancel }: EmployeeFormProps) {
   const router = useRouter();
+  const submitLock = useRef(false);
   const [form, setForm] = useState<FormValues>(() => mode === 'edit' && initial ? formValuesFromEmployee(initial) : { ...EMPTY_VALUES, hireDate: todayInput() });
   const [initialPassword, setInitialPassword] = useState('');
   const [confirmInitialPassword, setConfirmInitialPassword] = useState('');
@@ -446,13 +447,17 @@ export function EmployeeForm({ mode, initial, onSave, onCancel }: EmployeeFormPr
 
   const saveEmployee = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (saving) return;
+    if (saving || submitLock.current) return;
     const nextErrors: Record<string, string> = {};
     if (!form.firstName.trim()) nextErrors.firstName = 'First name is required';
     if (!form.lastName.trim()) nextErrors.lastName = 'Last name is required';
     if (!form.workEmail.trim()) nextErrors.workEmail = 'Work email is required';
-    else if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(form.workEmail)) nextErrors.workEmail = 'Enter a valid email address';
+    else if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(form.workEmail.trim())) nextErrors.workEmail = 'Enter a valid email address';
     if (!form.hireDate) nextErrors.hireDate = 'Hire date is required';
+    if (form.phone.trim() && (!/^\+?[\d\s().-]+$/.test(form.phone) || form.phone.replace(/\D/g, '').length < 7 || form.phone.replace(/\D/g, '').length > 15)) nextErrors.phone = 'Enter a phone number with 7 to 15 digits';
+    if (form.emergencyContactPhone.trim() && (!/^\+?[\d\s().-]+$/.test(form.emergencyContactPhone) || form.emergencyContactPhone.replace(/\D/g, '').length < 7 || form.emergencyContactPhone.replace(/\D/g, '').length > 15)) nextErrors.emergencyContactPhone = 'Enter a phone number with 7 to 15 digits';
+    if (form.exitDate && form.hireDate && form.exitDate < form.hireDate) nextErrors.exitDate = 'Exit date cannot be before the hire date';
+    if (form.dateOfBirth && form.hireDate && form.dateOfBirth >= form.hireDate) nextErrors.dateOfBirth = 'Date of birth must be before the hire date';
     if (!form.employmentType) nextErrors.employmentType = 'Employment type is required';
     if (form.personalEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(form.personalEmail)) nextErrors.personalEmail = 'Enter a valid personal email';
     if (form.emergencyContactEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(form.emergencyContactEmail)) nextErrors.emergencyContactEmail = 'Enter a valid emergency contact email';
@@ -468,11 +473,12 @@ export function EmployeeForm({ mode, initial, onSave, onCancel }: EmployeeFormPr
     setSubmitError(null);
     if (mode === 'create' && initialPassword && initialPassword.length < 12) { setSubmitError('Initial password must be at least 12 characters.'); return; }
     if (mode === 'create' && initialPassword !== confirmInitialPassword) { setSubmitError('Passwords do not match.'); return; }
+    submitLock.current = true;
     setSaving(true);
     const payload = {
       firstName: form.firstName.trim(),
       lastName: form.lastName.trim(),
-      workEmail: form.workEmail.trim(),
+      workEmail: form.workEmail.trim().toLowerCase(),
       ...(mode === 'create' && initialPassword ? { initialPassword, confirmPassword: confirmInitialPassword } : {}),
       personalEmail: form.personalEmail.trim() || null,
       phone: form.phone.trim() || undefined,
@@ -506,6 +512,7 @@ export function EmployeeForm({ mode, initial, onSave, onCancel }: EmployeeFormPr
     } catch (error) {
       setSubmitError(error instanceof Error ? error.message : 'Failed to save employee.');
     } finally {
+      submitLock.current = false;
       setSaving(false);
     }
   };

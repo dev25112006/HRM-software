@@ -531,10 +531,14 @@ export class PayrollService {
           effectiveFrom: { gt: existing.effectiveFrom },
         },
         orderBy: { effectiveFrom: 'asc' },
-        select: { effectiveFrom: true },
+        select: { id: true, effectiveFrom: true, effectiveTo: true, salaryStructure: { select: { name: true } } },
       });
       if (nextAssignment && effectiveTo >= nextAssignment.effectiveFrom) {
-        throw new ConflictException({ code: 'SALARY_ASSIGNMENT_DATE_OVERLAP', message: 'This employee already has a salary assignment covering part of the selected effective period. Choose a non-overlapping date range.' });
+        throw new ConflictException({
+          code: 'SALARY_ASSIGNMENT_DATE_OVERLAP',
+          message: 'This employee already has a salary assignment covering part of the selected effective period. Choose a non-overlapping date range.',
+          details: { conflictingAssignment: { id: nextAssignment.id, effectiveFrom: nextAssignment.effectiveFrom, effectiveTo: nextAssignment.effectiveTo, salaryStructureName: nextAssignment.salaryStructure.name } },
+        });
       }
       const updated = await tx.employeeSalaryAssignment.update({
         where: { id },
@@ -568,6 +572,9 @@ export class PayrollService {
 
   async findEmployeePayrollPrivateDetails(user: JwtPayload, employeeProfileId: string) {
     const organizationId = this.getOrgId(user);
+    if (user.role === 'hr_manager') {
+      throw new ForbiddenException('HR does not have access to private bank, tax, or statutory employee data');
+    }
     await this.findAccessiblePayrollEmployee(user, organizationId, employeeProfileId);
     const privateDetails = await this.prisma.employeePayrollPrivateDetails.findUnique({
       where: { employeeProfileId_organizationId: { employeeProfileId, organizationId } },
@@ -624,6 +631,9 @@ export class PayrollService {
 
   async getEmployeePayrollProfile(user: JwtPayload, employeeProfileId: string) {
     const organizationId = this.getOrgId(user);
+    if (user.role === 'hr_manager') {
+      throw new ForbiddenException('HR does not have access to private payroll and financial employee data');
+    }
     await this.findAccessiblePayrollEmployee(user, organizationId, employeeProfileId);
     const [assignments, privateRecord, latestFinalized] = await Promise.all([
       this.prisma.employeeSalaryAssignment.findMany({

@@ -92,6 +92,7 @@ describe('PlatformService', () => {
         findUnique: jest.fn().mockResolvedValue(null),
         count: jest.fn().mockResolvedValue(3),
       },
+      employeeProfile: { count: jest.fn().mockResolvedValue(3) },
       provisioningRequest: { findUnique: jest.fn(), findMany: jest.fn(), update: jest.fn() },
       session: { updateMany: jest.fn() },
     };

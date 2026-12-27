@@ -13,7 +13,7 @@ import {
   Min,
 } from 'class-validator';
 
-const PHONE = /^\+?[\d\s().-]{7,40}$/;
+const PHONE = /^(?=(?:\D*\d){7,15}\D*$)\+?[\d\s().-]{7,40}$/;
 
 export class EmployeeProfileDetailsDto {
   @IsOptional() @IsString() @MaxLength(40) @Matches(PHONE) alternatePhone?: string | null;
