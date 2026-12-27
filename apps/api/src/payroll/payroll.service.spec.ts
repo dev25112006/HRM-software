@@ -1,5 +1,6 @@
 import { ConflictException } from '@nestjs/common';
 import { PayrollPeriodStatus, Prisma } from '@prisma/client';
+import { ForbiddenException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { JwtPayload } from '../auth/crypto';
 import { PayrollService } from './payroll.service';
@@ -8,8 +9,8 @@ const user = {
   sub: 'payroll-manager',
   email: 'payroll@example.test',
   orgId: 'org-1',
-  role: 'hr_manager',
-  permissions: ['payroll.calculate', 'payroll.finalize'],
+  role: 'org_admin',
+  permissions: ['payroll.view', 'payroll.calculate', 'payroll.review', 'payroll.approve', 'payroll.finalize'],
   iat: 1,
   exp: 2,
 } satisfies JwtPayload;
@@ -27,6 +28,7 @@ function createConcurrencyHarness(
     failCreateRecords?: boolean;
     onLockAcquired?: () => void;
     employeeHireDate?: Date;
+    employeeExitDate?: Date | null;
     employmentRecords?: Array<{ effectiveFrom: Date; employmentStatus: string | null }>;
     employmentStatus?: string;
     salaryAssignments?: Array<Record<string, unknown>>;
@@ -36,6 +38,9 @@ function createConcurrencyHarness(
     failSalaryAssignmentQuery?: boolean;
     completeAttendance?: boolean;
     statutoryProfile?: Record<string, unknown> | null;
+    periodStart?: Date;
+    periodEnd?: Date;
+    timeZone?: string;
   } = {},
 ) {
   let status = initialStatus;
@@ -49,6 +54,7 @@ function createConcurrencyHarness(
   let lastTransaction: {
     payrollRecord: { deleteMany: jest.Mock; createMany: jest.Mock };
     payrollPeriod: { update: jest.Mock; findFirst: jest.Mock };
+    attendanceRecord: { findMany: jest.Mock };
     overtimeRequest: { findMany: jest.Mock };
     $executeRaw: jest.Mock;
     $queryRaw: jest.Mock;
@@ -59,12 +65,12 @@ function createConcurrencyHarness(
       lastEmployeeWhere = where;
       employeeQueryCount++;
       await options.beforeEmployees?.();
-      const allEmployees = options.employees ?? [{ id: 'employee-1', employeeId: 'EMP-1', user: { firstName: 'Ada', lastName: 'Lovelace' }, hireDate: options.employeeHireDate, employmentStatus: options.employmentStatus ?? 'ACTIVE', employmentRecords: options.employmentRecords ?? [] }];
+      const allEmployees = options.employees ?? [{ id: 'employee-1', employeeId: 'EMP-1', user: { firstName: 'Ada', lastName: 'Lovelace' }, hireDate: options.employeeHireDate, profileDetails: { exitDate: options.employeeExitDate ?? null }, employmentStatus: options.employmentStatus ?? 'ACTIVE', employmentRecords: options.employmentRecords ?? [] }];
       const ids = (where as { id?: { in?: string[] } }).id?.in;
       return ids ? allEmployees.filter((employee) => ids.includes(String(employee.id))) : allEmployees;
     }),
   };
-  const organization = { findUnique: jest.fn().mockResolvedValue({ settings: {} }) };
+  const organization = { findUnique: jest.fn().mockResolvedValue({ settings: { ...(options.timeZone ? { timezone: options.timeZone } : {}) } }) };
   const organizationHoliday = { findMany: jest.fn().mockResolvedValue([]) };
   const employeeSalaryAssignment = {
     findMany: jest.fn().mockImplementation(async ({ where }: { where: { employeeProfileId: string } }) => {
@@ -116,8 +122,8 @@ function createConcurrencyHarness(
           findFirst: jest.fn().mockImplementation(async () => options.periodMissing ? null : ({
             id: 'period-1',
             status,
-            startDate: new Date('2024-02-01T00:00:00.000Z'),
-            endDate: new Date('2024-02-29T00:00:00.000Z'),
+            startDate: options.periodStart ?? new Date('2024-02-01T00:00:00.000Z'),
+            endDate: options.periodEnd ?? new Date('2024-02-29T00:00:00.000Z'),
           })),
           update: jest.fn().mockImplementation(async ({ data }: { data: { status: PayrollPeriodStatus } }) => {
             status = data.status;
@@ -323,7 +329,7 @@ describe('PayrollService', () => {
     const tx = {
       $queryRaw: jest.fn().mockResolvedValue([{ id: 'period-1' }]),
       payrollPeriod: {
-        findFirst: jest.fn().mockResolvedValue({ id: 'period-1', status: PayrollPeriodStatus.FINALIZED }),
+        findFirst: jest.fn().mockResolvedValue({ id: 'period-1', status: PayrollPeriodStatus.FINALIZED, endDate: new Date('2024-02-29T00:00:00.000Z') }),
         update: jest.fn(),
       },
       auditLog: { create: jest.fn() },
@@ -343,10 +349,11 @@ describe('PayrollService', () => {
     const tx = {
       $queryRaw: jest.fn().mockResolvedValue([{ id: 'period-1' }]),
       payrollPeriod: {
-        findFirst: jest.fn().mockResolvedValue({ id: 'period-1', status: PayrollPeriodStatus.APPROVED }),
+        findFirst: jest.fn().mockResolvedValue({ id: 'period-1', status: PayrollPeriodStatus.APPROVED, endDate: new Date('2024-02-29T00:00:00.000Z') }),
         update: jest.fn(),
       },
       payrollRecord: { findMany: jest.fn().mockResolvedValue([{ employeeProfileId: 'employee-1', calculationDetails: { attendanceIssues: [{ date: '2024-02-01', reason: 'MISSING_ATTENDANCE' }] } }]) },
+      organization: { findUnique: jest.fn().mockResolvedValue({ settings: { timezone: 'UTC' } }) },
       auditLog: { create: jest.fn() },
     };
     const prisma = { $transaction: jest.fn((callback: (client: typeof tx) => Promise<unknown>) => callback(tx)) } as unknown as PrismaService;
@@ -354,6 +361,15 @@ describe('PayrollService', () => {
 
     await expect(service.transitionPayrollPeriod(user, 'period-1', 'FINALIZED')).rejects.toThrow('missing workday attendance');
     expect(tx.payrollPeriod.update).not.toHaveBeenCalled();
+  });
+
+  it('blocks HR managers from approving payroll even if their token contains the approval permission', async () => {
+    const prisma = { $transaction: jest.fn() } as unknown as PrismaService;
+    const service = new PayrollService(prisma);
+    const hrManager = { ...user, role: 'hr_manager', permissions: [...user.permissions, 'payroll.approve'] };
+
+    await expect(service.transitionPayrollPeriod(hrManager, 'period-1', 'APPROVED')).rejects.toBeInstanceOf(ForbiddenException);
+    expect(prisma.$transaction).not.toHaveBeenCalled();
   });
 
   it('holds the period lock while calculating before concurrent review, approval and finalization', async () => {
@@ -385,6 +401,41 @@ describe('PayrollService', () => {
     const harness = createConcurrencyHarness(PayrollPeriodStatus.DRAFT, { employeeHireDate: new Date('2024-02-15T00:00:00.000Z'), completeAttendance: true });
     await harness.service.calculatePayrollPeriod(user, 'period-1');
     expect(harness.getRecords()[0]).toEqual(expect.objectContaining({ basePay: new Prisma.Decimal('517.24') }));
+  });
+
+  it('does not require future or pre-joining attendance for a projected current-period preview', async () => {
+    jest.useFakeTimers().setSystemTime(new Date('2026-12-27T12:00:00.000Z'));
+    try {
+      const harness = createConcurrencyHarness(PayrollPeriodStatus.DRAFT, {
+        employeeHireDate: new Date('2026-12-27T00:00:00.000Z'),
+        periodStart: new Date('2026-12-01T00:00:00.000Z'),
+        periodEnd: new Date('2026-12-31T00:00:00.000Z'),
+        timeZone: 'Asia/Kolkata',
+      });
+      const result = await harness.service.previewPayrollPeriod(user, 'period-1', ['employee-1']);
+      const attendanceQuery = harness.getLastTransaction()?.attendanceRecord.findMany.mock.calls[0]?.[0];
+      expect(result).toMatchObject({ classification: 'PROJECTED', calculationTimeZone: 'Asia/Kolkata', actualAttendanceThroughDate: new Date('2026-12-27T00:00:00.000Z'), employees: [{ status: 'READY' }] });
+      expect(attendanceQuery).toMatchObject({ where: { date: { gte: new Date('2026-12-27T00:00:00.000Z'), lte: new Date('2026-12-27T00:00:00.000Z') } } });
+      expect((result.employees[0]?.calculationDetails as { attendanceWindow?: unknown }).attendanceWindow).toMatchObject({ requiredStart: '2026-12-27', requiredEnd: '2026-12-27', projectedStart: '2026-12-28', projectedEnd: '2026-12-31', projected: true });
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('blocks normal finalization while the payroll period is open in the organization timezone', async () => {
+    jest.useFakeTimers().setSystemTime(new Date('2026-12-27T12:00:00.000Z'));
+    try {
+      const harness = createConcurrencyHarness(PayrollPeriodStatus.APPROVED, {
+        periodStart: new Date('2026-12-01T00:00:00.000Z'),
+        periodEnd: new Date('2026-12-31T00:00:00.000Z'),
+        timeZone: 'Asia/Kolkata',
+      });
+      await expect(harness.service.transitionPayrollPeriod(user, 'period-1', 'FINALIZED')).rejects.toThrow(/before the payroll period has ended/i);
+      expect(harness.getStatus()).toBe(PayrollPeriodStatus.APPROVED);
+      expect(harness.getLastTransaction()?.payrollPeriod.update).not.toHaveBeenCalled();
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   it('blocks payroll calculation with a clear error when mandatory workday attendance is missing', async () => {

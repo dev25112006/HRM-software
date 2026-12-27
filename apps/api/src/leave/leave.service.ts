@@ -457,7 +457,7 @@ export class LeaveService {
     const holidayDates = await this.accrualHolidayDates(organizationId, asOf);
     const where: Prisma.LeaveBalanceWhereInput = { organizationId, ...(filters.employeeProfileId ? { employeeProfileId: filters.employeeProfileId } : {}), employeeProfile: { deletedAt: null, ...(filters.departmentId ? { departmentId: filters.departmentId } : {}), ...(filters.designationId ? { designationId: filters.designationId } : {}) } };
     let cursor: string | undefined;
-    let availableDays = 0; let usedDays = 0; let pendingDays = 0; let invalidBalances = 0;
+    let availableDays = 0; let usedDays = 0; let pendingDays = 0; let annualEntitlementDays = 0; let invalidBalances = 0;
     const byLeaveType = new Map<string, { type: string; availableDays: number; usedDays: number; pendingDays: number }>();
     while (true) {
       const page = await this.prisma.leaveBalance.findMany({ where, orderBy: { id: 'asc' }, ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}), take: 500, select: { id: true, leavePolicyId: true, leavePolicy: { select: { effectiveFrom: true, accrualFrequency: true, monthlyAccrualPostingDay: true, annualAccrualMonth: true, annualAccrualDay: true, joinerProrationRule: true, exitProrationRule: true, prorationRounding: true, effectiveDateRule: true } }, entitlementDays: true, openingBalanceDays: true, accruedDays: true, adjustmentDays: true, usedDays: true, pendingDays: true, carryForwardDays: true, carryForwardConsumedDays: true, carryForwardExpiresAt: true, carryForwardLots: { select: { grantDays: true, remainingDays: true, expiresAt: true } }, leaveType: { select: { name: true } }, employeeProfile: { select: { hireDate: true, profileDetails: { select: { exitDate: true } } } } } });
@@ -467,13 +467,14 @@ export class LeaveService {
         if (result.balanceValid !== true) { invalidBalances += 1; continue; }
         const available = Number(result.availableDays); const used = Number(item.usedDays); const pending = Number(item.pendingDays);
         availableDays += available; usedDays += used; pendingDays += pending;
+        annualEntitlementDays += Number(result.annualEntitlementDays ?? 0);
         const prior = byLeaveType.get(item.leaveType.name) ?? { type: item.leaveType.name, availableDays: 0, usedDays: 0, pendingDays: 0 };
         prior.availableDays += available; prior.usedDays += used; prior.pendingDays += pending; byLeaveType.set(item.leaveType.name, prior);
       }
       if (page.length < 500) break;
       cursor = page[page.length - 1]?.id;
     }
-    return { availableDays, usedDays, pendingDays, invalidBalances, byLeaveType: [...byLeaveType.values()] };
+    return { availableDays, usedDays, pendingDays, annualEntitlementDays: invalidBalances === 0 ? annualEntitlementDays : null, invalidBalances, byLeaveType: [...byLeaveType.values()] };
   }
 
   async getEmployeeBalances(user: JwtPayload, employeeId: string): Promise<LeavePaginatedResult<any>> {

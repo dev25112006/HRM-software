@@ -42,6 +42,7 @@ type PersonalReport = {
     byStatus: Array<{ status: string; count: number }>;
     requests: LeaveRequest[];
     balances: Array<{ type: string; availableDays: number; usedDays: number; pendingDays?: number }>;
+    annualEntitlementDays?: number | null;
   };
   payroll: PayrollSummary[] | null;
 };
@@ -653,7 +654,7 @@ export default function EmployeeDashboard() {
   const lateDays = records.filter((row) => row.status === 'LATE').length;
   const sickLeaveDays = report?.leave.requests.filter((item) => item.status === 'APPROVED' && item.type.toLowerCase().includes('sick')).reduce((sum, item) => sum + item.days, 0) ?? null;
   const leaveTaken = report?.leave.balances.reduce((sum, item) => sum + Number(item.usedDays), 0) ?? null;
-  const leaveEntitlement = report?.leave.balances.reduce((sum, item) => sum + Number(item.usedDays) + Number(item.pendingDays ?? 0) + Number(item.availableDays), 0) ?? null;
+  const leaveEntitlement = report?.leave.annualEntitlementDays ?? null;
   const greetingHour = new Date().getHours();
   const greeting = greetingHour < 12 ? 'Good morning' : greetingHour < 18 ? 'Good afternoon' : 'Good evening';
 

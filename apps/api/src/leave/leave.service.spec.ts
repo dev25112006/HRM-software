@@ -171,8 +171,13 @@ describe('LeaveService', () => {
 
   it('calculates report balances from tenant-scoped components: 20 entitlement - 4 used - 2 pending = 14', async () => {
     prisma.leaveBalance.findMany.mockResolvedValueOnce([{ id: 'bal-report', leavePolicyId: 'lp-1', leavePolicy, entitlementDays: 20, accruedDays: 0, adjustmentDays: 0, usedDays: 4, pendingDays: 2, carryForwardDays: 0, carryForwardExpiresAt: null, leaveType: { name: 'Annual' }, employeeProfile: { hireDate: new Date('2020-01-01Z') } }]);
-    await expect(service.calculateBalanceSummaryForReport('org-1', { departmentId: 'dept-1' })).resolves.toMatchObject({ availableDays: 14, usedDays: 4, pendingDays: 2, invalidBalances: 0, byLeaveType: [{ type: 'Annual', availableDays: 14 }] });
+    await expect(service.calculateBalanceSummaryForReport('org-1', { departmentId: 'dept-1' })).resolves.toMatchObject({ availableDays: 14, usedDays: 4, pendingDays: 2, annualEntitlementDays: 20, invalidBalances: 0, byLeaveType: [{ type: 'Annual', availableDays: 14 }] });
     expect(prisma.leaveBalance.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({ organizationId: 'org-1', employeeProfile: expect.objectContaining({ departmentId: 'dept-1' }) }), take: 500 }));
+  });
+
+  it('does not present an adjustment as annual leave entitlement in report summaries', async () => {
+    prisma.leaveBalance.findMany.mockResolvedValueOnce([{ id: 'bal-adjustment', leavePolicyId: 'lp-1', leavePolicy, entitlementDays: 0, accruedDays: 0, adjustmentDays: 48, usedDays: 0, pendingDays: 0, carryForwardDays: 0, carryForwardExpiresAt: null, leaveType: { name: 'Annual' }, employeeProfile: { hireDate: new Date('2020-01-01Z') } }]);
+    await expect(service.calculateBalanceSummaryForReport('org-1', { employeeProfileId: 'emp-1' })).resolves.toMatchObject({ availableDays: 48, annualEntitlementDays: 0, invalidBalances: 0 });
   });
 
   it('previews and reconciles a legacy opening balance explicitly: 12 policy entitlement + 3 opening - 2 used - 1 pending = 12', async () => {

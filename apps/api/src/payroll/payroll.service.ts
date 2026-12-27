@@ -35,6 +35,7 @@ import { EmployeePayrollPrivateDetailsDto } from './dto/employee-payroll-private
 import { EmployeeTaxDeclarationDto } from './dto/employee-tax-declaration.dto';
 import { PayrollApplicabilityStatusDto, PayrollStatutoryConfigurationDto } from './dto/payroll-statutory-configuration.dto';
 import { EmailService } from '../email/email.service';
+import { dateOnlyInTimeZone, payrollEmployeeDateWindow, payrollPeriodIsProjected, payrollWindowDateKeys } from './payroll-attendance-window';
 
 type Tx = Prisma.TransactionClient;
 type PeriodTransition = Exclude<PayrollPeriodStatus, 'DRAFT' | 'CALCULATED'>;
@@ -94,6 +95,14 @@ export class PayrollService {
   private getOrgId(user: JwtPayload): string {
     if (!user.orgId) throw new ForbiddenException('No organization context');
     return user.orgId;
+  }
+
+  private requireOrganizationPayrollAdmin(user: JwtPayload): string {
+    const organizationId = this.getOrgId(user);
+    if (user.role !== 'org_admin' && user.role !== 'admin') {
+      throw new ForbiddenException('Organization Admin permission is required for payroll approval and financial operations');
+    }
+    return organizationId;
   }
 
   private async findAccessiblePayrollEmployee(user: JwtPayload, organizationId: string, employeeProfileId: string) {
@@ -407,7 +416,7 @@ export class PayrollService {
     const effectiveFrom = dateOnly(dto.effectiveFrom);
     const effectiveTo = dto.effectiveTo ? dateOnly(dto.effectiveTo) : null;
     if (effectiveTo && effectiveTo < effectiveFrom) {
-      throw new BadRequestException('Salary assignment end date must not precede its start date');
+      throw new BadRequestException({ code: 'SALARY_ASSIGNMENT_INVALID_DATE_RANGE', message: 'Salary assignment end date must not precede its start date.' });
     }
     const salaryType = dto.salaryType ?? 'MONTHLY';
     const salaryAmount = dto.salaryAmount ? new Prisma.Decimal(dto.salaryAmount) : null;
@@ -474,7 +483,7 @@ export class PayrollService {
         },
         select: { id: true },
       });
-      if (overlaps) throw new ConflictException('Salary assignment dates overlap an existing assignment');
+      if (overlaps) throw new ConflictException({ code: 'SALARY_ASSIGNMENT_DATE_OVERLAP', message: 'This employee already has a salary assignment covering part of the selected effective period. Choose a non-overlapping date range.' });
       const assignment = await tx.employeeSalaryAssignment.create({
         data: {
           organizationId,
@@ -520,7 +529,7 @@ export class PayrollService {
         select: { effectiveFrom: true },
       });
       if (nextAssignment && effectiveTo >= nextAssignment.effectiveFrom) {
-        throw new ConflictException('Assignment end date overlaps the next salary assignment');
+        throw new ConflictException({ code: 'SALARY_ASSIGNMENT_DATE_OVERLAP', message: 'This employee already has a salary assignment covering part of the selected effective period. Choose a non-overlapping date range.' });
       }
       const updated = await tx.employeeSalaryAssignment.update({
         where: { id },
@@ -790,6 +799,8 @@ export class PayrollService {
       const organizationSettings = await tx.organization.findUnique({ where: { id: organizationId }, select: { settings: true } });
       const organizationSettingsJson = organizationSettings?.settings && typeof organizationSettings.settings === 'object' && !Array.isArray(organizationSettings.settings)
         ? organizationSettings.settings as Record<string, unknown> : {};
+      const calculationTimeZone = typeof organizationSettingsJson.timezone === 'string' && organizationSettingsJson.timezone.trim() ? organizationSettingsJson.timezone.trim() : 'UTC';
+      const asOfDate = dateOnlyInTimeZone(new Date(), calculationTimeZone);
       const attendancePolicy = organizationSettingsJson.attendancePolicy && typeof organizationSettingsJson.attendancePolicy === 'object' && !Array.isArray(organizationSettingsJson.attendancePolicy)
         ? organizationSettingsJson.attendancePolicy as Record<string, unknown> : {};
       const applyAttendanceDeductions = attendancePolicy.payrollAttendanceDeduction !== 'NONE';
@@ -801,6 +812,7 @@ export class PayrollService {
         },
         select: {
           id: true, employeeId: true, branchId: true, departmentId: true, hireDate: true, employmentStatus: true,
+          profileDetails: { select: { exitDate: true } },
           user: { select: { firstName: true, lastName: true } },
           employmentRecords: { select: { effectiveFrom: true, employmentStatus: true }, orderBy: { effectiveFrom: 'asc' } },
         },
@@ -865,8 +877,9 @@ export class PayrollService {
           continue;
         }
         const hireDate = employee.hireDate instanceof Date ? employee.hireDate : period.startDate;
-        for (let day = new Date(Math.max(hireDate.getTime(), period.startDate.getTime())); day <= period.endDate; day = new Date(day.getTime() + 86_400_000)) {
-          const dayKey = day.toISOString().slice(0, 10);
+        const employeeWindow = payrollEmployeeDateWindow({ periodStart: period.startDate, periodEnd: period.endDate, hireDate, exitDate: employee.profileDetails?.exitDate ?? null, asOfDate });
+        for (const dayKey of payrollWindowDateKeys(employeeWindow.eligibleStart, employeeWindow.eligibleEnd)) {
+          const day = dateOnly(dayKey);
           const transition = employmentRecords.filter((item) => item.effectiveFrom <= day && item.employmentStatus).at(-1);
           const status = transition?.employmentStatus ?? 'ACTIVE';
           if (!terminalStatuses.has(status) || (terminalStatuses.has(status) && transition?.effectiveFrom.toISOString().slice(0, 10) === dayKey)) {
@@ -915,14 +928,11 @@ export class PayrollService {
           if (matches.length === 0) throw new ConflictException(`Employee ${employee.employeeId} has a salary assignment coverage gap on ${dayKey}`);
           eligibleAssignments.set(dayKey, matches[0]!);
         }
-        const attendance = await tx.attendanceRecord.findMany({
-          where: {
-            organizationId,
-            employeeProfileId: employee.id,
-            date: { gte: period.startDate, lte: period.endDate },
-          },
-          select: { date: true, status: true, lateMinutes: true, shiftId: true, checkInAt: true, checkOutAt: true },
-        });
+        const attendance = employeeWindow.requiredAttendanceStart && employeeWindow.requiredAttendanceEnd
+          ? await tx.attendanceRecord.findMany({
+            where: { organizationId, employeeProfileId: employee.id, date: { gte: employeeWindow.requiredAttendanceStart, lte: employeeWindow.requiredAttendanceEnd } },
+            select: { date: true, status: true, lateMinutes: true, shiftId: true, checkInAt: true, checkOutAt: true },
+          }) : [];
         const approvedOvertime = await tx.overtimeRequest.findMany({
           where: { organizationId, employeeProfileId: employee.id, status: 'APPROVED', date: { gte: period.startDate, lte: period.endDate } },
           select: { date: true, requestedMinutes: true }, orderBy: { date: 'asc' },
@@ -991,9 +1001,8 @@ export class PayrollService {
         // EmployeeProfile.hireDate is required in the database. The guard keeps lightweight service mocks from inventing dates.
         const employeeHireDate = (employee as typeof employee & { hireDate?: Date }).hireDate;
         if (employeeHireDate instanceof Date) {
-          const firstEmploymentDay = new Date(Math.max(employeeHireDate.getTime(), period.startDate.getTime()));
-          for (let day = firstEmploymentDay; day <= period.endDate; day = new Date(day.getTime() + 86_400_000)) {
-            const key = day.toISOString().slice(0, 10);
+          for (const key of payrollWindowDateKeys(employeeWindow.requiredAttendanceStart, employeeWindow.requiredAttendanceEnd)) {
+            const day = dateOnly(key);
             if (!eligibleDateKeys.has(key) || !isWorkday(day) || paidHolidayDates.has(key) || unpaidHolidayDates.has(key) || paidLeaveDates.has(key) || unpaidLeaveDeductionByDate.has(key)) continue;
             if (!attendanceByDate.has(key)) attendanceIssues.push({ date: key, reason: 'MISSING_ATTENDANCE' });
           }
@@ -1055,6 +1064,14 @@ export class PayrollService {
             calendarDays: daysInPeriod,
             eligibleEmploymentDays: eligibleDays,
             employmentDates: { first: [...eligibleDateKeys].sort()[0], last: [...eligibleDateKeys].sort().at(-1) },
+            attendanceWindow: {
+              calculationTimeZone,
+              requiredStart: employeeWindow.requiredAttendanceStart?.toISOString().slice(0, 10) ?? null,
+              requiredEnd: employeeWindow.requiredAttendanceEnd?.toISOString().slice(0, 10) ?? null,
+              projectedStart: employeeWindow.projectedStart?.toISOString().slice(0, 10) ?? null,
+              projectedEnd: employeeWindow.projectedEnd?.toISOString().slice(0, 10) ?? null,
+              projected: payrollPeriodIsProjected(period.endDate, asOfDate),
+            },
             unpaidDays: unpaidDaysNumber,
             attendanceIssues,
             basePay: basePay.toFixed(2),
@@ -1136,7 +1153,7 @@ export class PayrollService {
           if (!preview || (!(error instanceof ConflictException) && !(error instanceof BadRequestException))) throw error;
           const message = error.message;
           const code = message.includes('no salary assignment') ? 'MISSING_SALARY_ASSIGNMENT'
-            : message.includes('overlapping salary assignments') ? 'SALARY_ASSIGNMENT_OVERLAP'
+            : message.includes('overlapping salary assignments') ? 'SALARY_ASSIGNMENT_DATE_OVERLAP'
               : message.includes('salary assignment coverage gap') ? 'SALARY_ASSIGNMENT_COVERAGE_GAP'
               : message.includes('deductions exceed gross') ? 'DEDUCTIONS_EXCEED_GROSS' : 'PAYROLL_VALIDATION_FAILED';
           previewResults.push({
@@ -1167,6 +1184,11 @@ export class PayrollService {
         const singleCurrency = totalsByCurrency.length === 1 ? totalsByCurrency[0] : null;
         return {
           period: { id: period.id, startDate: period.startDate, endDate: period.endDate, status: period.status },
+          classification: previewResults.some((result) => result.status === 'BLOCKED') ? 'BLOCKED' : payrollPeriodIsProjected(period.endDate, asOfDate) ? 'PROJECTED' : 'FINALIZABLE',
+          calculationTimestamp: new Date().toISOString(),
+          calculationTimeZone,
+          actualAttendanceThroughDate: asOfDate < period.endDate ? asOfDate : period.endDate,
+          projectedRemainingStartDate: payrollPeriodIsProjected(period.endDate, asOfDate) ? new Date(Math.max(period.startDate.getTime(), asOfDate.getTime() + 86_400_000)) : null,
           employees: previewResults,
           summary: { selectedEmployees: employees.length, readyEmployees: ready.length, employeesRequiringCorrection: previewResults.length - ready.length, blockedEmployees: previewResults.length - ready.length, estimatedGross: singleCurrency?.estimatedGross ?? null, estimatedDeductions: singleCurrency?.estimatedDeductions ?? null, estimatedNet: singleCurrency?.estimatedNet ?? null, totalsByCurrency, totalsIncludeReadyEmployeesOnly: true },
           mutating: false,
@@ -1189,7 +1211,9 @@ export class PayrollService {
   }
 
   async transitionPayrollPeriod(user: JwtPayload, id: string, next: PeriodTransition) {
-    const organizationId = this.getOrgId(user);
+    const organizationId = next === 'APPROVED' || next === 'FINALIZED'
+      ? this.requireOrganizationPayrollAdmin(user)
+      : this.getOrgId(user);
     const requiredPrevious: Record<PeriodTransition, PayrollPeriodStatus> = {
       REVIEWED: PayrollPeriodStatus.CALCULATED,
       APPROVED: PayrollPeriodStatus.REVIEWED,
@@ -1204,11 +1228,20 @@ export class PayrollService {
       `;
       const existing = await tx.payrollPeriod.findFirst({
         where: { id, organizationId },
-        select: { id: true, status: true },
+        select: { id: true, status: true, endDate: true },
       });
       if (!existing) throw new NotFoundException('Payroll period not found');
       if (existing.status !== requiredPrevious[next]) {
         throw new ConflictException(`Payroll period must be ${requiredPrevious[next]} before it can be ${next}`);
+      }
+      if (next === 'FINALIZED') {
+        if (!(existing.endDate instanceof Date)) throw new ConflictException('Payroll period end date is unavailable; finalization is blocked.');
+        const org = await tx.organization.findUnique({ where: { id: organizationId }, select: { settings: true } });
+        const settings = org?.settings && typeof org.settings === 'object' && !Array.isArray(org.settings) ? org.settings as Record<string, unknown> : {};
+        const timeZone = typeof settings.timezone === 'string' && settings.timezone.trim() ? settings.timezone.trim() : 'UTC';
+        if (dateOnlyInTimeZone(new Date(), timeZone) <= dateOnly(existing.endDate.toISOString())) {
+          throw new ConflictException('Payroll cannot be finalized before the payroll period has ended in the organization timezone.');
+        }
       }
       if (next === 'FINALIZED') {
         const records = await tx.payrollRecord.findMany({
@@ -1303,7 +1336,7 @@ export class PayrollService {
   }
 
   async recordPayrollPayment(user: JwtPayload, recordId: string, dto: RecordPayrollPaymentDto) {
-    const organizationId = this.getOrgId(user);
+    const organizationId = this.requireOrganizationPayrollAdmin(user);
     const amount = new Prisma.Decimal(dto.amount);
     if (!amount.greaterThan(0)) throw new BadRequestException('Payment amount must be greater than zero');
     return this.prisma.$transaction(async (tx) => {
@@ -1343,7 +1376,7 @@ export class PayrollService {
   }
 
   async reversePayrollPayment(user: JwtPayload, paymentId: string, dto: ReversePayrollPaymentDto) {
-    const organizationId = this.getOrgId(user);
+    const organizationId = this.requireOrganizationPayrollAdmin(user);
     return this.prisma.$transaction(async (tx) => {
       const initial = await tx.payrollPayment.findFirst({ where: { id: paymentId, organizationId }, select: { payrollRecordId: true } });
       if (!initial) throw new NotFoundException('Payroll payment not found');
@@ -1372,7 +1405,7 @@ export class PayrollService {
   }
 
   async reviewPayrollAdjustment(user: JwtPayload, adjustmentId: string, approve: boolean, dto: ReviewPayrollAdjustmentDto) {
-    const organizationId = this.getOrgId(user);
+    const organizationId = this.requireOrganizationPayrollAdmin(user);
     return this.prisma.$transaction(async (tx) => {
       const request = await tx.payrollAdjustment.findFirst({ where: { id: adjustmentId, organizationId }, select: { id: true, payrollRecordId: true, status: true, amount: true, currency: true, requestedById: true } });
       if (!request) throw new NotFoundException('Payroll adjustment not found');
