@@ -414,7 +414,13 @@ export class SettingsService {
       ? emailConfig as Record<string, unknown> : {};
     const emailReadiness = emailSettings.__emailReadiness && typeof emailSettings.__emailReadiness === 'object' && !Array.isArray(emailSettings.__emailReadiness)
       ? emailSettings.__emailReadiness as Record<string, unknown> : {};
-    const subscription = await this.prisma.tenantSubscription.findUnique({ where: { organizationId }, select: { entitlements: true, plan: { select: { entitlements: true } } } });
+    const [subscription, activeBranches, activeDepartments, activeEmployees, activeMembers] = await Promise.all([
+      this.prisma.tenantSubscription.findUnique({ where: { organizationId }, select: { entitlements: true, plan: { select: { entitlements: true } } } }),
+      this.prisma.branch.count({ where: { organizationId, deletedAt: null, isActive: true } }),
+      this.prisma.department.count({ where: { organizationId, deletedAt: null, isActive: true } }),
+      this.prisma.employeeProfile.count({ where: { organizationId, deletedAt: null } }),
+      this.prisma.organizationMembership.count({ where: { organizationId, isActive: true } }),
+    ]);
     const entitlement = subscription?.entitlements ?? subscription?.plan?.entitlements;
     const modules = entitlement && typeof entitlement === 'object' && !Array.isArray(entitlement) && 'modules' in entitlement ? entitlement.modules : [];
     const payrollEntitled = Array.isArray(modules) && modules.some((module) => typeof module === 'string' && ['payroll', 'payroll-management'].includes(module));
@@ -423,7 +429,7 @@ export class SettingsService {
     const emailReady = Boolean(emailReadiness.connectionVerifiedAt && emailReadiness.testAcceptedAt && emailReadiness.testDeliveredAt && emailReadiness.senderDomainVerified === true && emailReadiness.spfVerified === true && emailReadiness.dkimVerified === true && emailReadiness.dmarcStatus === 'record_found');
     const complete = [
       companyComplete,
-      organization._count.branches > 0 && organization._count.departments > 0,
+      activeBranches > 0 && activeDepartments > 0,
       organization._count.shifts > 0 && organization._count.holidays > 0,
       organization._count.leaveTypes > 0,
       !payrollEntitled || (settings.payrollPaymentDay !== undefined && settings.payrollConfiguration === true),
@@ -436,8 +442,8 @@ export class SettingsService {
     const stored = settings.__setupWizard && typeof settings.__setupWizard === 'object' && !Array.isArray(settings.__setupWizard)
       ? settings.__setupWizard as Partial<SetupWizardProgress> : {};
     const reviewedSteps = Array.isArray(stored.reviewedSteps) ? stored.reviewedSteps.filter((step): step is number => Number.isInteger(step) && step >= 1 && step <= SETUP_STEP_COUNT) : [];
-    complete[6] = organization._count.employeeProfiles > 0 || reviewedSteps.includes(7);
-    complete[7] = organization._count.memberships > 1 || reviewedSteps.includes(8);
+    complete[6] = activeEmployees > 0;
+    complete[7] = activeMembers > 1;
     complete[9] = complete.slice(0, 9).every(Boolean);
     const completedSteps = complete.flatMap((isComplete, index) => isComplete ? [index + 1] : []);
     const skippedSteps = Array.isArray(stored.skippedSteps) ? stored.skippedSteps.filter((step): step is number => Number.isInteger(step) && step >= 1 && step <= SETUP_STEP_COUNT) : [];
@@ -455,7 +461,7 @@ export class SettingsService {
       updatedAt: typeof stored.updatedAt === 'string' ? stored.updatedAt : null,
       items: [
         { step: 1, title: 'Company details', required: true, complete: complete[0], href: '/settings#business-settings', missing: complete[0] ? [] : ['Company name, address, country, timezone and currency'] },
-        { step: 2, title: 'Locations and departments', required: true, complete: complete[1], href: '/settings/locations', missing: complete[1] ? [] : ['Add an actual office location and at least one department for employee assignment and helpdesk routing'] },
+        { step: 2, title: 'Locations and departments', required: true, complete: complete[1], href: '/settings/departments', missing: complete[1] ? [] : ['Add an actual office location and at least one active department for employee assignment and helpdesk routing'] },
         { step: 3, title: 'Shifts and holidays', required: true, complete: complete[2], href: '/attendance/shifts', missing: complete[2] ? [] : ['At least one shift and one holiday'] },
         { step: 4, title: 'Leave configuration', required: true, complete: complete[3], href: '/leave/types', missing: complete[3] ? [] : ['At least one leave type'] },
         { step: 5, title: 'Payroll and statutory setup', required: payrollEntitled, complete: complete[4], href: '/payroll', missing: complete[4] ? [] : ['Payroll payment day and statutory setup where entitled'] },
@@ -465,7 +471,7 @@ export class SettingsService {
         { step: 9, title: 'Documents and policies', required: true, complete: complete[8], href: '/documents', missing: complete[8] ? [] : ['Configure at least one document type and one company policy'] },
         { step: 10, title: 'Go-live check', required: true, complete: complete[9], href: '/setup', missing: complete[9] ? [] : ['Resolve all required setup items'] },
       ],
-      counts: organization._count,
+      counts: { ...organization._count, branches: activeBranches, departments: activeDepartments, employeeProfiles: activeEmployees, memberships: activeMembers },
       payrollEntitled,
     };
   }

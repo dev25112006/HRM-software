@@ -24,6 +24,21 @@ test('organization roles can open routes only with the module permission', () =>
   assert.equal(canOpenApplicationRoute('/hub', 'platform_admin', ['platform.documents.view']), true);
 });
 
+test('dashboard access depends on role and remains available while setup is incomplete', () => {
+  assert.equal(canOpenApplicationRoute('/dashboard', 'org_admin', []), true);
+  assert.equal(canOpenApplicationRoute('/dashboard', 'hr_manager', []), true);
+  assert.equal(canOpenApplicationRoute('/dashboard', 'employee', []), false);
+});
+
+test('Company Hub route exists and is permission-aware for each organization role', async () => {
+  const { existsSync } = await import('node:fs');
+  assert.equal(existsSync(new URL('../app/hub/page.tsx', import.meta.url)), true);
+  assert.equal(canOpenApplicationRoute('/hub', 'org_admin', []), true);
+  assert.equal(canOpenApplicationRoute('/hub', 'hr_manager', ['documents.view']), true);
+  assert.equal(canOpenApplicationRoute('/hub', 'employee', ['documents.self']), true);
+  assert.equal(canOpenApplicationRoute('/hub', 'employee', []), false);
+});
+
 test('employee routes preserve self-service and reject management report sections', () => {
   assert.equal(canOpenApplicationRoute('/attendance', 'employee', ['attendance.checkin']), true);
   assert.equal(canOpenApplicationRoute('/leave', 'employee', ['leave.request']), true);

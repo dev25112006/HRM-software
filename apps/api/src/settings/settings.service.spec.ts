@@ -5,7 +5,7 @@ import { hashPassword } from '../auth/crypto';
 
 describe('SettingsService role boundaries', () => {
   let prisma: {
-    organizationMembership: { findFirst: jest.Mock };
+    organizationMembership: { findFirst: jest.Mock; count: jest.Mock };
     organization: { update: jest.Mock; findFirst: jest.Mock };
     platformSetting: { findUnique: jest.Mock; upsert: jest.Mock };
     role: { findFirst: jest.Mock; findMany: jest.Mock; create: jest.Mock };
@@ -15,8 +15,8 @@ describe('SettingsService role boundaries', () => {
     session: { findMany: jest.Mock; findFirst: jest.Mock; updateMany: jest.Mock };
     auditLog: { create: jest.Mock; findMany: jest.Mock };
     department: { findFirst: jest.Mock; create: jest.Mock; count: jest.Mock };
-    branch: { findFirst: jest.Mock };
-    employeeProfile: { findFirst: jest.Mock };
+    branch: { findFirst: jest.Mock; count: jest.Mock };
+    employeeProfile: { findFirst: jest.Mock; count: jest.Mock };
     employeeProfileDetails: { upsert: jest.Mock };
     tenantSubscription: { findUnique: jest.Mock };
     $queryRaw: jest.Mock;
@@ -28,7 +28,7 @@ describe('SettingsService role boundaries', () => {
   beforeEach(() => {
     jest.clearAllMocks();
     prisma = {
-      organizationMembership: { findFirst: jest.fn() },
+      organizationMembership: { findFirst: jest.fn(), count: jest.fn().mockResolvedValue(1) },
       organization: { update: jest.fn(), findFirst: jest.fn() },
       platformSetting: { findUnique: jest.fn(), upsert: jest.fn() },
       role: { findFirst: jest.fn(), findMany: jest.fn(), create: jest.fn() },
@@ -38,8 +38,8 @@ describe('SettingsService role boundaries', () => {
       session: { findMany: jest.fn().mockResolvedValue([]), findFirst: jest.fn().mockResolvedValue({ organizationId: 'org-1' }), updateMany: jest.fn().mockResolvedValue({ count: 0 }) },
       auditLog: { create: jest.fn(), findMany: jest.fn().mockResolvedValue([]) },
       department: { findFirst: jest.fn(), create: jest.fn(), count: jest.fn() },
-      branch: { findFirst: jest.fn() },
-      employeeProfile: { findFirst: jest.fn() },
+      branch: { findFirst: jest.fn(), count: jest.fn().mockResolvedValue(0) },
+      employeeProfile: { findFirst: jest.fn(), count: jest.fn().mockResolvedValue(0) },
       employeeProfileDetails: { upsert: jest.fn() },
       tenantSubscription: { findUnique: jest.fn() },
       $queryRaw: jest.fn().mockResolvedValue([{ acquired: true }]),
@@ -100,16 +100,35 @@ describe('SettingsService role boundaries', () => {
   });
 
   it('returns tenant-scoped setup readiness without treating skipped steps as completed', async () => {
-    prisma.organizationMembership.findFirst.mockResolvedValue({ role: { key: 'org_admin', permissions: [] }, organization: { id: 'org-a', name: 'Acme', settings: { companyAddress: 'Address', companyCountry: 'India', timezone: 'Asia/Kolkata', currency: 'INR', __setupWizard: { currentStep: 3, skippedSteps: [2], reviewedSteps: [], updatedAt: '2026-12-22T00:00:00.000Z' } } } });
-    prisma.organization.findFirst.mockResolvedValue({ id: 'org-a', name: 'Acme', email: 'admin@example.test', settings: { companyAddress: 'Address', companyCountry: 'India', timezone: 'Asia/Kolkata', currency: 'INR', __setupWizard: { currentStep: 3, skippedSteps: [2], reviewedSteps: [], updatedAt: '2026-12-22T00:00:00.000Z' } }, _count: { branches: 0, departments: 0, designations: 0, shifts: 0, holidays: 0, leaveTypes: 0, employeeProfiles: 0, documentTypes: 0, policies: 0, memberships: 1 }, emailConfiguration: null });
+    prisma.organizationMembership.findFirst.mockResolvedValue({ role: { key: 'org_admin', permissions: [] }, organization: { id: 'org-a', name: 'Acme', settings: { companyAddress: 'Address', companyCountry: 'India', timezone: 'Asia/Kolkata', currency: 'INR', __setupWizard: { currentStep: 3, skippedSteps: [2], reviewedSteps: [7, 8], updatedAt: '2026-12-22T00:00:00.000Z' } } } });
+    prisma.organization.findFirst.mockResolvedValue({ id: 'org-a', name: 'Acme', email: 'admin@example.test', settings: { companyAddress: 'Address', companyCountry: 'India', timezone: 'Asia/Kolkata', currency: 'INR', __setupWizard: { currentStep: 3, skippedSteps: [2], reviewedSteps: [7, 8], updatedAt: '2026-12-22T00:00:00.000Z' } }, _count: { branches: 0, departments: 0, designations: 0, shifts: 0, holidays: 0, leaveTypes: 0, employeeProfiles: 0, documentTypes: 0, policies: 0, memberships: 1 }, emailConfiguration: null });
     prisma.tenantSubscription.findUnique.mockResolvedValue({ entitlements: { modules: ['dashboard', 'employees'] }, plan: { entitlements: { modules: ['dashboard', 'employees'] } } });
     const setup = await service.getSetupWizard('org-a', 'admin-a', 'org_admin');
     expect(setup).toMatchObject({ organizationId: 'org-a', currentStep: 3, skippedSteps: [2], complete: false, payrollEntitled: false });
     expect(setup.completedSteps).not.toContain(2);
-    expect(setup.items[1]).toMatchObject({ required: true, complete: false, href: '/settings/locations' });
+    expect(setup.items[1]).toMatchObject({ required: true, complete: false, href: '/settings/departments' });
+    expect(setup.items[6]).toMatchObject({ complete: false });
+    expect(setup.items[7]).toMatchObject({ complete: false });
     expect(setup.items[1]?.missing.join(' ')).toContain('helpdesk routing');
     expect(setup.items[4]).toMatchObject({ required: false, complete: true });
     expect(prisma.organization.findFirst).toHaveBeenCalledWith(expect.objectContaining({ where: { id: 'org-a', deletedAt: null } }));
+  });
+
+  it('uses active tenant records for department, roster, and role setup completion', async () => {
+    prisma.organizationMembership.findFirst.mockResolvedValue({ role: { key: 'org_admin', permissions: [] }, organization: { id: 'org-a', name: 'Acme', settings: { companyAddress: 'Address', companyCountry: 'India', timezone: 'Asia/Kolkata', currency: 'INR', __setupWizard: { reviewedSteps: [7, 8] } } } });
+    prisma.organization.findFirst.mockResolvedValue({ id: 'org-a', name: 'Acme', email: 'admin@example.test', settings: { companyAddress: 'Address', companyCountry: 'India', timezone: 'Asia/Kolkata', currency: 'INR', __setupWizard: { reviewedSteps: [7, 8] } }, _count: { branches: 0, departments: 0, designations: 0, shifts: 0, holidays: 0, leaveTypes: 0, employeeProfiles: 0, documentTypes: 0, policies: 0, memberships: 1 }, emailConfiguration: null });
+    prisma.branch.count.mockResolvedValue(1);
+    prisma.department.count.mockResolvedValue(1);
+    prisma.employeeProfile.count.mockResolvedValue(1);
+    prisma.organizationMembership.count.mockResolvedValue(2);
+
+    const setup = await service.getSetupWizard('org-a', 'admin-a', 'org_admin');
+    expect(setup.items[1]?.complete).toBe(true);
+    expect(setup.items[6]?.complete).toBe(true);
+    expect(setup.items[7]?.complete).toBe(true);
+    expect(setup.counts).toMatchObject({ branches: 1, departments: 1, employeeProfiles: 1, memberships: 2 });
+    expect(prisma.department.count).toHaveBeenCalledWith({ where: { organizationId: 'org-a', deletedAt: null, isActive: true } });
+    expect(prisma.employeeProfile.count).toHaveBeenCalledWith({ where: { organizationId: 'org-a', deletedAt: null } });
   });
 
   it('persists setup navigation and skipped steps only for an organization administrator', async () => {
