@@ -36,10 +36,21 @@ import { EmployeeTaxDeclarationDto } from './dto/employee-tax-declaration.dto';
 import { PayrollApplicabilityStatusDto, PayrollStatutoryConfigurationDto } from './dto/payroll-statutory-configuration.dto';
 import { EmailService } from '../email/email.service';
 import { dateOnlyInTimeZone, payrollEmployeeDateWindow, payrollPeriodIsProjected, payrollWindowDateKeys } from './payroll-attendance-window';
-import { calculateStatutoryDeductions, selectStatutoryRuleVersion, StatutoryRuleError, type StatutoryRuleVersion, type StatutoryScheme } from './statutory-rule-engine';
+import { calculateStatutoryDeductions, selectStatutoryRuleVersion, statutoryRuleFingerprint, StatutoryRuleError, type StatutoryRuleVersion, type StatutoryScheme } from './statutory-rule-engine';
+import { classifyDailyAttendance } from '../attendance/attendance-summary';
+import { CreateStatutoryRuleVersionDto, ExpireStatutoryRuleVersionDto, UpdateStatutoryRuleVersionDto } from './dto/statutory-rule-version.dto';
 
 type Tx = Prisma.TransactionClient;
 type PeriodTransition = Exclude<PayrollPeriodStatus, 'DRAFT' | 'CALCULATED'>;
+type RuleVersionStatus = 'DRAFT' | 'PENDING_REVIEW' | 'APPROVED' | 'ACTIVE' | 'EXPIRED' | 'RETIRED';
+type StatutoryRuleRecord = { id: string; organizationId: string; scheme: string; jurisdiction: string; taxYear: string; classification: string; status: RuleVersionStatus; effectiveFrom: Date; effectiveTo: Date | null; rules: unknown };
+type StatutoryRuleModel = {
+  create(args: { data: Record<string, unknown> }): Promise<StatutoryRuleRecord>;
+  findFirst(args: unknown): Promise<StatutoryRuleRecord | null>;
+  findFirstOrThrow(args: unknown): Promise<StatutoryRuleRecord>;
+  updateMany(args: unknown): Promise<{ count: number }>;
+};
+const RULE_STATUS = { DRAFT: 'DRAFT', PENDING_REVIEW: 'PENDING_REVIEW', APPROVED: 'APPROVED', ACTIVE: 'ACTIVE', EXPIRED: 'EXPIRED', RETIRED: 'RETIRED' } as const;
 
 const MONEY_ZERO = new Prisma.Decimal(0);
 
@@ -235,6 +246,78 @@ export class PayrollService {
       return { configured: true, configuration: { state, taxYear: dto.taxYear, pfApplicable: pf.applicable, pfApplicabilityStatus: pf.status, pfApplicabilityReason: pf.reason, esiApplicable: esi.applicable, esiApplicabilityStatus: esi.status, esiApplicabilityReason: esi.reason, professionTaxApplicable: professionTax.applicable, professionTaxApplicabilityStatus: professionTax.status, professionTaxApplicabilityReason: professionTax.reason, tdsApplicable: tds.applicable, tdsApplicabilityStatus: tds.status, tdsApplicabilityReason: tds.reason, pfEstablishmentConfigured: !!identifiers.pfEstablishmentCode, esiEstablishmentConfigured: !!identifiers.esiEstablishmentCode, professionTaxJurisdictionConfigured: !!identifiers.professionTaxJurisdiction }, updatedAt: profile.updatedAt };
     });
   }
+
+  async listStatutoryRuleVersions(user: JwtPayload) {
+    const organizationId = this.getOrgId(user);
+    return this.prisma.payrollStatutoryRuleVersion.findMany({ where: { organizationId }, orderBy: [{ scheme: 'asc' }, { jurisdiction: 'asc' }, { effectiveFrom: 'desc' }] });
+  }
+
+  async statutoryRuleVersionHistory(user: JwtPayload, id: string) {
+    const organizationId = this.getOrgId(user);
+    const rule = await this.prisma.payrollStatutoryRuleVersion.findFirst({ where: { id, organizationId }, select: { id: true } });
+    if (!rule) throw new NotFoundException('Statutory rule version not found');
+    return this.prisma.auditLog.findMany({ where: { organizationId, entityType: 'PayrollStatutoryRuleVersion', entityId: id }, orderBy: { createdAt: 'asc' }, select: { id: true, action: true, userId: true, createdAt: true, oldValues: true, newValues: true } });
+  }
+
+  async createStatutoryRuleVersion(user: JwtPayload, dto: CreateStatutoryRuleVersionDto) {
+    const organizationId = this.requireOrganizationPayrollAdmin(user);
+    const organization = await this.prisma.organization.findUnique({ where: { id: organizationId }, select: { syntheticPayrollTestOnly: true } });
+    if (dto.classification === 'SYNTHETIC_TEST_ONLY' && !organization?.syntheticPayrollTestOnly) throw new ForbiddenException('Synthetic rules can only be configured for an explicitly designated synthetic test organization.');
+    if (dto.effectiveTo && new Date(dto.effectiveTo) < new Date(dto.effectiveFrom)) throw new BadRequestException('Rule effective-to date must not precede effective-from date.');
+    const created = await this.prisma.$transaction(async (tx) => {
+      const model = (tx as unknown as { payrollStatutoryRuleVersion: StatutoryRuleModel }).payrollStatutoryRuleVersion;
+      const rule = await model.create({ data: { organizationId, scheme: dto.scheme, jurisdiction: dto.jurisdiction.trim(), taxYear: dto.taxYear.trim(), classification: dto.classification, status: RULE_STATUS.DRAFT, effectiveFrom: dateOnly(dto.effectiveFrom), effectiveTo: dto.effectiveTo ? dateOnly(dto.effectiveTo) : null, sourceUrl: dto.sourceUrl.trim(), rules: dto.rules, createdById: user.sub } });
+      await this.audit(tx, user, 'payroll.statutory-rule.create', 'PayrollStatutoryRuleVersion', rule.id, undefined, { scheme: rule.scheme, jurisdiction: rule.jurisdiction, taxYear: rule.taxYear, classification: rule.classification, effectiveFrom: rule.effectiveFrom.toISOString().slice(0, 10), effectiveTo: rule.effectiveTo?.toISOString().slice(0, 10) ?? null });
+      return rule;
+    });
+    return created;
+  }
+
+  async updateStatutoryRuleVersion(user: JwtPayload, id: string, dto: UpdateStatutoryRuleVersionDto) {
+    const organizationId = this.requireOrganizationPayrollAdmin(user);
+    const model = (this.prisma as unknown as { payrollStatutoryRuleVersion: StatutoryRuleModel }).payrollStatutoryRuleVersion;
+    const existing = await model.findFirst({ where: { id, organizationId } });
+    if (!existing) throw new NotFoundException('Statutory rule version not found');
+    if (existing.status !== RULE_STATUS.DRAFT) throw new ConflictException('Submitted statutory rule versions are immutable. Create a new draft version for changes.');
+    const effectiveFrom = dto.effectiveFrom ? dateOnly(dto.effectiveFrom) : existing.effectiveFrom;
+    const effectiveTo = dto.effectiveTo === undefined ? existing.effectiveTo : dto.effectiveTo ? dateOnly(dto.effectiveTo) : null;
+    if (effectiveTo && effectiveTo < effectiveFrom) throw new BadRequestException('Rule effective-to date must not precede effective-from date.');
+    return this.prisma.$transaction(async (tx) => {
+      const model = (tx as unknown as { payrollStatutoryRuleVersion: StatutoryRuleModel }).payrollStatutoryRuleVersion;
+      const changed = await model.updateMany({ where: { id, organizationId, status: RULE_STATUS.DRAFT }, data: { jurisdiction: dto.jurisdiction?.trim(), taxYear: dto.taxYear?.trim(), effectiveFrom, effectiveTo, sourceUrl: dto.sourceUrl?.trim(), rules: dto.rules } });
+      if (changed.count !== 1) throw new ConflictException('Rule version was submitted or changed concurrently; reload before editing.');
+      const updated = await model.findFirstOrThrow({ where: { id, organizationId } });
+      await this.audit(tx, user, 'payroll.statutory-rule.update-draft', 'PayrollStatutoryRuleVersion', id, { effectiveFrom: existing.effectiveFrom.toISOString().slice(0, 10), effectiveTo: existing.effectiveTo?.toISOString().slice(0, 10) ?? null, rules: existing.rules as Prisma.InputJsonValue }, { effectiveFrom: updated.effectiveFrom.toISOString().slice(0, 10), effectiveTo: updated.effectiveTo?.toISOString().slice(0, 10) ?? null, rules: updated.rules as Prisma.InputJsonValue });
+      return updated;
+    });
+  }
+
+  private async transitionStatutoryRule(user: JwtPayload, id: string, expected: RuleVersionStatus, next: RuleVersionStatus, expireAt?: Date) {
+    const organizationId = this.requireOrganizationPayrollAdmin(user);
+    return this.prisma.$transaction(async (tx) => {
+      const model = (tx as unknown as { payrollStatutoryRuleVersion: StatutoryRuleModel }).payrollStatutoryRuleVersion;
+      if (next === RULE_STATUS.ACTIVE || next === RULE_STATUS.EXPIRED) await tx.$queryRaw`SELECT "id" FROM "Organization" WHERE "id" = ${organizationId} FOR UPDATE`;
+      const rule = await model.findFirst({ where: { id, organizationId } });
+      if (!rule) throw new NotFoundException('Statutory rule version not found');
+      if (rule.status !== expected) throw new ConflictException(`Rule version must be ${expected} before it can move to ${next}.`);
+      if (next === RULE_STATUS.ACTIVE) {
+        const overlap = await model.findFirst({ where: { organizationId, scheme: rule.scheme, jurisdiction: rule.jurisdiction, classification: rule.classification, status: RULE_STATUS.ACTIVE, id: { not: id }, effectiveFrom: { lte: rule.effectiveTo ?? new Date('9999-12-31T00:00:00.000Z') }, OR: [{ effectiveTo: null }, { effectiveTo: { gte: rule.effectiveFrom } }] }, select: { id: true } });
+        if (overlap) throw new ConflictException('An active rule version overlaps this effective date range.');
+      }
+      if (next === RULE_STATUS.EXPIRED && (!expireAt || !Number.isFinite(expireAt.getTime()) || expireAt < rule.effectiveFrom || expireAt > new Date())) throw new ConflictException('Expiration requires an effective-to date between the rule start and today.');
+      const now = new Date();
+      const changed = await model.updateMany({ where: { id, organizationId, status: expected }, data: { status: next, ...(next === RULE_STATUS.PENDING_REVIEW ? { submittedAt: now, submittedById: user.sub } : {}), ...(next === RULE_STATUS.APPROVED ? { reviewedAt: now, reviewedById: user.sub, verifiedAt: now, verifiedById: user.sub } : {}), ...(next === RULE_STATUS.ACTIVE ? { activatedAt: now, activatedById: user.sub } : {}), ...(next === RULE_STATUS.EXPIRED ? { effectiveTo: expireAt, expiredAt: now, expiredById: user.sub } : {}), ...(next === RULE_STATUS.RETIRED ? { retiredAt: now, retiredById: user.sub } : {}) } });
+      if (changed.count !== 1) throw new ConflictException('Rule version changed concurrently; reload and retry.');
+      await this.audit(tx, user, `payroll.statutory-rule.${next.toLowerCase()}`, 'PayrollStatutoryRuleVersion', id, { status: expected, effectiveTo: rule.effectiveTo?.toISOString().slice(0, 10) ?? null }, { status: next, effectiveTo: next === RULE_STATUS.EXPIRED ? expireAt?.toISOString().slice(0, 10) : rule.effectiveTo?.toISOString().slice(0, 10) ?? null, actorId: user.sub, at: now.toISOString() });
+      return model.findFirstOrThrow({ where: { id, organizationId } });
+    });
+  }
+
+  submitStatutoryRuleVersion(user: JwtPayload, id: string) { return this.transitionStatutoryRule(user, id, RULE_STATUS.DRAFT, RULE_STATUS.PENDING_REVIEW); }
+  approveStatutoryRuleVersion(user: JwtPayload, id: string) { return this.transitionStatutoryRule(user, id, RULE_STATUS.PENDING_REVIEW, RULE_STATUS.APPROVED); }
+  activateStatutoryRuleVersion(user: JwtPayload, id: string) { return this.transitionStatutoryRule(user, id, RULE_STATUS.APPROVED, RULE_STATUS.ACTIVE); }
+  expireStatutoryRuleVersion(user: JwtPayload, id: string, dto: ExpireStatutoryRuleVersionDto) { return this.transitionStatutoryRule(user, id, RULE_STATUS.ACTIVE, RULE_STATUS.EXPIRED, dateOnly(dto.effectiveTo)); }
+  retireStatutoryRuleVersion(user: JwtPayload, id: string) { return this.transitionStatutoryRule(user, id, RULE_STATUS.ACTIVE, RULE_STATUS.RETIRED); }
 
   private async audit(
     tx: Tx,
@@ -706,7 +789,19 @@ export class PayrollService {
       const previous = current
         ? this.decryptPayrollDetails(organizationId, employeeProfileId, current.encryptedDetails)
         : {};
-      const details = { ...previous, ...dto };
+      const details = { ...previous, ...dto } as EmployeePayrollPrivateDetailsDto & { taxDeclarationsReviewedById?: string | null; taxDeclarationsReviewedAt?: string | null };
+      const employeeDeclarationFields = ['taxRegime', 'previousEmployerTaxableSalary', 'previousEmployerTds', 'annualProjectedTaxableIncome', 'declared80C', 'declared80D', 'annualRentPaid', 'housingLoanInterest'];
+      const declarationChangedByEmployee = user.role === 'employee' && employeeDeclarationFields.some((field) => dto[field as keyof EmployeePayrollPrivateDetailsDto] !== undefined);
+      if (declarationChangedByEmployee) {
+        details.taxDeclarationsStatus = 'UNVERIFIED';
+        details.taxDeclarationsReviewedById = null;
+        details.taxDeclarationsReviewedAt = null;
+        details.taxDeclarationsReviewReason = null;
+      } else if (dto.taxDeclarationsStatus === 'APPROVED' || dto.taxDeclarationsStatus === 'REJECTED') {
+        details.taxDeclarationsReviewedById = user.sub;
+        details.taxDeclarationsReviewedAt = new Date().toISOString();
+        if (dto.taxDeclarationsStatus === 'REJECTED' && !details.taxDeclarationsReviewReason?.trim()) throw new BadRequestException('A review reason is required when tax declarations are rejected.');
+      }
       if (details.pfMembershipStatus === 'VERIFIED_MEMBER' && !details.uan?.trim()) throw new BadRequestException('A verified PF member must have the employee’s real UAN recorded');
       if (details.pfMembershipStatus === 'VERIFIED_NOT_COVERED' && !details.pfMembershipReason?.trim()) throw new BadRequestException('A reason or evidence reference is required when the employee is verified as not covered by PF');
       if (details.esiCoverageStatus === 'VERIFIED_MEMBER' && !details.esiInsuranceNumber?.trim()) throw new BadRequestException('A verified ESI member must have the employee’s real insurance number recorded');
@@ -956,7 +1051,7 @@ export class PayrollService {
         const attendance = employeeWindow.requiredAttendanceStart && employeeWindow.requiredAttendanceEnd
           ? await tx.attendanceRecord.findMany({
             where: { organizationId, employeeProfileId: employee.id, date: { gte: employeeWindow.requiredAttendanceStart, lte: employeeWindow.requiredAttendanceEnd } },
-            select: { date: true, status: true, lateMinutes: true, shiftId: true, checkInAt: true, checkOutAt: true },
+            select: { date: true, status: true, lateMinutes: true, shiftId: true, checkInAt: true, checkOutAt: true, breaks: { select: { startedAt: true, endedAt: true } } },
           }) : [];
         const approvedOvertime = await tx.overtimeRequest.findMany({
           where: { organizationId, employeeProfileId: employee.id, status: 'APPROVED', date: { gte: period.startDate, lte: period.endDate } },
@@ -980,6 +1075,39 @@ export class PayrollService {
           else for (let day = start; day <= end; day = new Date(day.getTime() + 86_400_000)) paidLeaveDates.add(day.toISOString().slice(0, 10));
         }
 
+        const attendanceRecordsByDate = new Map<string, typeof attendance[number]>();
+        for (const record of attendance) {
+          const key = record.date.toISOString().slice(0, 10);
+          if (employee.hireDate instanceof Date && attendanceRecordsByDate.has(key)) {
+            throw new ConflictException(`Employee ${employee.employeeId} has duplicate attendance records on ${key}; reconcile the source records before payroll.`);
+          }
+          attendanceRecordsByDate.set(key, record);
+        }
+        const classifyPayrollDay = (key: string) => {
+          const date = dateOnly(key);
+          const leave = approvedLeaves.find((item) => item.startDate <= date && item.endDate >= date);
+          const halfDayLeave = Boolean(leave && leave.halfDayPeriod !== 'FULL_DAY');
+          return classifyDailyAttendance({
+            date: key,
+            future: key > asOfDate.toISOString().slice(0, 10),
+            holiday: employeeHolidays.some((item) => item.date === key),
+            employee: {
+              id: employee.id,
+              employeeId: employee.employeeId,
+              hireDate,
+              exitDate: employee.profileDetails?.exitDate ?? null,
+              employmentStatus: employee.employmentStatus,
+              departmentId: employee.departmentId,
+              branchId: employee.branchId,
+            },
+            workdays: employeeShifts.find((item) => item.effectiveFrom <= date && (!item.effectiveTo || item.effectiveTo >= date))?.shift.workdays ?? configuredWorkdays,
+            attendance: (() => { const record = attendanceRecordsByDate.get(key); return record ? { ...record, breaks: record.breaks ?? [] } : null; })(),
+            approvedLeave: Boolean(leave),
+            approvedLeavePaid: leave?.leaveType.paid,
+            approvedLeaveHalfDay: halfDayLeave,
+            approvedLeaveDays: halfDayLeave ? 0.5 : 1,
+          });
+        };
         const deductionByDate = new Map<string, number>();
         const unpaidLeaveDeductionByDate = new Map<string, number>();
         const attendanceDeductionByDate = new Map<string, number>();
@@ -1012,16 +1140,23 @@ export class PayrollService {
             setLeaveDeduction(day, 1);
           }
         }
-        if (applyAttendanceDeductions) for (const record of attendance) {
-          if (record.status === 'ABSENT' || record.status === 'HALF_DAY') {
-            const key = record.date.toISOString().slice(0, 10);
-            if (!eligibleDateKeys.has(key) || !isWorkday(record.date) || paidHolidayDates.has(key) || unpaidHolidayDates.has(key) || paidLeaveDates.has(key)) continue;
+        if (applyAttendanceDeductions && employee.hireDate instanceof Date) for (const key of eligibleDateKeys) {
+          const classification = classifyPayrollDay(key);
+          if (classification.status !== 'ABSENT' && classification.status !== 'HALF_DAY') continue;
+          const date = dateOnly(key);
+          if (!isWorkday(date) || paidHolidayDates.has(key) || unpaidHolidayDates.has(key) || paidLeaveDates.has(key)) continue;
+          const amount = classification.status === 'ABSENT' ? 1 : 0.5;
+          attendanceDeductionByDate.set(key, Math.max(attendanceDeductionByDate.get(key) ?? 0, amount));
+          setDayDeduction(date, amount);
+        }
+        else if (applyAttendanceDeductions) for (const record of attendance) {
+          const key = record.date.toISOString().slice(0, 10);
+          if ((record.status === 'ABSENT' || record.status === 'HALF_DAY') && eligibleDateKeys.has(key) && isWorkday(record.date) && !paidHolidayDates.has(key) && !unpaidHolidayDates.has(key) && !paidLeaveDates.has(key)) {
             const amount = record.status === 'ABSENT' ? 1 : 0.5;
             attendanceDeductionByDate.set(key, Math.max(attendanceDeductionByDate.get(key) ?? 0, amount));
             setDayDeduction(record.date, amount);
           }
         }
-        const attendanceByDate = new Map(attendance.map((record) => [record.date.toISOString().slice(0, 10), record]));
         const attendanceIssues: Array<{ date: string; reason: 'MISSING_ATTENDANCE' }> = [];
         // EmployeeProfile.hireDate is required in the database. The guard keeps lightweight service mocks from inventing dates.
         const employeeHireDate = (employee as typeof employee & { hireDate?: Date }).hireDate;
@@ -1029,7 +1164,8 @@ export class PayrollService {
           for (const key of payrollWindowDateKeys(employeeWindow.requiredAttendanceStart, employeeWindow.requiredAttendanceEnd)) {
             const day = dateOnly(key);
             if (!eligibleDateKeys.has(key) || !isWorkday(day) || paidHolidayDates.has(key) || unpaidHolidayDates.has(key) || paidLeaveDates.has(key) || unpaidLeaveDeductionByDate.has(key)) continue;
-            if (!attendanceByDate.has(key)) attendanceIssues.push({ date: key, reason: 'MISSING_ATTENDANCE' });
+            const classification = classifyPayrollDay(key);
+            if (classification.status === 'ABSENT' || classification.status === 'INCOMPLETE' || classification.invalidRecord) attendanceIssues.push({ date: key, reason: 'MISSING_ATTENDANCE' });
           }
         }
         if (!preview && attendanceIssues.length) {
@@ -1083,14 +1219,39 @@ export class PayrollService {
         // The payroll base is the employee's BASIC pay when the salary structure stores it separately from components.
         if (componentAmounts.BASIC === undefined) componentAmounts.BASIC = basePay.toNumber();
         let statutoryCalculation: ReturnType<typeof calculateStatutoryDeductions> | null = null;
+        let tdsCalculationMetadata: Prisma.InputJsonObject | null = null;
         try {
-          const employeeRules = { ...selectedStatutoryRules };
+          const employeeRules: Partial<Record<StatutoryScheme, StatutoryRuleVersion>> = { ...selectedStatutoryRules };
           if (!syntheticCalculation) {
             if (privateDetails.pfMembershipStatus !== 'VERIFIED_MEMBER') delete employeeRules.PF;
             if (privateDetails.esiCoverageStatus !== 'VERIFIED_MEMBER') delete employeeRules.ESI;
             if (!privateDetails.annualProjectedTaxableIncome) delete employeeRules.TDS;
           }
-          statutoryCalculation = calculateStatutoryDeductions(employeeRules, { gross: grossEarnings.toNumber(), components: componentAmounts, periodMonths: 1, ...(privateDetails.annualProjectedTaxableIncome ? { annualizedTaxableEarnings: Number(privateDetails.annualProjectedTaxableIncome) } : {}) });
+          const declarationsApproved = privateDetails.taxDeclarationsStatus === 'APPROVED';
+          let previouslyWithheldTds = declarationsApproved && privateDetails.previousEmployerTds ? Number(privateDetails.previousEmployerTds) : 0;
+          let completedTdsPeriods = 0;
+          const tdsRules = employeeRules.TDS?.rules && typeof employeeRules.TDS.rules === 'object' && !Array.isArray(employeeRules.TDS.rules) ? employeeRules.TDS.rules as Record<string, unknown> : {};
+          const taxConfigurations = Array.isArray(tdsRules.taxConfigurations) ? tdsRules.taxConfigurations : [];
+          const taxConfiguration = taxConfigurations.map((item) => item && typeof item === 'object' && !Array.isArray(item) ? item as Record<string, unknown> : {}).find((item) => item.regime === privateDetails.taxRegime && item.taxYear === statutoryProfile?.taxYear);
+          if (employeeRules.TDS && taxConfiguration && typeof taxConfiguration.taxYearStart === 'string') {
+            const taxYearStart = dateOnly(taxConfiguration.taxYearStart);
+            if (!Number.isFinite(taxYearStart.getTime())) throw new StatutoryRuleError('INVALID_RULE', 'TDS tax-year start is invalid.');
+            const priorRecords = await tx.payrollRecord.findMany({ where: { organizationId, employeeProfileId: employee.id, payrollPeriod: { organizationId, status: PayrollPeriodStatus.FINALIZED, startDate: { gte: taxYearStart, lt: period.startDate }, endDate: { lt: period.startDate } } }, select: { calculationDetails: true } });
+            completedTdsPeriods = priorRecords.length;
+            previouslyWithheldTds += priorRecords.reduce((sum, priorRecord) => {
+              const priorDetails = priorRecord.calculationDetails && typeof priorRecord.calculationDetails === 'object' && !Array.isArray(priorRecord.calculationDetails) ? priorRecord.calculationDetails as Record<string, unknown> : {};
+              const priorStatutory = priorDetails.statutory && typeof priorDetails.statutory === 'object' && !Array.isArray(priorDetails.statutory) ? priorDetails.statutory as Record<string, unknown> : {};
+              const priorEmployee = priorStatutory.employeeContributions && typeof priorStatutory.employeeContributions === 'object' && !Array.isArray(priorStatutory.employeeContributions) ? priorStatutory.employeeContributions as Record<string, unknown> : {};
+              const priorVersions = priorStatutory.ruleVersions && typeof priorStatutory.ruleVersions === 'object' && !Array.isArray(priorStatutory.ruleVersions) ? priorStatutory.ruleVersions as Record<string, unknown> : {};
+              const priorTdsVersion = priorVersions.TDS && typeof priorVersions.TDS === 'object' ? priorVersions.TDS as Record<string, unknown> : {};
+              if (!Object.hasOwn(priorEmployee, 'TDS') || typeof priorTdsVersion.id !== 'string' || typeof priorTdsVersion.rulesHash !== 'string') throw new StatutoryRuleError('TDS_PRIOR_SNAPSHOT_UNVERIFIED', 'A prior finalized payroll has no verifiable TDS rule snapshot; cumulative calculation is blocked.');
+              const amount = Number(priorEmployee.TDS ?? 0);
+              if (!Number.isFinite(amount) || amount < 0) throw new StatutoryRuleError('TDS_PRIOR_SNAPSHOT_UNVERIFIED', 'A prior finalized payroll has an invalid TDS amount; cumulative calculation is blocked.');
+              return sum + amount;
+            }, 0);
+          }
+          statutoryCalculation = calculateStatutoryDeductions(employeeRules, { gross: grossEarnings.toNumber(), components: componentAmounts, periodMonths: 1, ...(privateDetails.annualProjectedTaxableIncome ? { annualizedTaxableEarnings: Number(privateDetails.annualProjectedTaxableIncome) } : {}), ...(privateDetails.taxRegime ? { taxRegime: privateDetails.taxRegime } : {}), ...(statutoryProfile?.taxYear ? { taxYear: statutoryProfile.taxYear } : {}), declarations: declarationsApproved ? { declared80C: privateDetails.declared80C ? Number(privateDetails.declared80C) : 0, declared80D: privateDetails.declared80D ? Number(privateDetails.declared80D) : 0, annualRentPaid: privateDetails.annualRentPaid ? Number(privateDetails.annualRentPaid) : 0, housingLoanInterest: privateDetails.housingLoanInterest ? Number(privateDetails.housingLoanInterest) : 0 } : {}, previouslyWithheldTds, completedPeriods: completedTdsPeriods });
+          if (employeeRules.TDS) tdsCalculationMetadata = { taxRegime: privateDetails.taxRegime ?? null, taxYear: statutoryProfile?.taxYear ?? null, taxYearStart: typeof taxConfiguration?.taxYearStart === 'string' ? taxConfiguration.taxYearStart : null, completedPeriods: completedTdsPeriods, priorWithholding: previouslyWithheldTds, declarationStatus: privateDetails.taxDeclarationsStatus ?? 'UNVERIFIED', declarationsApplied: declarationsApproved } as Prisma.InputJsonObject;
           for (const scheme of ['PF', 'ESI', 'PT', 'TDS'] as const) {
             const amount = statutoryCalculation.employeeContributions[scheme];
             if (amount > 0) {
@@ -1143,10 +1304,10 @@ export class PayrollService {
             },
             components: lines,
             statutory: statutoryCalculation ? {
-              ruleVersions: Object.fromEntries(Object.entries(selectedStatutoryRules).map(([scheme, version]) => [scheme, { id: version?.id, classification: version?.classification, jurisdiction: version?.jurisdiction, effectiveFrom: version?.effectiveFrom.toISOString().slice(0, 10), effectiveTo: version?.effectiveTo?.toISOString().slice(0, 10) ?? null }])),
+              ruleVersions: Object.fromEntries(Object.entries(selectedStatutoryRules).map(([scheme, version]) => [scheme, { id: version?.id, rulesHash: version ? statutoryRuleFingerprint(version) : null, classification: version?.classification, jurisdiction: version?.jurisdiction, taxYear: version?.taxYear, effectiveFrom: version?.effectiveFrom.toISOString().slice(0, 10), effectiveTo: version?.effectiveTo?.toISOString().slice(0, 10) ?? null }])),
               employeeContributions: statutoryCalculation.employeeContributions,
               employerContributions: statutoryCalculation.employerContributions,
-              calculation: { currency: structure.currency, grossEarnings: grossEarnings.toFixed(2), periodMonths: 1, roundedTo: '0.01', ruleClassification: Object.values(selectedStatutoryRules)[0]?.classification ?? null },
+              calculation: { currency: structure.currency, grossEarnings: grossEarnings.toFixed(2), periodMonths: 1, roundedTo: '0.01', ruleClassification: Object.values(selectedStatutoryRules)[0]?.classification ?? null, tds: tdsCalculationMetadata },
             } : null,
             approvedOvertime: {
               minutes: approvedOvertime.reduce((sum, item) => sum + item.requestedMinutes, 0),
@@ -1185,6 +1346,7 @@ export class PayrollService {
             if (tdsApplies) {
               if (!privateDetails.taxRegime) employeeStatutoryIssues.push({ code: 'EMPLOYEE_TAX_REGIME_MISSING', message: 'Select the employee-specific tax regime before calculating salary TDS.' });
               if (!privateDetails.annualProjectedTaxableIncome) employeeStatutoryIssues.push({ code: 'EMPLOYEE_PROJECTED_TAXABLE_INCOME_MISSING', message: 'Enter the employee annual projected taxable income for this tax year before calculating salary TDS.' });
+              if (privateDetails.taxDeclarationsStatus !== 'APPROVED') employeeStatutoryIssues.push({ code: 'EMPLOYEE_TAX_DECLARATIONS_UNVERIFIED', message: 'An authorized payroll reviewer must approve the employee tax regime and declaration before official TDS can be finalized.' });
             }
           }
           const issues = [
@@ -1317,7 +1479,7 @@ export class PayrollService {
           },
         });
         const statutoryIssues: string[] = [];
-        const finalizationRules: Partial<Record<StatutoryScheme, string>> = {};
+        const finalizationRules: Partial<Record<StatutoryScheme, { id: string; rulesHash: string }>> = {};
         if (!statutoryProfile) {
           statutoryIssues.push('organization statutory applicability is not configured');
         } else {
@@ -1333,7 +1495,7 @@ export class PayrollService {
               try {
                 const versions = await tx.payrollStatutoryRuleVersion.findMany({ where: { organizationId, scheme: scheme.code, jurisdiction: statutoryProfile.state } });
                 const selected = selectStatutoryRuleVersion(versions as never[], { organizationId, scheme: scheme.code, jurisdiction: statutoryProfile.state, periodStart: existing.startDate, periodEnd: existing.endDate, syntheticOrganization: organizationBoundary?.syntheticPayrollTestOnly === true, execution: process.env.NODE_ENV === 'production' ? 'production' : process.env.NODE_ENV === 'test' ? 'test' : 'non_test' });
-                finalizationRules[scheme.code] = selected.id;
+                finalizationRules[scheme.code] = { id: selected.id, rulesHash: statutoryRuleFingerprint(selected) };
               } catch (error) { statutoryIssues.push(`${scheme.name}: ${error instanceof Error ? error.message : 'effective verified calculation rule is unavailable'}`); }
             }
             else if (!scheme.reason?.trim()) statutoryIssues.push(`${scheme.name} non-applicability has no reason`);
@@ -1344,9 +1506,9 @@ export class PayrollService {
           const details = record.calculationDetails && typeof record.calculationDetails === 'object' && !Array.isArray(record.calculationDetails) ? record.calculationDetails as Record<string, unknown> : {};
           const statutory = details.statutory && typeof details.statutory === 'object' && !Array.isArray(details.statutory) ? details.statutory as Record<string, unknown> : {};
           const ruleVersions = statutory.ruleVersions && typeof statutory.ruleVersions === 'object' && !Array.isArray(statutory.ruleVersions) ? statutory.ruleVersions as Record<string, unknown> : {};
-          for (const [scheme, id] of Object.entries(finalizationRules)) {
+          for (const [scheme, expected] of Object.entries(finalizationRules)) {
             const snapshot = ruleVersions[scheme] && typeof ruleVersions[scheme] === 'object' ? ruleVersions[scheme] as Record<string, unknown> : {};
-            if (snapshot.id !== id) statutoryIssues.push(`${scheme} rule version snapshot is missing or stale for employee ${record.employeeProfileId}`);
+            if (snapshot.id !== expected?.id || snapshot.rulesHash !== expected?.rulesHash) statutoryIssues.push(`${scheme} rule version snapshot is missing, stale, or altered for employee ${record.employeeProfileId}`);
           }
         }
         if (statutoryIssues.length) {
@@ -1666,9 +1828,19 @@ export class PayrollService {
     const paidDays = Number(details.calendarDays ?? 0) - Number(record.unpaidDays);
     const earnings = [{ label: 'Base pay', amount: record.basePay.toFixed(2) }, ...components.filter((item) => item.type === 'EARNING').map((item) => ({ label: String(item.code ?? 'Earning'), amount: String(item.amount ?? '0.00') }))];
     const deductions = components.filter((item) => item.type === 'DEDUCTION').map((item) => ({ label: String(item.code ?? 'Deduction'), amount: String(item.amount ?? '0.00') }));
+    const statutory = details.statutory && typeof details.statutory === 'object' && !Array.isArray(details.statutory) ? details.statutory as Record<string, unknown> : {};
+    const employerShares = statutory.employerContributions && typeof statutory.employerContributions === 'object' && !Array.isArray(statutory.employerContributions) ? statutory.employerContributions as Record<string, unknown> : {};
+    const ruleVersions = statutory.ruleVersions && typeof statutory.ruleVersions === 'object' && !Array.isArray(statutory.ruleVersions) ? statutory.ruleVersions as Record<string, unknown> : {};
+    const attendanceWindow = details.attendanceWindow && typeof details.attendanceWindow === 'object' && !Array.isArray(details.attendanceWindow) ? details.attendanceWindow as Record<string, unknown> : {};
+    const calculation = statutory.calculation && typeof statutory.calculation === 'object' && !Array.isArray(statutory.calculation) ? statutory.calculation as Record<string, unknown> : {};
+    const calculationNotes = [
+      `Attendance cutoff: ${String(attendanceWindow.requiredStart ?? 'not recorded')} through ${String(attendanceWindow.requiredEnd ?? 'not recorded')}`,
+      `Employer contributions (not deducted from net): ${Object.entries(employerShares).map(([scheme, amount]) => `${scheme} ${String(amount)}`).join(', ') || 'none calculated'}`,
+      `Rule versions: ${Object.entries(ruleVersions).map(([scheme, value]) => { const version = value && typeof value === 'object' ? value as Record<string, unknown> : {}; return `${scheme} ${String(version.id ?? 'missing')}`; }).join(', ') || 'none selected'}; rounding ${String(calculation.roundedTo ?? 'currency default')}`,
+    ];
     const period = new Intl.DateTimeFormat('en', { month: 'long', year: 'numeric', timeZone: 'UTC' }).format(record.payrollPeriod.startDate);
     const monthlyBaseSalary = record.monthlyBaseSalary ?? record.basePay;
-    return renderPayslipPdf({ branding, employee: `${record.employeeProfile.user.firstName} ${record.employeeProfile.user.lastName}`, employeeId: record.employeeProfile.employeeId, department: record.employeeProfile.department?.name, designation: record.employeeProfile.designation?.name, period, currency: record.currency, monthlyBaseSalary: monthlyBaseSalary.toFixed(2), earnings, deductions, grossEarnings: record.grossEarnings.toFixed(2), totalDeductions: record.totalDeductions.toFixed(2), workingDays: String(details.calendarDays ?? '—'), paidDays: String(Math.max(0, paidDays)), unpaidDays: record.unpaidDays.toFixed(2), netPay: record.netPay.toFixed(2), status: record.payrollPeriod.status });
+    return renderPayslipPdf({ branding, employee: `${record.employeeProfile.user.firstName} ${record.employeeProfile.user.lastName}`, employeeId: record.employeeProfile.employeeId, department: record.employeeProfile.department?.name, designation: record.employeeProfile.designation?.name, period, currency: record.currency, monthlyBaseSalary: monthlyBaseSalary.toFixed(2), earnings, deductions, grossEarnings: record.grossEarnings.toFixed(2), totalDeductions: record.totalDeductions.toFixed(2), workingDays: String(details.calendarDays ?? '—'), paidDays: String(Math.max(0, paidDays)), unpaidDays: record.unpaidDays.toFixed(2), netPay: record.netPay.toFixed(2), status: record.payrollPeriod.status, calculationNotes });
   }
 
   private async hasDetailedPayslips(organizationId: string): Promise<boolean> {

@@ -1,4 +1,4 @@
-import { calculateLeaveBalance } from './leave-balance-calculation';
+import { calculateLeaveBalance, diagnoseLeaveBalanceDiscrepancy } from './leave-balance-calculation';
 
 describe('calculateLeaveBalance', () => {
   it('returns a valid zero balance when every component is zero', () => {
@@ -32,5 +32,12 @@ describe('calculateLeaveBalance', () => {
   it('flags negative and malformed results instead of presenting them as valid balances', () => {
     expect(calculateLeaveBalance({ entitlementDays: 0, accruedDays: 0, usedDays: 2, pendingDays: 0, adjustmentDays: 0 })).toMatchObject({ availableDays: -2, valid: false });
     expect(calculateLeaveBalance({ entitlementDays: Number.NaN, accruedDays: 0, usedDays: 0, pendingDays: 0, adjustmentDays: 0 }).valid).toBe(false);
+  });
+  it('does not treat the reported 48/0/48 balance as verified without policy and ledger evidence', () => {
+    expect(diagnoseLeaveBalanceDiscrepancy({ reportedAvailableDays: 48, entitlementDays: 0, adjustmentDays: 48 })).toMatchObject({ calculatedAvailableDays: 48, matchesReported: true, sourceVerified: false, status: 'UNRESOLVED_SOURCE_DATA' });
+  });
+  it('reconciles leave totals only when the calculation components have source references', () => {
+    const evidence = Object.fromEntries(['policy', 'opening', 'accrual', 'carryForward', 'consumption', 'pending', 'adjustment'].map((key) => [key, ['fixture-id']])) as never;
+    expect(diagnoseLeaveBalanceDiscrepancy({ reportedAvailableDays: 48, entitlementDays: 0, adjustmentDays: 48, sourceRecordIds: evidence })).toMatchObject({ matchesReported: true, sourceVerified: true, status: 'RECONCILED' });
   });
 });

@@ -36,6 +36,7 @@ function createConcurrencyHarness(
     periodMissing?: boolean;
     failSalaryAssignmentQuery?: boolean;
     completeAttendance?: boolean;
+    attendanceRows?: Array<Record<string, unknown>>;
     statutoryProfile?: Record<string, unknown> | null;
     syntheticPayrollTestOnly?: boolean;
     statutoryRuleVersions?: Array<Record<string, unknown>>;
@@ -91,7 +92,7 @@ function createConcurrencyHarness(
       }];
     }),
   };
-  const attendanceRecord = { findMany: jest.fn().mockImplementation(async ({ where }: { where: { employeeProfileId: string } }) => options.completeAttendance ? Array.from({ length: 29 }, (_, index) => new Date(Date.UTC(2024, 1, index + 1))).filter((date) => ![0, 6].includes(date.getUTCDay())).map((date) => ({ date, employeeProfileId: where.employeeProfileId, status: 'PRESENT' })) : []) };
+  const attendanceRecord = { findMany: jest.fn().mockImplementation(async ({ where }: { where: { employeeProfileId: string } }) => options.attendanceRows ?? (options.completeAttendance ? Array.from({ length: 29 }, (_, index) => new Date(Date.UTC(2024, 1, index + 1))).filter((date) => ![0, 6].includes(date.getUTCDay())).map((date) => ({ date, employeeProfileId: where.employeeProfileId, status: 'PRESENT', checkInAt: new Date(`${date.toISOString().slice(0, 10)}T09:00:00.000Z`), checkOutAt: new Date(`${date.toISOString().slice(0, 10)}T17:00:00.000Z`), lateMinutes: 0, breaks: [] })) : [])) };
   const leaveApplication = { findMany: jest.fn().mockResolvedValue([]) };
   const auditLog = { create: jest.fn().mockResolvedValue(undefined) };
 
@@ -272,8 +273,8 @@ describe('PayrollService', () => {
       attendanceRecord: {
         findMany: jest.fn().mockResolvedValue([
           ...Array.from({ length: 29 }, (_, index) => new Date(Date.UTC(2024, 1, index + 1)))
-            .filter((date) => ![0, 6].includes(date.getUTCDay()))
-            .map((date) => ({ date, status: 'PRESENT' })),
+            .filter((date) => ![0, 6].includes(date.getUTCDay()) && !['2024-02-02', '2024-02-06'].includes(date.toISOString().slice(0, 10)))
+            .map((date) => ({ date, status: 'PRESENT', checkInAt: new Date(`${date.toISOString().slice(0, 10)}T09:00:00.000Z`), checkOutAt: new Date(`${date.toISOString().slice(0, 10)}T17:00:00.000Z`), lateMinutes: 0, breaks: [] })),
           { date: new Date('2024-02-02T00:00:00.000Z'), status: 'ABSENT' },
           { date: new Date('2024-02-03T00:00:00.000Z'), status: 'HALF_DAY' },
           { date: new Date('2024-02-04T00:00:00.000Z'), status: 'ABSENT' },
@@ -410,6 +411,13 @@ describe('PayrollService', () => {
     const harness = createConcurrencyHarness(PayrollPeriodStatus.DRAFT, { employeeHireDate: new Date('2024-02-15T00:00:00.000Z'), completeAttendance: true });
     await harness.service.calculatePayrollPeriod(user, 'period-1');
     expect(harness.getRecords()[0]).toEqual(expect.objectContaining({ basePay: new Prisma.Decimal('517.24') }));
+  });
+
+  it('blocks payroll when one employee has duplicate attendance source rows for the same date', async () => {
+    const date = new Date('2024-02-01T00:00:00.000Z');
+    const row = { date, status: 'PRESENT', checkInAt: new Date('2024-02-01T09:00:00.000Z'), checkOutAt: new Date('2024-02-01T17:00:00.000Z'), lateMinutes: 0, breaks: [] };
+    const harness = createConcurrencyHarness(PayrollPeriodStatus.DRAFT, { employeeHireDate: date, attendanceRows: [row, row] });
+    await expect(harness.service.calculatePayrollPeriod(user, 'period-1')).rejects.toThrow('duplicate attendance records on 2024-02-01');
   });
 
   it('does not require future or pre-joining attendance for a projected current-period preview', async () => {
@@ -865,8 +873,8 @@ describe('PayrollService', () => {
     let encryptedDetails = '';
     const privateDetails = {
       findUnique: jest.fn().mockImplementation(async () => encryptedDetails ? { encryptedDetails } : null),
-      upsert: jest.fn().mockImplementation(async ({ create }) => {
-        encryptedDetails = create.encryptedDetails;
+      upsert: jest.fn().mockImplementation(async ({ create, update }) => {
+        encryptedDetails = create?.encryptedDetails ?? update.encryptedDetails;
         return { encryptedDetails };
       }),
     };
@@ -894,6 +902,10 @@ describe('PayrollService', () => {
         accountNumber: '1234567890',
         pan: 'ABCDE1234F',
       });
+      const approved = await service.updateEmployeePayrollPrivateDetails(user, 'employee-1', { taxDeclarationsStatus: 'APPROVED' });
+      expect(approved).toMatchObject({ taxDeclarationsStatus: 'APPROVED', taxDeclarationsReviewedById: 'payroll-manager' });
+      const employeeChange = await service.updateEmployeePayrollPrivateDetails({ ...user, role: 'employee' } as never, 'employee-1', { declared80C: '1000' });
+      expect(employeeChange).toMatchObject({ declared80C: '1000', taxDeclarationsStatus: 'UNVERIFIED', taxDeclarationsReviewedById: null });
     } finally {
       if (previousKey === undefined) delete process.env.FILE_STORAGE_ENCRYPTION_KEY;
       else process.env.FILE_STORAGE_ENCRYPTION_KEY = previousKey;

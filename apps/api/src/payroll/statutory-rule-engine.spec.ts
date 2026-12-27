@@ -1,4 +1,4 @@
-import { calculateStatutoryDeductions, selectStatutoryRuleVersion, StatutoryRuleError, type StatutoryRuleVersion } from './statutory-rule-engine';
+import { calculateStatutoryDeductions, selectStatutoryRuleVersion, statutoryRuleFingerprint, StatutoryRuleError, type StatutoryRuleVersion } from './statutory-rule-engine';
 
 const start = new Date('2026-04-01T00:00:00.000Z');
 const end = new Date('2026-04-30T00:00:00.000Z');
@@ -40,6 +40,9 @@ describe('statutory rule version selection', () => {
   it('selects synthetic only for a designated test organization in test execution', () => {
     expect(selectStatutoryRuleVersion([synthetic()], testContext()).classification).toBe('SYNTHETIC_TEST_ONLY');
   });
+  it('requires official TDS rules to declare tax-year and regime configurations', () => {
+    expect(() => selectStatutoryRuleVersion([official({ scheme: 'TDS', rules: { flatRate: 5 } })], { ...testContext(), scheme: 'TDS', syntheticOrganization: false })).toThrow('progressive slabs');
+  });
 });
 
 describe('synthetic payroll calculations', () => {
@@ -69,5 +72,23 @@ describe('synthetic payroll calculations', () => {
   it('rejects PT gaps/ambiguous slabs and invalid rates', () => {
     expect(() => calculateStatutoryDeductions({ PT: synthetic({ rules: { slabs: [] } }) }, { gross: 10, components: {} })).toThrow('exactly one slab');
     expect(() => calculateStatutoryDeductions({ PF: synthetic({ rules: { wageCap: -1, employeeRate: 10, employerRate: 10 } }) }, { gross: 10, components: {} })).toThrow('non-negative');
+  });
+  it('calculates synthetic progressive TDS by regime, approved caps and cumulative withholding', () => {
+    const rules = synthetic({ scheme: 'TDS', rules: { taxConfigurations: [{ regime: 'TEST_OLD', taxYear: 'TEST-2026', taxYearStart: '2026-04-01', periodsPerYear: 12, deductionCaps: { declared80C: 100 }, rebate: 0, slabs: [{ minimumIncome: 0, maximumIncome: 1000, rate: 0 }, { minimumIncome: 1000, maximumIncome: null, rate: 10 }] }] } });
+    const result = calculateStatutoryDeductions({ TDS: rules }, { gross: 100, components: {}, annualizedTaxableEarnings: 2000, taxRegime: 'TEST_OLD', taxYear: 'TEST-2026', declarations: { declared80C: 150 }, previouslyWithheldTds: 50, completedPeriods: 5 });
+    expect(result.employeeContributions.TDS).toBe(5.71);
+    expect(() => calculateStatutoryDeductions({ TDS: rules }, { gross: 100, components: {}, annualizedTaxableEarnings: 2000, taxRegime: 'TEST_NEW', taxYear: 'TEST-2026' })).toThrow('Exactly one approved TDS configuration');
+  });
+  it('rejects overlapping progressive TDS slabs and negative declarations', () => {
+    const rules = synthetic({ scheme: 'TDS', rules: { taxConfigurations: [{ regime: 'TEST', taxYear: 'Y', taxYearStart: '2026-04-01', periodsPerYear: 12, slabs: [{ minimumIncome: 0, maximumIncome: 1000, rate: 1 }, { minimumIncome: 900, maximumIncome: null, rate: 2 }] }] } });
+    expect(() => calculateStatutoryDeductions({ TDS: rules }, { gross: 100, components: {}, annualizedTaxableEarnings: 2000, taxRegime: 'TEST', taxYear: 'Y' })).toThrow('contiguous');
+    expect(() => calculateStatutoryDeductions({ TDS: rules }, { gross: 100, components: {}, annualizedTaxableEarnings: 2000, taxRegime: 'TEST', taxYear: 'Y', declarations: { declared80C: -1 } })).toThrow('non-negative');
+  });
+  it('fingerprints rule snapshots independent of JSON key order and detects changed contents', () => {
+    const original = synthetic({ rules: { employeeRate: 10, wageCap: 20000 } });
+    const reordered = synthetic({ rules: { wageCap: 20000, employeeRate: 10 } });
+    const changed = synthetic({ rules: { wageCap: 20001, employeeRate: 10 } });
+    expect(statutoryRuleFingerprint(original)).toBe(statutoryRuleFingerprint(reordered));
+    expect(statutoryRuleFingerprint(original)).not.toBe(statutoryRuleFingerprint(changed));
   });
 });

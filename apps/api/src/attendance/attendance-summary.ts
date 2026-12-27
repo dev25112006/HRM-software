@@ -52,6 +52,7 @@ export function classifyDailyAttendance(input: DailyAttendanceInput): DailyAtten
   if (input.future) return { ...base, status: 'FUTURE' };
   if (input.approvedLeave) return { ...base, status: 'APPROVED_LEAVE' };
   if (!attendance) return { ...base, status: 'ABSENT' };
+  if (attendance.lateMinutes < 0 || (attendance.status === AttendanceStatus.ABSENT && attendance.checkInAt && attendance.checkOutAt)) return { ...base, status: 'INCOMPLETE', invalidRecord: true };
   if (!attendance.checkInAt || !attendance.checkOutAt) return { ...base, status: 'INCOMPLETE' };
   try {
     const productiveMinutes = calculateProductiveMinutes(attendance.checkInAt, attendance.checkOutAt, attendance.breaks);

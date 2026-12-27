@@ -25,6 +25,12 @@ describe('classifyDailyAttendance', () => {
     const invalid = classifyDailyAttendance({ ...base, attendance: { status: AttendanceStatus.PRESENT, checkInAt: new Date('2026-12-20T08:00:00Z'), checkOutAt: new Date('2026-12-21T09:00:00Z'), lateMinutes: 0, breaks: [] } });
     expect(invalid).toMatchObject({ status: 'INCOMPLETE', invalidRecord: true });
   });
+  it('fails closed on contradictory absence punches and invalid negative lateness', () => {
+    const presentButAbsent = classifyDailyAttendance({ ...base, attendance: { status: AttendanceStatus.ABSENT, checkInAt: new Date('2026-12-20T08:00:00Z'), checkOutAt: new Date('2026-12-20T17:00:00Z'), lateMinutes: 0, breaks: [] } });
+    const negativeLate = classifyDailyAttendance({ ...base, attendance: { status: AttendanceStatus.PRESENT, checkInAt: new Date('2026-12-20T08:00:00Z'), checkOutAt: new Date('2026-12-20T17:00:00Z'), lateMinutes: -1, breaks: [] } });
+    expect(presentButAbsent).toMatchObject({ status: 'INCOMPLETE', invalidRecord: true });
+    expect(negativeLate).toMatchObject({ status: 'INCOMPLETE', invalidRecord: true });
+  });
   it('preserves recorded half-day and early-leave statuses in the shared summary', () => {
     const record = (status: AttendanceStatus) => ({ status, checkInAt: new Date('2026-12-20T08:00:00Z'), checkOutAt: new Date('2026-12-20T11:30:00Z'), lateMinutes: 0, breaks: [] });
     const halfDay = classifyDailyAttendance({ ...base, attendance: record(AttendanceStatus.HALF_DAY) });

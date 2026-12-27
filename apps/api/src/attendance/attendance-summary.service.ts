@@ -1,7 +1,8 @@
-import { BadRequestException, Injectable } from '@nestjs/common';
+import { BadRequestException, ConflictException, Injectable } from '@nestjs/common';
 import { AttendanceStatus, HolidayStatus, LeaveStatus, Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { classifyDailyAttendance, proposeStalePunchClosure, summarizeDailyClassifications } from './attendance-summary';
+import { buildAttendanceReconciliationFinding } from './attendance-reconciliation';
 
 type SummaryFilters = { departmentId?: string; designationId?: string; employeeProfileId?: string; employeeProfileIds?: string[] };
 const dayKey = (date: Date) => date.toISOString().slice(0, 10);
@@ -36,7 +37,12 @@ export class AttendanceSummaryService {
     try { new Intl.DateTimeFormat('en-US', { timeZone }); } catch { timeZone = 'UTC'; }
     const today = new Intl.DateTimeFormat('en-CA', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
     const assignments = shifts as Array<{ employeeProfileId: string | null; departmentId: string | null; effectiveFrom: Date; effectiveTo: Date | null; shift: { id: string; workdays: number[] } }>;
-    const attendance = new Map((records as any[]).map((record) => [`${record.employeeProfileId}:${dayKey(record.date)}`, record]));
+    const attendance = new Map<string, (typeof records extends Array<infer T> ? T : never)>();
+    for (const record of records as Array<{ employeeProfileId: string; date: Date } & Record<string, unknown>>) {
+      const key = `${record.employeeProfileId}:${dayKey(record.date)}`;
+      if (attendance.has(key)) throw new ConflictException('Attendance summary is blocked because duplicate employee-date records require reconciliation.');
+      attendance.set(key, record as never);
+    }
     const applications = leaves as Array<{ employeeProfileId: string; startDate: Date; endDate: Date; halfDayPeriod: string; daysRequested: unknown; leaveType: { paid: boolean } }>;
     const output: Array<{ date: string; summary: ReturnType<typeof summarizeDailyClassifications>; classifications: ReturnType<typeof classifyDailyAttendance>[] }> = [];
     for (let cursor = from.getTime(); cursor <= to.getTime(); cursor += 86400000) {
@@ -76,11 +82,11 @@ export class AttendanceSummaryService {
     const employeeById = new Map((employees as Array<{ id: string; employeeId: string; hireDate: Date; departmentId: string | null; branchId: string | null; profileDetails: { exitDate: Date | null } | null }>).map((employee) => [employee.id, employee]));
     const rows = records as Array<{ id: string; employeeProfileId: string; date: Date; checkInAt: Date | null; checkOutAt: Date | null; actualWorkMinutes: number | null; lateMinutes: number; status: AttendanceStatus; source: string; correctionReason: string | null; notes: string | null; shiftId: string | null; shift: { startTime: string; endTime: string; crossesMidnight: boolean; workdays: number[] } | null; breaks: Array<{ endedAt: Date | null }> }>;
     const issues: Array<Record<string, unknown>> = [];
-    const addIssue = (record: typeof rows[number], issueType: string, proposedCorrection: string, reason: string, manualApprovalRequired: boolean) => {
+    const addIssue = (record: typeof rows[number], issueType: string, proposedCorrection: string, reason: string, manualApprovalRequired: boolean, expectedValue: unknown = 'valid source classification', actualValue: unknown = 'inconsistent source record', difference: number | null = null) => {
       const employee = employeeById.get(record.employeeProfileId);
-      issues.push({ tenantId: organizationId, employeeReference: employee?.employeeId ?? record.employeeProfileId, recordReference: record.id, issueType,
-        currentValues: { date: dayKey(record.date), checkInAt: record.checkInAt?.toISOString() ?? null, checkOutAt: record.checkOutAt?.toISOString() ?? null, actualWorkMinutes: record.actualWorkMinutes, lateMinutes: record.lateMinutes, status: record.status, source: record.source, shiftId: record.shiftId, correctionReason: record.correctionReason, notes: record.notes },
-        proposedCorrection, reason, manualApprovalRequired });
+      const currentValues = { date: dayKey(record.date), checkInAt: record.checkInAt?.toISOString() ?? null, checkOutAt: record.checkOutAt?.toISOString() ?? null, actualWorkMinutes: record.actualWorkMinutes, lateMinutes: record.lateMinutes, status: record.status, source: record.source, shiftId: record.shiftId, hasCorrectionReason: Boolean(record.correctionReason), hasNotes: Boolean(record.notes) };
+      const finding = buildAttendanceReconciliationFinding({ tenantId: organizationId, employeeReference: employee?.employeeId ?? record.employeeProfileId, sourceRecordReferences: [record.id], issueType, expectedValue, actualValue: issueType === 'DUPLICATE_EMPLOYEE_DAY' ? actualValue : currentValues, difference, reason, recommendedCorrection: proposedCorrection, manualApprovalRequired });
+      issues.push({ ...finding, recordReference: record.id, currentValues, proposedCorrection });
     };
     const dayCounts = new Map<string, number>();
     for (const record of rows) { const key = `${record.employeeProfileId}:${dayKey(record.date)}`; dayCounts.set(key, (dayCounts.get(key) ?? 0) + 1); }
@@ -88,7 +94,7 @@ export class AttendanceSummaryService {
       const employee = employeeById.get(record.employeeProfileId);
       if (!employee) continue;
       const date = dayKey(record.date);
-      if ((dayCounts.get(`${record.employeeProfileId}:${date}`) ?? 0) > 1) addIssue(record, 'DUPLICATE_EMPLOYEE_DAY', 'Retain source records; authorized reviewer must identify the canonical record.', 'Multiple attendance records exist for one employee and date.', true);
+      if ((dayCounts.get(`${record.employeeProfileId}:${date}`) ?? 0) > 1) addIssue(record, 'DUPLICATE_EMPLOYEE_DAY', 'Retain source records; authorized reviewer must identify the canonical record.', 'Multiple attendance records exist for one employee and date.', true, 1, dayCounts.get(`${record.employeeProfileId}:${date}`) ?? 0, (dayCounts.get(`${record.employeeProfileId}:${date}`) ?? 0) - 1);
       if (record.checkInAt && record.checkOutAt && record.checkOutAt <= record.checkInAt) addIssue(record, 'INVALID_DATE_SEQUENCE', 'Review source evidence and correct through attendance management.', 'Punch-out is not later than punch-in.', true);
       if (date < dayKey(employee.hireDate)) addIssue(record, 'PRE_JOINING_ATTENDANCE', 'Review employee dates and source evidence; no automatic change.', 'Attendance date is before hire date.', true);
       if (employee.profileDetails?.exitDate && date > dayKey(employee.profileDetails.exitDate)) addIssue(record, 'POST_EXIT_ATTENDANCE', 'Review exit date and source evidence; no automatic change.', 'Attendance date is after exit date.', true);

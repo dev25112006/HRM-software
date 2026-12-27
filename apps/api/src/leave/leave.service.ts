@@ -18,7 +18,7 @@ import { CreateLeaveApplicationDto } from './dto/create-leave-application.dto';
 import { QueryLeaveApplicationsDto } from './dto/query-leave-applications.dto';
 import { DepartmentLeavePolicyDto } from './dto/department-leave-policy.dto';
 import { NotificationsService } from '../notifications/notifications.service';
-import { calculateLeaveBalance } from './leave-balance-calculation';
+import { calculateLeaveBalance, diagnoseLeaveBalanceDiscrepancy } from './leave-balance-calculation';
 import { CreateLeavePolicyDto } from './dto/create-leave-policy.dto';
 import { accruedEntitlementDays, countLeaveDays, validateLeavePolicy } from './leave-policy-calculation';
 import { ReconcileLeaveBalanceDto } from './dto/reconcile-leave-balance.dto';
@@ -417,7 +417,8 @@ export class LeaveService {
     const carryForward = activeLotRemainder + (legacyExpired ? 0 : Number(item.carryForwardDays ?? 0));
     const expiredLegacy = legacyExpired ? Number(item.carryForwardDays ?? 0) : 0;
     const balance = calculateLeaveBalance({ entitlementDays: policy.accrualFrequency === 'NONE' ? scheduledAccrual : 0, accruedDays: Number(item.accruedDays) + (policy.accrualFrequency === 'NONE' ? 0 : scheduledAccrual), openingBalanceDays: Number(item.openingBalanceDays ?? 0), adjustmentDays: Number(item.adjustmentDays), usedDays: Number(item.usedDays), carryForwardConsumedDays: Number(item.carryForwardConsumedDays ?? 0), pendingDays: Number(item.pendingDays), carryForwardDays: carryForward, expiredCarryForwardDays: expiredLegacy, asOf });
-    return { annualEntitlementDays: Number(item.entitlementDays), entitlementDays: policy.accrualFrequency === 'NONE' ? scheduledAccrual : 0, accruedDays: Number(item.accruedDays) + (policy.accrualFrequency === 'NONE' ? 0 : scheduledAccrual), effectivePolicy: policy, scheduledAccruedDays: scheduledAccrual, availableDays: balance.availableDays, balanceValid: balance.valid, balanceIssue: balance.issue };
+    const reconciliationDiagnostic = diagnoseLeaveBalanceDiscrepancy({ reportedAvailableDays: Number(item.availableDays ?? balance.availableDays), entitlementDays: policy.accrualFrequency === 'NONE' ? scheduledAccrual : 0, accruedDays: Number(item.accruedDays) + (policy.accrualFrequency === 'NONE' ? 0 : scheduledAccrual), openingBalanceDays: Number(item.openingBalanceDays ?? 0), adjustmentDays: Number(item.adjustmentDays), usedDays: Number(item.usedDays), pendingDays: Number(item.pendingDays), carryForwardDays: carryForward, sourceRecordIds: { policy: [policy.id] } });
+    return { annualEntitlementDays: Number(item.entitlementDays), entitlementDays: policy.accrualFrequency === 'NONE' ? scheduledAccrual : 0, accruedDays: Number(item.accruedDays) + (policy.accrualFrequency === 'NONE' ? 0 : scheduledAccrual), effectivePolicy: policy, scheduledAccruedDays: scheduledAccrual, availableDays: balance.availableDays, balanceValid: balance.valid, balanceIssue: balance.issue, reconciliationDiagnostic };
   }
 
   private async carryForwardParts(tx: any, organizationId: string, leaveBalanceId: string, asOf: Date, legacy?: { carryForwardDays?: unknown; carryForwardExpiresAt?: Date | null }) {

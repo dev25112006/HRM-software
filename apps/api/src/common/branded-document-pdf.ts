@@ -276,6 +276,7 @@ export type BrandedPayslipInput = {
   unpaidDays: string;
   netPay: string;
   status: string;
+  calculationNotes?: string[];
 };
 
 const PAYSLIP_LAYOUT_MARKER = '%PeoplePilotPayslipLayout:2';
@@ -403,6 +404,13 @@ export function renderPayslipDocumentPdf(input: BrandedPayslipInput): Buffer {
   const net = cleanAmount(input.netPay);
   rightText(net, tableTop - 17, 13, '1 1 1', true);
   tableTop -= 25;
+  if (input.calculationNotes?.length) {
+    if (tableTop < 150) continuePage();
+    const note = input.calculationNotes.join(' | ');
+    const height = Math.max(30, wrap(note, Math.floor((width - 14) / 4.5)).length * 10 + 12);
+    cell(left, tableTop, width, height, note, pale, false, false, 4.5);
+    tableTop -= height;
+  }
   const footerNote = 'Payment status: Not tracked. Bank transfer is not recorded by this payroll system.';
   cell(left, tableTop, width, 20, footerNote, pale, false);
 

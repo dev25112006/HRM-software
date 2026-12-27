@@ -24,3 +24,37 @@ export function calculateLeaveBalance(parts: LeaveBalanceParts) {
     issue: malformed ? 'Leave balance contains invalid component values.' : availableDays < 0 ? 'Leave consumption exceeds available entitlement and adjustments.' : null,
   };
 }
+
+export function diagnoseLeaveBalanceDiscrepancy(input: {
+  reportedAvailableDays: number;
+  entitlementDays: number;
+  adjustmentDays: number;
+  accruedDays?: number;
+  openingBalanceDays?: number;
+  carryForwardDays?: number;
+  usedDays?: number;
+  pendingDays?: number;
+  sourceRecordIds?: Partial<Record<'policy' | 'opening' | 'accrual' | 'carryForward' | 'consumption' | 'pending' | 'adjustment', string[]>>;
+}) {
+  const calculation = calculateLeaveBalance({ entitlementDays: input.entitlementDays, adjustmentDays: input.adjustmentDays, accruedDays: input.accruedDays ?? 0, openingBalanceDays: input.openingBalanceDays ?? 0, carryForwardDays: input.carryForwardDays ?? 0, usedDays: input.usedDays ?? 0, pendingDays: input.pendingDays ?? 0 });
+  const hasEvidence = (key: keyof NonNullable<typeof input.sourceRecordIds>) => (input.sourceRecordIds?.[key] ?? []).some((id) => typeof id === 'string' && id.trim().length > 0);
+  const hasCompleteEvidence = hasEvidence('policy')
+    && (hasEvidence('opening') || (input.openingBalanceDays ?? 0) === 0)
+    && (hasEvidence('accrual') || (input.accruedDays ?? 0) === 0)
+    && (hasEvidence('carryForward') || (input.carryForwardDays ?? 0) === 0)
+    && (hasEvidence('consumption') || (input.usedDays ?? 0) === 0)
+    && (hasEvidence('pending') || (input.pendingDays ?? 0) === 0)
+    && (hasEvidence('adjustment') || input.adjustmentDays === 0);
+  return {
+    reportedAvailableDays: input.reportedAvailableDays,
+    calculatedAvailableDays: calculation.availableDays,
+    entitlementDays: input.entitlementDays,
+    adjustmentDays: input.adjustmentDays,
+    matchesReported: Number.isFinite(input.reportedAvailableDays) && Math.abs(input.reportedAvailableDays - calculation.availableDays) < 0.000001,
+    sourceVerified: hasCompleteEvidence,
+    status: !hasCompleteEvidence ? 'UNRESOLVED_SOURCE_DATA' as const : Math.abs(input.reportedAvailableDays - calculation.availableDays) < 0.000001 ? 'RECONCILED' as const : 'MISMATCH' as const,
+    diagnostic: !hasCompleteEvidence ? 'Displayed values may be algebraically consistent, but source policy and ledger records are incomplete; no historical value should be changed.' : null,
+    formula: 'entitlement + accrual + valid carry-forward + adjustment + opening - used - pending',
+    calculation,
+  };
+}

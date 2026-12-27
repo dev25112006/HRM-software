@@ -22,4 +22,6 @@ export class EmployeePayrollPrivateDetailsDto {
   @IsOptional() @IsString() @Matches(/^\d{1,9}(\.\d{1,2})?$/) declared80D?: string | null;
   @IsOptional() @IsString() @Matches(/^\d{1,9}(\.\d{1,2})?$/) annualRentPaid?: string | null;
   @IsOptional() @IsString() @Matches(/^\d{1,9}(\.\d{1,2})?$/) housingLoanInterest?: string | null;
+  @IsOptional() @IsIn(['UNVERIFIED', 'APPROVED', 'REJECTED']) taxDeclarationsStatus?: 'UNVERIFIED' | 'APPROVED' | 'REJECTED';
+  @IsOptional() @IsString() @MaxLength(500) taxDeclarationsReviewReason?: string | null;
 }

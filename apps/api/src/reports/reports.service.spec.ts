@@ -184,6 +184,12 @@ describe('ReportsService access boundaries', () => {
       { department: 'People', currency: 'INR', count: 1n, grossEarnings: 10000, deductions: 1000, netPay: 9000 },
       { department: 'People', currency: 'USD', count: 1n, grossEarnings: 500, deductions: 50, netPay: 450 },
     ]);
+    prisma.payrollRecord.findMany.mockResolvedValue([{
+      currency: 'INR', monthlyBaseSalary: 20000, grossEarnings: 30000, totalDeductions: 3700, netPay: 26300, unpaidDays: 0,
+      calculationDetails: { statutory: { employeeContributions: { PF: 2000, ESI: 0, PT: 200, TDS: 1500 }, employerContributions: { PF: 2000, ESI: 0, PT: 0, TDS: 0 }, ruleVersions: { PF: { id: 'rule-test-pf' } }, calculation: { roundedTo: '0.01' } } },
+      payrollPeriod: { startDate: new Date('2026-01-01T00:00:00Z'), endDate: new Date('2026-01-31T00:00:00Z') },
+      employeeProfile: { employeeId: 'EMP-TEST-1', user: { firstName: 'Test', lastName: 'Employee' }, department: { name: 'QA' }, designation: { name: 'Tester' } },
+    }]);
 
     const result = await service.payroll({ ...actor, role: 'org_admin' }, { page: 1, limit: 25 } as never);
 
@@ -195,6 +201,7 @@ describe('ReportsService access boundaries', () => {
     expect(result.totals).not.toHaveProperty('grossEarnings');
     expect(result.byMonth.map((row) => row.currency)).toEqual(['INR', 'USD']);
     expect(result.byDepartment.map((row) => row.currency)).toEqual(['INR', 'USD']);
+    expect(result.rows[0]?.statutoryBreakdown).toMatchObject({ employeeContributions: { PF: 2000, TDS: 1500 }, employerContributions: { PF: 2000 }, ruleVersions: { PF: { id: 'rule-test-pf' } } });
   });
 
   it('blocks payroll report endpoints when a Professional plan lacks payroll entitlement', async () => {

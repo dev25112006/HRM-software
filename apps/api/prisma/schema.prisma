@@ -204,6 +204,15 @@ enum PayrollStatutoryRuleClassification {
   SYNTHETIC_TEST_ONLY
 }
 
+enum PayrollStatutoryRuleStatus {
+  DRAFT
+  PENDING_REVIEW
+  APPROVED
+  ACTIVE
+  EXPIRED
+  RETIRED
+}
+
 enum PayrollApplicabilityStatus {
   UNVERIFIED
   APPLICABLE
@@ -3220,6 +3229,7 @@ model PayrollStatutoryRuleVersion {
   jurisdiction   String                 @db.VarChar(80)
   taxYear        String                 @db.VarChar(12)
   classification PayrollStatutoryRuleClassification @default(OFFICIAL)
+  status         PayrollStatutoryRuleStatus @default(DRAFT)
   effectiveFrom  DateTime               @db.Date
   effectiveTo    DateTime?              @db.Date
   sourceUrl      String                 @db.VarChar(500)
@@ -3227,6 +3237,16 @@ model PayrollStatutoryRuleVersion {
   verifiedAt     DateTime?
   verifiedById   String?
   verifiedBy     User?                  @relation("PayrollStatutoryRuleVerifier", fields: [verifiedById], references: [id], onDelete: SetNull)
+  submittedAt    DateTime?
+  submittedById  String?
+  reviewedAt     DateTime?
+  reviewedById   String?
+  activatedAt    DateTime?
+  activatedById  String?
+  expiredAt      DateTime?
+  expiredById    String?
+  retiredAt      DateTime?
+  retiredById    String?
   createdAt      DateTime               @default(now())
   createdById    String
 

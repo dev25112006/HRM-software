@@ -36,6 +36,7 @@ import {
 import { EmployeePayrollPrivateDetailsDto } from './dto/employee-payroll-private-details.dto';
 import { EmployeeTaxDeclarationDto } from './dto/employee-tax-declaration.dto';
 import { PayrollStatutoryConfigurationDto } from './dto/payroll-statutory-configuration.dto';
+import { CreateStatutoryRuleVersionDto, ExpireStatutoryRuleVersionDto, UpdateStatutoryRuleVersionDto } from './dto/statutory-rule-version.dto';
 import { PayrollService } from './payroll.service';
 
 @Controller('payroll')
@@ -60,6 +61,49 @@ export class PayrollController {
   updateStatutoryConfiguration(@Req() req: AuthenticatedRequest, @Body() dto: PayrollStatutoryConfigurationDto) {
     return this.service.updateStatutoryConfiguration(req.user as JwtPayload, dto);
   }
+
+  @Get('statutory-rule-versions')
+  @Permissions('payroll.view')
+  listStatutoryRuleVersions(@Req() req: AuthenticatedRequest) { return this.service.listStatutoryRuleVersions(req.user as JwtPayload); }
+
+  @Get('statutory-rule-versions/:id/history')
+  @Permissions('payroll.view')
+  statutoryRuleVersionHistory(@Req() req: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string) { return this.service.statutoryRuleVersionHistory(req.user as JwtPayload, id); }
+
+  @Post('statutory-rule-versions')
+  @Permissions('payroll.manage.salary')
+  @Roles('org_admin')
+  createStatutoryRuleVersion(@Req() req: AuthenticatedRequest, @Body() dto: CreateStatutoryRuleVersionDto) { return this.service.createStatutoryRuleVersion(req.user as JwtPayload, dto); }
+
+  @Patch('statutory-rule-versions/:id')
+  @Permissions('payroll.manage.salary')
+  @Roles('org_admin')
+  updateStatutoryRuleVersion(@Req() req: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string, @Body() dto: UpdateStatutoryRuleVersionDto) { return this.service.updateStatutoryRuleVersion(req.user as JwtPayload, id, dto); }
+
+  @Post('statutory-rule-versions/:id/submit')
+  @Permissions('payroll.manage.salary')
+  @Roles('org_admin')
+  submitStatutoryRuleVersion(@Req() req: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string) { return this.service.submitStatutoryRuleVersion(req.user as JwtPayload, id); }
+
+  @Post('statutory-rule-versions/:id/approve')
+  @Permissions('payroll.approve')
+  @Roles('org_admin')
+  approveStatutoryRuleVersion(@Req() req: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string) { return this.service.approveStatutoryRuleVersion(req.user as JwtPayload, id); }
+
+  @Post('statutory-rule-versions/:id/activate')
+  @Permissions('payroll.approve')
+  @Roles('org_admin')
+  activateStatutoryRuleVersion(@Req() req: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string) { return this.service.activateStatutoryRuleVersion(req.user as JwtPayload, id); }
+
+  @Post('statutory-rule-versions/:id/expire')
+  @Permissions('payroll.approve')
+  @Roles('org_admin')
+  expireStatutoryRuleVersion(@Req() req: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string, @Body() dto: ExpireStatutoryRuleVersionDto) { return this.service.expireStatutoryRuleVersion(req.user as JwtPayload, id, dto); }
+
+  @Post('statutory-rule-versions/:id/retire')
+  @Permissions('payroll.approve')
+  @Roles('org_admin')
+  retireStatutoryRuleVersion(@Req() req: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string) { return this.service.retireStatutoryRuleVersion(req.user as JwtPayload, id); }
 
   @Post('salary-structures')
   @Permissions('payroll.manage.salary')

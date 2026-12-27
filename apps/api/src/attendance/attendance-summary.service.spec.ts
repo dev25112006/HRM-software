@@ -38,6 +38,11 @@ describe('AttendanceSummaryService', () => {
 
     expect(result[0]?.summary).toMatchObject({ totalEmployees: 5, absent: 5, present: 0, onLeave: 0 });
   });
+  it('fails safely instead of selecting one of duplicate employee-date source rows', async () => {
+    const duplicate = { employeeProfileId: 'emp-a', date: new Date('2026-12-14T00:00:00Z'), status: 'PRESENT', checkInAt: new Date('2026-12-14T08:00:00Z'), checkOutAt: new Date('2026-12-14T17:00:00Z'), lateMinutes: 0, breaks: [] };
+    prisma.attendanceRecord.findMany.mockResolvedValue([duplicate, duplicate]);
+    await expect(new AttendanceSummaryService(prisma).summarizeRange('org-safe', '2026-12-14', '2026-12-14')).rejects.toThrow('duplicate employee-date records');
+  });
   it('excludes future, weekly-off, and holiday dates from absence totals', async () => {
     const future = await new AttendanceSummaryService(prisma).summarizeRange('org-safe', '2099-12-14', '2099-12-14');
     expect(future[0]?.summary).toMatchObject({ totalEmployees: 0, absent: 0, future: 2 });
