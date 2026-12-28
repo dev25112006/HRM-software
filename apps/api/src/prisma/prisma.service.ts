@@ -27,8 +27,8 @@ export class PrismaService extends PrismaClient implements OnModuleInit {
           configuredDatabase: target.database,
           supabaseProjectRef,
         }));
-        try {
-          const migrations = await this.$queryRaw<Array<{
+        const [migrationDiagnostic, payrollDiagnostic, commerceDiagnostic] = await Promise.allSettled([
+          this.$queryRaw<Array<{
             migrationName: string;
             started: boolean;
             finished: boolean;
@@ -41,8 +41,8 @@ export class PrismaService extends PrismaClient implements OnModuleInit {
               rolled_back_at IS NOT NULL AS "rolledBack"
             FROM "_prisma_migrations"
             ORDER BY started_at
-          `;
-          const payrollObjects = await this.$queryRaw<Array<{
+          `,
+          this.$queryRaw<Array<{
             overtimeTable: boolean;
             overtimeStatusEnum: boolean;
             overtimeConstraints: Array<{ name: string; type: string; validated: boolean }>;
@@ -70,7 +70,12 @@ export class PrismaService extends PrismaClient implements OnModuleInit {
                   AND column_name = 'pfApplicabilityStatus'
               ) AS "statutoryApplicabilityColumn",
               to_regtype('"PayrollApplicabilityStatus"') IS NOT NULL AS "statutoryApplicabilityEnum"
-          `;
+          `,
+          this.$queryRaw<Array<{ ready: boolean }>>`SELECT to_regclass('"CommerceOutbox"') IS NOT NULL AS ready`,
+        ]);
+        if (migrationDiagnostic.status === 'fulfilled' && payrollDiagnostic.status === 'fulfilled') {
+          const migrations = migrationDiagnostic.value;
+          const payrollObjects = payrollDiagnostic.value;
           this.logger.log(JSON.stringify({
             event: 'prisma.database.schema_diagnostic',
             migrationLedger: migrations.map((migration) => ({
@@ -80,14 +85,19 @@ export class PrismaService extends PrismaClient implements OnModuleInit {
             })),
             payrollObjects: payrollObjects[0] ?? null,
           }));
-        } catch (error) {
+        } else {
+          const error = migrationDiagnostic.status === 'rejected' ? migrationDiagnostic.reason : payrollDiagnostic.status === 'rejected' ? payrollDiagnostic.reason : null;
           const code = error && typeof error === 'object' && 'code' in error && typeof error.code === 'string'
             ? error.code
             : 'unknown';
           this.logger.error(JSON.stringify({ event: 'prisma.database.schema_diagnostic_failed', code }));
         }
-        const schema = await this.$queryRaw<Array<{ ready: boolean }>>`SELECT to_regclass('"CommerceOutbox"') IS NOT NULL AS ready`;
-        if (!schema[0]?.ready) {
+        if (commerceDiagnostic.status === 'rejected') {
+          const error = commerceDiagnostic.reason;
+          const code = error && typeof error === 'object' && 'code' in error && typeof error.code === 'string' ? error.code : 'unknown';
+          this.logger.error(JSON.stringify({ event: 'prisma.commerce_schema_diagnostic_failed', code }));
+          throw error;
+        } else if (!commerceDiagnostic.value[0]?.ready) {
           this.logger.error('Database is reachable, but required table "CommerceOutbox" is missing from the configured schema. Apply pending Prisma migrations before processing commerce events.');
         }
         return;

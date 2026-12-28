@@ -9,6 +9,8 @@
     "build": "pnpm --filter @hrm/shared build && next build",
     "build:turbo": "next build --turbopack",
     "start": "next start -p 3000",
+    "perf:smoke": "node scripts/performance-smoke.mjs",
+    "perf:bundle": "node scripts/bundle-size-report.mjs",
     "test:e2e": "playwright test --config=playwright.config.cjs",
     "lint": "node scripts/lint.mjs",
     "typecheck": "tsc --noEmit",

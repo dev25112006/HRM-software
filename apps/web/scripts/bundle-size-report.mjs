@@ -7,7 +7,8 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const output = path.join(root, process.env.HRM_NEXT_DIST_DIR || '.next-production');
 const manifest = JSON.parse(await readFile(path.join(output, 'app-build-manifest.json'), 'utf8'));
 const routes = {
-  dashboard: '/employee/dashboard/page',
+  adminHrDashboard: '/dashboard/page',
+  employeeDashboard: '/employee/dashboard/page',
   employees: '/employees/page',
   attendance: '/attendance/page',
   payroll: '/payroll/page',
