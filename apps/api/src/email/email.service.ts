@@ -6,12 +6,12 @@ import nodemailer from 'nodemailer';
 import { PrismaService } from '../prisma/prisma.service';
 import { JwtPayload } from '../auth/crypto';
 
-export type EmailTemplate = 'employee_welcome' | 'account_access' | 'account_activated' | 'password_reset' | 'password_reset_confirmation' | 'interview_invitation' | 'interview_rescheduled' | 'interview_cancelled' | 'payslip_available' | 'policy_assignment';
+export type EmailTemplate = 'employee_welcome' | 'account_access' | 'account_activated' | 'password_reset' | 'password_reset_confirmation' | 'interview_invitation' | 'interview_rescheduled' | 'interview_cancelled' | 'payslip_available' | 'policy_assignment' | 'transactional_notice';
 type TemplateData = Record<string, string>;
 type QueueClient = Prisma.TransactionClient | PrismaService;
-type QueuedEmail = { organizationId?: string | null; recipient: string; category: string; templateKey: EmailTemplate; data: TemplateData; relatedEntityType?: string; relatedEntityId?: string; idempotencyKey: string; organizationSettings?: Prisma.JsonValue; };
+type QueuedEmail = { organizationId?: string | null; recipient: string; category: string; templateKey: EmailTemplate; data: TemplateData; relatedEntityType?: string; relatedEntityId?: string; idempotencyKey: string; organizationSettings?: Prisma.JsonValue; retryFailed?: boolean; };
 type RenderedEmail = { subject: string; text: string; html: string };
-type EmailProvider = 'SMTP' | 'RESEND' | 'BREVO';
+type EmailProvider = 'SMTP' | 'RESEND' | 'BREVO' | 'HTTP';
 type OrganizationTransportSetting = { provider?: EmailProvider; encryptedApiKey?: string; providers?: Partial<Record<EmailProvider, Record<string, unknown>>> };
 type EmailReadiness = { connectionVerifiedAt?: string; testAcceptedAt?: string; testDeliveredAt?: string; provider?: string; senderDomain?: string; senderDomainVerified?: boolean; spfVerified?: boolean; dkimVerified?: boolean; dmarcStatus?: 'record_found' | 'missing' | 'invalid' | 'not_checked'; providerMessageId?: string; dnsRecords?: Array<{ record: string; name: string; type: string; value: string; status: string; ttl: string | null; priority: number | null }> };
 const EDITABLE_TEMPLATES: Array<{ key: EmailTemplate; name: string; variables: string[] }> = [
@@ -144,6 +144,11 @@ export class EmailService implements OnModuleInit, OnModuleDestroy {
         const body = `<p>Hello ${escapeHtml(name)},</p><p>A company policy has been published for you to review: <strong>${escapeHtml(d.policyTitle || 'Company policy')}</strong>.</p><p>Version: ${escapeHtml(d.version || '1')}</p>${link('Review assigned policies', this.appUrl('/policies'))}`;
         result = plain(subject, [`A company policy has been published for your review: ${d.policyTitle || 'Company policy'}.`, `Version: ${d.version || '1'}`, `Review: ${this.appUrl('/policies')}`]); result.html = shell(subject, body); return result;
       }
+      case 'transactional_notice': {
+        const subject = d.subject || 'A People Pilot update';
+        const body = `<p>Hello ${escapeHtml(name)},</p><p>${escapeHtml(d.message || 'There is an update in your People Pilot workspace.')}</p>${d.actionUrl ? link(escapeHtml(d.actionLabel || 'Open People Pilot'), d.actionUrl) : ''}`;
+        result = plain(subject, [d.message || 'There is an update in your People Pilot workspace.', ...(d.actionUrl ? [`${d.actionLabel || 'Open People Pilot'}: ${d.actionUrl}`] : [])]); result.html = shell(subject, body); return result;
+      }
     }
   }
 
@@ -202,6 +207,12 @@ export class EmailService implements OnModuleInit, OnModuleDestroy {
     const rendered = organizationTemplate ? this.renderOrganizationTemplate(organizationTemplate, input.data) : this.render(input.templateKey, input.data);
     const appBase = process.env.APP_URL?.trim() || process.env.PUBLIC_APP_URL?.trim();
     const payload = this.encrypt({ ...rendered, text: `${rendered.text}\n\nLogin: ${appBase ? new URL('/login', appBase).toString() : 'http://localhost:3000/login'}` });
+    if (input.retryFailed) {
+      const existing = await client.emailNotification.findUnique({ where: { idempotencyKey: input.idempotencyKey }, select: { id: true, status: true } });
+      if (existing?.status === EmailNotificationStatus.FAILED) {
+        await client.emailNotification.updateMany({ where: { id: existing.id, status: EmailNotificationStatus.FAILED }, data: { status: EmailNotificationStatus.RETRYING, attempts: 0, nextAttemptAt: new Date(), lockedAt: null, failureReason: null, failureMessage: null, encryptedPayload: payload } });
+      }
+    }
     return client.emailNotification.upsert({ where: { idempotencyKey: input.idempotencyKey }, create: { organizationId: input.organizationId ?? null, recipient: input.recipient.trim().toLowerCase(), category: input.category, templateKey: input.templateKey, subject: rendered.subject.slice(0, 255), relatedEntityType: input.relatedEntityType, relatedEntityId: input.relatedEntityId, idempotencyKey: input.idempotencyKey, encryptedPayload: payload, maxAttempts: 4 }, update: {} });
   }
 
@@ -226,17 +237,26 @@ export class EmailService implements OnModuleInit, OnModuleDestroy {
     return null;
   }
 
-  private systemResetConfig() {
+  private systemBrevoConfig() {
     const apiKey = process.env.BREVO_API_KEY?.trim(); const senderEmail = process.env.BREVO_FROM_EMAIL?.trim();
     if (!apiKey || !senderEmail) throw new Error('EMAIL_SYSTEM_RESET_SENDER_NOT_CONFIGURED');
     return { provider: 'BREVO' as const, apiKey, senderEmail, senderName: process.env.BREVO_FROM_NAME?.replace(/["\r\n]/g, '').trim() || undefined, replyTo: process.env.BREVO_REPLY_TO?.trim() || undefined };
   }
 
+  private systemProviderConfig() {
+    const endpoint = process.env.EMAIL_PROVIDER_URL?.trim();
+    const apiKey = process.env.EMAIL_PROVIDER_API_KEY?.trim();
+    if (endpoint && apiKey) return { provider: 'HTTP' as const, endpoint, apiKey, senderEmail: process.env.BREVO_FROM_EMAIL?.trim() || '', senderName: process.env.BREVO_FROM_NAME?.trim() || undefined, replyTo: process.env.BREVO_REPLY_TO?.trim() || undefined };
+    return this.systemBrevoConfig();
+  }
+
+  private systemResetConfig() {
+    return this.systemProviderConfig();
+  }
+
   private async organizationConfig(organizationId?: string | null) {
-    if (organizationId) {
-      return this.tenantConfig(organizationId);
-    }
-    return null;
+    if (organizationId) return this.tenantConfig(organizationId);
+    return this.systemProviderConfig();
   }
 
   private notificationSettings(value: Prisma.JsonValue | null | undefined): Record<string, unknown> {
@@ -822,6 +842,14 @@ export class EmailService implements OnModuleInit, OnModuleDestroy {
       }
     }
     if (config) {
+      if (config.provider === 'HTTP') {
+        const response = await fetch(config.endpoint, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${config.apiKey}`, 'Idempotency-Key': idempotencyKey }, body: JSON.stringify({ to: recipient, subject: payload.subject, text: payload.text, html: payload.html }), signal: AbortSignal.timeout(15000) });
+        const responseText = await response.text();
+        let body: Record<string, unknown> = {}; try { body = responseText ? JSON.parse(responseText) as Record<string, unknown> : {}; } catch { /* provider response may be empty */ }
+        const requestId = response.headers.get('x-request-id') ?? undefined;
+        if (!response.ok) throw Object.assign(new Error(`EMAIL_PROVIDER_HTTP_${response.status}`), { providerStatus: response.status, providerCode: typeof body.code === 'string' ? body.code : undefined, providerMessage: this.safeProviderText(body.message ?? responseText), providerRequestId: requestId, provider: 'HTTP' });
+        return { provider: 'HTTP', providerMessageId: typeof body.messageId === 'string' ? body.messageId.slice(0, 255) : typeof body.id === 'string' ? body.id.slice(0, 255) : undefined, providerStatus: response.status, providerRequestId: requestId, providerResponse: 'Configured email adapter accepted the message.' };
+      }
       if (config.provider === 'BREVO') {
         const info = await this.brevoRequest('/v3/smtp/email', config.apiKey, { sender: { email: config.senderEmail, ...(config.senderName ? { name: config.senderName } : {}) }, to: [{ email: recipient }], ...(config.replyTo ? { replyTo: { email: config.replyTo } } : {}), subject: payload.subject, textContent: payload.text, htmlContent: payload.html, headers: { IdempotencyKey: this.providerIdempotencyKey(idempotencyKey), 'X-Mailin-custom': `hrm-id:${createHash('sha256').update(idempotencyKey).digest('hex').slice(0, 32)}` } });
         return { provider: 'BREVO', providerMessageId: typeof info.messageId === 'string' ? info.messageId.slice(0, 255) : undefined, providerStatus: 201, providerRequestId: typeof info.__providerRequestId === 'string' ? info.__providerRequestId : undefined, providerResponse: 'Brevo accepted the message.' };
@@ -930,7 +958,7 @@ export class EmailService implements OnModuleInit, OnModuleDestroy {
         try { const reset = ['password_reset', 'password_reset_confirmation'].includes(item.templateKey); providerResult = await this.deliver(item.organizationId, item.recipient, this.decrypt(item.encryptedPayload), item.idempotencyKey, reset, !reset); }
         catch (error) {
           const diagnostic = this.deliveryFailure(error);
-          (diagnostic as typeof diagnostic & { provider?: string }).provider = error && typeof error === 'object' && typeof (error as Record<string, unknown>).provider === 'string' ? String((error as Record<string, unknown>).provider) : 'BREVO';
+          (diagnostic as typeof diagnostic & { provider?: string }).provider = error && typeof error === 'object' && typeof (error as Record<string, unknown>).provider === 'string' ? String((error as Record<string, unknown>).provider) : 'UNKNOWN';
           failureDetails = diagnostic;
           errorCode = diagnostic.errorCode;
           status = diagnostic.permanent || item.attempts >= item.maxAttempts ? EmailNotificationStatus.FAILED : EmailNotificationStatus.RETRYING;

@@ -94,6 +94,7 @@ describe('PlatformService', () => {
       },
       employeeProfile: { count: jest.fn().mockResolvedValue(3) },
       provisioningRequest: { findUnique: jest.fn(), findMany: jest.fn(), update: jest.fn() },
+      emailNotification: { findMany: jest.fn().mockResolvedValue([]) },
       session: { updateMany: jest.fn() },
     };
 
@@ -109,6 +110,15 @@ describe('PlatformService', () => {
     }).compile();
 
     service = module.get<PlatformService>(PlatformService);
+  });
+
+  it('shows the central email outbox status for provisioning welcome messages', async () => {
+    prisma.user.findUnique.mockResolvedValue({ id: 'platform-user', isActive: true, platformRole: { scope: 'PLATFORM', permissions: [{ permission: { key: 'platform.tenants.view' } }] } });
+    const createdAt = new Date('2026-12-28T12:00:00Z');
+    prisma.provisioningRequest.findMany.mockResolvedValue([{ id: 'provision-1', order: { id: 'order-1', emailAttempts: [] }, organization: {}, primaryAdmin: null }]);
+    prisma.emailNotification.findMany.mockResolvedValue([{ id: 'email-1', relatedEntityId: 'order-1', status: 'PENDING', createdAt, sentAt: null }]);
+    const rows = await service.listPendingAccountProvisioning(platformUser);
+    expect(rows[0].order.emailAttempts).toEqual([{ kind: 'MANUAL_WELCOME', status: 'PENDING', createdAt, sentAt: null }]);
   });
 
   afterEach(() => {

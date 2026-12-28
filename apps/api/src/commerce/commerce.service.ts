@@ -1,8 +1,9 @@
-﻿import { BadGatewayException, BadRequestException, ConflictException, ForbiddenException, Injectable, Logger, NotFoundException, OnModuleDestroy, OnModuleInit, UnauthorizedException } from '@nestjs/common';
+import { BadGatewayException, BadRequestException, ConflictException, ForbiddenException, Injectable, Logger, NotFoundException, OnModuleDestroy, OnModuleInit, Optional, UnauthorizedException } from '@nestjs/common';
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { BillingInterval, CommerceOrderStatus, CommercePaymentStatus, OutboxStatus, Prisma, SubscriptionStatus } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { ProvisioningService } from '../provisioning/provisioning.service';
+import { EmailService } from '../email/email.service';
 import { randomToken, sha256 } from '../auth/crypto';
 import { getSubscriptionLifecycle } from '../auth/subscription-lifecycle';
 import { PayuFields, payuCommandHash, payuRequestHash, payuResponseHash, safelyMatchesPayuHash } from './payu-hash';
@@ -139,7 +140,7 @@ export class CommerceService implements OnModuleInit, OnModuleDestroy {
   private consecutivePollFailures = 0;
   private lastPollFailure?: string;
 
-  constructor(private readonly prisma: PrismaService, private readonly provisioning: ProvisioningService) {}
+  constructor(private readonly prisma: PrismaService, private readonly provisioning: ProvisioningService, @Optional() private readonly email?: EmailService) {}
 
   private payuConfiguration() {
     const environment = process.env.PAYU_ENV ?? 'test';
@@ -1362,7 +1363,7 @@ export class CommerceService implements OnModuleInit, OnModuleDestroy {
   }
 
   async adminOrders() {
-    return this.prisma.commerceOrder.findMany({ orderBy: { createdAt: 'desc' }, take: 200, select: {
+    const orders = await this.prisma.commerceOrder.findMany({ orderBy: { createdAt: 'desc' }, take: 200, select: {
       id: true, ownerEmail: true, organizationName: true, planSnapshot: true, amountMinor: true, currency: true, status: true, createdAt: true,
       customer: { select: { email: true, name: true } },
       payments: { select: { provider: true, providerPaymentId: true, status: true, amountMinor: true, currency: true, verifiedAt: true, createdAt: true } },
@@ -1370,6 +1371,8 @@ export class CommerceService implements OnModuleInit, OnModuleDestroy {
       outboxEvents: { select: { id: true, status: true, attempts: true, lastError: true, updatedAt: true } },
       emailAttempts: { select: { id: true, kind: true, status: true, attempts: true, lastError: true, createdAt: true } },
     } });
+    const notifications = orders.length ? await this.prisma.emailNotification.findMany({ where: { category: 'COMMERCE', relatedEntityType: 'CommerceOrder', relatedEntityId: { in: orders.map((order) => order.id) } }, orderBy: { createdAt: 'desc' }, select: { id: true, relatedEntityId: true, category: true, status: true, attempts: true, failureReason: true, createdAt: true, sentAt: true, providerMessageId: true } }) : [];
+    return orders.map((order) => ({ ...order, emailAttempts: [...notifications.filter((notification) => notification.relatedEntityId === order.id).map((notification) => ({ id: notification.id, kind: notification.category, status: notification.status, attempts: notification.attempts, lastError: notification.failureReason, createdAt: notification.createdAt, sentAt: notification.sentAt, providerMessageId: notification.providerMessageId })), ...order.emailAttempts] }));
   }
   async adminPayments() { return this.prisma.commercePayment.findMany({ orderBy: { createdAt: 'desc' }, take: 200, select: { id: true, orderId: true, provider: true, providerPaymentId: true, status: true, amountMinor: true, currency: true, verifiedAt: true, createdAt: true } }); }
 
@@ -1378,85 +1381,20 @@ export class CommerceService implements OnModuleInit, OnModuleDestroy {
     return this.developmentMailbox.filter((message) => message.recipient === email.toLowerCase()).map(({ recipient, subject, createdAt }) => ({ recipient, subject, createdAt }));
   }
 
+  private async queueTransactionalEmail(input: { recipient: string; subject: string; message: string; actionUrl?: string; employeeName?: string; idempotencyKey: string; relatedEntityType: string; relatedEntityId: string; orderId?: string; retryFailed?: boolean }) {
+    if (!this.email) throw new Error('CENTRAL_EMAIL_SERVICE_UNAVAILABLE');
+    const notification = await this.email.enqueue(this.prisma, { recipient: input.recipient, category: 'COMMERCE', templateKey: 'transactional_notice', data: { subject: input.subject, message: input.message, ...(input.actionUrl ? { actionUrl: input.actionUrl, actionLabel: 'Set up your account' } : {}), ...(input.employeeName ? { employeeName: input.employeeName } : {}) }, idempotencyKey: input.idempotencyKey, relatedEntityType: input.relatedEntityType, relatedEntityId: input.relatedEntityId, retryFailed: input.retryFailed });
+    const status = notification?.status ?? 'DISABLED';
+    return { status, queued: ['PENDING', 'PROCESSING', 'RETRYING', 'SENT', 'DELIVERED'].includes(status), sent: status === 'SENT' || status === 'DELIVERED' };
+  }
+
   private async sendOnboardingEmails(order: { id: string; ownerEmail: string }) {
-    const messages = [{ kind: 'ORDER_CONFIRMATION', subject: `Payment confirmed for order ${order.id}`, text: `Your payment was confirmed. A Platform Admin will prepare your organization account. Order: ${order.id}` }];
-    for (const message of messages) {
-      try {
-        await this.deliverEmail(order.ownerEmail, message.subject, message.text);
-        await this.prisma.commerceEmailAttempt.create({ data: { orderId: order.id, kind: message.kind, recipient: order.ownerEmail, status: 'SENT', attempts: 1, sentAt: new Date() } });
-      } catch {
-        await this.prisma.commerceEmailAttempt.create({ data: { orderId: order.id, kind: message.kind, recipient: order.ownerEmail, status: 'FAILED', attempts: 1, lastError: 'EMAIL_DELIVERY_FAILED' } });
-        this.logger.warn(`Email delivery failed for order ${order.id} (${message.kind})`);
-      }
-    }
-  }
-
-  private async deliverEmail(to: string, subject: string, text: string, html?: string) {
-    const endpoint = process.env.EMAIL_PROVIDER_URL;
-    const apiKey = process.env.EMAIL_PROVIDER_API_KEY;
-    if (endpoint && apiKey) {
-      const response = await fetch(endpoint, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${apiKey}` }, body: JSON.stringify({ to, subject, text, ...(html ? { html } : {}) }), signal: AbortSignal.timeout(10000) });
-      if (!response.ok) throw new Error('EMAIL_PROVIDER_REJECTED');
-      return;
-    }
-    if (process.env.NODE_ENV === 'development' || process.env.NODE_ENV === 'test') {
-      this.developmentMailbox.push({ recipient: to.toLowerCase(), subject, text, html, createdAt: new Date().toISOString() });
-      return;
-    }
-    throw new Error('EMAIL_PROVIDER_NOT_CONFIGURED');
-  }
-
-  async sendManualWorkspaceInvitation(input: { organizationName: string; organizationId: string; invitationId: string; recipient: string; token: string; actorId: string }) {
-    let status = 'FAILED';
     try {
-      const configured = process.env.PUBLIC_APP_URL?.trim();
-      const appUrl = configured || (process.env.NODE_ENV === 'development' || process.env.NODE_ENV === 'test' ? 'http://localhost:3000' : null);
-      if (!appUrl) throw new Error('PUBLIC_APP_URL_NOT_CONFIGURED');
-      const parsed = new URL(appUrl);
-      if (process.env.NODE_ENV === 'production' && parsed.protocol !== 'https:') throw new Error('INSECURE_PUBLIC_APP_URL');
-      const activationUrl = new URL('/activate', parsed);
-      activationUrl.searchParams.set('token', input.token);
-      const safeName = input.organizationName.replace(/[&<>"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]!);
-      await this.deliverEmail(input.recipient, `Set up your ${input.organizationName} workspace`, `You have been invited as the Organization Admin for ${input.organizationName}. Set your password within 7 days: ${activationUrl.toString()}`, `<p>You have been invited as the Organization Admin for <strong>${safeName}</strong>.</p><p><a href="${activationUrl.toString().replace(/[&<>"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]!)}">Set up your password</a></p><p>This link expires in 7 days.</p>`);
-      status = !process.env.EMAIL_PROVIDER_URL || !process.env.EMAIL_PROVIDER_API_KEY ? 'DEVELOPMENT_CAPTURED' : 'SENT';
+      await this.queueTransactionalEmail({ recipient: order.ownerEmail, subject: `Payment confirmed for order ${order.id}`, message: 'Your payment was confirmed. A Platform Admin will prepare your organization account.', idempotencyKey: `commerce:${order.id}:ORDER_CONFIRMATION`, relatedEntityType: 'CommerceOrder', relatedEntityId: order.id, orderId: order.id });
     } catch {
-      status = 'FAILED';
-    }
-    await this.prisma.auditLog.create({ data: { userId: input.actorId, organizationId: input.organizationId, action: status === 'FAILED' ? 'account.workspace_invitation.failed' : 'account.workspace_invitation.sent', entityType: 'OrganizationInvitation', entityId: input.invitationId, newValues: { delivery: status, recipient: input.recipient } } });
-    return { status, sent: status !== 'FAILED' };
-  }
-
-  async sendEmployeeWelcomeInvitation(input: { organizationName: string; recipient: string; employeeName: string; token: string }) {
-    const configured = process.env.PUBLIC_APP_URL?.trim();
-    const appUrl = configured || (process.env.NODE_ENV === 'development' || process.env.NODE_ENV === 'test' ? 'http://localhost:3000' : null);
-    if (!appUrl) return { status: 'FAILED' as const, sent: false };
-    let activationUrl: URL;
-    try {
-      const base = new URL(appUrl);
-      if (process.env.NODE_ENV === 'production' && base.protocol !== 'https:') throw new Error('INSECURE_PUBLIC_APP_URL');
-      activationUrl = new URL('/activate', base);
-      activationUrl.hash = new URLSearchParams({ token: input.token }).toString();
-    } catch {
-      return { status: 'FAILED' as const, sent: false };
-    }
-    const escapeHtml = (value: string) => value.replace(/[&<>"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]!);
-    const safeName = escapeHtml(input.employeeName);
-    const safeOrganization = escapeHtml(input.organizationName);
-    const safeEmail = escapeHtml(input.recipient);
-    const safeUrl = escapeHtml(activationUrl.toString());
-    const support = process.env.SUPPORT_EMAIL?.trim();
-    const subject = 'Welcome to People Pilot – Your Employee Account Is Ready';
-    const text = `Hello ${input.employeeName},\n\nWelcome to ${input.organizationName} on People Pilot. Your login ID is ${input.recipient}. Set your password using this secure, single-use link: ${activationUrl}. The link expires in 30 days. ${support ? `For help, contact ${support}.` : ''}`;
-    const html = `<!doctype html><html><body style="margin:0;background:#f5f7fa;font-family:Arial,sans-serif;color:#172033"><table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="padding:32px 12px"><tr><td align="center"><table role="presentation" width="600" cellspacing="0" cellpadding="0" style="max-width:600px;background:#fff;border:1px solid #e2e8f0;border-radius:12px"><tr><td style="padding:32px"><p style="margin:0;color:#fb6120;font-size:18px;font-weight:700">People Pilot</p><h1 style="font-size:24px;margin:24px 0 8px">Welcome, ${safeName}</h1><p style="color:#475569;line-height:1.6">Your employee account for <strong>${safeOrganization}</strong> is ready. Sign in with your official email address after creating a password.</p><p><strong>Login ID</strong><br>${safeEmail}</p><p style="margin:28px 0"><a href="${safeUrl}" style="display:inline-block;background:#fb6120;color:#fff;text-decoration:none;padding:12px 18px;border-radius:7px;font-weight:700">Activate account</a></p><p style="color:#64748b;font-size:13px;line-height:1.6">This single-use activation link expires in 30 days. If you were not expecting this invitation, contact your organization administrator.</p>${support ? `<p style="color:#64748b;font-size:13px">Need help? Contact <a href="mailto:${escapeHtml(support)}">${escapeHtml(support)}</a>.</p>` : ''}</td></tr></table></td></tr></table></body></html>`;
-    try {
-      await this.deliverEmail(input.recipient, subject, text, html);
-      return { status: !process.env.EMAIL_PROVIDER_URL || !process.env.EMAIL_PROVIDER_API_KEY ? 'DEVELOPMENT_CAPTURED' as const : 'SENT' as const, sent: true };
-    } catch {
-      this.logger.warn('Employee invitation email delivery failed');
-      return { status: 'FAILED' as const, sent: false };
+      this.logger.warn(JSON.stringify({ event: 'commerce.email.enqueue_failed', kind: 'ORDER_CONFIRMATION', orderId: order.id }));
     }
   }
-
   async retryOutbox(id: string, actorId: string) {
     const event = await this.prisma.commerceOutbox.findUnique({ where: { id }, include: { order: { include: { payments: true } } } });
     if (!event || event.status !== OutboxStatus.DEAD_LETTER || !event.order.payments.some((p) => p.status === CommercePaymentStatus.SUCCEEDED && p.verifiedAt)) throw new ConflictException('JOB_NOT_RETRYABLE_OR_PAYMENT_UNVERIFIED');
@@ -1468,42 +1406,64 @@ export class CommerceService implements OnModuleInit, OnModuleDestroy {
     return { accepted: true };
   }
 
+  async sendManualWorkspaceInvitation(input: { organizationName: string; organizationId: string; invitationId: string; recipient: string; token: string; actorId: string }) {
+    let activationUrl: string | undefined;
+    try {
+      const configured = process.env.PUBLIC_APP_URL?.trim();
+      const appUrl = configured || (process.env.NODE_ENV === 'development' || process.env.NODE_ENV === 'test' ? 'http://localhost:3000' : null);
+      if (!appUrl) throw new Error('PUBLIC_APP_URL_NOT_CONFIGURED');
+      const parsed = new URL(appUrl);
+      if (process.env.NODE_ENV === 'production' && parsed.protocol !== 'https:') throw new Error('INSECURE_PUBLIC_APP_URL');
+      const activation = new URL('/activate', parsed);
+      activation.searchParams.set('token', input.token);
+      activationUrl = activation.toString();
+    } catch { /* safe failure is recorded below */ }
+    let deliveryStatus = 'FAILED';
+    if (activationUrl) {
+      try {
+        const tokenHash = createHash('sha256').update(input.token).digest('hex');
+        const result = await this.queueTransactionalEmail({ recipient: input.recipient, subject: `Set up your ${input.organizationName} workspace`, message: `You have been invited as the Organization Admin for ${input.organizationName}. This secure link expires in 7 days.`, actionUrl: activationUrl, idempotencyKey: `commerce:invitation:${input.invitationId}:${tokenHash}`, relatedEntityType: 'OrganizationInvitation', relatedEntityId: input.invitationId, retryFailed: true });
+        deliveryStatus = result.status;
+      } catch { deliveryStatus = 'FAILED'; }
+    }
+    const queued = ['PENDING', 'PROCESSING', 'RETRYING', 'SENT', 'DELIVERED'].includes(deliveryStatus);
+    const status = queued ? deliveryStatus : 'FAILED';
+    await this.prisma.auditLog.create({ data: { userId: input.actorId, organizationId: input.organizationId, action: queued ? 'account.workspace_invitation.queued' : 'account.workspace_invitation.failed', entityType: 'OrganizationInvitation', entityId: input.invitationId, newValues: { delivery: status } } });
+    return { status, queued, sent: deliveryStatus === 'SENT' || deliveryStatus === 'DELIVERED' };
+  }
+
+  async sendEmployeeWelcomeInvitation(input: { organizationName: string; recipient: string; employeeName: string; token: string }) {
+    const configured = process.env.PUBLIC_APP_URL?.trim();
+    const appUrl = configured || (process.env.NODE_ENV === 'development' || process.env.NODE_ENV === 'test' ? 'http://localhost:3000' : null);
+    if (!appUrl) return { status: 'FAILED' as const, queued: false, sent: false };
+    try {
+      const parsed = new URL(appUrl);
+      if (process.env.NODE_ENV === 'production' && parsed.protocol !== 'https:') throw new Error('INSECURE_PUBLIC_APP_URL');
+      const activationUrl = new URL('/activate', parsed);
+      activationUrl.hash = new URLSearchParams({ token: input.token }).toString();
+      const idempotency = createHash('sha256').update(input.token).digest('hex');
+      const result = await this.queueTransactionalEmail({ recipient: input.recipient, subject: `Welcome to ${input.organizationName}`, message: `Hello ${input.employeeName}, your employee account for ${input.organizationName} is ready. Use this single-use link to set your password.`, employeeName: input.employeeName, actionUrl: activationUrl.toString(), idempotencyKey: `commerce:employee-invitation:${idempotency}`, relatedEntityType: 'EmployeeInvitation', relatedEntityId: idempotency });
+      return { status: result.status, queued: result.queued, sent: result.sent };
+    } catch {
+      this.logger.warn('Employee invitation could not be queued');
+      return { status: 'FAILED' as const, queued: false, sent: false };
+    }
+  }
   async sendProvisioningWelcomeEmail(input: { orderId: string; organizationId: string; adminUserId: string; actorId: string; organizationName: string; loginEmail: string }) {
     const order = await this.prisma.commerceOrder.findUnique({ where: { id: input.orderId }, include: { payments: true } });
     if (!order || order.status !== CommerceOrderStatus.COMPLETED || !order.payments.some((payment) => payment.status === CommercePaymentStatus.SUCCEEDED && payment.verifiedAt)) throw new ConflictException('ORDER_NOT_COMPLETED_OR_PAYMENT_UNVERIFIED');
-    let loginUrl: string | null = null;
+    const loginUrl = process.env.PUBLIC_APP_URL ? new URL('/login', process.env.PUBLIC_APP_URL).toString() : undefined;
+    let deliveryStatus = 'FAILED';
     try {
-      const configuredAppUrl = process.env.PUBLIC_APP_URL?.trim();
-      const appUrl = configuredAppUrl || (process.env.NODE_ENV === 'production' ? null : 'http://localhost:3000');
-      if (appUrl) {
-        const parsedAppUrl = new URL(appUrl);
-        if (process.env.NODE_ENV === 'production' && parsedAppUrl.protocol !== 'https:') throw new Error('INSECURE_PUBLIC_APP_URL');
-        loginUrl = new URL('/login', parsedAppUrl).toString();
-      }
+      const result = await this.queueTransactionalEmail({ recipient: input.loginEmail, subject: `Your People Pilot account for ${input.organizationName}`, message: `Your organization workspace is ready. Sign in${loginUrl ? ` at ${loginUrl}` : ''}. A separate secure password setup email was sent.`, idempotencyKey: `commerce:${input.orderId}:MANUAL_WELCOME:${input.adminUserId}`, relatedEntityType: 'CommerceOrder', relatedEntityId: input.orderId, orderId: input.orderId, retryFailed: true });
+      deliveryStatus = result.status;
     } catch {
-      loginUrl = null;
+      deliveryStatus = 'FAILED';
     }
-    const support = process.env.SUPPORT_EMAIL?.trim();
-    const escapeHtml = (value: string) => value.replace(/[&<>"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]!);
-    const org = escapeHtml(input.organizationName);
-    const email = escapeHtml(input.loginEmail);
-    const supportLine = support ? `<p style="color:#64748b">Need help? Contact <a href="mailto:${escapeHtml(support)}">${escapeHtml(support)}</a>.</p>` : '';
-    const subject = `Your People Pilot account for ${input.organizationName}`;
-    const text = `Welcome to People Pilot\n\nOrganization: ${input.organizationName}\nLogin email: ${input.loginEmail}\nSign in: ${loginUrl ?? ''}\n\nA separate secure password setup email has been sent. Its single-use link expires after one hour. If you did not request this account, contact your organization administrator.`;
-    const html = `<!doctype html><html><body style="margin:0;background:#f7f8fa;font-family:Arial,sans-serif;color:#172033"><table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="padding:32px 12px"><tr><td align="center"><table role="presentation" width="600" cellspacing="0" cellpadding="0" style="max-width:600px;background:#fff;border:1px solid #e5e7eb;border-radius:12px"><tr><td style="padding:32px"><p style="margin:0;color:#4f46e5;font-weight:700;letter-spacing:.08em">People Pilot</p><h1 style="font-size:24px;margin:24px 0 8px">Welcome to your HRM workspace</h1><p style="color:#475569">Your organization account is ready for first sign-in.</p><p><strong>Organization</strong><br>${org}</p><p><strong>Login email</strong><br>${email}</p><p>A separate secure password setup email has been sent. Its single-use link expires after one hour. If you did not request this account, contact your organization administrator.</p><p style="margin:28px 0"><a href="${escapeHtml(loginUrl ?? '')}" style="display:inline-block;background:#4f46e5;color:#fff;text-decoration:none;padding:12px 18px;border-radius:7px">Sign in to People Pilot</a></p><p style="color:#64748b;font-size:13px">If the button does not work, visit ${escapeHtml(loginUrl ?? '')}.</p>${supportLine}</td></tr></table></td></tr></table></body></html>`;
-    const development = !process.env.EMAIL_PROVIDER_URL || !process.env.EMAIL_PROVIDER_API_KEY;
-    let status = 'FAILED';
-    try {
-      if (!loginUrl) throw new Error('PUBLIC_APP_URL_NOT_CONFIGURED');
-      await this.deliverEmail(input.loginEmail, subject, text, html);
-      status = development ? 'DEVELOPMENT_CAPTURED' : 'SENT';
-      await this.prisma.commerceEmailAttempt.create({ data: { orderId: order.id, kind: 'MANUAL_WELCOME', recipient: input.loginEmail, status, attempts: 1, sentAt: new Date() } });
-    } catch {
-      await this.prisma.commerceEmailAttempt.create({ data: { orderId: order.id, kind: 'MANUAL_WELCOME', recipient: input.loginEmail, status: 'FAILED', attempts: 1, lastError: loginUrl ? 'EMAIL_DELIVERY_FAILED' : 'PUBLIC_APP_URL_NOT_CONFIGURED' } });
-    }
-    const auditAction = status === 'FAILED' ? 'account.welcome_email.failed' : status === 'DEVELOPMENT_CAPTURED' ? 'account.welcome_email.development_captured' : 'account.welcome_email.sent';
-    await this.prisma.auditLog.create({ data: { userId: input.actorId, organizationId: input.organizationId, action: auditAction, entityType: 'User', entityId: input.adminUserId, newValues: { orderId: order.id, emailStatus: status, setupInstructionsIncluded: status !== 'FAILED' } } });
-    return { status, sent: status === 'SENT' || status === 'DEVELOPMENT_CAPTURED' };
+    const queued = ['PENDING', 'PROCESSING', 'RETRYING', 'SENT', 'DELIVERED'].includes(deliveryStatus);
+    const status = queued ? 'QUEUED' : 'FAILED';
+    await this.prisma.auditLog.create({ data: { userId: input.actorId, organizationId: input.organizationId, action: queued ? 'account.welcome_email.queued' : 'account.welcome_email.failed', entityType: 'User', entityId: input.adminUserId, newValues: { orderId: order.id, emailStatus: status, setupInstructionsIncluded: queued } } });
+    return { status: queued && (deliveryStatus === 'SENT' || deliveryStatus === 'DELIVERED') ? deliveryStatus : status, queued, sent: deliveryStatus === 'SENT' || deliveryStatus === 'DELIVERED' };
   }
 
   async retryConfirmationEmail(orderId: string, actorId: string) {
@@ -1511,12 +1471,10 @@ export class CommerceService implements OnModuleInit, OnModuleDestroy {
     if (!order || (order.status !== CommerceOrderStatus.PAID && order.status !== CommerceOrderStatus.PROVISIONING && order.status !== CommerceOrderStatus.PROVISIONING_FAILED && order.status !== CommerceOrderStatus.COMPLETED) || !order.payments.some((p) => p.status === CommercePaymentStatus.SUCCEEDED && p.verifiedAt)) throw new ConflictException('ORDER_NOT_PAID_OR_PAYMENT_UNVERIFIED');
     await this.prisma.auditLog.create({ data: { userId: actorId, action: 'commerce.confirmation_email.retry', entityType: 'CommerceOrder', entityId: orderId, newValues: { verifiedPaymentRequired: true } } });
     try {
-      await this.deliverEmail(order.ownerEmail, `Payment confirmed for order ${order.id}`, `Your payment was confirmed. Workspace provisioning status: ${order.status}. Order: ${order.id}`);
-      await this.prisma.commerceEmailAttempt.create({ data: { orderId, kind: 'ORDER_CONFIRMATION', recipient: order.ownerEmail, status: 'SENT', attempts: 1, sentAt: new Date() } });
-      return { sent: true };
+      const result = await this.queueTransactionalEmail({ recipient: order.ownerEmail, subject: `Payment confirmed for order ${order.id}`, message: `Your payment was confirmed. Workspace provisioning status: ${order.status}.`, idempotencyKey: `commerce:${order.id}:ORDER_CONFIRMATION`, relatedEntityType: 'CommerceOrder', relatedEntityId: order.id, orderId, retryFailed: true });
+      return { queued: result.queued, sent: false, status: result.status };
     } catch {
-      await this.prisma.commerceEmailAttempt.create({ data: { orderId, kind: 'ORDER_CONFIRMATION', recipient: order.ownerEmail, status: 'FAILED', attempts: 1, lastError: 'EMAIL_DELIVERY_FAILED' } });
-      throw new ConflictException('EMAIL_DELIVERY_FAILED');
+      throw new ConflictException('EMAIL_QUEUE_UNAVAILABLE');
     }
   }
 }

@@ -5,6 +5,7 @@ import {
   ConflictException,
   ForbiddenException,
   Logger,
+  Optional,
 } from '@nestjs/common';
 import { LeaveStatus, LeaveHalfDayPeriod, LeaveTransactionType, Prisma, LeaveApprovalStatus, AttendanceStatus, AttendanceSource, LeaveApplication, LeaveType } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
@@ -18,6 +19,7 @@ import { CreateLeaveApplicationDto } from './dto/create-leave-application.dto';
 import { QueryLeaveApplicationsDto } from './dto/query-leave-applications.dto';
 import { DepartmentLeavePolicyDto } from './dto/department-leave-policy.dto';
 import { NotificationsService } from '../notifications/notifications.service';
+import { EmailService } from '../email/email.service';
 import { calculateLeaveBalance, diagnoseLeaveBalanceDiscrepancy } from './leave-balance-calculation';
 import { CreateLeavePolicyDto } from './dto/create-leave-policy.dto';
 import { accruedEntitlementDays, countLeaveDays, validateLeavePolicy } from './leave-policy-calculation';
@@ -33,7 +35,16 @@ export interface LeavePaginatedResult<T> {
 export class LeaveService {
   private readonly logger = new Logger(LeaveService.name);
 
-  constructor(private readonly prisma: PrismaService, private readonly notifications: NotificationsService) {}
+  constructor(private readonly prisma: PrismaService, private readonly notifications: NotificationsService, @Optional() private readonly email?: EmailService) {}
+
+  private async queueLeaveEmail(input: { organizationId: string; recipient?: string | null; employeeName?: string; applicationId: string; event: 'submitted' | 'approved' | 'rejected'; subject: string; message: string }) {
+    if (!input.recipient || !this.email) return;
+    try {
+      await this.email.enqueue(this.prisma, { organizationId: input.organizationId, recipient: input.recipient, category: 'LEAVE', templateKey: 'transactional_notice', data: { employeeName: input.employeeName ?? 'there', subject: input.subject, message: input.message }, idempotencyKey: `leave:${input.applicationId}:email:${input.event}`, relatedEntityType: 'LeaveApplication', relatedEntityId: input.applicationId });
+    } catch {
+      this.logger.warn(JSON.stringify({ event: 'leave.email.enqueue_failed', applicationId: input.applicationId, kind: input.event }));
+    }
+  }
 
   private async notifyHr(orgId: string, actorId: string, eventKey: string, eventType: string, title: string, message: string, applicationId: string) {
     const recipients = await this.prisma.organizationMembership.findMany({ where: { organizationId: orgId, userId: { not: actorId }, isActive: true, accountAccessStatus: 'ACTIVE', role: { OR: [{ key: 'org_admin' }, { key: 'hr_manager', permissions: { some: { permission: { key: 'leave.approve' } } } }] } }, select: { userId: true } });
@@ -1056,6 +1067,7 @@ export class LeaveService {
       halfDayPeriod,
     });
     await this.notifyHr(orgId, user.sub, `leave:${application.id}:submitted`, 'LEAVE_SUBMITTED', 'New leave request', 'An employee submitted a leave request for review.', application.id);
+    await this.queueLeaveEmail({ organizationId: orgId, recipient: employee.user?.email, employeeName: `${employee.user?.firstName ?? ''} ${employee.user?.lastName ?? ''}`.trim(), applicationId: application.id, event: 'submitted', subject: 'Leave request received', message: 'Your leave request was submitted for review.' });
 
     return application;
   }
@@ -1190,8 +1202,9 @@ export class LeaveService {
     await this.audit(user, 'leave.application.approve', 'LeaveApplication', id, { comment: comment ?? null, finalized: result.finalized });
     if (result.finalized) {
       await this.notifyHr(orgId, user.sub, `leave:${id}:approved`, 'LEAVE_APPROVED', 'Leave request approved', 'A leave request was approved.', id);
-      const applicant = await this.prisma.employeeProfile.findFirst({ where: { id: result.application.employeeProfileId, organizationId: orgId }, select: { userId: true } });
+      const applicant = await this.prisma.employeeProfile.findFirst({ where: { id: result.application.employeeProfileId, organizationId: orgId }, select: { userId: true, user: { select: { email: true, firstName: true, lastName: true } } } });
       if (applicant?.userId) await this.notifications.createForRecipients([{ organizationId: orgId, recipientUserId: applicant.userId, eventKey: `leave:${id}:approved`, eventType: 'LEAVE_APPROVED', title: 'Leave request approved', message: 'Your leave request was approved.', relatedEntityType: 'LeaveApplication', relatedEntityId: id }]);
+      await this.queueLeaveEmail({ organizationId: orgId, recipient: applicant?.user?.email, employeeName: `${applicant?.user?.firstName ?? ''} ${applicant?.user?.lastName ?? ''}`.trim(), applicationId: id, event: 'approved', subject: 'Leave request approved', message: 'Your leave request was approved.' });
     }
     return result.application;
   }
@@ -1270,8 +1283,9 @@ export class LeaveService {
 
     await this.audit(user, 'leave.application.reject', 'LeaveApplication', id, { reason });
     await this.notifyHr(orgId, user.sub, `leave:${id}:rejected`, 'LEAVE_REJECTED', 'Leave request rejected', 'A leave request was rejected.', id);
-    const applicant = await this.prisma.employeeProfile.findFirst({ where: { id: result.employeeProfileId, organizationId: orgId }, select: { userId: true } });
+    const applicant = await this.prisma.employeeProfile.findFirst({ where: { id: result.employeeProfileId, organizationId: orgId }, select: { userId: true, user: { select: { email: true, firstName: true, lastName: true } } } });
     if (applicant?.userId) await this.notifications.createForRecipients([{ organizationId: orgId, recipientUserId: applicant.userId, eventKey: `leave:${id}:rejected`, eventType: 'LEAVE_REJECTED', title: 'Leave request rejected', message: 'Your leave request was not approved.', relatedEntityType: 'LeaveApplication', relatedEntityId: id }]);
+    await this.queueLeaveEmail({ organizationId: orgId, recipient: applicant?.user?.email, employeeName: `${applicant?.user?.firstName ?? ''} ${applicant?.user?.lastName ?? ''}`.trim(), applicationId: id, event: 'rejected', subject: 'Leave request decision', message: 'Your leave request was not approved. Sign in to review the request.' });
     return result;
   }
 

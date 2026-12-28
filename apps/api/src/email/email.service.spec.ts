@@ -25,6 +25,32 @@ describe('EmailService Brevo transport', () => {
   });
   afterAll(() => { global.fetch = oldFetch; delete process.env.FILE_STORAGE_ENCRYPTION_KEY; delete process.env.PUBLIC_APP_URL; delete process.env.BREVO_WEBHOOK_BEARER_TOKEN; });
 
+  it('uses the configured system HTTP adapter with an idempotency key and records provider acceptance metadata', async () => {
+    const oldUrl = process.env.EMAIL_PROVIDER_URL;
+    const oldApiKey = process.env.EMAIL_PROVIDER_API_KEY;
+    process.env.EMAIL_PROVIDER_URL = 'https://mail-adapter.example.test/send';
+    process.env.EMAIL_PROVIDER_API_KEY = 'server-only-test-key';
+    const fetch = jest.spyOn(globalThis, 'fetch').mockResolvedValue({ ok: true, status: 202, headers: new Headers({ 'x-request-id': 'request-1' }), text: async () => JSON.stringify({ messageId: 'message-1' }) } as Response);
+    try {
+      const result = await (service as any).deliver(null, 'person@example.test', { subject: 'Notice', text: 'Safe notice', html: '<p>Safe notice</p>' }, 'email-idempotency-1', true);
+      expect(result).toMatchObject({ provider: 'HTTP', providerMessageId: 'message-1', providerStatus: 202, providerRequestId: 'request-1' });
+      expect(fetch).toHaveBeenCalledWith('https://mail-adapter.example.test/send', expect.objectContaining({ headers: expect.objectContaining({ authorization: 'Bearer server-only-test-key', 'Idempotency-Key': 'email-idempotency-1' }) }));
+    } finally {
+      fetch.mockRestore();
+      if (oldUrl === undefined) delete process.env.EMAIL_PROVIDER_URL; else process.env.EMAIL_PROVIDER_URL = oldUrl;
+      if (oldApiKey === undefined) delete process.env.EMAIL_PROVIDER_API_KEY; else process.env.EMAIL_PROVIDER_API_KEY = oldApiKey;
+    }
+  });
+
+  it('requeues only a failed notification under the same idempotency key', async () => {
+    prisma.emailNotification.findUnique.mockResolvedValue({ id: 'email-failed-1', status: EmailNotificationStatus.FAILED });
+    prisma.emailNotification.updateMany.mockResolvedValue({ count: 1 });
+    prisma.emailNotification.upsert.mockResolvedValue({ id: 'email-failed-1', status: EmailNotificationStatus.RETRYING });
+    await service.enqueue(prisma, { recipient: 'owner@example.test', category: 'COMMERCE', templateKey: 'transactional_notice', data: { subject: 'Payment confirmed', message: 'Your payment was confirmed.' }, idempotencyKey: 'commerce:order-1:confirmation', relatedEntityType: 'CommerceOrder', relatedEntityId: 'order-1', retryFailed: true });
+    expect(prisma.emailNotification.updateMany).toHaveBeenCalledWith(expect.objectContaining({ where: { id: 'email-failed-1', status: EmailNotificationStatus.FAILED }, data: expect.objectContaining({ status: EmailNotificationStatus.RETRYING, attempts: 0 }) }));
+    expect(prisma.emailNotification.upsert).toHaveBeenCalledWith(expect.objectContaining({ where: { idempotencyKey: 'commerce:order-1:confirmation' }, update: {} }));
+  });
+
   it('encrypts organization API credentials and never returns them', async () => {
     prisma.emailConfiguration.upsert.mockResolvedValue({ id: 'cfg-1' });
     prisma.emailConfiguration.findUnique.mockResolvedValue({

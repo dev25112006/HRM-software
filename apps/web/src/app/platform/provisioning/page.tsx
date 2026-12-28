@@ -22,7 +22,7 @@ function ProvisioningCard({ row, plans, onChanged }: { row: P.PaidProvisioning; 
     event.preventDefault(); setBusy(true); setError(''); setMessage('');
     try {
       const result = await P.createProvisionedAdmin(row.order.id, { organizationName, organizationEmail, adminFullName, adminEmail, planId, organizationStatus });
-      setMessage(result.emailDelivery.status === 'SENT' ? 'Account created. Password setup was requested, and the welcome email was accepted by the configured provider.' : result.emailDelivery.status === 'DEVELOPMENT_CAPTURED' ? 'Account created. Password setup was requested; the welcome message was captured in the development mailbox.' : 'Account created, but welcome email delivery failed. You can retry below.');
+      setMessage(['SENT', 'DELIVERED'].includes(result.emailDelivery.status) ? 'Account created. The provider accepted the welcome email.' : ['QUEUED', 'PENDING', 'PROCESSING', 'RETRYING'].includes(result.emailDelivery.status) ? 'Account created. The welcome email is queued for delivery.' : 'Account created, but the welcome email could not be queued. You can retry below.');
       await onChanged();
     } catch (cause) { setError(cause instanceof Error ? cause.message : 'Account provisioning failed.'); }
     finally { setBusy(false); }
@@ -32,7 +32,7 @@ function ProvisioningCard({ row, plans, onChanged }: { row: P.PaidProvisioning; 
     setBusy(true); setError(''); setMessage('');
     try {
       const result = await P.resendProvisionedAdminCredentials(row.order.id);
-      setMessage(result.emailDelivery.status === 'SENT' ? 'Password setup was requested, and the welcome email was accepted by the configured provider.' : result.emailDelivery.status === 'DEVELOPMENT_CAPTURED' ? 'Password setup was requested; the welcome message was captured in the development mailbox.' : 'Welcome email delivery failed. Retry to request another password setup link.');
+      setMessage(['SENT', 'DELIVERED'].includes(result.emailDelivery.status) ? 'The provider accepted the welcome email.' : ['QUEUED', 'PENDING', 'PROCESSING', 'RETRYING'].includes(result.emailDelivery.status) ? 'The welcome email is queued for delivery.' : 'Welcome email could not be queued. Retry to request another password setup link.');
       await onChanged();
     } catch (cause) { setError(cause instanceof Error ? cause.message : 'Credential delivery failed.'); }
     finally { setBusy(false); }

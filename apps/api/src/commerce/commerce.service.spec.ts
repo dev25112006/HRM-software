@@ -8,6 +8,7 @@ describe('CommerceService payment webhook', () => {
   const secret = 'test-webhook-secret-value-at-least-thirty-two';
   let prisma: any;
   let service: CommerceService;
+  let email: any;
   const originalSecret = process.env.PAYMENT_WEBHOOK_SECRET;
   const originalOrderSecret = process.env.ORDER_ACCESS_SECRET;
   const originalProviderMode = process.env.PAYMENT_PROVIDER_MODE;
@@ -59,7 +60,8 @@ describe('CommerceService payment webhook', () => {
     process.env.PAYMENT_WEBHOOK_SECRET = secret;
     process.env.ORDER_ACCESS_SECRET = secret;
     prisma = { commercePayment: { findUnique: jest.fn() }, commerceOrder: { findUnique: jest.fn() }, commerceOutbox: { findUnique: jest.fn(), update: jest.fn() }, subscriptionPlan: { findFirst: jest.fn() }, user: { findUnique: jest.fn() }, commerceCustomer: { upsert: jest.fn() }, $transaction: jest.fn(), $queryRaw: jest.fn().mockResolvedValue([]) };
-    service = new CommerceService(prisma, {} as never);
+    email = { enqueue: jest.fn().mockResolvedValue({ id: 'email-1', status: 'PENDING' }) };
+    service = new CommerceService(prisma, {} as never, email);
   });
 
   afterAll(() => {
@@ -266,85 +268,38 @@ describe('CommerceService payment webhook', () => {
     expect(prisma.commercePayment.findUnique).not.toHaveBeenCalled();
   });
 
-  it('tracks a welcome email accepted by the configured provider without returning credentials', async () => {
-    const oldUrl = process.env.EMAIL_PROVIDER_URL;
-    const oldKey = process.env.EMAIL_PROVIDER_API_KEY;
-    const oldAppUrl = process.env.PUBLIC_APP_URL;
-    process.env.EMAIL_PROVIDER_URL = 'https://mail.test/send';
-    process.env.EMAIL_PROVIDER_API_KEY = 'test-key';
-    process.env.PUBLIC_APP_URL = 'https://app.example.test';
+  it('queues a provisioning welcome through the central email outbox without claiming delivery', async () => {
     prisma.commerceOrder.findUnique.mockResolvedValue({ id: 'order-1', status: CommerceOrderStatus.COMPLETED, payments: [{ status: 'SUCCEEDED', verifiedAt: new Date() }] });
-    prisma.commerceEmailAttempt = { create: jest.fn() };
     prisma.auditLog = { create: jest.fn() };
-    const fetch = jest.spyOn(globalThis, 'fetch').mockResolvedValue({ ok: true } as Response);
+    const result = await service.sendProvisioningWelcomeEmail({ orderId: 'order-1', organizationId: 'org-1', adminUserId: 'admin-1', actorId: 'platform-1', organizationName: 'Acme', loginEmail: 'admin@acme.test' });
+    expect(result).toEqual({ status: 'QUEUED', queued: true, sent: false });
+    expect(email.enqueue).toHaveBeenCalledWith(prisma, expect.objectContaining({ recipient: 'admin@acme.test', category: 'COMMERCE', templateKey: 'transactional_notice', idempotencyKey: 'commerce:order-1:MANUAL_WELCOME:admin-1' }));
+    expect(JSON.stringify(email.enqueue.mock.calls)).not.toMatch(/temporary password|password\s*[:<]/i);
+    expect(JSON.stringify(prisma.auditLog.create.mock.calls)).not.toMatch(/password|credential/i);
+  });
+
+  it('reports a failed queue without claiming that email was sent', async () => {
+    prisma.commerceOrder.findUnique.mockResolvedValue({ id: 'order-1', status: CommerceOrderStatus.COMPLETED, payments: [{ status: 'SUCCEEDED', verifiedAt: new Date() }] });
+    prisma.auditLog = { create: jest.fn() };
+    email.enqueue.mockRejectedValue(new Error('safe mock failure'));
+    const result = await service.sendProvisioningWelcomeEmail({ orderId: 'order-1', organizationId: 'org-1', adminUserId: 'admin-1', actorId: 'platform-1', organizationName: 'Acme', loginEmail: 'admin@acme.test' });
+    expect(result).toEqual({ status: 'FAILED', queued: false, sent: false });
+  });
+
+  it('queues manual invitations with token-scoped idempotency and never exposes the activation token in status', async () => {
+    const previousUrl = process.env.PUBLIC_APP_URL;
+    process.env.PUBLIC_APP_URL = 'https://app.example.test';
+    prisma.auditLog = { create: jest.fn() };
     try {
-      const result = await service.sendProvisioningWelcomeEmail({ orderId: 'order-1', organizationId: 'org-1', adminUserId: 'admin-1', actorId: 'platform-1', organizationName: 'Acme', loginEmail: 'admin@acme.test' });
-      expect(result).toEqual({ status: 'SENT', sent: true });
-      expect(fetch).toHaveBeenCalledWith('https://mail.test/send', expect.objectContaining({ method: 'POST' }));
-      const emailPayload = String(fetch.mock.calls[0][1]?.body);
-      expect(emailPayload).toContain('separate secure password setup email');
-      expect(emailPayload).not.toMatch(/temporary password|password\s*[:<]/i);
-      expect(JSON.stringify(result)).not.toMatch(/password|credential/i);
-      expect(JSON.stringify(prisma.auditLog.create.mock.calls)).not.toMatch(/password|credential/i);
-      expect(JSON.stringify(prisma.commerceEmailAttempt.create.mock.calls)).not.toMatch(/password|credential/i);
+      const result = await service.sendManualWorkspaceInvitation({ organizationName: 'Acme', organizationId: 'org-1', invitationId: 'inv-1', recipient: 'admin@acme.test', token: 'one-time-secret-token', actorId: 'platform-1' });
+      expect(result).toEqual({ status: 'PENDING', queued: true, sent: false });
+      expect(email.enqueue).toHaveBeenCalledWith(prisma, expect.objectContaining({ templateKey: 'transactional_notice', retryFailed: true, relatedEntityType: 'OrganizationInvitation', relatedEntityId: 'inv-1' }));
+      expect(JSON.stringify(result)).not.toContain('one-time-secret-token');
     } finally {
-      fetch.mockRestore();
-      if (oldUrl === undefined) delete process.env.EMAIL_PROVIDER_URL; else process.env.EMAIL_PROVIDER_URL = oldUrl;
-      if (oldKey === undefined) delete process.env.EMAIL_PROVIDER_API_KEY; else process.env.EMAIL_PROVIDER_API_KEY = oldKey;
-      if (oldAppUrl === undefined) delete process.env.PUBLIC_APP_URL; else process.env.PUBLIC_APP_URL = oldAppUrl;
+      if (previousUrl === undefined) delete process.env.PUBLIC_APP_URL; else process.env.PUBLIC_APP_URL = previousUrl;
     }
   });
 
-  it('records a failed welcome email while retaining account provisioning', async () => {
-    const oldUrl = process.env.EMAIL_PROVIDER_URL;
-    const oldKey = process.env.EMAIL_PROVIDER_API_KEY;
-    const oldAppUrl = process.env.PUBLIC_APP_URL;
-    process.env.EMAIL_PROVIDER_URL = 'https://mail.test/send';
-    process.env.EMAIL_PROVIDER_API_KEY = 'test-key';
-    process.env.PUBLIC_APP_URL = 'https://app.example.test';
-    prisma.commerceOrder.findUnique.mockResolvedValue({ id: 'order-1', status: CommerceOrderStatus.COMPLETED, payments: [{ status: 'SUCCEEDED', verifiedAt: new Date() }] });
-    prisma.commerceEmailAttempt = { create: jest.fn() };
-    prisma.auditLog = { create: jest.fn() };
-    const fetch = jest.spyOn(globalThis, 'fetch').mockResolvedValue({ ok: false } as Response);
-    try {
-      const result = await service.sendProvisioningWelcomeEmail({ orderId: 'order-1', organizationId: 'org-1', adminUserId: 'admin-1', actorId: 'platform-1', organizationName: 'Acme', loginEmail: 'admin@acme.test' });
-      expect(result).toEqual({ status: 'FAILED', sent: false });
-      expect(prisma.commerceEmailAttempt.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ kind: 'MANUAL_WELCOME', status: 'FAILED', lastError: 'EMAIL_DELIVERY_FAILED' }) }));
-      expect(JSON.stringify(prisma.auditLog.create.mock.calls)).not.toMatch(/password|credential/i);
-    } finally {
-      fetch.mockRestore();
-      if (oldUrl === undefined) delete process.env.EMAIL_PROVIDER_URL; else process.env.EMAIL_PROVIDER_URL = oldUrl;
-      if (oldKey === undefined) delete process.env.EMAIL_PROVIDER_API_KEY; else process.env.EMAIL_PROVIDER_API_KEY = oldKey;
-      if (oldAppUrl === undefined) delete process.env.PUBLIC_APP_URL; else process.env.PUBLIC_APP_URL = oldAppUrl;
-    }
-  });
-
-  it('does not send a production welcome email with a localhost fallback URL', async () => {
-    const oldUrl = process.env.EMAIL_PROVIDER_URL;
-    const oldKey = process.env.EMAIL_PROVIDER_API_KEY;
-    const oldAppUrl = process.env.PUBLIC_APP_URL;
-    const oldNodeEnv = process.env.NODE_ENV;
-    process.env.NODE_ENV = 'production';
-    process.env.EMAIL_PROVIDER_URL = 'https://mail.test/send';
-    process.env.EMAIL_PROVIDER_API_KEY = 'test-key';
-    delete process.env.PUBLIC_APP_URL;
-    prisma.commerceOrder.findUnique.mockResolvedValue({ id: 'order-1', status: CommerceOrderStatus.COMPLETED, payments: [{ status: 'SUCCEEDED', verifiedAt: new Date() }] });
-    prisma.commerceEmailAttempt = { create: jest.fn() };
-    prisma.auditLog = { create: jest.fn() };
-    const fetch = jest.spyOn(globalThis, 'fetch');
-    try {
-      const result = await service.sendProvisioningWelcomeEmail({ orderId: 'order-1', organizationId: 'org-1', adminUserId: 'admin-1', actorId: 'platform-1', organizationName: 'Acme', loginEmail: 'admin@acme.test' });
-      expect(result).toEqual({ status: 'FAILED', sent: false });
-      expect(fetch).not.toHaveBeenCalled();
-      expect(prisma.commerceEmailAttempt.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ status: 'FAILED', lastError: 'PUBLIC_APP_URL_NOT_CONFIGURED' }) }));
-    } finally {
-      fetch.mockRestore();
-      if (oldUrl === undefined) delete process.env.EMAIL_PROVIDER_URL; else process.env.EMAIL_PROVIDER_URL = oldUrl;
-      if (oldKey === undefined) delete process.env.EMAIL_PROVIDER_API_KEY; else process.env.EMAIL_PROVIDER_API_KEY = oldKey;
-      if (oldAppUrl === undefined) delete process.env.PUBLIC_APP_URL; else process.env.PUBLIC_APP_URL = oldAppUrl;
-      if (oldNodeEnv === undefined) delete process.env.NODE_ENV; else process.env.NODE_ENV = oldNodeEnv;
-    }
-  });
 
   it('rejects stale signed events', async () => {
     const request = signed(event, Math.floor(Date.now() / 1000) - 301);

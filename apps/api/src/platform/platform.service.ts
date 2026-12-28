@@ -288,7 +288,7 @@ export class PlatformService {
 
   async listPendingAccountProvisioning(user: JwtPayload) {
     await this.assertAccess(user, 'platform.tenants.view');
-    return this.prisma.provisioningRequest.findMany({
+    const rows = await this.prisma.provisioningRequest.findMany({
       where: {
         status: { in: ['AWAITING_ACCOUNT_PROVISIONING', 'COMPLETED'] },
         order: { status: 'COMPLETED', payments: { some: { status: 'SUCCEEDED', verifiedAt: { not: null } } } },
@@ -299,6 +299,12 @@ export class PlatformService {
         organization: { include: { tenantSubscription: { include: { plan: { select: { id: true, key: true, name: true } } } } } },
         primaryAdmin: { select: { id: true, email: true, firstName: true, lastName: true } },
       },
+    });
+    const orderIds = rows.map((row) => row.order.id);
+    const emails = orderIds.length ? await this.prisma.emailNotification.findMany({ where: { category: 'COMMERCE', relatedEntityType: 'CommerceOrder', relatedEntityId: { in: orderIds } }, orderBy: { createdAt: 'desc' }, select: { id: true, relatedEntityId: true, status: true, createdAt: true, sentAt: true } }) : [];
+    return rows.map((row) => {
+      const latest = emails.find((email) => email.relatedEntityId === row.order.id);
+      return latest ? { ...row, order: { ...row.order, emailAttempts: [{ kind: 'MANUAL_WELCOME', status: latest.status, createdAt: latest.createdAt, sentAt: latest.sentAt }] } } : row;
     });
   }
 

@@ -77,7 +77,9 @@ export default function PlatformOrganizationsPage() {
     event.preventDefault(); setError(''); setMessage(''); setCreating(true);
     try {
       const result = await P.createManualWorkspace({ ...draft, trialDays: draft.status === 'TRIAL' ? Number(draft.trialDays) : undefined, billingInterval: draft.billingInterval || undefined });
-      setMessage(`Workspace created. Admin invitation ${result.emailDelivery.sent ? 'sent' : 'could not be delivered'} to ${result.invitation.email}.`); setCreatedOrganizationId(result.organization.id); setFailedInviteOrganizationId(result.emailDelivery.sent ? '' : result.organization.id);
+      const queued = ['QUEUED', 'PENDING', 'PROCESSING', 'RETRYING', 'SENT', 'DELIVERED'].includes(result.emailDelivery.status) || result.emailDelivery.sent;
+      const delivery = ['SENT', 'DELIVERED'].includes(result.emailDelivery.status) ? 'accepted by the provider' : queued ? 'queued for delivery' : 'could not be queued';
+      setMessage(`Workspace created. Admin invitation ${delivery} to ${result.invitation.email}.`); setCreatedOrganizationId(result.organization.id); setFailedInviteOrganizationId(queued ? '' : result.organization.id);
       setCreateOpen(false); setDraft({ organizationName: '', slug: '', organizationEmail: '', adminFullName: '', adminEmail: '', planId: '', status: 'TRIAL', billingInterval: '', trialDays: '14', reason: '' }); setSlugEdited(false);
       setPage(1); setAppliedSearch(''); setAppliedStatus(''); setSearch(''); setStatus(''); const refreshed = await P.fetchPlatformOrganizations({ page: 1, limit: meta.pageSize }); setOrganizations(refreshed.data); setMeta(refreshed.meta);
     } catch (cause) { setError(friendlyError(cause)); }
@@ -87,7 +89,7 @@ export default function PlatformOrganizationsPage() {
   const resendAdminInvitation = async () => {
     if (!failedInviteOrganizationId) return;
     setResendingInvite(true); setError('');
-    try { const result = await P.resendManualAdminInvitation(failedInviteOrganizationId); setMessage(`Admin invitation ${result.emailDelivery.sent ? 'sent' : 'could not be delivered'} to ${result.invitation.email}.`); if (result.emailDelivery.sent) setFailedInviteOrganizationId(''); }
+    try { const result = await P.resendManualAdminInvitation(failedInviteOrganizationId); const queued = ['QUEUED', 'PENDING', 'PROCESSING', 'RETRYING', 'SENT', 'DELIVERED'].includes(result.emailDelivery.status) || result.emailDelivery.sent; const delivery = ['SENT', 'DELIVERED'].includes(result.emailDelivery.status) ? 'accepted by the provider' : queued ? 'queued for delivery' : 'could not be queued'; setMessage(`Admin invitation ${delivery} to ${result.invitation.email}.`); if (queued) setFailedInviteOrganizationId(''); }
     catch (cause) { setError(cause instanceof Error ? cause.message : 'Invitation resend failed.'); }
     finally { setResendingInvite(false); }
   };
