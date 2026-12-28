@@ -52,6 +52,7 @@ export type LeaveBalance = {
   accruedDays: number;
   usedDays: number;
   pendingDays: number;
+  requestableDays?: number;
   adjustmentDays: number;
   openingBalanceDays?: number;
   availableDays: number | null;
@@ -60,6 +61,12 @@ export type LeaveBalance = {
   carryForwardLots?: Array<{ grantDays: number; remainingDays: number; expiresAt: string }>;
   balanceValid?: boolean;
   balanceIssue?: string | null;
+  reconciliationDiagnostic?: {
+    reportedAvailableDays: number; calculatedAvailableDays: number; matchesReported: boolean; sourceVerified: boolean;
+    status: 'RECONCILED' | 'MISMATCH' | 'UNRESOLVED_SOURCE_DATA'; formula: string;
+    sourceRecordIds: Partial<Record<'policy' | 'opening' | 'accrual' | 'carryForward' | 'consumption' | 'pending' | 'adjustment', string[]>>;
+    components: Record<string, number>;
+  };
   leaveType?: { id: string; name: string; code: string; paid: boolean };
   employeeProfile?: { id: string; employeeId: string; user?: { firstName: string; lastName: string; email: string } };
 };
@@ -101,7 +108,7 @@ export type LeaveApplication = {
   cancelledAt?: string | null;
   cancellationReason?: string | null;
   leavePolicy?: Partial<LeavePolicy> | null;
-  balance?: { availableDays: number | null; usedDays?: number; pendingDays?: number; balanceValid: boolean; balanceIssue?: string | null };
+  balance?: { availableDays: number | null; requestableDays?: number; usedDays?: number; pendingDays?: number; balanceValid: boolean; balanceIssue?: string | null };
   leaveType?: { id: string; code: string; name: string; paid: boolean };
   employeeProfile?: { id: string; employeeId: string; user?: { firstName: string; lastName: string; email: string } };
   approvals?: LeaveApproval[];

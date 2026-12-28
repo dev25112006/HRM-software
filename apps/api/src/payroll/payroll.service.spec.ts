@@ -37,6 +37,10 @@ function createConcurrencyHarness(
     failSalaryAssignmentQuery?: boolean;
     completeAttendance?: boolean;
     attendanceRows?: Array<Record<string, unknown>>;
+    shiftAssignments?: Array<Record<string, unknown>>;
+    approvedLeaves?: Array<Record<string, unknown>>;
+    holidays?: Array<Record<string, unknown>>;
+    organizationSettings?: Record<string, unknown>;
     statutoryProfile?: Record<string, unknown> | null;
     syntheticPayrollTestOnly?: boolean;
     statutoryRuleVersions?: Array<Record<string, unknown>>;
@@ -53,6 +57,7 @@ function createConcurrencyHarness(
   let employeeQueryCount = 0;
   let lastEmployeeWhere: unknown;
   let lastPayrollDeleteWhere: unknown;
+  let lastTransactionOptions: unknown;
   let lastTransaction: {
     payrollRecord: { deleteMany: jest.Mock; createMany: jest.Mock };
     payrollPeriod: { update: jest.Mock; findFirst: jest.Mock };
@@ -72,8 +77,8 @@ function createConcurrencyHarness(
       return ids ? allEmployees.filter((employee) => ids.includes(String(employee.id))) : allEmployees;
     }),
   };
-  const organization = { findUnique: jest.fn().mockResolvedValue({ settings: { ...(options.timeZone ? { timezone: options.timeZone } : {}) }, syntheticPayrollTestOnly: options.syntheticPayrollTestOnly ?? false }) };
-  const organizationHoliday = { findMany: jest.fn().mockResolvedValue([]) };
+  const organization = { findUnique: jest.fn().mockResolvedValue({ settings: { attendancePolicy: { workdays: [1, 2, 3, 4, 5] }, ...(options.organizationSettings ?? {}), ...(options.timeZone ? { timezone: options.timeZone } : {}) }, syntheticPayrollTestOnly: options.syntheticPayrollTestOnly ?? false }) };
+  const organizationHoliday = { findMany: jest.fn().mockResolvedValue(options.holidays ?? []) };
   const employeeSalaryAssignment = {
     findMany: jest.fn().mockImplementation(async ({ where }: { where: { employeeProfileId: string } }) => {
       if (options.failSalaryAssignmentQuery) throw new Error('database unavailable');
@@ -93,11 +98,12 @@ function createConcurrencyHarness(
     }),
   };
   const attendanceRecord = { findMany: jest.fn().mockImplementation(async ({ where }: { where: { employeeProfileId: string } }) => options.attendanceRows ?? (options.completeAttendance ? Array.from({ length: 29 }, (_, index) => new Date(Date.UTC(2024, 1, index + 1))).filter((date) => ![0, 6].includes(date.getUTCDay())).map((date) => ({ date, employeeProfileId: where.employeeProfileId, status: 'PRESENT', checkInAt: new Date(`${date.toISOString().slice(0, 10)}T09:00:00.000Z`), checkOutAt: new Date(`${date.toISOString().slice(0, 10)}T17:00:00.000Z`), lateMinutes: 0, breaks: [] })) : [])) };
-  const leaveApplication = { findMany: jest.fn().mockResolvedValue([]) };
+  const leaveApplication = { findMany: jest.fn().mockResolvedValue(options.approvedLeaves ?? []) };
   const auditLog = { create: jest.fn().mockResolvedValue(undefined) };
 
   const prisma = {
-    $transaction: jest.fn(async (callback: (tx: Record<string, unknown>) => Promise<unknown>) => {
+    $transaction: jest.fn(async (callback: (tx: Record<string, unknown>) => Promise<unknown>, transactionOptions?: unknown) => {
+      lastTransactionOptions = transactionOptions;
       const originalStatus = status;
       const originalRecords = records;
       let releaseLock: (() => void) | undefined;
@@ -138,7 +144,7 @@ function createConcurrencyHarness(
         payrollStatutoryRuleVersion: { findMany: jest.fn().mockImplementation(async ({ where }: { where: { scheme: string; jurisdiction: string } }) => (options.statutoryRuleVersions ?? []).filter((item) => item.scheme === where.scheme && item.jurisdiction === where.jurisdiction)) },
         employeePayrollPrivateDetails: { findUnique: jest.fn().mockResolvedValue(null) },
         organizationHoliday,
-        employeeShiftAssignment: { findMany: jest.fn().mockResolvedValue([]) },
+        employeeShiftAssignment: { findMany: jest.fn().mockResolvedValue(options.shiftAssignments ?? []) },
         employeeSalaryAssignment,
         attendanceRecord,
         leaveApplication,
@@ -181,6 +187,7 @@ function createConcurrencyHarness(
     getLastEmployeeWhere: () => lastEmployeeWhere,
     getLastPayrollDeleteWhere: () => lastPayrollDeleteWhere,
     getLastTransaction: () => lastTransaction,
+    getLastTransactionOptions: () => lastTransactionOptions,
   };
 }
 
@@ -229,7 +236,7 @@ describe('PayrollService', () => {
     const savedRecords: Array<Record<string, unknown>> = [];
     const tx = {
       $queryRaw: jest.fn().mockResolvedValue([{ id: 'period-1' }]),
-      organization: { findUnique: jest.fn().mockResolvedValue({ settings: {} }) },
+      organization: { findUnique: jest.fn().mockResolvedValue({ settings: { attendancePolicy: { workdays: [1, 2, 3, 4, 5] } } }) },
       organizationPayrollStatutoryProfile: { findUnique: jest.fn().mockResolvedValue({ state: 'Test State', taxYear: '2023-24', pfApplicable: false, pfApplicabilityStatus: 'NOT_APPLICABLE', pfApplicabilityReason: 'Not covered', esiApplicable: false, esiApplicabilityStatus: 'NOT_APPLICABLE', esiApplicabilityReason: 'Not covered', professionTaxApplicable: false, professionTaxApplicabilityStatus: 'NOT_APPLICABLE', professionTaxApplicabilityReason: 'No PT', tdsApplicable: false, tdsApplicabilityStatus: 'NOT_APPLICABLE', tdsApplicabilityReason: 'Not applicable' }) },
       organizationHoliday: { findMany: jest.fn().mockResolvedValue([{ date: new Date('2024-02-04T00:00:00.000Z'), paid: true, branchId: null, departmentId: null }, { date: new Date('2024-02-05T00:00:00.000Z'), paid: false, branchId: null, departmentId: null }]) },
       employeeShiftAssignment: { findMany: jest.fn().mockResolvedValue([]) },
@@ -283,9 +290,10 @@ describe('PayrollService', () => {
       },
       leaveApplication: {
         findMany: jest.fn().mockResolvedValue([
-          { startDate: new Date('2024-02-02T00:00:00.000Z'), endDate: new Date('2024-02-02T00:00:00.000Z'), halfDayPeriod: 'FULL_DAY', daysRequested: new Prisma.Decimal('1.00'), leaveType: { paid: false } },
-          { startDate: new Date('2024-02-06T00:00:00.000Z'), endDate: new Date('2024-02-06T00:00:00.000Z'), halfDayPeriod: 'FULL_DAY', daysRequested: new Prisma.Decimal('1.00'), leaveType: { paid: true } },
-          { startDate: new Date('2024-02-03T00:00:00.000Z'), endDate: new Date('2024-02-03T00:00:00.000Z'), halfDayPeriod: 'FULL_DAY', daysRequested: new Prisma.Decimal('1.00'), leaveType: { paid: false } },
+          { id: 'leave-unpaid-fri', leavePolicyId: 'policy-1', leavePolicy: { dayCountingMode: 'CALENDAR_DAYS', countWeekends: true, countWeeklyOffs: true, countHolidays: true, weeklyOffDays: [0, 6], partialDayAllowed: true }, startDate: new Date('2024-02-02T00:00:00.000Z'), endDate: new Date('2024-02-02T00:00:00.000Z'), halfDayPeriod: 'FULL_DAY', daysRequested: new Prisma.Decimal('1.00'), leaveType: { paid: false } },
+          { id: 'leave-unpaid-holiday', leavePolicyId: 'policy-1', leavePolicy: { dayCountingMode: 'CALENDAR_DAYS', countWeekends: true, countWeeklyOffs: true, countHolidays: true, weeklyOffDays: [0, 6], partialDayAllowed: true }, startDate: new Date('2024-02-05T00:00:00.000Z'), endDate: new Date('2024-02-05T00:00:00.000Z'), halfDayPeriod: 'FULL_DAY', daysRequested: new Prisma.Decimal('1.00'), leaveType: { paid: false } },
+          { id: 'leave-paid-tue', leavePolicyId: 'policy-1', leavePolicy: { dayCountingMode: 'CALENDAR_DAYS', countWeekends: true, countWeeklyOffs: true, countHolidays: true, weeklyOffDays: [0, 6], partialDayAllowed: true }, startDate: new Date('2024-02-06T00:00:00.000Z'), endDate: new Date('2024-02-06T00:00:00.000Z'), halfDayPeriod: 'FULL_DAY', daysRequested: new Prisma.Decimal('1.00'), leaveType: { paid: true } },
+          { id: 'leave-unpaid-sat', leavePolicyId: 'policy-1', leavePolicy: { dayCountingMode: 'CALENDAR_DAYS', countWeekends: true, countWeeklyOffs: true, countHolidays: true, weeklyOffDays: [0, 6], partialDayAllowed: true }, startDate: new Date('2024-02-03T00:00:00.000Z'), endDate: new Date('2024-02-03T00:00:00.000Z'), halfDayPeriod: 'FULL_DAY', daysRequested: new Prisma.Decimal('1.00'), leaveType: { paid: false } },
         ]),
       },
       payrollRecord: {
@@ -314,13 +322,14 @@ describe('PayrollService', () => {
       unpaidDays: new Prisma.Decimal('2.0'),
     }));
     expect(tx.payrollRecord.createMany).toHaveBeenCalledTimes(1);
-    const details = savedRecords[0]?.calculationDetails as { attendanceEvents?: Array<{ date: string; deductionApplied: boolean }>; attendanceIssues?: Array<{ date: string; reason: string }>; paidHolidayDates?: string[]; unpaidHolidayDates?: string[]; unpaidHolidayCount?: number };
+    const details = savedRecords[0]?.calculationDetails as { attendanceEvents?: Array<{ date: string; deductionApplied: boolean }>; attendanceIssues?: Array<{ date: string; reason: string }>; paidHolidayDates?: string[]; unpaidHolidayDates?: string[]; unpaidHolidayCount?: number; attendanceReconciliation?: { days?: Array<{ date: string; deductionDays: number; unpaidLeaveDeductionDays: number }> } };
     expect(details.attendanceEvents).toHaveLength(4);
     expect(details.attendanceEvents?.find((event) => event.date === '2024-02-04')?.deductionApplied).toBe(false);
     expect(details.attendanceEvents?.find((event) => event.date === '2024-02-06')?.deductionApplied).toBe(false);
     expect(details.paidHolidayDates).toEqual(['2024-02-04']);
     expect(details.unpaidHolidayDates).toEqual(['2024-02-05']);
     expect(details.unpaidHolidayCount).toBe(1);
+    expect(details.attendanceReconciliation?.days?.find((day) => day.date === '2024-02-05')).toMatchObject({ deductionDays: 1, unpaidLeaveDeductionDays: 0 });
     expect(details.attendanceIssues).toEqual([]);
     expect(details.attendanceIssues?.some((issue) => issue.date === '2024-02-03')).toBe(false);
     expect(tx.auditLog.create).toHaveBeenCalledWith(expect.objectContaining({
@@ -490,6 +499,58 @@ describe('PayrollService', () => {
     await expect(harness.service.calculatePayrollPeriod(user, 'period-1')).rejects.toThrow(/missing attendance.*Resolve attendance before calculating payroll/i);
     expect(harness.getStatus()).toBe(PayrollPeriodStatus.DRAFT);
     expect(harness.getRecords()).toEqual([{ id: 'existing-record' }]);
+  });
+
+  it('serializes payroll reads with attendance and leave corrections before creating a snapshot', async () => {
+    const harness = createConcurrencyHarness(PayrollPeriodStatus.DRAFT, { completeAttendance: true });
+    await harness.service.calculatePayrollPeriod(user, 'period-1');
+    expect(harness.getLastTransactionOptions()).toEqual(expect.objectContaining({ isolationLevel: Prisma.TransactionIsolationLevel.Serializable }));
+  });
+
+  it('blocks payroll when effective shift assignments overlap for one employee date', async () => {
+    const effectiveFrom = new Date('2024-02-01T00:00:00.000Z');
+    const harness = createConcurrencyHarness(PayrollPeriodStatus.DRAFT, {
+      completeAttendance: true,
+      shiftAssignments: [
+        { id: 'shift-assignment-1', employeeProfileId: 'employee-1', departmentId: null, effectiveFrom, effectiveTo: null, shift: { id: 'shift-1', workdays: [1, 2, 3, 4, 5] } },
+        { id: 'shift-assignment-2', employeeProfileId: 'employee-1', departmentId: null, effectiveFrom, effectiveTo: null, shift: { id: 'shift-2', workdays: [1, 2, 3, 4, 5] } },
+      ],
+    });
+    await expect(harness.service.calculatePayrollPeriod(user, 'period-1')).rejects.toThrow(/overlapping shift assignments on 2024-02-01/i);
+  });
+
+  it('uses only employee-applicable holidays when validating approved leave day counts', async () => {
+    const policy = { dayCountingMode: 'CALENDAR_DAYS', countWeekends: true, countWeeklyOffs: true, countHolidays: false, weeklyOffDays: [0, 6], partialDayAllowed: true };
+    const harness = createConcurrencyHarness(PayrollPeriodStatus.DRAFT, {
+      completeAttendance: true,
+      holidays: [{ id: 'holiday-other-department', date: new Date('2024-02-05T00:00:00.000Z'), paid: false, departmentId: 'department-other', branchId: null }],
+      approvedLeaves: [{ id: 'leave-unpaid-feb5', leavePolicyId: 'policy-1', leavePolicy: policy, startDate: new Date('2024-02-05T00:00:00.000Z'), endDate: new Date('2024-02-05T00:00:00.000Z'), halfDayPeriod: 'FULL_DAY', daysRequested: new Prisma.Decimal('1'), leaveType: { paid: false } }],
+    });
+
+    await harness.service.calculatePayrollPeriod(user, 'period-1');
+
+    const saved = harness.getRecords().at(-1)?.calculationDetails as { attendanceReconciliation?: { days?: Array<{ date: string; unpaidLeaveDeductionDays: number }> } };
+    expect(saved.attendanceReconciliation?.days?.find((day) => day.date === '2024-02-05')?.unpaidLeaveDeductionDays).toBe(1);
+  });
+
+  it('blocks malformed multi-date half-day leave instead of reconstructing its consumption', async () => {
+    const policy = { dayCountingMode: 'CALENDAR_DAYS', countWeekends: true, countWeeklyOffs: true, countHolidays: true, weeklyOffDays: [0, 6], partialDayAllowed: true };
+    const harness = createConcurrencyHarness(PayrollPeriodStatus.DRAFT, {
+      completeAttendance: true,
+      approvedLeaves: [{ id: 'leave-invalid-half-day', leavePolicyId: 'policy-1', leavePolicy: policy, startDate: new Date('2024-02-05T00:00:00.000Z'), endDate: new Date('2024-02-06T00:00:00.000Z'), halfDayPeriod: 'FIRST_HALF', daysRequested: new Prisma.Decimal('0.5'), leaveType: { paid: true } }],
+    });
+
+    await expect(harness.service.calculatePayrollPeriod(user, 'period-1')).rejects.toThrow(/half-day leave leave-invalid-half-day spans multiple dates/i);
+    expect(harness.getRecords()).toEqual([{ id: 'existing-record' }]);
+  });
+
+  it('uses the legacy organization workingDays setting when attendancePolicy workdays are unset', async () => {
+    const harness = createConcurrencyHarness(PayrollPeriodStatus.DRAFT, { completeAttendance: true, organizationSettings: { attendancePolicy: null, workingDays: [1, 2, 3, 4, 5] } });
+
+    await harness.service.calculatePayrollPeriod(user, 'period-1');
+
+    const saved = harness.getRecords().at(-1)?.calculationDetails as { attendanceReconciliation?: { days?: Array<{ scheduleSource: string; workdays: number[] }> } };
+    expect(saved.attendanceReconciliation?.days?.find((day) => day.scheduleSource === 'organization-policy')?.workdays).toEqual([1, 2, 3, 4, 5]);
   });
 
   it('previews with the shared calculator in a read-only transaction and leaves payroll state untouched', async () => {

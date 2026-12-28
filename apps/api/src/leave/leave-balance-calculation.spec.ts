@@ -5,8 +5,8 @@ describe('calculateLeaveBalance', () => {
     expect(calculateLeaveBalance({ entitlementDays: 0, accruedDays: 0, usedDays: 0, pendingDays: 0, adjustmentDays: 0 })).toMatchObject({ availableDays: 0, entitlementDays: 0, adjustmentDays: 0, valid: true });
   });
 
-  it('computes an accrued balance and reserves pending days', () => {
-    expect(calculateLeaveBalance({ entitlementDays: 20, accruedDays: 5, usedDays: 4, pendingDays: 1, adjustmentDays: 2 })).toMatchObject({ availableDays: 22, valid: true });
+  it('keeps pending requests separate from confirmed available entitlement while reserving request capacity', () => {
+    expect(calculateLeaveBalance({ entitlementDays: 20, accruedDays: 5, usedDays: 4, pendingDays: 1, adjustmentDays: 2 })).toMatchObject({ availableDays: 23, pendingDays: 1, requestableDays: 22, valid: true });
   });
   it('deducts approved usage once and does not count rejected or cancelled requests', () => {
     const balance = calculateLeaveBalance({ entitlementDays: 20, accruedDays: 0, usedDays: 3.5, pendingDays: 0, adjustmentDays: 0 });
@@ -28,6 +28,9 @@ describe('calculateLeaveBalance', () => {
   it('keeps partially consumed carry-forward separate from base usage: 10 base + 3 remaining = 13; after expiry, 10 remains', () => {
     expect(calculateLeaveBalance({ entitlementDays: 10, accruedDays: 0, carryForwardDays: 3, carryForwardConsumedDays: 2, usedDays: 2, pendingDays: 0, adjustmentDays: 0 }).availableDays).toBe(13);
     expect(calculateLeaveBalance({ entitlementDays: 10, accruedDays: 0, carryForwardDays: 0, carryForwardConsumedDays: 2, usedDays: 2, pendingDays: 0, adjustmentDays: 0 }).availableDays).toBe(10);
+  });
+  it('uses carry-forward already represented in approved usage when diagnosing a balance', () => {
+    expect(diagnoseLeaveBalanceDiscrepancy({ reportedAvailableDays: 13, entitlementDays: 10, accruedDays: 0, carryForwardDays: 3, carryForwardConsumedDays: 2, usedDays: 2, pendingDays: 0, adjustmentDays: 0 })).toMatchObject({ calculatedAvailableDays: 13, matchesReported: true });
   });
   it('flags negative and malformed results instead of presenting them as valid balances', () => {
     expect(calculateLeaveBalance({ entitlementDays: 0, accruedDays: 0, usedDays: 2, pendingDays: 0, adjustmentDays: 0 })).toMatchObject({ availableDays: -2, valid: false });

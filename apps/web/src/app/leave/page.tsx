@@ -57,7 +57,7 @@ export default function LeavePage() {
       <div>
         <p className="text-xs font-semibold uppercase tracking-widest text-primary">People operations</p>
         <h1 className="mt-1 text-2xl font-semibold tracking-tight text-foreground">Leave</h1>
-        <p className="mt-1 text-sm text-muted-foreground">Track leave balances and applications.</p>
+        <p className="mt-1 text-sm text-muted-foreground">Available reflects confirmed entitlement after approved usage. Pending requests are listed separately and limit new requests.</p>
       </div>
 
       <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
@@ -91,7 +91,7 @@ export default function LeavePage() {
                 <div key={b.id} className="flex items-center justify-between rounded-lg border border-border px-3 py-2">
                   <div>
                     <p className="text-sm font-medium text-foreground">{b.leaveType?.name ?? b.leaveTypeId}</p>
-                    <p className="text-xs text-muted-foreground">Annual entitlement {Number(b.annualEntitlementDays ?? b.entitlementDays ?? 0).toFixed(1)} · Accrued {Number(b.accruedDays || 0).toFixed(1)} · {b.availableDays === null || b.balanceValid === false ? b.balanceIssue ?? 'Policy configuration required' : `Available ${Number(b.availableDays).toFixed(1)} / Used ${Number(b.usedDays).toFixed(1)}`}</p>
+                    <p className="text-xs text-muted-foreground">Annual entitlement {Number(b.annualEntitlementDays ?? b.entitlementDays ?? 0).toFixed(1)} · Accrued {Number(b.accruedDays || 0).toFixed(1)} · {b.availableDays === null || b.balanceValid === false ? b.balanceIssue ?? 'Policy configuration required' : `Available ${Number(b.availableDays).toFixed(1)} / Requestable ${Number(b.requestableDays ?? Math.max(0, b.availableDays - b.pendingDays)).toFixed(1)} / Used ${Number(b.usedDays).toFixed(1)}`}</p>
                   </div>
                   <Badge variant="default">{Number(b.pendingDays).toFixed(1)} pending</Badge>
                 </div>

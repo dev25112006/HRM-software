@@ -26,6 +26,7 @@ class AttendancePolicyDto {
   @IsOptional() @IsInt() @Min(0) @Max(720) lateMarkAfterMinutes?: number;
   @IsOptional() @IsInt() @Min(1) @Max(720) halfDayAfterLateMinutes?: number;
   @IsOptional() @IsInt() @Min(60) @Max(1440) fullDayWorkMinutes?: number;
+  @IsOptional() @IsArray() @ArrayMaxSize(7) @ArrayUnique() @IsInt({ each: true }) @Min(0, { each: true }) @Max(6, { each: true }) workdays?: number[];
   @IsOptional() @IsInt() @Min(1) @Max(10000) maxGpsAccuracyMeters?: number | null;
   @IsOptional() @IsBoolean() lateAffectsPayroll?: boolean;
   @IsOptional() @IsIn(['EXISTING_PRORATION', 'NONE']) payrollAttendanceDeduction?: string;

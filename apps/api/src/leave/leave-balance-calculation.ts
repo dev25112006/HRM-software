@@ -1,6 +1,6 @@
 export type LeaveBalanceParts = { entitlementDays: number; accruedDays: number; usedDays: number; pendingDays: number; adjustmentDays: number; openingBalanceDays?: number; carryForwardDays?: number; carryForwardConsumedDays?: number; expiredCarryForwardDays?: number; carryForwardExpiresAt?: Date | null; asOf?: Date };
 
-/** Pending days are reserved: Available is reduced until the request is rejected or cancelled. */
+/** Pending requests remain visible and reserve capacity, but do not reduce confirmed available entitlement. */
 export function calculateLeaveBalance(parts: LeaveBalanceParts) {
   const values = Object.entries(parts).filter(([key]) => key !== 'carryForwardExpiresAt' && key !== 'asOf').map(([, value]) => value);
   const malformed = values.some((value) => !Number.isFinite(value))
@@ -8,7 +8,8 @@ export function calculateLeaveBalance(parts: LeaveBalanceParts) {
     || (parts.carryForwardConsumedDays ?? 0) > parts.usedDays;
   const dateExpired = Boolean(parts.carryForwardExpiresAt && parts.asOf && parts.carryForwardExpiresAt <= parts.asOf);
   const validCarryForward = dateExpired ? 0 : Math.max(0, (parts.carryForwardDays ?? 0) - (parts.expiredCarryForwardDays ?? 0));
-  const availableDays = parts.entitlementDays + parts.accruedDays + validCarryForward + parts.adjustmentDays + (parts.openingBalanceDays ?? 0) - (parts.usedDays - (parts.carryForwardConsumedDays ?? 0)) - parts.pendingDays;
+  const availableDays = parts.entitlementDays + parts.accruedDays + validCarryForward + parts.adjustmentDays + (parts.openingBalanceDays ?? 0) - (parts.usedDays - (parts.carryForwardConsumedDays ?? 0));
+  const requestableDays = availableDays - parts.pendingDays;
   return {
     entitlementDays: parts.entitlementDays,
     accruedDays: parts.accruedDays,
@@ -20,8 +21,9 @@ export function calculateLeaveBalance(parts: LeaveBalanceParts) {
     usedDays: parts.usedDays,
     pendingDays: parts.pendingDays,
     availableDays,
-    valid: !malformed && availableDays >= 0,
-    issue: malformed ? 'Leave balance contains invalid component values.' : availableDays < 0 ? 'Leave consumption exceeds available entitlement and adjustments.' : null,
+    requestableDays,
+    valid: !malformed && availableDays >= 0 && requestableDays >= -0.000001,
+    issue: malformed ? 'Leave balance contains invalid component values.' : availableDays < 0 ? 'Leave consumption exceeds available entitlement and adjustments.' : requestableDays < -0.000001 ? 'Pending leave reservations exceed the remaining entitlement.' : null,
   };
 }
 
@@ -32,11 +34,12 @@ export function diagnoseLeaveBalanceDiscrepancy(input: {
   accruedDays?: number;
   openingBalanceDays?: number;
   carryForwardDays?: number;
+  carryForwardConsumedDays?: number;
   usedDays?: number;
   pendingDays?: number;
   sourceRecordIds?: Partial<Record<'policy' | 'opening' | 'accrual' | 'carryForward' | 'consumption' | 'pending' | 'adjustment', string[]>>;
 }) {
-  const calculation = calculateLeaveBalance({ entitlementDays: input.entitlementDays, adjustmentDays: input.adjustmentDays, accruedDays: input.accruedDays ?? 0, openingBalanceDays: input.openingBalanceDays ?? 0, carryForwardDays: input.carryForwardDays ?? 0, usedDays: input.usedDays ?? 0, pendingDays: input.pendingDays ?? 0 });
+  const calculation = calculateLeaveBalance({ entitlementDays: input.entitlementDays, adjustmentDays: input.adjustmentDays, accruedDays: input.accruedDays ?? 0, openingBalanceDays: input.openingBalanceDays ?? 0, carryForwardDays: input.carryForwardDays ?? 0, carryForwardConsumedDays: input.carryForwardConsumedDays ?? 0, usedDays: input.usedDays ?? 0, pendingDays: input.pendingDays ?? 0 });
   const hasEvidence = (key: keyof NonNullable<typeof input.sourceRecordIds>) => (input.sourceRecordIds?.[key] ?? []).some((id) => typeof id === 'string' && id.trim().length > 0);
   const hasCompleteEvidence = hasEvidence('policy')
     && (hasEvidence('opening') || (input.openingBalanceDays ?? 0) === 0)
@@ -54,7 +57,18 @@ export function diagnoseLeaveBalanceDiscrepancy(input: {
     sourceVerified: hasCompleteEvidence,
     status: !hasCompleteEvidence ? 'UNRESOLVED_SOURCE_DATA' as const : Math.abs(input.reportedAvailableDays - calculation.availableDays) < 0.000001 ? 'RECONCILED' as const : 'MISMATCH' as const,
     diagnostic: !hasCompleteEvidence ? 'Displayed values may be algebraically consistent, but source policy and ledger records are incomplete; no historical value should be changed.' : null,
-    formula: 'entitlement + accrual + valid carry-forward + adjustment + opening - used - pending',
+    formula: 'available = entitlement + accrual + valid carry-forward + adjustment + opening - used; requestable = available - pending reservations',
+    sourceRecordIds: input.sourceRecordIds ?? {},
+    components: {
+      entitlementDays: input.entitlementDays,
+      accruedDays: input.accruedDays ?? 0,
+      openingBalanceDays: input.openingBalanceDays ?? 0,
+      carryForwardDays: input.carryForwardDays ?? 0,
+      adjustmentDays: input.adjustmentDays,
+      carryForwardConsumedDays: input.carryForwardConsumedDays ?? 0,
+      usedDays: input.usedDays ?? 0,
+      pendingDays: input.pendingDays ?? 0,
+    },
     calculation,
   };
 }

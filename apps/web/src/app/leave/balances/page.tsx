@@ -185,7 +185,7 @@ export default function LeaveBalancesPage() {
 
     <div className="space-y-6">
 
-      <div><h1 className="text-2xl font-semibold tracking-tight text-slate-900">Leave balances</h1><p className="mt-1 text-sm text-slate-500">View and adjust employee leave balances. Pending applications reserve days and reduce Available until approved, rejected, or cancelled.</p></div>
+      <div><h1 className="text-2xl font-semibold tracking-tight text-slate-900">Leave balances</h1><p className="mt-1 text-sm text-slate-500">Available shows confirmed entitlement after approved usage. Pending requests are shown separately and reduce the days available for a new request.</p></div>
 
       {error && <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700">{error}</div>}
 
@@ -255,7 +255,7 @@ export default function LeaveBalancesPage() {
                     <td className="px-4 py-3">{b.carryForwardLots?.length ? b.carryForwardLots.map((lot, index) => <span className="block text-xs" key={`${lot.expiresAt}-${index}`}>{Number(lot.remainingDays).toFixed(2)} / {Number(lot.grantDays).toFixed(2)} days · expires {lot.expiresAt.slice(0, 10)}</span>) : <>{Number(b.carryForwardDays ?? 0).toFixed(1)}{b.carryForwardExpiresAt && <span className="block text-xs text-slate-500">legacy expiry {b.carryForwardExpiresAt.slice(0, 10)}</span>}</>}</td>
                     <td className="px-4 py-3">{Number(b.adjustmentDays).toFixed(1)}</td>
 
-                    <td className="px-4 py-3">{b.availableDays === null || b.balanceValid === false ? <span className="text-xs text-red-700" title={b.balanceIssue ?? 'This balance requires correction.'}>{b.balanceIssue ?? 'Review required'}</span> : Number(b.availableDays).toFixed(1)}</td>
+                    <td className="px-4 py-3">{b.availableDays === null || b.balanceValid === false ? <span className="text-xs text-red-700" title={b.balanceIssue ?? 'This balance requires correction.'}>{b.balanceIssue ?? 'Review required'}</span> : <>{Number(b.availableDays).toFixed(1)}<span className="block text-xs text-slate-500">{Number(b.requestableDays ?? Math.max(0, b.availableDays - b.pendingDays)).toFixed(1)} requestable</span></>}{b.reconciliationDiagnostic && <details className="mt-1 max-w-xs text-xs"><summary className="cursor-pointer text-blue-700">Calculation sources</summary><p className="mt-1">{b.reconciliationDiagnostic.formula}</p><p>{b.reconciliationDiagnostic.status.replaceAll('_', ' ').toLowerCase()}; source verified {b.reconciliationDiagnostic.sourceVerified ? 'yes' : 'no'}.</p><p>Reported {Number(b.reconciliationDiagnostic.reportedAvailableDays).toFixed(2)}; calculated {Number(b.reconciliationDiagnostic.calculatedAvailableDays).toFixed(2)}.</p><ul className="mt-1 list-disc pl-4">{Object.entries(b.reconciliationDiagnostic.sourceRecordIds).map(([component, ids]) => <li key={component}>{component}: {ids?.length ? ids.join(', ') : 'no source record'}</li>)}</ul></details>}</td>
 
                     <td className="px-4 py-3">{Number(b.usedDays).toFixed(1)}</td>
 

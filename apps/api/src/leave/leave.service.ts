@@ -163,9 +163,9 @@ export class LeaveService {
     return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
   }
 
-  private async accrualHolidayDates(organizationId: string, asOf: Date): Promise<Set<string>> {
+  private async accrualHolidayDates(organizationId: string, asOf: Date, client: any = this.prisma): Promise<Set<string>> {
     const from = new Date(Date.UTC(asOf.getUTCFullYear() - 1, 0, 1));
-    const holidays = await this.prisma.organizationHoliday.findMany({ where: { organizationId, status: 'ACTIVE', date: { gte: from, lte: asOf } }, select: { date: true } });
+    const holidays = await client.organizationHoliday.findMany({ where: { organizationId, status: 'ACTIVE', date: { gte: from, lte: asOf } }, select: { date: true } });
     return new Set(holidays.map((holiday: { date: Date }) => holiday.date.toISOString().slice(0, 10)));
   }
 
@@ -386,8 +386,10 @@ export class LeaveService {
         take: pageSize,
         orderBy: { createdAt: 'desc' },
         include: {
-          leavePolicy: { select: { effectiveFrom: true, annualEntitlementDays: true, accrualFrequency: true, monthlyAccrualPostingDay: true, annualAccrualMonth: true, annualAccrualDay: true, joinerProrationRule: true, exitProrationRule: true, prorationRounding: true, effectiveDateRule: true, carryForwardEligible: true, carryForwardCapDays: true, carryForwardExpiryMonths: true, dayCountingMode: true, countWeekends: true, countWeeklyOffs: true, countHolidays: true, weeklyOffDays: true, partialDayAllowed: true } },
-          carryForwardLots: { select: { grantDays: true, remainingDays: true, expiresAt: true } },
+          leavePolicy: { select: { id: true, effectiveFrom: true, annualEntitlementDays: true, accrualFrequency: true, monthlyAccrualPostingDay: true, annualAccrualMonth: true, annualAccrualDay: true, joinerProrationRule: true, exitProrationRule: true, prorationRounding: true, effectiveDateRule: true, carryForwardEligible: true, carryForwardCapDays: true, carryForwardExpiryMonths: true, dayCountingMode: true, countWeekends: true, countWeeklyOffs: true, countHolidays: true, weeklyOffDays: true, partialDayAllowed: true } },
+          carryForwardLots: { select: { id: true, grantDays: true, remainingDays: true, expiresAt: true } },
+          ledgerEntries: { select: { id: true, transactionType: true, leaveApplicationId: true, days: true } },
+          consumptions: { select: { id: true, leaveApplicationId: true, restoredAt: true, type: true, days: true } },
           leaveType: { select: { id: true, name: true, code: true, paid: true } },
           employeeProfile: {
             select: { id: true, employeeId: true, hireDate: true, profileDetails: { select: { exitDate: true } }, user: { select: { firstName: true, lastName: true, email: true } } },
@@ -414,23 +416,65 @@ export class LeaveService {
     const hasLots = Array.isArray(item.carryForwardLots);
     const legacyExpired = Boolean(item.carryForwardExpiresAt && item.carryForwardExpiresAt <= asOf);
     const activeLotRemainder = hasLots ? item.carryForwardLots.filter((lot: any) => lot.expiresAt > asOf).reduce((sum: number, lot: any) => sum + Number(lot.remainingDays), 0) : 0;
-    const carryForward = activeLotRemainder + (legacyExpired ? 0 : Number(item.carryForwardDays ?? 0));
-    const expiredLegacy = legacyExpired ? Number(item.carryForwardDays ?? 0) : 0;
-    const balance = calculateLeaveBalance({ entitlementDays: policy.accrualFrequency === 'NONE' ? scheduledAccrual : 0, accruedDays: Number(item.accruedDays) + (policy.accrualFrequency === 'NONE' ? 0 : scheduledAccrual), openingBalanceDays: Number(item.openingBalanceDays ?? 0), adjustmentDays: Number(item.adjustmentDays), usedDays: Number(item.usedDays), carryForwardConsumedDays: Number(item.carryForwardConsumedDays ?? 0), pendingDays: Number(item.pendingDays), carryForwardDays: carryForward, expiredCarryForwardDays: expiredLegacy, asOf });
-    const reconciliationDiagnostic = diagnoseLeaveBalanceDiscrepancy({ reportedAvailableDays: Number(item.availableDays ?? balance.availableDays), entitlementDays: policy.accrualFrequency === 'NONE' ? scheduledAccrual : 0, accruedDays: Number(item.accruedDays) + (policy.accrualFrequency === 'NONE' ? 0 : scheduledAccrual), openingBalanceDays: Number(item.openingBalanceDays ?? 0), adjustmentDays: Number(item.adjustmentDays), usedDays: Number(item.usedDays), pendingDays: Number(item.pendingDays), carryForwardDays: carryForward, sourceRecordIds: { policy: [policy.id] } });
-    return { annualEntitlementDays: Number(item.entitlementDays), entitlementDays: policy.accrualFrequency === 'NONE' ? scheduledAccrual : 0, accruedDays: Number(item.accruedDays) + (policy.accrualFrequency === 'NONE' ? 0 : scheduledAccrual), effectivePolicy: policy, scheduledAccruedDays: scheduledAccrual, availableDays: balance.availableDays, balanceValid: balance.valid, balanceIssue: balance.issue, reconciliationDiagnostic };
+    const trackedLotGrants = hasLots ? item.carryForwardLots.reduce((sum: number, lot: any) => sum + Number(lot.grantDays), 0) : 0;
+    const storedCarryForward = Number(item.carryForwardDays ?? 0);
+    const legacyCarryForward = Math.max(0, storedCarryForward - trackedLotGrants);
+    const carryForwardSourceMismatch = storedCarryForward + 0.000001 < trackedLotGrants;
+    const carryForward = activeLotRemainder + legacyCarryForward;
+    const expiredLegacy = legacyExpired ? legacyCarryForward : 0;
+    const entitlementDays = policy.accrualFrequency === 'NONE' ? scheduledAccrual : 0;
+    const accruedDays = Number(item.accruedDays) + (policy.accrualFrequency === 'NONE' ? 0 : scheduledAccrual);
+    const openingBalanceDays = Number(item.openingBalanceDays ?? 0);
+    const adjustmentDays = Number(item.adjustmentDays);
+    const usedDays = Number(item.usedDays);
+    const pendingDays = Number(item.pendingDays);
+    const balance = calculateLeaveBalance({ entitlementDays, accruedDays, openingBalanceDays, adjustmentDays, usedDays, carryForwardConsumedDays: Number(item.carryForwardConsumedDays ?? 0), pendingDays, carryForwardDays: carryForward, expiredCarryForwardDays: expiredLegacy, asOf });
+    const ledger = Array.isArray(item.ledgerEntries) ? item.ledgerEntries : [];
+    const consumption = Array.isArray(item.consumptions) ? item.consumptions.filter((entry: any) => !entry.restoredAt) : [];
+    const reconciliationDiagnostic = diagnoseLeaveBalanceDiscrepancy({
+      reportedAvailableDays: Number(item.availableDays ?? balance.availableDays), entitlementDays, accruedDays, openingBalanceDays, adjustmentDays, usedDays, pendingDays, carryForwardDays: carryForward, carryForwardConsumedDays: Number(item.carryForwardConsumedDays ?? 0),
+      sourceRecordIds: {
+        policy: [policy.id],
+        opening: openingBalanceDays === 0 ? [] : item.reconciledAt ? [item.id] : [],
+        accrual: [...ledger.filter((entry: any) => entry.transactionType === LeaveTransactionType.ACCRUAL).map((entry: any) => entry.id), ...(scheduledAccrual > 0 ? [policy.id] : [])],
+        carryForward: [...ledger.filter((entry: any) => [LeaveTransactionType.CARRY_FORWARD, LeaveTransactionType.EXPIRY].includes(entry.transactionType)).map((entry: any) => entry.id), ...(item.carryForwardLots ?? []).map((lot: any) => lot.id).filter(Boolean)],
+        consumption: [...ledger.filter((entry: any) => [LeaveTransactionType.USAGE_CONFIRMATION, LeaveTransactionType.USAGE_RELEASE].includes(entry.transactionType)).map((entry: any) => entry.id), ...consumption.map((entry: any) => entry.id)],
+        pending: ledger.filter((entry: any) => entry.transactionType === LeaveTransactionType.USAGE_RESERVATION).map((entry: any) => entry.id),
+        adjustment: ledger.filter((entry: any) => entry.transactionType === LeaveTransactionType.ADJUSTMENT).map((entry: any) => entry.id),
+      },
+    });
+    if (carryForwardSourceMismatch) {
+      reconciliationDiagnostic.status = 'MISMATCH';
+      reconciliationDiagnostic.diagnostic = 'Stored carry-forward total is less than its linked lot grants; verify the adjustment and lot ledger before using this balance.';
+    }
+    return { annualEntitlementDays: Number(item.entitlementDays), entitlementDays, accruedDays, openingBalanceDays, adjustmentDays, usedDays, pendingDays, requestableDays: balance.requestableDays, effectivePolicy: policy, scheduledAccruedDays: scheduledAccrual, availableDays: balance.availableDays, balanceValid: balance.valid && !carryForwardSourceMismatch, balanceIssue: carryForwardSourceMismatch ? 'Stored carry-forward total is less than its linked lot grants.' : balance.issue, reconciliationDiagnostic };
+  }
+
+  private async currentCalculatedAvailable(tx: any, organizationId: string, balance: any, policy: any, employeeProfile: any): Promise<number> {
+    const asOf = this.todayUtcStart();
+    const holidayDates = await this.accrualHolidayDates(organizationId, asOf, tx);
+    const carryForward = await this.carryForwardParts(tx, organizationId, balance.id, asOf, balance);
+    const calculated = this.calculateBalanceRecord({ ...balance, employeeProfile, carryForwardLots: carryForward.lots }, policy, asOf, holidayDates);
+    const overReserved = calculated.balanceIssue === 'Pending leave reservations exceed the remaining entitlement.';
+    if ((!calculated.balanceValid && !overReserved) || !Number.isFinite(Number(calculated.availableDays)) || Number(calculated.availableDays) < 0) throw new BadRequestException(calculated.balanceIssue ?? 'Leave balance sources need reconciliation before this request can be reviewed.');
+    return Number(calculated.availableDays);
   }
 
   private async carryForwardParts(tx: any, organizationId: string, leaveBalanceId: string, asOf: Date, legacy?: { carryForwardDays?: unknown; carryForwardExpiresAt?: Date | null }) {
     const lots = await tx.leaveCarryForwardLot.findMany({ where: { organizationId, leaveBalanceId }, orderBy: [{ expiresAt: 'asc' }, { id: 'asc' }], select: { id: true, grantDays: true, remainingDays: true, expiresAt: true } });
     if (legacy) {
-      const expired = legacy.carryForwardExpiresAt && legacy.carryForwardExpiresAt <= asOf ? Number(legacy.carryForwardDays ?? 0) : 0;
+      const trackedLotGrants = lots.reduce((sum: number, lot: any) => sum + Number(lot.grantDays), 0);
+      const storedCarryForward = Number(legacy.carryForwardDays ?? 0);
+      if (storedCarryForward + 0.000001 < trackedLotGrants) throw new BadRequestException('Stored carry-forward total is less than its linked lot grants. Reconcile the balance before using these cohorts.');
+      const legacyRemainder = Math.max(0, storedCarryForward - trackedLotGrants);
+      const expired = legacy.carryForwardExpiresAt && legacy.carryForwardExpiresAt <= asOf ? legacyRemainder : 0;
       const activeLotRemainder = lots.filter((lot: any) => lot.expiresAt > asOf).reduce((sum: number, lot: any) => sum + Number(lot.remainingDays), 0);
-      return { carryForwardDays: activeLotRemainder + (expired ? 0 : Number(legacy.carryForwardDays ?? 0)), expiredCarryForwardDays: expired, lots };
+      return { carryForwardDays: activeLotRemainder + legacyRemainder, expiredCarryForwardDays: expired, legacyCarryForwardDays: legacyRemainder, lots };
     }
     return {
       carryForwardDays: lots.filter((lot: any) => lot.expiresAt > asOf).reduce((sum: number, lot: any) => sum + Number(lot.remainingDays), 0),
       expiredCarryForwardDays: 0,
+      legacyCarryForwardDays: 0,
       lots,
     };
   }
@@ -461,10 +505,12 @@ export class LeaveService {
     let availableDays = 0; let usedDays = 0; let pendingDays = 0; let annualEntitlementDays = 0; let invalidBalances = 0;
     const byLeaveType = new Map<string, { type: string; availableDays: number; usedDays: number; pendingDays: number }>();
     while (true) {
-      const page = await this.prisma.leaveBalance.findMany({ where, orderBy: { id: 'asc' }, ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}), take: 500, select: { id: true, leavePolicyId: true, leavePolicy: { select: { effectiveFrom: true, accrualFrequency: true, monthlyAccrualPostingDay: true, annualAccrualMonth: true, annualAccrualDay: true, joinerProrationRule: true, exitProrationRule: true, prorationRounding: true, effectiveDateRule: true } }, entitlementDays: true, openingBalanceDays: true, accruedDays: true, adjustmentDays: true, usedDays: true, pendingDays: true, carryForwardDays: true, carryForwardConsumedDays: true, carryForwardExpiresAt: true, carryForwardLots: { select: { grantDays: true, remainingDays: true, expiresAt: true } }, leaveType: { select: { name: true } }, employeeProfile: { select: { hireDate: true, profileDetails: { select: { exitDate: true } } } } } });
+      const page = await this.prisma.leaveBalance.findMany({ where, orderBy: { id: 'asc' }, ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}), take: 500, select: { id: true, leavePolicyId: true, leavePolicy: { select: { id: true, effectiveFrom: true, annualEntitlementDays: true, accrualFrequency: true, monthlyAccrualPostingDay: true, annualAccrualMonth: true, annualAccrualDay: true, joinerProrationRule: true, exitProrationRule: true, prorationRounding: true, effectiveDateRule: true, carryForwardEligible: true, carryForwardCapDays: true, carryForwardExpiryMonths: true, dayCountingMode: true, countWeekends: true, countWeeklyOffs: true, countHolidays: true, weeklyOffDays: true, partialDayAllowed: true } }, entitlementDays: true, openingBalanceDays: true, accruedDays: true, adjustmentDays: true, usedDays: true, pendingDays: true, carryForwardDays: true, carryForwardConsumedDays: true, carryForwardExpiresAt: true, carryForwardLots: { select: { grantDays: true, remainingDays: true, expiresAt: true } }, leaveType: { select: { name: true } }, employeeProfile: { select: { hireDate: true, profileDetails: { select: { exitDate: true } } } } } });
+      const sourceRows = page.length ? await this.prisma.leaveBalance.findMany({ where: { organizationId, id: { in: page.map((item) => item.id) } }, select: { id: true, reconciledAt: true, carryForwardLots: { select: { id: true, grantDays: true, remainingDays: true, expiresAt: true } }, ledgerEntries: { select: { id: true, transactionType: true, leaveApplicationId: true } }, consumptions: { select: { id: true, leaveApplicationId: true, restoredAt: true } } } }) : [];
+      const sourcesByBalanceId = new Map(sourceRows.map((item) => [item.id, item]));
       for (const item of page) {
         const policy = item.leavePolicy;
-        const result = this.calculateBalanceRecord(item, policy, asOf, holidayDates);
+        const result = this.calculateBalanceRecord({ ...item, ...sourcesByBalanceId.get(item.id) }, policy, asOf, holidayDates);
         if (result.balanceValid !== true) { invalidBalances += 1; continue; }
         const available = Number(result.availableDays); const used = Number(item.usedDays); const pending = Number(item.pendingDays);
         availableDays += available; usedDays += used; pendingDays += pending;
@@ -508,7 +554,7 @@ export class LeaveService {
       if (issue) throw new BadRequestException(`Selected policy needs correction: ${issue}`);
       if (Number(balance.carryForwardDays) > 0 && !balance.carryForwardExpiresAt) throw new BadRequestException('Existing carry-forward has no recorded expiry. Resolve its historical grant and expiry before reconciliation; no expiry will be invented.');
       const asOf = this.todayUtcStart();
-      const holidayDates = await this.accrualHolidayDates(organizationId, asOf);
+      const holidayDates = await this.accrualHolidayDates(organizationId, asOf, tx);
       const scheduled = accruedEntitlementDays(Number(policy.annualEntitlementDays), policy.accrualFrequency, policy.effectiveFrom, asOf, balance.employeeProfile.hireDate, { ...policy, holidayDates }, balance.employeeProfile.profileDetails?.exitDate);
       const activeCarry = balance.carryForwardExpiresAt && balance.carryForwardExpiresAt <= asOf ? 0 : Number(balance.carryForwardDays);
       const expiredCarry = activeCarry === 0 ? Number(balance.carryForwardDays) : 0;
@@ -573,7 +619,9 @@ export class LeaveService {
         const accrued = Number(balance?.accruedDays ?? 0);
         const used = Number(balance?.usedDays ?? 0);
         const pending = Number(balance?.pendingDays ?? 0);
-        const available = calculateLeaveBalance({ entitlementDays: entitlement, accruedDays: accrued, openingBalanceDays: Number(balance?.openingBalanceDays ?? 0), adjustmentDays: adjustment, usedDays: used, carryForwardConsumedDays: Number(balance?.carryForwardConsumedDays ?? 0), pendingDays: pending }).availableDays;
+        const asOf = this.todayUtcStart();
+        const carryForward = balance ? await this.carryForwardParts(tx, orgId, balance.id, asOf, balance) : { carryForwardDays: 0, expiredCarryForwardDays: 0 };
+        const available = calculateLeaveBalance({ entitlementDays: entitlement, accruedDays: accrued, openingBalanceDays: Number(balance?.openingBalanceDays ?? 0), adjustmentDays: adjustment, usedDays: used, carryForwardConsumedDays: Number(balance?.carryForwardConsumedDays ?? 0), pendingDays: pending, carryForwardDays: carryForward.carryForwardDays, expiredCarryForwardDays: carryForward.expiredCarryForwardDays, asOf }).availableDays;
         const updated = balance
           ? await tx.leaveBalance.update({ where: { id: balance.id }, data: { entitlementDays: entitlement, availableDays: available } })
           : await tx.leaveBalance.create({ data: { organizationId: orgId, employeeProfileId: employee.id, leaveTypeId: leaveType.id, periodStart, periodEnd, entitlementDays: entitlement, availableDays: available } });
@@ -631,7 +679,9 @@ export class LeaveService {
     const adjustment = Number(balance?.adjustmentDays ?? 0);
     const used = Number(balance?.usedDays ?? 0);
     const pending = Number(balance?.pendingDays ?? 0);
-    const available = calculateLeaveBalance({ entitlementDays: entitlement, accruedDays: accrued, openingBalanceDays: Number(balance?.openingBalanceDays ?? 0), adjustmentDays: adjustment, usedDays: used, carryForwardConsumedDays: Number(balance?.carryForwardConsumedDays ?? 0), pendingDays: pending }).availableDays;
+    const asOf = this.todayUtcStart();
+    const carryForward = balance ? await this.carryForwardParts(tx, orgId, balance.id, asOf, balance) : { carryForwardDays: 0, expiredCarryForwardDays: 0 };
+    const available = calculateLeaveBalance({ entitlementDays: entitlement, accruedDays: accrued, openingBalanceDays: Number(balance?.openingBalanceDays ?? 0), adjustmentDays: adjustment, usedDays: used, carryForwardConsumedDays: Number(balance?.carryForwardConsumedDays ?? 0), pendingDays: pending, carryForwardDays: carryForward.carryForwardDays, expiredCarryForwardDays: carryForward.expiredCarryForwardDays, asOf }).availableDays;
     const saved = balance
       ? balance
       : await tx.leaveBalance.create({ data: { organizationId: orgId, employeeProfileId: employeeId, leaveTypeId, leavePolicyId: leavePolicy.id, periodStart, periodEnd, entitlementDays: entitlement, availableDays: available } });
@@ -706,20 +756,20 @@ export class LeaveService {
         const granted = (await this.carryForwardParts(tx, orgId, balance.id, this.todayUtcStart(), balance)).carryForwardDays;
         if (granted + amount > Number(policy.carryForwardCapDays)) throw new BadRequestException('Carry-forward amount exceeds the configured cap.');
       }
-      if (transactionType === LeaveTransactionType.EXPIRY && -amount > Number(balance.carryForwardDays)) throw new BadRequestException('Expiry exceeds the remaining carry-forward balance.');
-      if (transactionType === LeaveTransactionType.EXPIRY && (!balance.carryForwardExpiresAt || balance.carryForwardExpiresAt > this.todayUtcStart())) throw new BadRequestException('Carry-forward cannot be expired before its configured expiry date.');
       const now = this.todayUtcStart();
       const carryForward = await this.carryForwardParts(tx, orgId, balance.id, now, balance);
+      if (transactionType === LeaveTransactionType.EXPIRY && -amount > carryForward.legacyCarryForwardDays) throw new BadRequestException('Manual expiry can only reduce legacy carry-forward without linked lots; tracked cohorts expire from their recorded lot dates.');
+      if (transactionType === LeaveTransactionType.EXPIRY && (!balance.carryForwardExpiresAt || balance.carryForwardExpiresAt > now)) throw new BadRequestException('Carry-forward cannot be expired before its configured expiry date.');
       const available = calculateLeaveBalance({ entitlementDays: Number(balance.entitlementDays), accruedDays: Number(balance.accruedDays), openingBalanceDays: Number(balance.openingBalanceDays ?? 0), adjustmentDays: Number(balance.adjustmentDays), usedDays: Number(balance.usedDays), carryForwardConsumedDays: Number(balance.carryForwardConsumedDays ?? 0), pendingDays: Number(balance.pendingDays), carryForwardDays: carryForward.carryForwardDays, expiredCarryForwardDays: carryForward.expiredCarryForwardDays, asOf: now }).availableDays;
       const nextExpiry = transactionType === LeaveTransactionType.CARRY_FORWARD && policy?.carryForwardExpiryMonths
         ? new Date(Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth() + policy.carryForwardExpiryMonths, new Date().getUTCDate())) : undefined;
-      if (amount < 0 && transactionType !== LeaveTransactionType.EXPIRY && available + amount < 0) {
+      if (amount < 0 && transactionType !== LeaveTransactionType.EXPIRY && available + amount < Number(balance.pendingDays ?? 0)) {
         throw new BadRequestException('Insufficient available balance for adjustment');
       }
 
       if (amount < 0 && transactionType !== LeaveTransactionType.EXPIRY) {
         const updated = await tx.leaveBalance.updateMany({
-          where: { id: balance.id, availableDays: { gte: -amount } },
+          where: { id: balance.id, availableDays: { gte: -amount }, pendingDays: balance.pendingDays },
           data: {
             availableDays: { decrement: -amount },
             [balanceField]: { increment: amount },
@@ -734,7 +784,7 @@ export class LeaveService {
           where: { id: balance.id, organizationId: orgId },
           data: {
             availableDays: { increment: amount },
-            ...(transactionType === LeaveTransactionType.CARRY_FORWARD ? {} : { [balanceField]: { increment: amount } }),
+            [balanceField]: { increment: amount },
           },
         });
         if (updated.count === 0) throw new ConflictException('Concurrent modification prevented or carry-forward cap reached.');
@@ -767,6 +817,9 @@ export class LeaveService {
       await this.audit(user, 'leave.balance.adjust', 'LeaveBalance', balance.id, { amount, balanceAfter });
 
       return balance;
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable }).catch((error) => {
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2034') throw new ConflictException('Leave balance changed concurrently. Refresh the balance before retrying this adjustment.');
+      throw error;
     });
 
     return result;
@@ -907,18 +960,19 @@ export class LeaveService {
         const balance = leaveType.paid ? await this.balanceForDepartmentPolicy(tx, user, orgId, employee.id, leaveType.id, start) : null;
         if (leaveType.paid && !balance) throw new NotFoundException('No leave allocation is configured for this leave type and period. Ask your organization administrator to initialize your leave balance from the organization policy.');
         const today = this.todayUtcStart();
-        const accrualHolidayDates = balance ? await this.accrualHolidayDates(orgId, today) : new Set<string>();
+        const accrualHolidayDates = balance ? await this.accrualHolidayDates(orgId, today, tx) : new Set<string>();
         const policyAccrual = balance ? accruedEntitlementDays(Number(balance.entitlementDays), policy.accrualFrequency, policy.effectiveFrom, today, employee.hireDate, { ...policy, holidayDates: accrualHolidayDates }, employee.profileDetails?.exitDate) : 0;
         const carryForward = balance ? await this.carryForwardParts(tx, orgId, balance.id, today, balance) : null;
         const calculated = balance ? calculateLeaveBalance({ entitlementDays: policy.accrualFrequency === 'NONE' ? policyAccrual : 0, accruedDays: Number(balance.accruedDays) + (policy.accrualFrequency === 'NONE' ? 0 : policyAccrual), openingBalanceDays: Number(balance.openingBalanceDays ?? 0), adjustmentDays: Number(balance.adjustmentDays), usedDays: Number(balance.usedDays), carryForwardConsumedDays: Number(balance.carryForwardConsumedDays ?? 0), pendingDays: Number(balance.pendingDays), carryForwardDays: carryForward!.carryForwardDays, expiredCarryForwardDays: carryForward!.expiredCarryForwardDays, asOf: today }) : null;
         if (calculated && !calculated.valid) throw new BadRequestException(calculated.issue ?? 'Leave balance needs correction before applying.');
         const available = calculated?.availableDays ?? 0;
-        if (leaveType.paid && available < daysRequested) throw new BadRequestException('Insufficient leave balance');
+        const requestable = calculated?.requestableDays ?? 0;
+        if (leaveType.paid && requestable < daysRequested) throw new BadRequestException('Insufficient leave balance after pending applications');
 
         if (balance) {
           const updated = await tx.leaveBalance.updateMany({
-            where: { id: balance.id, availableDays: balance.availableDays },
-            data: { pendingDays: { increment: daysRequested }, availableDays: available - daysRequested },
+            where: { id: balance.id, availableDays: balance.availableDays, pendingDays: balance.pendingDays },
+            data: { pendingDays: { increment: daysRequested }, availableDays: available },
           });
           if (updated.count === 0) throw new ConflictException('Concurrent modification prevented');
         }
@@ -948,7 +1002,7 @@ export class LeaveService {
             leaveApplicationId: created.id,
             transactionType: LeaveTransactionType.USAGE_RESERVATION,
             days: daysRequested,
-            balanceAfter: available - daysRequested,
+            balanceAfter: available,
             reason: `Reservation for leave application ${created.id}`,
             createdById: user.sub,
           },
@@ -1008,9 +1062,9 @@ export class LeaveService {
         leaveApplication: {
           include: {
             leaveType: { select: { id: true, code: true, name: true, paid: true } },
-            leavePolicy: { select: { effectiveFrom: true, annualEntitlementDays: true, accrualFrequency: true, monthlyAccrualPostingDay: true, annualAccrualMonth: true, annualAccrualDay: true, joinerProrationRule: true, exitProrationRule: true, prorationRounding: true, effectiveDateRule: true, carryForwardEligible: true, carryForwardCapDays: true, carryForwardExpiryMonths: true, dayCountingMode: true, countWeekends: true, countWeeklyOffs: true, countHolidays: true, weeklyOffDays: true, partialDayAllowed: true } },
+            leavePolicy: { select: { id: true, effectiveFrom: true, annualEntitlementDays: true, accrualFrequency: true, monthlyAccrualPostingDay: true, annualAccrualMonth: true, annualAccrualDay: true, joinerProrationRule: true, exitProrationRule: true, prorationRounding: true, effectiveDateRule: true, carryForwardEligible: true, carryForwardCapDays: true, carryForwardExpiryMonths: true, dayCountingMode: true, countWeekends: true, countWeeklyOffs: true, countHolidays: true, weeklyOffDays: true, partialDayAllowed: true } },
             employeeProfile: {
-              select: { id: true, employeeId: true, userId: true, hireDate: true, user: { select: { firstName: true, lastName: true, email: true } } },
+              select: { id: true, employeeId: true, userId: true, hireDate: true, profileDetails: { select: { exitDate: true } }, user: { select: { firstName: true, lastName: true, email: true } } },
             },
             approvals: { orderBy: { level: 'asc' } },
           },
@@ -1021,7 +1075,7 @@ export class LeaveService {
     const applications = items.map((item: any) => item.leaveApplication);
     const balances = await this.prisma.leaveBalance.findMany({
       where: { organizationId: orgId, OR: applications.map((application: any) => ({ employeeProfileId: application.employeeProfileId, leaveTypeId: application.leaveTypeId, periodStart: { lte: application.startDate }, periodEnd: { gte: application.startDate } })) },
-      select: { id: true, employeeProfileId: true, leaveTypeId: true, periodStart: true, periodEnd: true, entitlementDays: true, accruedDays: true, adjustmentDays: true, usedDays: true, pendingDays: true, carryForwardDays: true, carryForwardExpiresAt: true },
+      select: { id: true, employeeProfileId: true, leaveTypeId: true, leavePolicyId: true, periodStart: true, periodEnd: true, entitlementDays: true, openingBalanceDays: true, accruedDays: true, adjustmentDays: true, usedDays: true, pendingDays: true, carryForwardDays: true, carryForwardConsumedDays: true, carryForwardExpiresAt: true, reconciledAt: true, carryForwardLots: { select: { id: true, grantDays: true, remainingDays: true, expiresAt: true } }, ledgerEntries: { select: { id: true, transactionType: true, leaveApplicationId: true } }, consumptions: { select: { id: true, leaveApplicationId: true, restoredAt: true } } },
     });
     const asOf = this.todayUtcStart();
     const holidayDates = await this.accrualHolidayDates(orgId, asOf);
@@ -1041,7 +1095,7 @@ export class LeaveService {
       result = await this.prisma.$transaction(async (tx: any) => {
         const application = await tx.leaveApplication.findFirst({
           where: { id, organizationId: orgId },
-          include: { approvals: true, employeeProfile: true, leaveType: { select: { paid: true } } },
+          include: { approvals: true, employeeProfile: { select: { userId: true, hireDate: true, profileDetails: { select: { exitDate: true } } } }, leaveType: { select: { paid: true } }, leavePolicy: true },
         });
         if (!application) throw new NotFoundException('Leave application not found');
         if (application.status !== LeaveStatus.PENDING) throw new BadRequestException('Leave application is not pending');
@@ -1073,14 +1127,22 @@ export class LeaveService {
         const days = Number(application.daysRequested);
         const balance = application.leaveType?.paid === false ? null : await this.currentBalance(tx, orgId, application.employeeProfileId, application.leaveTypeId, application.startDate);
         if (application.leaveType?.paid !== false && !balance) throw new NotFoundException('No leave balance found for the requested leave period');
+        const availableBeforeApproval = balance
+          ? application.leavePolicy
+            ? await this.currentCalculatedAvailable(tx, orgId, balance, application.leavePolicy, application.employeeProfile)
+            : Number.isFinite(Number(balance.availableDays)) ? Number(balance.availableDays) + Number(balance.pendingDays ?? 0) : days
+          : 0;
         if (balance) {
           if (!application.leavePolicyId) throw new BadRequestException('The approved request has no recorded policy version. Reconcile its history before finalizing approval.');
+          const requestableBeforeApproval = availableBeforeApproval - Number(balance.pendingDays ?? 0);
+          if (!Number.isFinite(availableBeforeApproval) || availableBeforeApproval < days || requestableBeforeApproval < -0.000001) throw new BadRequestException('Leave balance sources cannot support this approval while pending requests are reserved. Reconcile the balance before finalizing approval.');
           const carryAllocations = await this.consumeCarryForwardLots(tx, orgId, balance.id, days, this.todayUtcStart());
           const carryDays = Math.round(carryAllocations.reduce((sum, allocation) => sum + allocation.days, 0) * 100) / 100;
           for (const allocation of carryAllocations) await tx.leaveApplicationConsumption.create({ data: { organizationId: orgId, employeeProfileId: application.employeeProfileId, leaveApplicationId: application.id, leaveBalanceId: balance.id, leavePolicyId: application.leavePolicyId, carryForwardLotId: allocation.lotId, type: 'CARRY_FORWARD', allocationKey: `LOT:${allocation.lotId}`, days: allocation.days, consumedById: user.sub } });
           const baseDays = Math.round((days - carryDays) * 100) / 100;
           if (baseDays > 0) await tx.leaveApplicationConsumption.create({ data: { organizationId: orgId, employeeProfileId: application.employeeProfileId, leaveApplicationId: application.id, leaveBalanceId: balance.id, leavePolicyId: application.leavePolicyId, type: 'BASE_BALANCE', allocationKey: 'BASE', days: baseDays, consumedById: user.sub } });
-          await tx.leaveBalance.update({ where: { id: balance.id }, data: { pendingDays: { decrement: days }, usedDays: { increment: days }, carryForwardConsumedDays: { increment: carryDays } } });
+          const consumed = await tx.leaveBalance.updateMany({ where: { id: balance.id, organizationId: orgId, pendingDays: { gte: days }, usedDays: balance.usedDays }, data: { pendingDays: { decrement: days }, usedDays: { increment: days }, availableDays: availableBeforeApproval - days, carryForwardConsumedDays: { increment: carryDays } } });
+          if (consumed.count !== 1) throw new ConflictException('Leave balance changed while approving this request. Refresh and retry.');
         }
 
         if (balance) await tx.leaveBalanceLedger.create({
@@ -1092,7 +1154,7 @@ export class LeaveService {
             leaveApplicationId: id,
             transactionType: LeaveTransactionType.USAGE_CONFIRMATION,
             days,
-            balanceAfter: Number(balance.availableDays),
+            balanceAfter: availableBeforeApproval - days,
             reason: `Confirmation for leave application ${id}`,
             createdById: user.sub,
           },
@@ -1105,11 +1167,12 @@ export class LeaveService {
           include: { leaveType: true, employeeProfile: { include: { user: true } }, approvals: { orderBy: { level: 'asc' } } },
         });
         return { application: updated, finalized: true };
-      });
+      }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
     } catch (error) {
       if (error instanceof BadRequestException || error instanceof NotFoundException || error instanceof ForbiddenException || error instanceof ConflictException) {
         throw error;
       }
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2034') throw new ConflictException('Leave approval changed concurrently. Refresh the application and balance before retrying.');
       throw new BadRequestException(error instanceof Error ? error.message : 'Failed to approve leave application');
     }
 
@@ -1130,7 +1193,7 @@ export class LeaveService {
       result = await this.prisma.$transaction(async (tx: any) => {
         const application = await tx.leaveApplication.findFirst({
           where: { id, organizationId: orgId },
-          include: { approvals: true, employeeProfile: { select: { userId: true } }, leaveType: { select: { paid: true } } },
+          include: { approvals: true, employeeProfile: { select: { userId: true, hireDate: true, profileDetails: { select: { exitDate: true } } } }, leaveType: { select: { paid: true } }, leavePolicy: true },
         });
         if (!application) throw new NotFoundException('Leave application not found');
         if (application.status !== LeaveStatus.PENDING) throw new BadRequestException('Leave application is not pending');
@@ -1157,7 +1220,13 @@ export class LeaveService {
         const days = Number(application.daysRequested);
         const balance = application.leaveType?.paid === false ? null : await this.currentBalance(tx, orgId, application.employeeProfileId, application.leaveTypeId, application.startDate);
         if (application.leaveType?.paid !== false && !balance) throw new NotFoundException('No leave balance found for the requested leave period');
-        if (balance) await tx.leaveBalance.update({ where: { id: balance.id }, data: { pendingDays: { decrement: days }, availableDays: { increment: days } } });
+        if (balance) {
+          const confirmedAvailable = application.leavePolicy
+            ? await this.currentCalculatedAvailable(tx, orgId, balance, application.leavePolicy, application.employeeProfile)
+            : Number(balance.availableDays) + days;
+          const released = await tx.leaveBalance.updateMany({ where: { id: balance.id, organizationId: orgId, pendingDays: { gte: days } }, data: { pendingDays: { decrement: days }, ...(Number.isFinite(confirmedAvailable) ? { availableDays: confirmedAvailable } : {}) } });
+          if (released.count !== 1) throw new ConflictException('Pending leave reservation changed concurrently. Refresh and reconcile before retrying.');
+        }
 
         if (balance) await tx.leaveBalanceLedger.create({
           data: {
@@ -1168,7 +1237,7 @@ export class LeaveService {
             leaveApplicationId: id,
             transactionType: LeaveTransactionType.USAGE_RELEASE,
             days: -days,
-            balanceAfter: Number(balance.availableDays) + days,
+            balanceAfter: application.leavePolicy ? await this.currentCalculatedAvailable(tx, orgId, { ...balance, pendingDays: Number(balance.pendingDays) - days }, application.leavePolicy, application.employeeProfile) : Number(balance.availableDays) + days,
             reason: `Release for rejected leave application ${id}`,
             createdById: user.sub,
           },
@@ -1179,11 +1248,12 @@ export class LeaveService {
           include: { leaveType: true, employeeProfile: { include: { user: true } }, approvals: { orderBy: { level: 'asc' } } },
         });
         return updated;
-      });
+      }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
     } catch (error) {
       if (error instanceof BadRequestException || error instanceof NotFoundException || error instanceof ForbiddenException || error instanceof ConflictException) {
         throw error;
       }
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2034') throw new ConflictException('Leave review changed concurrently. Refresh the application and balance before retrying.');
       throw new BadRequestException(error instanceof Error ? error.message : 'Failed to reject leave application');
     }
 
@@ -1200,7 +1270,7 @@ export class LeaveService {
     const result = await this.prisma.$transaction(async (tx: any) => {
       const application = await tx.leaveApplication.findFirst({
         where: { id, organizationId: orgId },
-        include: { employeeProfile: true, leaveType: { select: { paid: true } } },
+        include: { employeeProfile: { select: { userId: true, hireDate: true, profileDetails: { select: { exitDate: true } } } }, leaveType: { select: { paid: true } }, leavePolicy: true },
       });
       if (!application) throw new NotFoundException('Leave application not found');
       if (application.status === LeaveStatus.CANCELLED) throw new ConflictException('Leave application already cancelled');
@@ -1219,11 +1289,11 @@ export class LeaveService {
       if (application.status === LeaveStatus.PENDING && application.leaveType?.paid !== false) {
         const balance = await this.currentBalance(tx, orgId, application.employeeProfileId, application.leaveTypeId, application.startDate);
         if (!balance) throw new NotFoundException('No leave balance found for the requested leave period');
-
-        await tx.leaveBalance.update({
-          where: { id: balance.id },
-          data: { pendingDays: { decrement: days }, availableDays: { increment: days } },
-        });
+        const confirmedAvailable = application.leavePolicy
+          ? await this.currentCalculatedAvailable(tx, orgId, balance, application.leavePolicy, application.employeeProfile)
+          : Number(balance.availableDays) + days;
+        const released = await tx.leaveBalance.updateMany({ where: { id: balance.id, organizationId: orgId, pendingDays: { gte: days } }, data: { pendingDays: { decrement: days }, ...(Number.isFinite(confirmedAvailable) ? { availableDays: confirmedAvailable } : {}) } });
+        if (released.count !== 1) throw new ConflictException('Pending leave reservation changed concurrently. Refresh and retry.');
 
         await tx.leaveBalanceLedger.create({
           data: {
@@ -1234,7 +1304,7 @@ export class LeaveService {
             leaveApplicationId: id,
             transactionType: LeaveTransactionType.USAGE_RELEASE,
             days: -days,
-            balanceAfter: Number(balance.availableDays) + days,
+            balanceAfter: Number.isFinite(confirmedAvailable) ? confirmedAvailable : Number(balance.availableDays),
             reason: reason ?? `Cancellation of leave application ${id}`,
             createdById: user.sub,
           },
@@ -1270,6 +1340,15 @@ export class LeaveService {
         const updatedBalance = await tx.leaveBalance.updateMany({ where: { id: balance.id, organizationId: orgId, usedDays: { gte: days }, carryForwardConsumedDays: { gte: carryDays } }, data: { usedDays: { decrement: days }, carryForwardConsumedDays: { decrement: carryDays }, availableDays: { increment: availableRestoration } } });
         if (updatedBalance.count !== 1) throw new ConflictException('Leave balance changed concurrently or consumption history does not match. Refresh and reconcile before retrying.');
 
+        let balanceAfter = Number(balance.availableDays) + availableRestoration;
+        if (application.leavePolicy) {
+          const refreshedBalance = await tx.leaveBalance.findFirst({ where: { id: balance.id, organizationId: orgId } });
+          if (!refreshedBalance) throw new ConflictException('Leave balance changed while restoring approved leave. Reconcile before retrying.');
+          balanceAfter = await this.currentCalculatedAvailable(tx, orgId, refreshedBalance, application.leavePolicy, application.employeeProfile);
+          const normalized = await tx.leaveBalance.updateMany({ where: { id: balance.id, organizationId: orgId, usedDays: refreshedBalance.usedDays, pendingDays: refreshedBalance.pendingDays }, data: { availableDays: balanceAfter } });
+          if (normalized.count !== 1) throw new ConflictException('Leave balance changed while restoring approved leave. Refresh and retry.');
+        }
+
         await tx.leaveBalanceLedger.create({
           data: {
             organizationId: orgId,
@@ -1279,7 +1358,7 @@ export class LeaveService {
             leaveApplicationId: id,
             transactionType: LeaveTransactionType.USAGE_RELEASE,
             days: -days,
-            balanceAfter: Number(balance.availableDays) + availableRestoration,
+            balanceAfter,
             reason: reason ?? `Cancellation of approved leave application ${id}`,
             createdById: user.sub,
           },
@@ -1297,6 +1376,9 @@ export class LeaveService {
         include: { leaveType: true, employeeProfile: { include: { user: true } }, approvals: { orderBy: { level: 'asc' } } },
       });
       return updated;
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable }).catch((error) => {
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2034') throw new ConflictException('Leave cancellation changed concurrently. Refresh the application and balance before retrying.');
+      throw error;
     });
 
     return result;

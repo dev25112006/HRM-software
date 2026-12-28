@@ -8,8 +8,10 @@ export type DailyAttendanceInput = {
   holiday: boolean;
   employee: { id: string; hireDate: Date; exitDate: Date | null; employmentStatus?: string; employeeId?: string; userId?: string; firstName?: string; lastName?: string; designationName?: string | null; departmentId: string | null; departmentName?: string; branchId: string | null };
   workdays: number[];
+  scheduleConfigured?: boolean;
   attendance: { status: AttendanceStatus; checkInAt: Date | null; checkOutAt: Date | null; lateMinutes: number; breaks: Array<{ startedAt: Date; endedAt: Date | null }> } | null;
   approvedLeave: boolean;
+  sources?: { attendanceRecordId?: string; attendanceSource?: string; correctionReason?: string | null; correctedById?: string | null; shiftId?: string | null; shiftAssignmentId?: string; shiftAssignmentIds?: string[]; leaveApplicationIds?: string[]; holidayIds?: string[]; issueType?: string; scheduleSource?: 'attendance-shift' | 'employee-shift-assignment' | 'organization-policy' | 'unconfigured'; workdays?: number[] };
   approvedLeavePaid?: boolean;
   approvedLeaveHalfDay?: boolean;
   approvedLeaveDays?: number;
@@ -33,12 +35,14 @@ export type DailyAttendanceClassification = {
   productiveMinutes: number | null;
   invalidRecord: boolean;
   attendanceDuringApprovedLeave: boolean;
+  sourceDetails: NonNullable<DailyAttendanceInput['sources']>;
+  scheduledWorkday: boolean;
   approvedLeavePaid?: boolean;
   approvedLeaveHalfDay?: boolean;
   approvedLeaveDays?: number;
 };
 
-/** Precedence: eligibility -> schedule/holiday -> future -> approved leave -> attendance validity -> absent. */
+/** Precedence: eligibility -> source/schedule validity -> policy-counted approved leave -> holiday/weekly-off -> future -> attendance -> absent. */
 export function classifyDailyAttendance(input: DailyAttendanceInput): DailyAttendanceClassification {
   const { employee, date, workdays, attendance } = input;
   const utcDate = new Date(`${date}T00:00:00.000Z`);
@@ -46,11 +50,14 @@ export function classifyDailyAttendance(input: DailyAttendanceInput): DailyAtten
   const eligible = employee.hireDate.getTime() <= utcDate.getTime()
     && (!employee.exitDate || employee.exitDate.getTime() >= utcDate.getTime())
     && (!terminal.has(employee.employmentStatus ?? '') || Boolean(employee.exitDate && employee.exitDate.getTime() >= utcDate.getTime()));
-  const base = { employeeProfileId: employee.id, departmentId: employee.departmentId, departmentName: employee.departmentName, employeeId: employee.employeeId, userId: employee.userId, firstName: employee.firstName, lastName: employee.lastName, designationName: employee.designationName, checkInAt: attendance?.checkInAt ?? null, checkOutAt: attendance?.checkOutAt ?? null, lateMinutes: attendance?.lateMinutes ?? 0, eligible, productiveMinutes: null, invalidRecord: false, attendanceDuringApprovedLeave: Boolean(input.approvedLeave && (attendance?.checkInAt || attendance?.checkOutAt)), ...(input.approvedLeave ? { approvedLeavePaid: input.approvedLeavePaid ?? true, approvedLeaveHalfDay: input.approvedLeaveHalfDay ?? false, approvedLeaveDays: input.approvedLeaveDays ?? (input.approvedLeaveHalfDay ? 0.5 : 1) } : {}) };
+  const scheduledWorkday = workdays.includes(utcDate.getUTCDay());
+  const base = { employeeProfileId: employee.id, departmentId: employee.departmentId, departmentName: employee.departmentName, employeeId: employee.employeeId, userId: employee.userId, firstName: employee.firstName, lastName: employee.lastName, designationName: employee.designationName, checkInAt: attendance?.checkInAt ?? null, checkOutAt: attendance?.checkOutAt ?? null, lateMinutes: attendance?.lateMinutes ?? 0, eligible, productiveMinutes: null, invalidRecord: false, attendanceDuringApprovedLeave: Boolean(input.approvedLeave && (attendance?.checkInAt || attendance?.checkOutAt)), sourceDetails: input.sources ?? {}, scheduledWorkday, ...(input.approvedLeave ? { approvedLeavePaid: input.approvedLeavePaid ?? true, approvedLeaveHalfDay: input.approvedLeaveHalfDay ?? false, approvedLeaveDays: input.approvedLeaveDays ?? (input.approvedLeaveHalfDay ? 0.5 : 1) } : {}) };
   if (!eligible) return { ...base, status: 'NOT_SCHEDULED' };
-  if (input.holiday || !workdays.includes(utcDate.getUTCDay())) return { ...base, eligible: false, status: 'NOT_SCHEDULED' };
-  if (input.future) return { ...base, status: 'FUTURE' };
+  if (input.sources?.issueType) return { ...base, status: 'INCOMPLETE', invalidRecord: true };
   if (input.approvedLeave) return { ...base, status: 'APPROVED_LEAVE' };
+  if (input.scheduleConfigured === false) return { ...base, status: 'INCOMPLETE', invalidRecord: true };
+  if (input.holiday || !scheduledWorkday) return { ...base, eligible: false, status: 'NOT_SCHEDULED' };
+  if (input.future) return { ...base, status: 'FUTURE' };
   if (!attendance) return { ...base, status: 'ABSENT' };
   if (attendance.lateMinutes < 0 || (attendance.status === AttendanceStatus.ABSENT && attendance.checkInAt && attendance.checkOutAt)) return { ...base, status: 'INCOMPLETE', invalidRecord: true };
   if (!attendance.checkInAt || !attendance.checkOutAt) return { ...base, status: 'INCOMPLETE' };

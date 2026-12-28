@@ -73,6 +73,7 @@ export interface AttendanceRangeSummary {
     incomplete: number; notScheduled: number; future: number; totalProductiveMinutes: number;
     unpaidLeaveDays: number; halfDayLeaveCount: number;
   };
+  days?: Array<{ date: string; summary: AttendanceSummary; classifications: Array<{ employeeProfileId: string; employeeId?: string; status: string; eligible: boolean; invalidRecord: boolean; scheduledWorkday: boolean; sourceDetails: { attendanceRecordId?: string; attendanceSource?: string; correctionReason?: string | null; correctedById?: string | null; shiftId?: string | null; shiftAssignmentId?: string; shiftAssignmentIds?: string[]; leaveApplicationIds?: string[]; holidayIds?: string[]; issueType?: string; scheduleSource?: string; workdays?: number[] }; approvedLeavePaid?: boolean; approvedLeaveDays?: number }> }>;
 }
 
 export interface AdminAttendanceEmployee {

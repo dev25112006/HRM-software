@@ -38,6 +38,8 @@ import { EmailService } from '../email/email.service';
 import { dateOnlyInTimeZone, payrollEmployeeDateWindow, payrollPeriodIsProjected, payrollWindowDateKeys } from './payroll-attendance-window';
 import { calculateStatutoryDeductions, selectStatutoryRuleVersion, statutoryRuleFingerprint, StatutoryRuleError, type StatutoryRuleVersion, type StatutoryScheme } from './statutory-rule-engine';
 import { classifyDailyAttendance } from '../attendance/attendance-summary';
+import { AttendanceReconciliationEngine } from '../attendance/attendance-reconciliation';
+import { countLeaveDays, type LeavePolicyRules } from '../leave/leave-policy-calculation';
 import { CreateStatutoryRuleVersionDto, ExpireStatutoryRuleVersionDto, UpdateStatutoryRuleVersionDto } from './dto/statutory-rule-version.dto';
 
 type Tx = Prisma.TransactionClient;
@@ -102,7 +104,7 @@ function roundMoney(value: Prisma.Decimal): Prisma.Decimal {
 @Injectable()
 export class PayrollService {
   private readonly logger = new Logger(PayrollService.name);
-  constructor(private readonly prisma: PrismaService, @Optional() private readonly documentStorage?: DocumentStorage, @Optional() private readonly notifications?: NotificationsService, @Optional() private readonly organizationBranding?: OrganizationBrandingService, @Optional() private readonly email?: EmailService) {}
+  constructor(private readonly prisma: PrismaService, @Optional() private readonly documentStorage?: DocumentStorage, @Optional() private readonly notifications?: NotificationsService, @Optional() private readonly organizationBranding?: OrganizationBrandingService, @Optional() private readonly email?: EmailService, @Optional() private readonly attendanceReconciliation?: AttendanceReconciliationEngine) {}
 
   private getOrgId(user: JwtPayload): string {
     if (!user.orgId) throw new ForbiddenException('No organization context');
@@ -932,10 +934,12 @@ export class PayrollService {
         if (employees.length !== requested.size) throw new NotFoundException('One or more selected employees were not found in this organization');
       }
       const [holidays, shiftAssignments] = await Promise.all([
-        tx.organizationHoliday.findMany({ where: { organizationId, status: 'ACTIVE', date: { gte: period.startDate, lte: period.endDate } }, select: { date: true, paid: true, branchId: true, departmentId: true } }),
-        tx.employeeShiftAssignment.findMany({ where: { organizationId, effectiveFrom: { lte: period.endDate }, OR: [{ effectiveTo: null }, { effectiveTo: { gte: period.startDate } }] }, select: { employeeProfileId: true, effectiveFrom: true, effectiveTo: true, shift: { select: { workdays: true } } } }),
+        tx.organizationHoliday.findMany({ where: { organizationId, status: 'ACTIVE', date: { gte: period.startDate, lte: period.endDate } }, select: { id: true, date: true, paid: true, branchId: true, departmentId: true } }),
+        tx.employeeShiftAssignment.findMany({ where: { organizationId, effectiveFrom: { lte: period.endDate }, OR: [{ effectiveTo: null }, { effectiveTo: { gte: period.startDate } }] }, select: { id: true, employeeProfileId: true, departmentId: true, effectiveFrom: true, effectiveTo: true, shift: { select: { id: true, workdays: true } } } }),
       ]);
-      const configuredWorkdays = Array.isArray(attendancePolicy.workdays) && attendancePolicy.workdays.every((day) => Number.isInteger(day) && day >= 0 && day <= 6) ? attendancePolicy.workdays as number[] : [1, 2, 3, 4, 5];
+      const configuredDaysValue = Array.isArray(attendancePolicy.workdays) ? attendancePolicy.workdays : organizationSettingsJson.workingDays;
+      const configuredWorkdays = Array.isArray(configuredDaysValue) && configuredDaysValue.every((day) => Number.isInteger(day) && day >= 0 && day <= 6) ? [...new Set(configuredDaysValue as number[])] : [];
+      const hasConfiguredWorkdays = configuredWorkdays.length > 0;
       const statutoryProfile = await tx.organizationPayrollStatutoryProfile.findUnique({ where: { organizationId }, select: { state: true, taxYear: true, pfApplicable: true, pfApplicabilityStatus: true, pfApplicabilityReason: true, esiApplicable: true, esiApplicabilityStatus: true, esiApplicabilityReason: true, professionTaxApplicable: true, professionTaxApplicabilityStatus: true, professionTaxApplicabilityReason: true, tdsApplicable: true, tdsApplicabilityStatus: true, tdsApplicabilityReason: true } });
       const statutoryConfigurationIssues: Array<{ code: string; message: string }> = [];
       const selectedStatutoryRules: Partial<Record<StatutoryScheme, StatutoryRuleVersion>> = {};
@@ -1012,15 +1016,26 @@ export class PayrollService {
         }
         const employeeHolidays = holidays
           .filter((holiday) => (!holiday.branchId || holiday.branchId === employee.branchId) && (!holiday.departmentId || holiday.departmentId === employee.departmentId))
-          .map((holiday) => ({ date: holiday.date.toISOString().slice(0, 10), paid: holiday.paid }));
+          .map((holiday) => ({ id: holiday.id, date: holiday.date.toISOString().slice(0, 10), paid: holiday.paid }));
         const paidHolidayDates = new Set(employeeHolidays.filter((holiday) => holiday.paid).map((holiday) => holiday.date));
         const unpaidHolidayDates = new Set(employeeHolidays.filter((holiday) => !holiday.paid && !paidHolidayDates.has(holiday.date)).map((holiday) => holiday.date));
-        const employeeShifts = shiftAssignments.filter((item) => item.employeeProfileId === employee.id).sort((left, right) => right.effectiveFrom.getTime() - left.effectiveFrom.getTime());
-        const isWorkday = (date: Date) => {
-          const timestamp = date.getTime(); const assigned = employeeShifts.find((item) => item.effectiveFrom.getTime() <= timestamp && (!item.effectiveTo || item.effectiveTo.getTime() >= timestamp));
-          const workdays = assigned?.shift.workdays ?? configuredWorkdays;
-          return workdays.includes(date.getUTCDay());
+        const employeeShifts = shiftAssignments.filter((item) => item.employeeProfileId === employee.id || (!item.employeeProfileId && item.departmentId === employee.departmentId)).sort((left, right) => right.effectiveFrom.getTime() - left.effectiveFrom.getTime());
+        const shiftAssignmentForDate = (date: Date) => {
+          const timestamp = date.getTime();
+          const effective = employeeShifts.filter((item) => item.effectiveFrom.getTime() <= timestamp && (!item.effectiveTo || item.effectiveTo.getTime() >= timestamp));
+          const individual = effective.filter((item) => item.employeeProfileId === employee.id);
+          const department = effective.filter((item) => !item.employeeProfileId && item.departmentId === employee.departmentId);
+          if (individual.length > 1 || department.length > 1) throw new ConflictException(`Employee ${employee.employeeId} has overlapping shift assignments on ${date.toISOString().slice(0, 10)}; reconcile the schedule before payroll.`);
+          return individual[0] ?? department[0];
         };
+        const workdaysForDate = (date: Date): number[] | null => {
+          const assigned = shiftAssignmentForDate(date);
+          if (assigned?.shift.workdays.length) return assigned.shift.workdays;
+          return hasConfiguredWorkdays ? configuredWorkdays : null;
+        };
+        const unconfiguredScheduleDate = [...eligibleDateKeys].find((key) => workdaysForDate(dateOnly(key)) === null);
+        if (unconfiguredScheduleDate) throw new ConflictException(`Employee ${employee.employeeId} has no configured workdays or effective shift schedule on ${unconfiguredScheduleDate}. Configure the organization workdays or assign a shift before payroll.`);
+        const isWorkday = (date: Date) => workdaysForDate(date)?.includes(date.getUTCDay()) ?? false;
         const assignments = await tx.employeeSalaryAssignment.findMany({
           where: {
             organizationId,
@@ -1051,7 +1066,7 @@ export class PayrollService {
         const attendance = employeeWindow.requiredAttendanceStart && employeeWindow.requiredAttendanceEnd
           ? await tx.attendanceRecord.findMany({
             where: { organizationId, employeeProfileId: employee.id, date: { gte: employeeWindow.requiredAttendanceStart, lte: employeeWindow.requiredAttendanceEnd } },
-            select: { date: true, status: true, lateMinutes: true, shiftId: true, checkInAt: true, checkOutAt: true, breaks: { select: { startedAt: true, endedAt: true } } },
+            select: { id: true, date: true, status: true, lateMinutes: true, source: true, correctionReason: true, correctedById: true, shiftId: true, shift: { select: { workdays: true } }, checkInAt: true, checkOutAt: true, breaks: { select: { startedAt: true, endedAt: true } } },
           }) : [];
         const approvedOvertime = await tx.overtimeRequest.findMany({
           where: { organizationId, employeeProfileId: employee.id, status: 'APPROVED', date: { gte: period.startDate, lte: period.endDate } },
@@ -1065,20 +1080,42 @@ export class PayrollService {
             startDate: { lte: period.endDate },
             endDate: { gte: period.startDate },
           },
-          select: { startDate: true, endDate: true, halfDayPeriod: true, daysRequested: true, leaveType: { select: { paid: true } } },
+          select: { id: true, startDate: true, endDate: true, halfDayPeriod: true, daysRequested: true, leavePolicyId: true, leavePolicy: { select: { dayCountingMode: true, countWeekends: true, countWeeklyOffs: true, countHolidays: true, weeklyOffDays: true, partialDayAllowed: true } }, leaveType: { select: { paid: true } } },
         });
-        const unpaidLeaves = approvedLeaves.filter((leave) => !leave.leaveType.paid);
-        const paidLeaveDates = new Set<string>();
-        for (const leave of approvedLeaves.filter((item) => item.leaveType.paid)) {
-          const start = new Date(Math.max(leave.startDate.getTime(), period.startDate.getTime())); const end = new Date(Math.min(leave.endDate.getTime(), period.endDate.getTime()));
-          if (leave.daysRequested.equals(0.5)) paidLeaveDates.add(start.toISOString().slice(0, 10));
-          else for (let day = start; day <= end; day = new Date(day.getTime() + 86_400_000)) paidLeaveDates.add(day.toISOString().slice(0, 10));
+        const leaveDayByDate = new Map<string, { applicationId: string; paid: boolean; days: number }>();
+        if (approvedLeaves.length) {
+          const leaveStart = new Date(Math.min(...approvedLeaves.map((leave) => leave.startDate.getTime())));
+          const leaveEnd = new Date(Math.max(...approvedLeaves.map((leave) => leave.endDate.getTime())));
+          const leaveHolidayRows = await tx.organizationHoliday.findMany({ where: { organizationId, status: 'ACTIVE', date: { gte: leaveStart, lte: leaveEnd } }, select: { date: true, departmentId: true, branchId: true } });
+          const leaveHolidayDates = new Set(leaveHolidayRows.filter((holiday) => (!holiday.departmentId || holiday.departmentId === employee.departmentId) && (!holiday.branchId || holiday.branchId === employee.branchId)).map((holiday) => holiday.date.toISOString().slice(0, 10)));
+          for (const leave of approvedLeaves) {
+            if (!leave.leavePolicyId || !leave.leavePolicy) throw new ConflictException(`Approved leave ${leave.id} has no recorded policy version; payroll cannot infer the dates consumed.`);
+            const policy = leave.leavePolicy as LeavePolicyRules;
+            const halfDay = leave.halfDayPeriod !== 'FULL_DAY';
+            if (halfDay && leave.startDate.toISOString().slice(0, 10) !== leave.endDate.toISOString().slice(0, 10)) throw new ConflictException(`Approved half-day leave ${leave.id} spans multiple dates; reconcile the leave source before payroll.`);
+            let calculatedDays: number;
+            try { calculatedDays = countLeaveDays(leave.startDate, leave.endDate, policy, leaveHolidayDates, halfDay); }
+            catch { throw new ConflictException(`Approved leave ${leave.id} has invalid day-counting policy data; payroll is blocked until the leave record is reviewed.`); }
+            if (Math.abs(calculatedDays - Number(leave.daysRequested)) > 0.001) throw new ConflictException(`Approved leave ${leave.id} requests ${Number(leave.daysRequested).toFixed(2)} days but its recorded policy calculates ${calculatedDays.toFixed(2)} days; reconcile the leave source before payroll.`);
+            const leaveStartInPeriod = new Date(Math.max(leave.startDate.getTime(), period.startDate.getTime()));
+            const leaveEndInPeriod = new Date(Math.min(leave.endDate.getTime(), period.endDate.getTime()));
+            for (let day = leaveStartInPeriod; day <= leaveEndInPeriod; day = new Date(day.getTime() + 86_400_000)) {
+              const key = day.toISOString().slice(0, 10);
+              const dayCount = halfDay
+                ? day.getTime() === leave.startDate.getTime() ? countLeaveDays(day, day, policy, leaveHolidayDates, true) : 0
+                : countLeaveDays(day, day, policy, leaveHolidayDates, false);
+              if (dayCount <= 0) continue;
+              if (leaveDayByDate.has(key)) throw new ConflictException(`Approved leave applications overlap for employee ${employee.employeeId} on ${key}; reconcile the leave source before payroll.`);
+              leaveDayByDate.set(key, { applicationId: leave.id, paid: leave.leaveType.paid, days: dayCount });
+            }
+          }
         }
+        const paidLeaveDates = new Set([...leaveDayByDate].filter(([, leave]) => leave.paid).map(([key]) => key));
 
         const attendanceRecordsByDate = new Map<string, typeof attendance[number]>();
         for (const record of attendance) {
           const key = record.date.toISOString().slice(0, 10);
-          if (employee.hireDate instanceof Date && attendanceRecordsByDate.has(key)) {
+          if (attendanceRecordsByDate.has(key)) {
             throw new ConflictException(`Employee ${employee.employeeId} has duplicate attendance records on ${key}; reconcile the source records before payroll.`);
           }
           attendanceRecordsByDate.set(key, record);
@@ -1086,8 +1123,12 @@ export class PayrollService {
         const classifyPayrollDay = (key: string) => {
           const date = dateOnly(key);
           const leave = approvedLeaves.find((item) => item.startDate <= date && item.endDate >= date);
-          const halfDayLeave = Boolean(leave && leave.halfDayPeriod !== 'FULL_DAY');
-          return classifyDailyAttendance({
+          const leaveDay = leaveDayByDate.get(key);
+          const halfDayLeave = Boolean(leaveDay && leaveDay.days < 1);
+          const attendanceRecord = attendanceRecordsByDate.get(key);
+          const assignedWorkdays = workdaysForDate(date);
+          const workdays = attendanceRecord?.shift?.workdays?.length ? attendanceRecord.shift.workdays : assignedWorkdays ?? [];
+          const classificationInput = {
             date: key,
             future: key > asOfDate.toISOString().slice(0, 10),
             holiday: employeeHolidays.some((item) => item.date === key),
@@ -1100,13 +1141,16 @@ export class PayrollService {
               departmentId: employee.departmentId,
               branchId: employee.branchId,
             },
-            workdays: employeeShifts.find((item) => item.effectiveFrom <= date && (!item.effectiveTo || item.effectiveTo >= date))?.shift.workdays ?? configuredWorkdays,
-            attendance: (() => { const record = attendanceRecordsByDate.get(key); return record ? { ...record, breaks: record.breaks ?? [] } : null; })(),
-            approvedLeave: Boolean(leave),
-            approvedLeavePaid: leave?.leaveType.paid,
+            workdays,
+            scheduleConfigured: workdays.length > 0,
+            attendance: attendanceRecord ? { ...attendanceRecord, breaks: attendanceRecord.breaks ?? [] } : null,
+            approvedLeave: Boolean(leaveDay),
+            approvedLeavePaid: leaveDay?.paid,
             approvedLeaveHalfDay: halfDayLeave,
-            approvedLeaveDays: halfDayLeave ? 0.5 : 1,
-          });
+            approvedLeaveDays: leaveDay?.days ?? 0,
+            sources: { ...(attendanceRecord ? { attendanceRecordId: attendanceRecord.id, attendanceSource: attendanceRecord.source, correctionReason: attendanceRecord.correctionReason, correctedById: attendanceRecord.correctedById, shiftId: attendanceRecord.shiftId } : {}), ...(leaveDay ? { leaveApplicationIds: [leaveDay.applicationId] } : {}) },
+          };
+          return this.attendanceReconciliation?.classifyDay(classificationInput) ?? classifyDailyAttendance(classificationInput);
         };
         const deductionByDate = new Map<string, number>();
         const unpaidLeaveDeductionByDate = new Map<string, number>();
@@ -1124,34 +1168,23 @@ export class PayrollService {
           const date = dateOnly(dayKey);
           if (eligibleDateKeys.has(dayKey) && isWorkday(date) && !paidHolidayDates.has(dayKey) && !paidLeaveDates.has(dayKey)) setDayDeduction(date, 1);
         }
-        for (const leave of unpaidLeaves) {
-          const start = new Date(Math.max(leave.startDate.getTime(), period.startDate.getTime()));
-          const end = new Date(Math.min(leave.endDate.getTime(), period.endDate.getTime()));
-          if (leave.daysRequested.lessThanOrEqualTo(0)) continue;
-          if (leave.daysRequested.equals(0.5)) {
-            const key = start.toISOString().slice(0, 10);
-            if (!eligibleDateKeys.has(key) || !isWorkday(start) || paidHolidayDates.has(key) || unpaidHolidayDates.has(key)) continue;
-            setLeaveDeduction(start, 0.5);
-            continue;
-          }
-          for (let day = start; day <= end; day = new Date(day.getTime() + 86_400_000)) {
-            const key = day.toISOString().slice(0, 10);
-            if (!eligibleDateKeys.has(key) || !isWorkday(day) || paidHolidayDates.has(key) || unpaidHolidayDates.has(key)) continue;
-            setLeaveDeduction(day, 1);
-          }
+        for (const [key, leave] of leaveDayByDate) {
+          const date = dateOnly(key);
+          if (leave.paid || !eligibleDateKeys.has(key) || !isWorkday(date) || paidHolidayDates.has(key) || unpaidHolidayDates.has(key)) continue;
+          setLeaveDeduction(date, leave.days);
         }
         if (applyAttendanceDeductions && employee.hireDate instanceof Date) for (const key of eligibleDateKeys) {
           const classification = classifyPayrollDay(key);
           if (classification.status !== 'ABSENT' && classification.status !== 'HALF_DAY') continue;
           const date = dateOnly(key);
-          if (!isWorkday(date) || paidHolidayDates.has(key) || unpaidHolidayDates.has(key) || paidLeaveDates.has(key)) continue;
+          if (!isWorkday(date) || paidHolidayDates.has(key) || unpaidHolidayDates.has(key) || leaveDayByDate.has(key)) continue;
           const amount = classification.status === 'ABSENT' ? 1 : 0.5;
           attendanceDeductionByDate.set(key, Math.max(attendanceDeductionByDate.get(key) ?? 0, amount));
           setDayDeduction(date, amount);
         }
         else if (applyAttendanceDeductions) for (const record of attendance) {
           const key = record.date.toISOString().slice(0, 10);
-          if ((record.status === 'ABSENT' || record.status === 'HALF_DAY') && eligibleDateKeys.has(key) && isWorkday(record.date) && !paidHolidayDates.has(key) && !unpaidHolidayDates.has(key) && !paidLeaveDates.has(key)) {
+          if ((record.status === 'ABSENT' || record.status === 'HALF_DAY') && eligibleDateKeys.has(key) && isWorkday(record.date) && !paidHolidayDates.has(key) && !unpaidHolidayDates.has(key) && !leaveDayByDate.has(key)) {
             const amount = record.status === 'ABSENT' ? 1 : 0.5;
             attendanceDeductionByDate.set(key, Math.max(attendanceDeductionByDate.get(key) ?? 0, amount));
             setDayDeduction(record.date, amount);
@@ -1163,7 +1196,7 @@ export class PayrollService {
         if (employeeHireDate instanceof Date) {
           for (const key of payrollWindowDateKeys(employeeWindow.requiredAttendanceStart, employeeWindow.requiredAttendanceEnd)) {
             const day = dateOnly(key);
-            if (!eligibleDateKeys.has(key) || !isWorkday(day) || paidHolidayDates.has(key) || unpaidHolidayDates.has(key) || paidLeaveDates.has(key) || unpaidLeaveDeductionByDate.has(key)) continue;
+            if (!eligibleDateKeys.has(key) || !isWorkday(day) || paidHolidayDates.has(key) || unpaidHolidayDates.has(key) || leaveDayByDate.has(key) || unpaidLeaveDeductionByDate.has(key)) continue;
             const classification = classifyPayrollDay(key);
             if (classification.status === 'ABSENT' || classification.status === 'INCOMPLETE' || classification.invalidRecord) attendanceIssues.push({ date: key, reason: 'MISSING_ATTENDANCE' });
           }
@@ -1269,6 +1302,28 @@ export class PayrollService {
         if (netPay.isNegative()) {
           throw new BadRequestException(`Configured deductions exceed gross earnings for employee ${employee.employeeId}`);
         }
+        const attendanceReconciliation = [...eligibleDateKeys].sort().map((key) => {
+          const date = dateOnly(key);
+          const classification = classifyPayrollDay(key);
+          const attendanceRecord = attendanceRecordsByDate.get(key);
+          const leave = leaveDayByDate.get(key);
+          const assignment = shiftAssignmentForDate(date);
+          const holidayRows = employeeHolidays.filter((item) => item.date === key);
+          return {
+            date: key,
+            classification: classification.status,
+            attendanceRecord: attendanceRecord ? { id: attendanceRecord.id, status: attendanceRecord.status, source: attendanceRecord.source, shiftId: attendanceRecord.shiftId, checkInAt: attendanceRecord.checkInAt?.toISOString() ?? null, checkOutAt: attendanceRecord.checkOutAt?.toISOString() ?? null, lateMinutes: attendanceRecord.lateMinutes, correctionReason: attendanceRecord.correctionReason, correctedById: attendanceRecord.correctedById } : null,
+            leaveApplication: leave ? { id: leave.applicationId, paid: leave.paid, countedDays: leave.days } : null,
+            holidayRecords: holidayRows.map((holiday) => ({ id: holiday.id, paid: holiday.paid })),
+            shiftAssignmentId: assignment?.id ?? null,
+            shiftId: assignment?.shift.id ?? attendanceRecord?.shiftId ?? null,
+            scheduleSource: attendanceRecord?.shift?.workdays?.length ? 'attendance-shift' : assignment?.shift.workdays.length ? 'employee-shift-assignment' : hasConfiguredWorkdays ? 'organization-policy' : 'unconfigured',
+            workdays: workdaysForDate(date) ?? [],
+            deductionDays: deductionByDate.get(key) ?? 0,
+            attendanceDeductionDays: attendanceDeductionByDate.get(key) ?? 0,
+            unpaidLeaveDeductionDays: unpaidLeaveDeductionByDate.get(key) ?? 0,
+          };
+        });
         records.push({
           organizationId,
           payrollPeriodId: period.id,
@@ -1287,6 +1342,7 @@ export class PayrollService {
             employmentDates: { first: [...eligibleDateKeys].sort()[0], last: [...eligibleDateKeys].sort().at(-1) },
             attendanceWindow: {
               calculationTimeZone,
+              cutoffDate: asOfDate.toISOString().slice(0, 10),
               requiredStart: employeeWindow.requiredAttendanceStart?.toISOString().slice(0, 10) ?? null,
               requiredEnd: employeeWindow.requiredAttendanceEnd?.toISOString().slice(0, 10) ?? null,
               projectedStart: employeeWindow.projectedStart?.toISOString().slice(0, 10) ?? null,
@@ -1295,6 +1351,11 @@ export class PayrollService {
             },
             unpaidDays: unpaidDaysNumber,
             attendanceIssues,
+            attendanceReconciliation: {
+              engineVersion: 1,
+              payrollCutoffDate: asOfDate.toISOString().slice(0, 10),
+              days: attendanceReconciliation,
+            },
             basePay: basePay.toFixed(2),
             attendanceDeduction: {
               days: attendanceDeductionDays,
@@ -1430,7 +1491,7 @@ export class PayrollService {
         recordCount: records.length,
       });
       return { period: updated, recordCount: records.length };
-    }, { maxWait: 10_000, timeout: 30_000 });
+    }, { maxWait: 10_000, timeout: 30_000, isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
   }
 
   async transitionPayrollPeriod(user: JwtPayload, id: string, next: PeriodTransition) {

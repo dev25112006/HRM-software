@@ -1,3 +1,14 @@
+import { Injectable } from '@nestjs/common';
+import { classifyDailyAttendance, type DailyAttendanceInput, type DailyAttendanceClassification } from './attendance-summary';
+
+/** Shared deterministic day-level calculation used by HR views and payroll snapshots. */
+@Injectable()
+export class AttendanceReconciliationEngine {
+  classifyDay(input: DailyAttendanceInput): DailyAttendanceClassification {
+    return classifyDailyAttendance(input);
+  }
+}
+
 export type AttendanceReconciliationSeverity = 'INFO' | 'WARNING' | 'CRITICAL' | 'MANUAL_REVIEW';
 
 export function attendanceReconciliationSeverity(issueType: string, manualApprovalRequired: boolean): AttendanceReconciliationSeverity {

@@ -17,6 +17,14 @@ type User = Awaited<ReturnType<typeof fetchMe>>;
 type Summary = A.AttendanceSummary;
 type Filters = { from: string; to: string; status: string; search: string; departmentId: string };
 type Report = { totalRecords: number; present: number; absent: number; late: number; earlyDeparture: number; attendancePercent: number; byStatus: { status: string; count: number }[]; trend: { date: string; count: number }[]; history: Array<{ date: string; status: string; lateMinutes: number; checkInAt: string | null; checkOutAt: string | null; employeeProfile: { employeeId: string; designation: { name: string } | null; user: { id: string; firstName: string; lastName: string; avatarUrl: string | null } } }> };
+type ReconciliationReport = {
+  issueCount: number;
+  calculationCount: number;
+  calculationUnavailableReason: string | null;
+  affectedEmployeeReferences: string[];
+  issues: Array<{ employeeReference: string; sourceRecordReferences: string[]; issueType: string; expectedValue: unknown; actualValue: unknown; difference: number | null; reason: string; recommendedCorrection: string; manualApprovalRequired: boolean }>;
+  calculations: Array<{ date: string; employeeReference: string; status: string; scheduledWorkday: boolean; invalidRecord: boolean; sourceDetails: Record<string, unknown>; approvedLeaveDays: number; productiveMinutes: number | null }>;
+};
 
 const dateOnly = (value: Date) => `${value.getFullYear()}-${String(value.getMonth() + 1).padStart(2, '0')}-${String(value.getDate()).padStart(2, '0')}`;
 const monthStart = (value: Date) => `${value.getFullYear()}-${String(value.getMonth() + 1).padStart(2, '0')}-01`;
@@ -71,9 +79,11 @@ function AttendanceTrendGraph({ points, range }: { points: [string, number][]; r
 }
 
 function AdminDashboard({ user, onError }: { user: User; onError: (value: string) => void }) {
+  const canManage = user.permissions.includes('attendance.manage');
   const [month, setMonth] = useState(dateOnly(new Date()).slice(0, 7));
   const [summary, setSummary] = useState<Summary | null>(null);
   const [report, setReport] = useState<Report | null>(null);
+  const [reconciliation, setReconciliation] = useState<ReconciliationReport | null>(null);
   const [records, setRecords] = useState<A.AttendanceRecord[]>([]);
   const [filterDraft, setFilterDraft] = useState<Filters>({ from: monthStart(new Date()), to: dateOnly(new Date()), status: '', search: '', departmentId: '' });
   const [filters, setFilters] = useState(filterDraft);
@@ -93,19 +103,21 @@ function AdminDashboard({ user, onError }: { user: User; onError: (value: string
       const isCurrentMonth = month === dateOnly(today).slice(0, 7);
       const reportEnd = isCurrentMonth ? dateOnly(today) : dateOnly(new Date(end.getFullYear(), end.getMonth() + 1, 0));
       const reportStart = dateOnly(new Date(end.getFullYear(), end.getMonth() - 11, 1));
-      const [daily, aggregate, list] = await Promise.all([
+      const [daily, aggregate, list, diagnostic] = await Promise.all([
         A.fetchAttendanceSummary(isCurrentMonth ? dateOnly(today) : reportEnd),
         getJson<Report>(`/reports/attendance?from=${reportStart}&to=${reportEnd}&page=1&limit=100`),
         A.fetchAttendance({ page, pageSize, dateFrom: filters.from, dateTo: filters.to, status: filters.status, search: filters.search.trim(), departmentId: filters.departmentId }),
+        canManage ? getJson<ReconciliationReport>(`/attendance/admin/reconciliation?dateFrom=${filters.from}&dateTo=${filters.to}`) : Promise.resolve(null),
       ]);
       setSummary(daily);
       setReport(aggregate);
+      setReconciliation(diagnostic);
       setRecords(list.data);
       setPages(list.meta.totalPages);
       setTotal(list.meta.total);
     } catch (cause) { onError(cause instanceof Error ? cause.message : 'Attendance dashboard could not be loaded.'); }
     finally { setLoading(false); }
-  }, [filters, month, onError, page, pageSize]);
+  }, [canManage, filters, month, onError, page, pageSize]);
   useEffect(() => { void load(); }, [load]);
   useEffect(() => { void fetchDepartments().then(setDepartments).catch(() => setDepartments([])); }, []);
 
@@ -172,6 +184,26 @@ function AdminDashboard({ user, onError }: { user: User; onError: (value: string
       {loading ? <div className="space-y-3 p-5" aria-busy="true">{Array.from({ length: 5 }, (_, i) => <div key={i} className="h-10 animate-pulse rounded bg-[#f3f5f7]"/>)}</div> : <div className="overflow-x-auto"><table className="min-w-[900px] w-full border-collapse text-left text-sm"><thead className="bg-[#f1f2f4] text-[12px] font-semibold text-[#101f36]"><tr>{['Employee', 'Date', 'Status', 'Check In', 'Check Out', 'Break', 'Late', 'Production Hours', ...(user.permissions.includes('attendance.manage') ? ['Action'] : [])].map((title) => <th key={title} className="px-4 py-3">{title}</th>)}</tr></thead><tbody>{records.map((record) => { const profile = record.employeeProfile; const name = profile?.user ? `${profile.user.firstName} ${profile.user.lastName}` : profile?.id ?? 'Employee'; return <tr key={record.id} className="border-t border-[#e8eaed] hover:bg-[#fafbfc]"><td className="px-4 py-3"><div className="flex items-center gap-2"><Avatar name={name} size="h-8 w-8"/><span><b className="block text-[#13294b]">{name}</b><small className="text-[#718096]">{profile?.department?.name ?? '—'}</small></span></div></td><td className="px-4 py-3">{dateLabel(record.date)}</td><td className="px-4 py-3"><span className={`rounded px-2 py-1 text-[11px] font-semibold ${record.status === 'PRESENT' ? 'bg-[#d4f5e4] text-[#00a956]' : record.status === 'ABSENT' ? 'bg-[#ffdddd] text-[#dd1515]' : record.status === 'LATE' ? 'bg-[#fff0d3] text-[#dc8b00]' : 'bg-[#e9f2fd] text-[#287dd2]'}`}>• {label(record.status)}</span></td><td className="px-4 py-3">{time(record.checkInAt, timeZone)}</td><td className="px-4 py-3">{time(record.checkOutAt, timeZone)}{record.correctionReason?.startsWith('System-estimated auto-closure') && <small className="block text-amber-700">Estimated departure</small>}</td><td className="px-4 py-3">{record.breaks?.length ? record.breaks.reduce((sum, item) => sum + (item.durationMinutes ?? 0), 0) + ' min' : '—'}</td><td className="px-4 py-3">{record.lateMinutes} min</td><td className="px-4 py-3"><span className="rounded bg-[#d4f5e4] px-2 py-1 text-[11px] font-semibold text-[#00a956]">{duration(record.actualWorkMinutes)}</span></td>{user.permissions.includes('attendance.manage') && <td className="px-4 py-3"><button type="button" onClick={async () => { const reason = window.prompt('Reason for attendance correction (required):'); if (!reason || reason.trim().length < 3) return; try { await A.updateAttendance(record.id, { reason: reason.trim() }); await load(); } catch (cause) { onError(cause instanceof Error ? cause.message : 'Attendance correction failed.'); } }} className="rounded border px-2 py-1 text-xs">Correct</button></td>}</tr>})}</tbody></table>{records.length === 0 && <p className="p-8 text-center text-sm text-[#718096]">No attendance records match the selected filters.</p>}</div>}
       <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#e8eaed] px-5 py-3 text-xs text-[#63748a]"><label className="flex items-center gap-2">Rows per page<select value={pageSize} onChange={(event) => { setPageSize(Number(event.target.value)); setPage(1); }} className="h-8 rounded border bg-white px-2"><option value={10}>10</option><option value={25}>25</option><option value={50}>50</option></select></label><span>Page {page} of {pages}</span><div className="flex gap-2"><button onClick={() => setPage((value) => Math.max(1, value - 1))} disabled={page <= 1} className="rounded border p-2 disabled:opacity-40"><ChevronLeft className="h-4 w-4"/></button><button onClick={() => setPage((value) => Math.min(pages, value + 1))} disabled={page >= pages} className="rounded border p-2 disabled:opacity-40"><ChevronRight className="h-4 w-4"/></button></div></div>
     </Section>
+    {canManage && <Section title="Read-only reconciliation" action={<span className="text-xs text-[#5d6f82]">{filters.from} to {filters.to}</span>}>
+      <div className="space-y-3 p-5 text-sm">
+        {reconciliation?.calculationUnavailableReason && <p role="alert" className="rounded border border-amber-200 bg-amber-50 p-3 text-amber-900">Calculations unavailable: {reconciliation.calculationUnavailableReason}</p>}
+        <p>{reconciliation?.issueCount ?? 0} findings · {reconciliation?.calculationCount ?? 0} employee-day calculations · {reconciliation?.affectedEmployeeReferences.length ?? 0} affected employees</p>
+        {reconciliation?.issues.length ? <ul className="max-h-72 space-y-2 overflow-y-auto">{reconciliation.issues.map((issue, index) => <li key={`${issue.issueType}-${issue.sourceRecordReferences.join('-')}-${index}`} className="rounded border border-[#e8eaed] p-3">
+          <p className="font-medium">{issue.employeeReference} · {issue.issueType}{issue.manualApprovalRequired ? ' · manual review required' : ''}</p>
+          <p className="mt-1 text-xs text-[#5d6f82]">{issue.reason}</p>
+          <p className="mt-1 text-xs text-[#5d6f82]">Expected: {JSON.stringify(issue.expectedValue)} · actual: {JSON.stringify(issue.actualValue)}{issue.difference !== null ? ` · difference: ${issue.difference}` : ''}</p>
+          <p className="mt-1 text-xs text-[#5d6f82]">Source records: {issue.sourceRecordReferences.join(', ') || 'none'}</p>
+          <p className="mt-1 text-xs text-[#5d6f82]">Recommended: {issue.recommendedCorrection}</p>
+        </li>)}</ul> : <p className="text-xs text-[#5d6f82]">No source mismatches or review findings for this date range.</p>}
+        {Boolean(reconciliation?.calculations.length) && <details className="rounded border border-[#e8eaed] p-3">
+          <summary className="cursor-pointer font-medium">Source calculation details ({reconciliation?.calculations.length})</summary>
+          <ul className="mt-3 max-h-80 space-y-2 overflow-y-auto text-xs text-[#5d6f82]">{reconciliation?.calculations.map((calculation, index) => <li key={`${calculation.date}-${calculation.employeeReference}-${index}`} className="border-t border-[#e8eaed] pt-2">
+            <b>{calculation.date} · {calculation.employeeReference} · {calculation.status}</b>{calculation.invalidRecord ? ' · invalid source data' : ''} · approved leave {calculation.approvedLeaveDays} day(s) · productive {calculation.productiveMinutes ?? 'unavailable'} min
+            <p>Sources: {JSON.stringify(calculation.sourceDetails)}</p>
+          </li>)}</ul>
+        </details>}
+      </div>
+    </Section>}
   </div>;
 }
 
@@ -180,6 +212,7 @@ function EmployeeDashboard({ user, onError }: { user: User; onError: (value: str
   const [records, setRecords] = useState<A.MyAttendanceRecord[]>([]);
   const [summary, setSummary] = useState<Summary | null>(null);
   const [monthSummary, setMonthSummary] = useState<A.AttendanceRangeSummary['summary'] | null>(null);
+  const [monthDays, setMonthDays] = useState<NonNullable<A.AttendanceRangeSummary['days']>>([]);
   const [loading, setLoading] = useState(true);
   const load = useCallback(async () => {
     setLoading(true);
@@ -194,6 +227,7 @@ function EmployeeDashboard({ user, onError }: { user: User; onError: (value: str
       setRecords(history.data);
       setSummary(todaySummary);
       setMonthSummary(rangeSummary.summary);
+      setMonthDays(rangeSummary.days ?? []);
     } catch (cause) { onError(cause instanceof Error ? cause.message : 'Your attendance could not be loaded.'); }
     finally { setLoading(false); }
   }, [month, onError]);
@@ -218,6 +252,25 @@ function EmployeeDashboard({ user, onError }: { user: User; onError: (value: str
       <section className="overflow-hidden rounded-md border border-[#e5e7eb] bg-white shadow-sm"><div className="flex items-center gap-3 bg-[#202528] px-5 py-4 text-white"><div className="grid h-12 w-12 place-items-center overflow-hidden rounded-full border-2 border-white">{avatar ? <img src={avatar} alt="" className="h-full w-full object-cover"/> : <User className="h-6 w-6"/>}</div><div><p className="font-semibold">{user.firstName} {user.lastName}</p><p className="text-xs text-white/75">{user.organization?.name ?? 'Employee'}</p></div></div><div className="space-y-4 p-5"><div><p className="text-xs text-[#718096]">Email Address</p><p className="mt-1 text-sm text-[#142b4e]">{user.email}</p></div><div><p className="text-xs text-[#718096]">Attendance date</p><p className="mt-1 text-sm text-[#142b4e]">{new Date().toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' })}</p></div><div><p className="text-xs text-[#718096]">Current period</p><p className="mt-1 text-sm text-[#142b4e]">{new Date(`${month}-01T00:00:00`).toLocaleDateString(undefined, { month: 'long', year: 'numeric' })}</p></div></div></section>
       <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-5">{[{ label: 'Present days', value: present, icon: Check, color: '#fb6120' }, { label: 'Late arrivals', value: late, icon: Clock3, color: '#0e5262' }, { label: 'Absent days', value: absent, icon: UserX, color: '#ed1010' }, { label: 'On leave', value: onLeave, icon: Umbrella, color: '#b94ec6' }, { label: 'Average hours', value: `${averageHours.toFixed(1)}h`, icon: Timer, color: '#2388ff' }].map(({ label: title, value, icon: Icon, color }) => <article key={title} className="rounded-md border border-[#e5e7eb] bg-white p-4 shadow-sm"><span className="grid h-9 w-9 place-items-center rounded text-white" style={{ backgroundColor: color }}><Icon className="h-4 w-4"/></span><p className="mt-3 text-xs text-[#6a7b8e]">{title}</p><p className="mt-1 text-2xl font-bold text-[#142b4e]">{value}</p></article>)}</div>
     </div>
+    <Section title="Monthly attendance calculation sources">
+      <div className="max-h-80 space-y-2 overflow-y-auto p-5 text-xs text-[#5d6f82]">
+        {monthDays.length ? monthDays.map((day) => {
+          const classification = day.classifications[0];
+          if (!classification) return null;
+          const sources = classification.sourceDetails;
+          return <article key={day.date} className="rounded border border-[#e8eaed] p-3">
+            <p className="font-medium text-[#142b4e]">{day.date} · {classification.status} · {classification.scheduledWorkday ? 'scheduled workday' : 'not scheduled'}</p>
+            <p>Schedule: {sources.scheduleSource ?? 'unknown'} · workdays {sources.workdays?.join(', ') ?? 'unavailable'}</p>
+            <p className="mt-1">Attendance: {sources.attendanceRecordId ? `${sources.attendanceRecordId} (${sources.attendanceSource ?? 'unknown source'})` : 'no attendance record'}{classification.invalidRecord ? ' · review required' : ''}</p>
+            {sources.correctionReason && <p>Correction reason: {sources.correctionReason}</p>}
+            {sources.shiftAssignmentId && <p>Shift assignment: {sources.shiftAssignmentId}</p>}
+            {sources.leaveApplicationIds?.length ? <p>Approved leave: {sources.leaveApplicationIds.join(', ')} · {Number(classification.approvedLeaveDays ?? 0)} day(s)</p> : null}
+            {sources.holidayIds?.length ? <p>Holiday records: {sources.holidayIds.join(', ')}</p> : null}
+            {sources.issueType && <p>Reconciliation issue: {sources.issueType}</p>}
+          </article>;
+        }) : <p>No employee-day calculations were returned for this month.</p>}
+      </div>
+    </Section>
     <div className="grid gap-5 xl:grid-cols-[minmax(0,1.2fr)_minmax(300px,.8fr)]">
       <Section title="Attendance Summary" action={<span className="rounded border px-3 py-2 text-xs">{new Date().toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}</span>}><div className="grid gap-5 p-5 sm:grid-cols-[1fr_auto]"><div className="space-y-3">{[['Present', summary?.present ?? 0, '#0c5060'], ['Late', summary?.late ?? 0, '#fb6120'], ['Absent', summary?.absent ?? 0, '#e81010'], ['On Leave', summary?.onLeave ?? 0, '#ffbd08']].map(([title, value, color]) => <div key={String(title)} className="flex items-center gap-2 text-sm"><i className="h-2 w-2 rounded-full" style={{ backgroundColor: String(color) }}/><b className="text-[#142b4e]">{value}</b><span className="text-[#718096]">{title}</span></div>)}</div><ProgressRing value={summary?.totalEmployees ? Math.round(((summary.present + summary.late) / summary.totalEmployees) * 100) : 0}/></div></Section>
       <Section title="Attendance Overview" action={<DateControls value={month} onChange={(value) => value && setMonth(value)}/>}><div className="grid grid-cols-2 gap-3 p-5"><div className="rounded border p-4 text-center"><b className="text-xl text-[#142b4e]">{summary?.present ?? present}</b><p className="mt-1 text-xs text-[#718096]">Present today</p></div><div className="rounded border p-4 text-center"><b className="text-xl text-[#142b4e]">{summary?.absent ?? absent}</b><p className="mt-1 text-xs text-[#718096]">Absent today</p></div><div className="rounded border p-4 text-center"><b className="text-xl text-[#142b4e]">{records.find((record) => record.checkInAt)?.checkInAt ? time(records.find((record) => record.checkInAt)?.checkInAt, timeZone) : '—'}</b><p className="mt-1 text-xs text-[#718096]">Latest check-in</p></div><div className="rounded border p-4 text-center"><b className="text-xl text-[#142b4e]">{duration(records[0]?.actualWorkMinutes)}</b><p className="mt-1 text-xs text-[#718096]">Last recorded day</p></div></div></Section>
