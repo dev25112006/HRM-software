@@ -135,16 +135,9 @@ export async function login(email: string, password: string, rememberMe = REMEMB
   const generation = clearMeCache();
   return runAuthMutation(async () => {
     if (generation !== meCacheGeneration) throw new AuthError('Sign-in was superseded by another authentication operation.');
-
-    // Keep the legacy pre-login cleanup, but make it part of the same ordered
-    // cookie mutation as login so its response cannot clear the new session.
-    try {
-      await fetch(`${API_BASE_URL}/auth/logout`, { method: 'POST', credentials: 'include' });
-    } catch {
-      // Session cleanup is best-effort; the login request still proceeds.
-    }
-    if (generation !== meCacheGeneration) throw new AuthError('Sign-in was superseded by another authentication operation.');
-
+    // Login itself revokes any prior cookie sessions after credentials and the
+    // new session have been validated. Avoid awaiting a separate logout request
+    // before credential submission; login already handles prior cookie sessions.
     const res = await fetch(`${API_BASE_URL}/auth/login`, {
       method: 'POST',
       credentials: 'include',

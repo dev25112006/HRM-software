@@ -217,6 +217,26 @@ describe('AuthService', () => {
       } finally { jest.restoreAllMocks(); }
     });
 
+    it.each([
+      ['org_admin', ['employees.view', 'settings.organization.view']],
+      ['hr_manager', ['employees.view', 'leave.approve']],
+      ['employee', ['employees.self.view', 'leave.request']],
+    ])('issues first-login session context for %s from the active organization membership', async (roleKey, permissionKeys) => {
+      jest.spyOn(crypto, 'verifyPassword').mockReturnValue(true);
+      const assignedRole = { ...role, key: roleKey, permissions: permissionKeys.map((key) => ({ permission: { key } })) };
+      const assignedMembership = { ...membership, role: assignedRole };
+      prisma.user.findUnique.mockResolvedValue({ ...baseUser, platformRole: null });
+      prisma.organizationMembership.findFirst.mockResolvedValue(assignedMembership);
+
+      const result = await service.login(baseUser.email, 'pw', {});
+      const payload = service.verifyAccessToken(result.accessToken);
+
+      expect(result.role).toBe(roleKey);
+      expect(result.organization).toMatchObject({ id: org.id, slug: org.slug });
+      expect(result.permissions).toEqual(permissionKeys);
+      expect(payload).toMatchObject({ sub: baseUser.id, orgId: org.id, role: roleKey, permissions: permissionKeys });
+    });
+
     it('strips platform permissions from a tenant role and revokes previous browser sessions', async () => {
       jest.spyOn(crypto, 'verifyPassword').mockReturnValue(true);
       const previousAccess = signJwt({ sub: 'old-platform-user', email: 'platform@example.com', orgId: null, role: 'platform_admin', permissions: ['platform.tenants.view'], sid: 'old-platform-session' }, JWT_SECRET, 60);

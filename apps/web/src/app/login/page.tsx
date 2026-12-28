@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { useRouter } from 'next/navigation';
 import { fetchMe, login, AuthError, requestPasswordReset, verifyMfaLogin } from '@/lib/auth';
 import * as P from '@/lib/platform';
@@ -19,6 +19,7 @@ export default function LoginPage() {
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [loading, setLoading] = useState(false);
+  const loginSubmitInFlight = useRef(false);
   const [showPassword, setShowPassword] = useState(false);
   const [rememberMe, setRememberMe] = useState(REMEMBER_ME_DEFAULT);
   const [challengeToken, setChallengeToken] = useState('');
@@ -77,27 +78,27 @@ export default function LoginPage() {
   const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (!event.currentTarget.reportValidity()) return;
-    if (loading) return;
+    if (loginSubmitInFlight.current) return;
+    loginSubmitInFlight.current = true;
     setLoading(true); setError(''); setNotice('');
+    let credentialsAccepted = false;
     try {
       const result = await login(email.trim(), password, rememberMe);
       if ('mfaRequired' in result) {
         setChallengeToken(result.challengeToken);
         setNotice('Enter your authenticator code or a recovery code to finish signing in.');
-        setLoading(false);
         return;
       }
-    } catch (cause) {
-      setError(cause instanceof AuthError ? cause.message : cause instanceof TypeError ? 'Unable to reach the HRM API. Please try again.' : 'Login failed. Please check your credentials and try again.');
-      setLoading(false);
-      return;
-    }
-    try {
+      credentialsAccepted = true;
       await redirectAfterLogin();
     } catch (cause) {
-      if (cause instanceof AuthError && cause.status === 403) setError('Your account signed in, but its role is not authorized for the requested area. Open your role dashboard or contact an administrator.');
+      if (!credentialsAccepted) setError(cause instanceof AuthError ? cause.message : cause instanceof TypeError ? 'Unable to reach the HRM API. Please try again.' : 'Login failed. Please check your credentials and try again.');
+      else if (cause instanceof AuthError && cause.status === 403) setError('Your account signed in, but its role is not authorized for the requested area. Open your role dashboard or contact an administrator.');
       else setError(cause instanceof AuthError ? `Signed in, but the session could not be verified: ${cause.message}` : cause instanceof TypeError ? 'Signed in, but the HRM API could not verify the session.' : 'Signed in, but the account role could not be loaded.');
-    } finally { setLoading(false); }
+    } finally {
+      loginSubmitInFlight.current = false;
+      setLoading(false);
+    }
   };
 
   const handleMfaSubmit = async (event: FormEvent<HTMLFormElement>) => {

@@ -316,6 +316,33 @@ test('login does not cache the partial login response before authoritative plan 
     assert.equal(authenticatedUser.subscriptionPlanKey, 'enterprise');
     assert.equal(getCachedAuthUser(), authenticatedUser);
     assert.equal(calls.filter((path) => path.endsWith('/auth/me')).length, 1);
+    assert.deepEqual(calls, ['/auth/login', '/auth/me'], 'a valid first submit does not depend on a logout request');
+  } finally {
+    globalThis.fetch = originalFetch;
+    invalidateAuthRequests();
+  }
+});
+
+test('a failed first login clears cached identity and exposes only a safe credential error', async () => {
+  const originalFetch = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (url) => {
+    const path = endpoint(url);
+    calls.push(path);
+    if (path.endsWith('/auth/me')) return Response.json({
+      user: { id: 'old-user', email: 'old@example.test', firstName: 'Old', lastName: 'User' },
+      organization: { id: 'old-org', name: 'Old Org', slug: 'old-org' },
+      role: 'employee', permissions: [],
+    });
+    if (path.endsWith('/auth/login')) return Response.json({ message: 'Invalid credentials' }, { status: 401 });
+    throw new Error(`Unexpected request ${path}`);
+  };
+
+  try {
+    await fetchMe();
+    await assert.rejects(login('new.user@example.test', 'wrong-password'), /Invalid email or password/);
+    assert.equal(getCachedAuthUser(), null);
+    assert.deepEqual(calls, ['/auth/login']);
   } finally {
     globalThis.fetch = originalFetch;
     invalidateAuthRequests();
@@ -372,9 +399,8 @@ test('a stale organization-admin 401 cannot clear the account that logs in befor
 
     assert.equal(response.status, 401);
     assert.equal(user.email, 'new.user@example.test');
-    assert.equal(calls.filter((path) => path.endsWith('/auth/logout')).length, 1);
-    assert.ok(calls.indexOf('/auth/logout') > calls.indexOf('/auth/refresh'));
-    assert.ok(calls.indexOf('/auth/login') > calls.indexOf('/auth/logout'));
+    assert.equal(calls.filter((path) => path.endsWith('/auth/logout')).length, 0);
+    assert.ok(calls.indexOf('/auth/login') > calls.indexOf('/auth/refresh'));
   } finally {
     globalThis.fetch = originalFetch;
     invalidateAuthRequests();
@@ -401,7 +427,7 @@ test('an old failed refresh cannot log out a newer login', async () => {
     refreshResponse.resolve(new Response('{}', { status: 401 }));
     assert.equal(await oldRefresh, 'superseded');
     assert.equal((await newLogin).email, 'new.user@example.test');
-    assert.equal(calls.filter((path) => path.endsWith('/auth/logout')).length, 1);
+    assert.equal(calls.filter((path) => path.endsWith('/auth/logout')).length, 0);
   } finally {
     globalThis.fetch = originalFetch;
     invalidateAuthRequests();
@@ -486,7 +512,7 @@ test('refresh abort caused by an identity switch is superseded and cannot clear 
     const newLogin = login('new.user@example.test', 'password');
     assert.equal(await oldRefresh, 'superseded');
     assert.equal((await newLogin).email, 'new.user@example.test');
-    assert.equal(calls.filter((path) => path.endsWith('/auth/logout')).length, 1);
+    assert.equal(calls.filter((path) => path.endsWith('/auth/logout')).length, 0);
   } finally {
     globalThis.fetch = originalFetch;
     invalidateAuthRequests();
