@@ -177,13 +177,40 @@ enum PayrollPeriodStatus {
   DRAFT
   CALCULATED
   REVIEWED
+  PENDING_APPROVAL
   APPROVED
   FINALIZED
+}
+
+enum PayrollVariablePayStatus {
+  DRAFT
+  PENDING_APPROVAL
+  APPROVED
+  REJECTED
+  CANCELLED
 }
 
 enum PayrollPaymentStatus {
   RECORDED
   REVERSED
+}
+
+enum PayrollPaymentExecutionStatus {
+  NOT_INITIATED
+  PENDING
+  PROCESSING
+  PARTIALLY_PAID
+  PAID
+  FAILED
+  CANCELLED
+}
+
+enum PayrollBankExportStatus {
+  PREPARED
+  GENERATED
+  SUBMITTED
+  FAILED
+  SUBMISSION_UNKNOWN
 }
 
 enum PayrollAdjustmentStatus {
@@ -347,6 +374,8 @@ model Organization {
   salaryComponents           SalaryComponent[]
   employeeSalaryAssignments  EmployeeSalaryAssignment[]
   payrollPeriods             PayrollPeriod[]
+  payrollVariablePay         PayrollVariablePay[]
+  payrollBankExports         PayrollBankExport[]
   payrollRecords             PayrollRecord[]
   payrollPayments            PayrollPayment[]
   payrollAdjustments         PayrollAdjustment[]
@@ -457,6 +486,9 @@ model User {
   payrollPeriodsReviewed           PayrollPeriod[]              @relation("PayrollPeriodReviewedBy")
   payrollPeriodsApproved           PayrollPeriod[]              @relation("PayrollPeriodApprovedBy")
   payrollPeriodsFinalized          PayrollPeriod[]              @relation("PayrollPeriodFinalizedBy")
+  payrollVariablePayCreated        PayrollVariablePay[]         @relation("PayrollVariablePayCreator")
+  payrollVariablePayReviewed       PayrollVariablePay[]         @relation("PayrollVariablePayReviewer")
+  payrollBankExportsCreated        PayrollBankExport[]          @relation("PayrollBankExportCreator")
   payrollPaymentsRecorded          PayrollPayment[]              @relation("PayrollPaymentActor")
   payrollPaymentsReversed          PayrollPayment[]              @relation("PayrollPaymentReverser")
   payrollAdjustmentsRequested      PayrollAdjustment[]           @relation("PayrollAdjustmentRequester")
@@ -789,6 +821,7 @@ model EmployeeProfile {
   headedDepartments         Department[]               @relation("DepartmentHead")
   salaryAssignments         EmployeeSalaryAssignment[]
   payrollRecords            PayrollRecord[]
+  payrollVariablePay        PayrollVariablePay[]
   jobOffers                 JobOffer[]                 @relation("JobOfferEmployee")
   documents                 EmployeeDocument[]
   trainingEnrollments       TrainingEnrollment[]
@@ -3116,14 +3149,70 @@ model PayrollPeriod {
   finalizedById  String?
   finalizedBy    User?               @relation("PayrollPeriodFinalizedBy", fields: [finalizedById], references: [id], onDelete: SetNull)
   finalizedAt    DateTime?
+  paymentStatus  PayrollPaymentExecutionStatus @default(NOT_INITIATED)
   createdAt      DateTime            @default(now())
   updatedAt      DateTime            @updatedAt
 
   records PayrollRecord[]
+  variablePay PayrollVariablePay[]
+  bankExports PayrollBankExport[]
 
   @@unique([organizationId, startDate, endDate])
   @@unique([id, organizationId])
   @@index([organizationId, status, startDate])
+}
+
+model PayrollVariablePay {
+  id                String                  @id @default(uuid())
+  organizationId    String
+  organization      Organization            @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  payrollPeriodId   String
+  payrollPeriod     PayrollPeriod           @relation(fields: [payrollPeriodId, organizationId], references: [id, organizationId], onDelete: Restrict)
+  employeeProfileId String
+  employeeProfile   EmployeeProfile         @relation(fields: [employeeProfileId, organizationId], references: [id, organizationId], onDelete: Restrict)
+  earningType       String                  @db.VarChar(80)
+  amount            Decimal                 @db.Decimal(14, 2)
+  currency          String                  @db.VarChar(3)
+  effectiveDate     DateTime                @db.Date
+  description       String                  @db.VarChar(500)
+  supportingReference String?                @db.VarChar(500)
+  status            PayrollVariablePayStatus @default(DRAFT)
+  createdById       String
+  createdBy         User                    @relation("PayrollVariablePayCreator", fields: [createdById], references: [id], onDelete: Restrict)
+  submittedAt       DateTime?
+  reviewedById      String?
+  reviewedBy        User?                   @relation("PayrollVariablePayReviewer", fields: [reviewedById], references: [id], onDelete: SetNull)
+  reviewedAt        DateTime?
+  reviewReason      String?                 @db.VarChar(500)
+  createdAt         DateTime                @default(now())
+  updatedAt         DateTime                @updatedAt
+
+  @@unique([id, organizationId])
+  @@index([organizationId, payrollPeriodId, status])
+  @@index([organizationId, employeeProfileId, effectiveDate])
+}
+
+model PayrollBankExport {
+  id                String        @id @default(uuid())
+  organizationId    String
+  organization      Organization  @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  payrollPeriodId   String
+  payrollPeriod     PayrollPeriod @relation(fields: [payrollPeriodId, organizationId], references: [id, organizationId], onDelete: Restrict)
+  providerId        String        @db.VarChar(80)
+  formatId          String        @db.VarChar(100)
+  currency          String        @db.VarChar(3)
+  exportHash        String        @db.VarChar(64)
+  idempotencyKey    String        @db.VarChar(100)
+  status            PayrollBankExportStatus @default(GENERATED)
+  providerReference String?       @db.VarChar(160)
+  failureReason     String?       @db.VarChar(500)
+  createdById       String
+  createdBy         User          @relation("PayrollBankExportCreator", fields: [createdById], references: [id], onDelete: Restrict)
+  createdAt         DateTime      @default(now())
+
+  @@unique([organizationId, idempotencyKey])
+  @@unique([organizationId, payrollPeriodId, providerId, formatId])
+  @@index([organizationId, payrollPeriodId, createdAt])
 }
 
 model PayrollRecord {
@@ -3170,6 +3259,10 @@ model PayrollPayment {
   referenceNumber   String?              @db.VarChar(120)
   idempotencyKey    String               @db.VarChar(100)
   status            PayrollPaymentStatus @default(RECORDED)
+  executionStatus   PayrollPaymentExecutionStatus @default(PAID)
+  failureReason     String?              @db.VarChar(500)
+  providerReference String?              @db.VarChar(160)
+  reconciliationStatus String?           @db.VarChar(40)
   createdById       String
   createdBy         User                 @relation("PayrollPaymentActor", fields: [createdById], references: [id], onDelete: Restrict)
   reversedById      String?

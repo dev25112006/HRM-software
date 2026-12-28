@@ -44,6 +44,7 @@ function createConcurrencyHarness(
     statutoryProfile?: Record<string, unknown> | null;
     syntheticPayrollTestOnly?: boolean;
     statutoryRuleVersions?: Array<Record<string, unknown>>;
+    approvedVariablePay?: Array<Record<string, unknown>>;
     periodStart?: Date;
     periodEnd?: Date;
     timeZone?: string;
@@ -149,6 +150,7 @@ function createConcurrencyHarness(
         attendanceRecord,
         leaveApplication,
         overtimeRequest: { findMany: jest.fn().mockResolvedValue([]) },
+        payrollVariablePay: { findMany: jest.fn().mockResolvedValue(options.approvedVariablePay ?? []) },
         payrollRecord: {
           findMany: jest.fn().mockResolvedValue([]),
           deleteMany: jest.fn().mockImplementation(async ({ where }: { where: unknown }) => {
@@ -303,6 +305,7 @@ describe('PayrollService', () => {
           return Promise.resolve({ count: data.length });
         }),
       },
+      payrollVariablePay: { findMany: jest.fn().mockResolvedValue([]) },
       auditLog: { create: jest.fn() },
     };
     const prisma = {
@@ -381,7 +384,7 @@ describe('PayrollService', () => {
     const tx = {
       $queryRaw: jest.fn().mockResolvedValue([{ id: 'period-1', createdById: 'creator-1', calculatedById: user.sub }]),
       payrollPeriod: {
-        findFirst: jest.fn().mockResolvedValue({ id: 'period-1', status: PayrollPeriodStatus.REVIEWED, startDate: new Date('2024-02-01T00:00:00.000Z'), endDate: new Date('2024-02-29T00:00:00.000Z') }),
+        findFirst: jest.fn().mockResolvedValue({ id: 'period-1', status: PayrollPeriodStatus.PENDING_APPROVAL, startDate: new Date('2024-02-01T00:00:00.000Z'), endDate: new Date('2024-02-29T00:00:00.000Z') }),
         update: jest.fn(),
       },
       auditLog: { create: jest.fn() },
@@ -425,7 +428,7 @@ describe('PayrollService', () => {
     expect(prisma.$transaction).not.toHaveBeenCalled();
   });
 
-  it('holds the period lock while calculating before concurrent review, approval and finalization', async () => {
+  it('holds the period lock while calculation completes before review and approval submission', async () => {
     const employeesStarted = deferred<void>();
     const continueCalculation = deferred<void>();
     const harness = createConcurrencyHarness(PayrollPeriodStatus.CALCULATED, {
@@ -437,16 +440,17 @@ describe('PayrollService', () => {
 
     const calculation = harness.service.calculatePayrollPeriod(user, 'period-1');
     await employeesStarted.promise;
-    const review = harness.service.transitionPayrollPeriod(user, 'period-1', 'REVIEWED');
-    const approval = harness.service.transitionPayrollPeriod(user, 'period-1', 'APPROVED');
-    const finalization = harness.service.transitionPayrollPeriod(user, 'period-1', 'FINALIZED');
+    const reviewer = { ...user, sub: 'reviewer-2' };
+    const review = harness.service.transitionPayrollPeriod(reviewer, 'period-1', 'REVIEWED');
 
     expect(harness.getStatus()).toBe(PayrollPeriodStatus.CALCULATED);
     continueCalculation.resolve();
-    await Promise.all([calculation, review, approval, finalization]);
+    await Promise.all([calculation, review]);
+    await harness.service.transitionPayrollPeriod(reviewer, 'period-1', 'PENDING_APPROVAL');
+    await harness.service.transitionPayrollPeriod({ ...user, sub: 'approver-3' }, 'period-1', 'APPROVED');
 
     expect(harness.getMaximumActiveLocks()).toBe(1);
-    expect(harness.getStatus()).toBe(PayrollPeriodStatus.FINALIZED);
+    expect(harness.getStatus()).toBe(PayrollPeriodStatus.APPROVED);
     expect(harness.getLastTransaction()?.$queryRaw).toBeDefined();
   });
 
@@ -454,6 +458,15 @@ describe('PayrollService', () => {
     const harness = createConcurrencyHarness(PayrollPeriodStatus.DRAFT, { employeeHireDate: new Date('2024-02-15T00:00:00.000Z'), completeAttendance: true });
     await harness.service.calculatePayrollPeriod(user, 'period-1');
     expect(harness.getRecords()[0]).toEqual(expect.objectContaining({ basePay: new Prisma.Decimal('517.24') }));
+  });
+
+  it.each(['Bonus', 'Incentive', 'Commission', 'Overtime', 'Performance Award', 'Organization Custom'])('adds approved %s to gross and freezes its exact details in the payroll snapshot', async (earningType) => {
+    const harness = createConcurrencyHarness(PayrollPeriodStatus.DRAFT, { approvedVariablePay: [{ id: `var-${earningType}`, employeeProfileId: 'employee-1', earningType, amount: new Prisma.Decimal('125.50'), currency: 'USD', effectiveDate: new Date('2024-02-10T00:00:00.000Z'), description: 'Approved variable pay', supportingReference: 'REF-1' }] });
+    await harness.service.calculatePayrollPeriod(user, 'period-1');
+    const record = harness.getRecords().at(-1)!;
+    expect(record.grossEarnings).toEqual(new Prisma.Decimal('1125.50'));
+    expect(record.calculationDetails).toEqual(expect.objectContaining({ variablePay: [{ id: `var-${earningType}`, earningType, amount: '125.50', currency: 'USD', effectiveDate: '2024-02-10', description: 'Approved variable pay', supportingReference: 'REF-1', statusAtCalculation: 'APPROVED' }] }));
+    expect(record.netPay).toEqual(new Prisma.Decimal('1125.50'));
   });
 
   it('blocks payroll when one employee has duplicate attendance source rows for the same date', async () => {
@@ -785,9 +798,9 @@ describe('PayrollService', () => {
     expect(harness.getLastPayrollDeleteWhere()).toEqual(expect.objectContaining({ employeeProfileId: { in: ['employee-1'] } }));
   });
 
-  it('serializes a calculation attempted concurrently with approval of a reviewed period', async () => {
+  it('serializes a calculation attempted concurrently with approval of a pending period', async () => {
     const lockAcquired = deferred<void>();
-    const harness = createConcurrencyHarness(PayrollPeriodStatus.REVIEWED, {
+    const harness = createConcurrencyHarness(PayrollPeriodStatus.PENDING_APPROVAL, {
       onLockAcquired: () => lockAcquired.resolve(),
     });
 

@@ -13,11 +13,12 @@ function createHarness(options: { status?: PayrollPeriodStatus; otherTenant?: bo
   const adjustments: Array<Record<string, any>> = [];
   const auditLog = { create: jest.fn().mockResolvedValue({}) };
   const payrollPayment = {
-    aggregate: jest.fn(async ({ where }: any) => ({ _sum: { amount: payments.filter((payment) => payment.status === where.status && payment.payrollRecordId === where.payrollRecordId && payment.organizationId === where.organizationId).reduce((sum, payment) => sum.plus(payment.amount), new Prisma.Decimal(0)) } })),
-    findFirst: jest.fn(async ({ where }: any) => payments.find((payment) => Object.entries(where).every(([key, value]) => payment[key] === value)) ?? null),
-    findMany: jest.fn(async ({ where }: any) => payments.filter((payment) => payment.payrollRecordId === where.payrollRecordId && payment.organizationId === where.organizationId)),
-    create: jest.fn(async ({ data }: any) => { const payment = { id: `payment-${payments.length + 1}`, status: 'RECORDED', ...data }; payments.push(payment); return payment; }),
+    aggregate: jest.fn(async ({ where }: any) => ({ _sum: { amount: payments.filter((payment) => payment.status === where.status && payment.executionStatus === where.executionStatus && payment.payrollRecordId === where.payrollRecordId && payment.organizationId === where.organizationId).reduce((sum, payment) => sum.plus(payment.amount), new Prisma.Decimal(0)) } })),
+    findFirst: jest.fn(async ({ where, include }: any) => { const payment = payments.find((item) => Object.entries(where).every(([key, value]) => item[key] === value)); return payment && include ? { ...payment, payrollRecord: { id: payment.payrollRecordId, payrollPeriodId: 'period-1', payrollPeriod: { status: options.status ?? PayrollPeriodStatus.FINALIZED } } } : payment ?? null; }),
+    findMany: jest.fn(async ({ where }: any) => payments.filter((payment) => payment.organizationId === where.organizationId && (where.payrollRecordId?.in ? where.payrollRecordId.in.includes(payment.payrollRecordId) : payment.payrollRecordId === where.payrollRecordId))),
+    create: jest.fn(async ({ data }: any) => { const payment = { id: `payment-${payments.length + 1}`, status: 'RECORDED', executionStatus: 'PAID', payrollRecord: { payrollPeriodId: 'period-1' }, ...data }; payments.push(payment); return payment; }),
     update: jest.fn(async ({ where, data }: any) => { const payment = payments.find((item) => item.id === where.id); Object.assign(payment!, data); return payment; }),
+    updateMany: jest.fn(async ({ where, data }: any) => { const payment = payments.find((item) => item.id === where.id && item.organizationId === where.organizationId && item.executionStatus === where.executionStatus); if (!payment) return { count: 0 }; Object.assign(payment, data); return { count: 1 }; }),
   };
   const payrollAdjustment = {
     aggregate: jest.fn(async ({ where }: any) => ({ _sum: { amount: adjustments.filter((item) => item.status === where.status && item.payrollRecordId === where.payrollRecordId && item.organizationId === where.organizationId).reduce((sum, item) => sum.plus(item.amount), new Prisma.Decimal(0)) } })),
@@ -28,7 +29,8 @@ function createHarness(options: { status?: PayrollPeriodStatus; otherTenant?: bo
   };
   const tx: any = {
     $queryRaw: jest.fn().mockResolvedValue([{ id: 'record-1' }]),
-    payrollRecord: { findFirst: jest.fn(async ({ where }: any) => where.id === 'record-1' && where.organizationId === 'org-1' ? { id: 'record-1', currency: 'USD', netPay, payrollPeriod: { status: options.status ?? PayrollPeriodStatus.FINALIZED } } : null) },
+    payrollRecord: { findFirst: jest.fn(async ({ where }: any) => where.id === 'record-1' && where.organizationId === 'org-1' ? { id: 'record-1', payrollPeriodId: 'period-1', currency: 'USD', netPay, payrollPeriod: { status: options.status ?? PayrollPeriodStatus.FINALIZED } } : null), findMany: jest.fn().mockResolvedValue([{ id: 'record-1', netPay }]) },
+    payrollPeriod: { update: jest.fn().mockResolvedValue({ id: 'period-1' }) },
     payrollPayment,
     payrollAdjustment,
     auditLog,
@@ -80,6 +82,16 @@ describe('Payroll payment and adjustment ledger', () => {
     expect(history.balance).toMatchObject({ status: 'UNPAID', outstandingAmount: '1000.00' });
     expect(history.payments).toHaveLength(1);
     expect(harness.auditLog.create).toHaveBeenCalledTimes(2);
+  });
+
+  it('tracks provider pending, processing, failure and successful payment states separately from payroll approval', async () => {
+    const harness = createHarness();
+    harness.payments.push({ id: 'provider-payment', organizationId: 'org-1', payrollRecordId: 'record-1', amount: new Prisma.Decimal('1000'), currency: 'USD', status: 'RECORDED', executionStatus: 'PENDING', payrollRecord: { payrollPeriodId: 'period-1' } });
+    await harness.service.updatePayrollPaymentStatus(user, 'provider-payment', { status: 'PROCESSING', providerReference: 'provider-ref' });
+    await harness.service.updatePayrollPaymentStatus(user, 'provider-payment', { status: 'FAILED', reason: 'Provider rejected account' });
+    expect(harness.payments[0]).toMatchObject({ executionStatus: 'FAILED', failureReason: 'Provider rejected account' });
+    await expect(harness.service.updatePayrollPaymentStatus(user, 'provider-payment', { status: 'PAID' })).rejects.toThrow('cannot transition from FAILED');
+    expect(harness.tx.payrollPeriod.update).toHaveBeenCalledWith({ where: { id: 'period-1' }, data: { paymentStatus: 'FAILED' } });
   });
 
   it('applies approved adjustments separately and never changes the original net pay', async () => {

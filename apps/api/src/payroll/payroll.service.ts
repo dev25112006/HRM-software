@@ -9,7 +9,7 @@ import {
   ServiceUnavailableException,
   Logger,
 } from '@nestjs/common';
-import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
+import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
 import { PayrollApplicabilityStatus, PayrollPeriodStatus, Prisma } from '@prisma/client';
 import { JwtPayload } from '../auth/crypto';
 import { PrismaService } from '../prisma/prisma.service';
@@ -22,6 +22,9 @@ import { hasCurrentDocumentBranding, isCurrentPayslipLayout } from '../common/br
 import {
   AddSalaryStructureComponentDto,
   AssignSalaryStructureDto,
+  CreateVariablePayDto,
+  PayrollBankConfigurationDto,
+  PreparePayrollBankExportDto,
   CreatePayrollAdjustmentDto,
   CreatePayrollPeriodDto,
   CreateSalaryComponentDto,
@@ -29,6 +32,9 @@ import {
   RecordPayrollPaymentDto,
   ReversePayrollPaymentDto,
   ReviewPayrollAdjustmentDto,
+  ReviewVariablePayDto,
+  UpdateVariablePayDto,
+  UpdatePayrollPaymentStatusDto,
   PayrollPeriodQueryDto,
 } from './dtos';
 import { EmployeePayrollPrivateDetailsDto } from './dto/employee-payroll-private-details.dto';
@@ -42,9 +48,10 @@ import { classifyDailyAttendance } from '../attendance/attendance-summary';
 import { AttendanceReconciliationEngine } from '../attendance/attendance-reconciliation';
 import { countLeaveDays, type LeavePolicyRules } from '../leave/leave-policy-calculation';
 import { CreateStatutoryRuleVersionDto, ExpireStatutoryRuleVersionDto, UpdateStatutoryRuleVersionDto } from './dto/statutory-rule-version.dto';
+import { PayrollBankAdapterRegistry, type PayrollBankConfiguration } from './bank-adapter';
 
 type Tx = Prisma.TransactionClient;
-type PeriodTransition = Exclude<PayrollPeriodStatus, 'DRAFT' | 'CALCULATED'>;
+type PeriodTransition = Extract<PayrollPeriodStatus, 'REVIEWED' | 'PENDING_APPROVAL' | 'APPROVED' | 'FINALIZED'>;
 type RuleVersionStatus = 'DRAFT' | 'PENDING_REVIEW' | 'APPROVED' | 'ACTIVE' | 'EXPIRED' | 'RETIRED';
 type StatutoryRuleRecord = { id: string; organizationId: string; scheme: string; jurisdiction: string; taxYear: string; classification: string; status: RuleVersionStatus; effectiveFrom: Date; effectiveTo: Date | null; rules: unknown };
 type StatutoryRuleModel = {
@@ -105,7 +112,7 @@ function roundMoney(value: Prisma.Decimal): Prisma.Decimal {
 @Injectable()
 export class PayrollService {
   private readonly logger = new Logger(PayrollService.name);
-  constructor(private readonly prisma: PrismaService, @Optional() private readonly documentStorage?: DocumentStorage, @Optional() private readonly notifications?: NotificationsService, @Optional() private readonly organizationBranding?: OrganizationBrandingService, @Optional() private readonly email?: EmailService, @Optional() private readonly attendanceReconciliation?: AttendanceReconciliationEngine) {}
+  constructor(private readonly prisma: PrismaService, @Optional() private readonly documentStorage?: DocumentStorage, @Optional() private readonly notifications?: NotificationsService, @Optional() private readonly organizationBranding?: OrganizationBrandingService, @Optional() private readonly email?: EmailService, @Optional() private readonly attendanceReconciliation?: AttendanceReconciliationEngine, @Optional() private readonly bankAdapters?: PayrollBankAdapterRegistry) {}
 
   private getOrgId(user: JwtPayload): string {
     if (!user.orgId) throw new ForbiddenException('No organization context');
@@ -118,6 +125,10 @@ export class PayrollService {
       throw new ForbiddenException('Organization Admin permission is required for payroll approval and financial operations');
     }
     return organizationId;
+  }
+
+  private requirePayrollPermission(user: JwtPayload, permission: string) {
+    if (user.role !== 'org_admin' && user.role !== 'admin' && !user.permissions.includes(permission)) throw new ForbiddenException('Payroll permission is required for this action');
   }
 
   private async findAccessiblePayrollEmployee(user: JwtPayload, organizationId: string, employeeProfileId: string) {
@@ -874,6 +885,214 @@ export class PayrollService {
     });
   }
 
+  async findVariablePay(user: JwtPayload, filters: { payrollPeriodId?: string; employeeProfileId?: string; status?: string } = {}) {
+    if (filters.status && !['DRAFT', 'PENDING_APPROVAL', 'APPROVED', 'REJECTED', 'CANCELLED'].includes(filters.status)) throw new BadRequestException('Variable-pay status filter is invalid');
+    if (user.role !== 'employee') this.requirePayrollPermission(user, 'payroll.view');
+    const organizationId = this.getOrgId(user);
+    let employeeFilter = filters.employeeProfileId;
+    if (user.role === 'employee') {
+      const own = await this.prisma.employeeProfile.findFirst({ where: { userId: user.sub, organizationId, deletedAt: null }, select: { id: true } });
+      if (!own || (filters.employeeProfileId && filters.employeeProfileId !== own.id)) throw new ForbiddenException('You can only view your own variable-pay records');
+      employeeFilter = own.id;
+    }
+    return this.prisma.payrollVariablePay.findMany({
+      where: { organizationId, ...(filters.payrollPeriodId ? { payrollPeriodId: filters.payrollPeriodId } : {}), ...(employeeFilter ? { employeeProfileId: employeeFilter } : {}), ...(filters.status ? { status: filters.status as never } : {}) },
+      orderBy: [{ createdAt: 'desc' }, { id: 'asc' }],
+      include: { employeeProfile: { select: { id: true, employeeId: true, user: { select: { firstName: true, lastName: true } } } }, createdBy: { select: { id: true, firstName: true, lastName: true } }, reviewedBy: { select: { id: true, firstName: true, lastName: true } } },
+    });
+  }
+
+  async findVariablePayHistory(user: JwtPayload, id: string) {
+    const organizationId = this.getOrgId(user);
+    const entry = await this.prisma.payrollVariablePay.findFirst({ where: { id, organizationId }, select: { id: true, employeeProfileId: true } });
+    if (!entry) throw new NotFoundException('Variable-pay entry not found');
+    if (user.role === 'employee') {
+      const own = await this.prisma.employeeProfile.findFirst({ where: { id: entry.employeeProfileId, userId: user.sub, organizationId, deletedAt: null }, select: { id: true } });
+      if (!own) throw new ForbiddenException('You can only view your own variable-pay history');
+    } else this.requirePayrollPermission(user, 'payroll.view');
+    return this.prisma.auditLog.findMany({ where: { organizationId, entityType: 'PayrollVariablePay', entityId: id, action: { startsWith: 'payroll.variable_pay.' } }, orderBy: { createdAt: 'asc' }, select: { action: true, createdAt: true, user: { select: { firstName: true, lastName: true } }, oldValues: true, newValues: true } });
+  }
+
+  async findPayrollPeriodHistory(user: JwtPayload, id: string) {
+    const organizationId = this.getOrgId(user);
+    const period = await this.prisma.payrollPeriod.findFirst({ where: { id, organizationId }, select: { id: true } });
+    if (!period) throw new NotFoundException('Payroll period not found');
+    this.requirePayrollPermission(user, 'payroll.view');
+    return this.prisma.auditLog.findMany({ where: { organizationId, entityType: 'PayrollPeriod', entityId: id, action: { startsWith: 'payroll.period.' } }, orderBy: { createdAt: 'asc' }, select: { action: true, createdAt: true, user: { select: { firstName: true, lastName: true } }, oldValues: true, newValues: true } });
+  }
+
+  private payrollBankConfiguration(settings: unknown): { config: PayrollBankConfiguration | null; status: 'NOT_CONFIGURED' | 'CONFIGURED' | 'CONFIGURATION_REQUIRED'; supportedAdapters: Array<{ providerId: string; formatId: string }> } {
+    const root = settings && typeof settings === 'object' && !Array.isArray(settings) ? settings as Record<string, unknown> : {};
+    const saved = root.payrollBanking && typeof root.payrollBanking === 'object' && !Array.isArray(root.payrollBanking) ? root.payrollBanking as Record<string, unknown> : null;
+    const supportedAdapters = this.bankAdapters?.list() ?? [];
+    if (!saved) return { config: null, status: 'NOT_CONFIGURED', supportedAdapters };
+    const config = saved as unknown as PayrollBankConfiguration;
+    return { config, status: this.bankAdapters?.get(config.providerId, config.formatId) ? 'CONFIGURED' : 'CONFIGURATION_REQUIRED', supportedAdapters };
+  }
+
+  async getPayrollBankConfiguration(user: JwtPayload) {
+    const organizationId = this.getOrgId(user);
+    const organization = await this.prisma.organization.findUnique({ where: { id: organizationId }, select: { settings: true } });
+    const state = this.payrollBankConfiguration(organization?.settings);
+    return { status: state.status, config: state.config ? { providerId: state.config.providerId, formatId: state.config.formatId, currency: state.config.currency, fieldMappings: state.config.fieldMappings, credentialConfigured: Boolean(state.config.credentialReference) } : null, supportedAdapters: state.supportedAdapters };
+  }
+
+  async updatePayrollBankConfiguration(user: JwtPayload, dto: PayrollBankConfigurationDto) {
+    const organizationId = this.requireOrganizationPayrollAdmin(user);
+    const organization = await this.prisma.organization.findUnique({ where: { id: organizationId }, select: { settings: true } });
+    if (!organization) throw new NotFoundException('Organization not found');
+    const adapter = this.bankAdapters?.get(dto.providerId, dto.formatId);
+    const fieldMappings = Object.fromEntries(Object.entries({ accountNumber: dto.accountNumberField, bankCode: dto.bankCodeField, beneficiary: dto.beneficiaryField, amount: dto.amountField, currency: dto.currencyField }).filter((entry): entry is [string, string] => typeof entry[1] === 'string' && !!entry[1].trim()));
+    const config: PayrollBankConfiguration = { providerId: dto.providerId, formatId: dto.formatId, currency: dto.currency, fieldMappings, ...(dto.credentialReference ? { credentialReference: dto.credentialReference } : {}) };
+    const issues = adapter ? adapter.validateConfiguration(config) : [{ field: 'providerId', message: 'No reviewed adapter is registered for this provider and format. Production bank export remains disabled until the official format is supplied and approved.' }];
+    const root = organization.settings && typeof organization.settings === 'object' && !Array.isArray(organization.settings) ? organization.settings as Record<string, unknown> : {};
+    const updatedSettings = { ...root, payrollBanking: config } as unknown as Prisma.InputJsonObject;
+    await this.prisma.$transaction(async (tx) => {
+      await tx.organization.update({ where: { id: organizationId }, data: { settings: updatedSettings } });
+      await this.audit(tx, user, 'payroll.bank_configuration.update', 'Organization', organizationId, undefined, { providerId: config.providerId, formatId: config.formatId, currency: config.currency, status: issues.length ? 'CONFIGURATION_REQUIRED' : 'CONFIGURED', credentialReferenceConfigured: Boolean(config.credentialReference) });
+    });
+    return { status: issues.length ? 'CONFIGURATION_REQUIRED' : 'CONFIGURED', config: { providerId: config.providerId, formatId: config.formatId, currency: config.currency, fieldMappings: config.fieldMappings, credentialConfigured: Boolean(config.credentialReference) }, issues, supportedAdapters: this.bankAdapters?.list() ?? [] };
+  }
+
+  async preparePayrollBankExport(user: JwtPayload, periodId: string, dto: PreparePayrollBankExportDto) {
+    const organizationId = this.requireOrganizationPayrollAdmin(user);
+    const organization = await this.prisma.organization.findUnique({ where: { id: organizationId }, select: { settings: true } });
+    const state = this.payrollBankConfiguration(organization?.settings);
+    if (!state.config) throw new ConflictException('Configure an organization bank provider and approved export format before preparing a payroll export.');
+    const adapter = this.bankAdapters?.get(state.config.providerId, state.config.formatId);
+    if (!adapter) throw new ConflictException('The configured bank format has no registered, approved adapter. Production export remains disabled until the official bank specification is supplied and approved.');
+    const period = await this.prisma.payrollPeriod.findFirst({ where: { id: periodId, organizationId, status: PayrollPeriodStatus.FINALIZED }, select: { id: true, startDate: true, endDate: true } });
+    if (!period) throw new ConflictException('Bank export preparation requires finalized payroll.');
+    const records = await this.prisma.payrollRecord.findMany({ where: { organizationId, payrollPeriodId: periodId }, orderBy: { employeeProfile: { employeeId: 'asc' } }, include: { employeeProfile: { select: { id: true, employeeId: true, userId: true, user: { select: { firstName: true, lastName: true } }, payrollPrivateDetails: { select: { encryptedDetails: true } } } } } });
+    const issues: Array<{ employeeProfileId?: string; field: string; message: string }> = [];
+    const instructions = records.map((record) => {
+      const details = record.employeeProfile.payrollPrivateDetails ? this.decryptPayrollDetails(organizationId, record.employeeProfile.id, record.employeeProfile.payrollPrivateDetails.encryptedDetails) : {};
+      const instruction = { employeeProfileId: record.employeeProfile.id, amount: record.netPay.toFixed(2), currency: record.currency, accountNumber: typeof details.accountNumber === 'string' ? details.accountNumber : null, bankName: typeof details.bankName === 'string' ? details.bankName : null, bankCode: typeof details.ifscCode === 'string' ? details.ifscCode : null, reference: `${period.startDate.toISOString().slice(0, 7)}-${record.employeeProfile.employeeId}` };
+      issues.push(...adapter.validatePayment(instruction));
+      if (record.currency !== state.config!.currency) issues.push({ employeeProfileId: record.employeeProfile.id, field: 'currency', message: 'Payroll record currency does not match the configured export currency.' });
+      return instruction;
+    });
+    const existingPayments = records.length ? await this.prisma.payrollPayment.findMany({ where: { organizationId, payrollRecordId: { in: records.map((record) => record.id) }, status: 'RECORDED' }, select: { id: true, payrollRecordId: true, executionStatus: true } }) : [];
+    if (existingPayments.length) issues.push({ field: 'payments', message: 'Payment records already exist for one or more employees. Reconcile the existing ledger before any provider batch to prevent duplicate payments.' });
+    if (!records.length) issues.push({ field: 'records', message: 'No finalized payroll records exist in this period.' });
+    if (issues.length) throw new BadRequestException({ code: 'PAYROLL_BANK_EXPORT_VALIDATION_FAILED', message: 'Bank export validation failed. No export was generated.', issues });
+    if (dto.submitToProvider && !adapter.submit) throw new ConflictException('The configured adapter supports export preparation only; provider submission is not configured.');
+    const output = dto.submitToProvider ? null : await adapter.renderExport(instructions, state.config);
+    const exportHash = createHash('sha256').update(output?.content ?? JSON.stringify(instructions)).digest('hex');
+    let exportId: string;
+    try {
+      const exportEntry = await this.prisma.$transaction(async (tx) => {
+        const where = { organizationId, payrollPeriodId: periodId, providerId: state.config!.providerId, formatId: state.config!.formatId };
+        const priorExport = await tx.payrollBankExport.findFirst({ where });
+        if (priorExport) {
+          if (!dto.submitToProvider || priorExport.status !== 'GENERATED') throw new ConflictException('A bank export already exists for this finalized payroll and format. Duplicate generation or submission is blocked.');
+          const claimed = await tx.payrollBankExport.updateMany({ where: { id: priorExport.id, organizationId, status: 'GENERATED' }, data: { status: 'PREPARED', idempotencyKey: dto.idempotencyKey, exportHash } });
+          if (!claimed.count) throw new ConflictException('The payroll export was already submitted or claimed by another request');
+        }
+        const created = priorExport ? { ...priorExport, id: priorExport.id } : await tx.payrollBankExport.create({ data: { organizationId, payrollPeriodId: periodId, providerId: state.config!.providerId, formatId: state.config!.formatId, currency: state.config!.currency, exportHash, idempotencyKey: dto.idempotencyKey, status: dto.submitToProvider ? 'PREPARED' : 'GENERATED', createdById: user.sub } });
+        if (!dto.submitToProvider) await this.audit(tx, user, 'payroll.bank_export.generated', 'PayrollBankExport', created.id, undefined, { payrollPeriodId: periodId, providerId: state.config!.providerId, formatId: state.config!.formatId, currency: state.config!.currency, exportHash, recordCount: records.length, paymentStatusChanged: false });
+        return created;
+      });
+      exportId = exportEntry.id;
+    } catch (error) {
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') throw new ConflictException('This payroll export request was already processed. Use a new approved review workflow for any correction.');
+      throw error;
+    }
+    if (!dto.submitToProvider) return { content: output!.content, contentType: output!.contentType, extension: output!.extension, exportHash, recordCount: records.length, generatedOnly: true };
+    try {
+      const submitted = await adapter.submit!(instructions, dto.idempotencyKey, state.config);
+      const paymentDate = dateOnly(new Date().toISOString());
+      await this.prisma.$transaction(async (tx) => {
+        await tx.payrollBankExport.update({ where: { id: exportId }, data: { status: submitted.status === 'FAILED' ? 'FAILED' : 'SUBMITTED', providerReference: submitted.providerReference, failureReason: submitted.failureReason ?? null } });
+        await tx.payrollPayment.createMany({ data: records.map((record) => ({ organizationId, payrollRecordId: record.id, amount: record.netPay, currency: record.currency, paymentDate, method: 'BANK_TRANSFER', referenceNumber: submitted.providerReference, providerReference: submitted.providerReference, executionStatus: submitted.status, failureReason: submitted.status === 'FAILED' ? submitted.failureReason ?? 'Provider reported payment failure' : null, idempotencyKey: createHash('sha256').update(`${dto.idempotencyKey}:${record.employeeProfileId}`).digest('hex'), createdById: user.sub })) });
+        await this.syncPeriodPaymentStatus(tx, organizationId, periodId);
+        await this.audit(tx, user, 'payroll.bank_export.submitted', 'PayrollBankExport', exportId, { status: 'PREPARED' }, { status: submitted.status, providerReference: submitted.providerReference, recordCount: records.length });
+      }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+      return { exportId, status: submitted.status, providerReference: submitted.providerReference, recordCount: records.length, generatedOnly: false };
+    } catch (error) {
+      await this.prisma.payrollBankExport.update({ where: { id: exportId }, data: { status: 'SUBMISSION_UNKNOWN', failureReason: 'Provider handoff outcome is unknown; reconcile provider state before retrying.' } }).catch(() => undefined);
+      throw error instanceof ConflictException ? error : new ServiceUnavailableException('The configured provider handoff did not complete. Check the provider before retrying; request idempotency was preserved.');
+    }
+  }
+
+  async createVariablePay(user: JwtPayload, dto: CreateVariablePayDto) {
+    this.requirePayrollPermission(user, 'payroll.calculate');
+    const organizationId = this.getOrgId(user);
+    const amount = new Prisma.Decimal(dto.amount);
+    if (!amount.gt(0)) throw new BadRequestException('Variable pay amount must be greater than zero');
+    const start = dateOnly(dto.effectiveDate);
+    if (!Number.isFinite(start.getTime())) throw new BadRequestException('Effective date is invalid');
+    return this.prisma.$transaction(async (tx) => {
+      const period = await tx.payrollPeriod.findFirst({ where: { id: dto.payrollPeriodId, organizationId }, select: { id: true, startDate: true, endDate: true, status: true } });
+      if (!period) throw new NotFoundException('Payroll period not found');
+      if (period.status === 'REVIEWED' || period.status === 'PENDING_APPROVAL' || period.status === 'APPROVED' || period.status === 'FINALIZED') throw new ConflictException('Variable pay cannot be added after payroll review has started');
+      if (start < period.startDate || start > period.endDate) throw new BadRequestException('Effective date must fall within the selected payroll period');
+      const employee = await tx.employeeProfile.findFirst({ where: { id: dto.employeeProfileId, organizationId, deletedAt: null }, select: { id: true } });
+      if (!employee) throw new NotFoundException('Employee not found');
+      const entry = await tx.payrollVariablePay.create({ data: { organizationId, payrollPeriodId: period.id, employeeProfileId: employee.id, earningType: dto.earningType.trim(), amount, currency: dto.currency, effectiveDate: start, description: dto.description.trim(), supportingReference: dto.supportingReference?.trim() || null, createdById: user.sub } });
+      await this.audit(tx, user, 'payroll.variable_pay.create', 'PayrollVariablePay', entry.id, undefined, { payrollPeriodId: period.id, employeeProfileId: employee.id, earningType: entry.earningType, amount: amount.toFixed(2), currency: entry.currency });
+      return entry;
+    });
+  }
+
+  async updateVariablePay(user: JwtPayload, id: string, dto: UpdateVariablePayDto) {
+    this.requirePayrollPermission(user, 'payroll.calculate');
+    const organizationId = this.getOrgId(user);
+    return this.prisma.$transaction(async (tx) => {
+      const existing = await tx.payrollVariablePay.findFirst({ where: { id, organizationId }, include: { payrollPeriod: { select: { status: true, startDate: true, endDate: true } } } });
+      if (!existing) throw new NotFoundException('Variable-pay entry not found');
+      if (existing.status !== 'DRAFT' || existing.payrollPeriod.status === 'REVIEWED' || existing.payrollPeriod.status === 'PENDING_APPROVAL' || existing.payrollPeriod.status === 'APPROVED' || existing.payrollPeriod.status === 'FINALIZED') throw new ConflictException('Only draft variable-pay entries may be edited before payroll review');
+      const data = { ...(dto.earningType !== undefined ? { earningType: dto.earningType.trim() } : {}), ...(dto.amount !== undefined ? { amount: new Prisma.Decimal(dto.amount) } : {}), ...(dto.effectiveDate !== undefined ? { effectiveDate: dateOnly(dto.effectiveDate) } : {}), ...(dto.description !== undefined ? { description: dto.description.trim() } : {}), ...(dto.supportingReference !== undefined ? { supportingReference: dto.supportingReference.trim() || null } : {}) };
+      if (data.amount && !data.amount.gt(0)) throw new BadRequestException('Variable pay amount must be greater than zero');
+      if (data.effectiveDate && (data.effectiveDate < existing.payrollPeriod.startDate || data.effectiveDate > existing.payrollPeriod.endDate)) throw new BadRequestException('Effective date must fall within the selected payroll period');
+      const updated = await tx.payrollVariablePay.updateMany({ where: { id, organizationId, status: 'DRAFT' }, data });
+      if (!updated.count) throw new ConflictException('Variable-pay entry changed; reload and try again');
+      const saved = await tx.payrollVariablePay.findFirst({ where: { id, organizationId } });
+      await this.audit(tx, user, 'payroll.variable_pay.update', 'PayrollVariablePay', id, { status: existing.status }, { changedFields: Object.keys(data) });
+      return saved;
+    });
+  }
+
+  async submitVariablePay(user: JwtPayload, id: string) {
+    this.requirePayrollPermission(user, 'payroll.calculate');
+    const organizationId = this.getOrgId(user);
+    return this.prisma.$transaction(async (tx) => {
+      const changed = await tx.payrollVariablePay.updateMany({ where: { id, organizationId, createdById: user.sub, status: 'DRAFT', payrollPeriod: { status: { in: ['DRAFT', 'CALCULATED'] } } }, data: { status: 'PENDING_APPROVAL', submittedAt: new Date() } });
+      if (!changed.count) throw new ConflictException('Only your draft variable-pay entries for an open payroll period can be submitted');
+      const entry = await tx.payrollVariablePay.findFirst({ where: { id, organizationId } });
+      await this.audit(tx, user, 'payroll.variable_pay.submit', 'PayrollVariablePay', id, { status: 'DRAFT' }, { status: 'PENDING_APPROVAL' });
+      return entry;
+    });
+  }
+
+  async reviewVariablePay(user: JwtPayload, id: string, approve: boolean, dto: ReviewVariablePayDto) {
+    this.requirePayrollPermission(user, 'payroll.approve');
+    const organizationId = this.getOrgId(user);
+    return this.prisma.$transaction(async (tx) => {
+      const existing = await tx.payrollVariablePay.findFirst({ where: { id, organizationId }, select: { id: true, status: true, createdById: true, payrollPeriodId: true, payrollPeriod: { select: { status: true } } } });
+      if (!existing) throw new NotFoundException('Variable-pay entry not found');
+      if (existing.createdById === user.sub) throw new ForbiddenException('Variable-pay creators cannot approve or reject their own request');
+      if (['REVIEWED', 'PENDING_APPROVAL', 'APPROVED', 'FINALIZED'].includes(existing.payrollPeriod.status)) throw new ConflictException('Variable pay cannot be approved after payroll review has started');
+      if (existing.status !== 'PENDING_APPROVAL') throw new ConflictException('Only pending variable-pay entries can be reviewed');
+      const updated = await tx.payrollVariablePay.updateMany({ where: { id, organizationId, status: 'PENDING_APPROVAL' }, data: { status: approve ? 'APPROVED' : 'REJECTED', reviewedById: user.sub, reviewedAt: new Date(), reviewReason: dto.reason.trim() } });
+      if (!updated.count) throw new ConflictException('Variable-pay request was already reviewed');
+      const saved = await tx.payrollVariablePay.findFirst({ where: { id, organizationId } });
+      await this.audit(tx, user, approve ? 'payroll.variable_pay.approve' : 'payroll.variable_pay.reject', 'PayrollVariablePay', id, { status: 'PENDING_APPROVAL' }, { status: approve ? 'APPROVED' : 'REJECTED', reason: dto.reason.trim() });
+      return saved;
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+  }
+
+  async cancelVariablePay(user: JwtPayload, id: string) {
+    this.requirePayrollPermission(user, 'payroll.calculate');
+    const organizationId = this.getOrgId(user);
+    return this.prisma.$transaction(async (tx) => {
+      const changed = await tx.payrollVariablePay.updateMany({ where: { id, organizationId, createdById: user.sub, status: { in: ['DRAFT', 'PENDING_APPROVAL'] }, payrollPeriod: { status: { in: ['DRAFT', 'CALCULATED'] } } }, data: { status: 'CANCELLED' } });
+      if (!changed.count) throw new ConflictException('Only your draft or pending variable-pay entries for an open payroll period can be cancelled');
+      await this.audit(tx, user, 'payroll.variable_pay.cancel', 'PayrollVariablePay', id, undefined, { status: 'CANCELLED' });
+      return { id, status: 'CANCELLED' };
+    });
+  }
+
   async calculatePayrollPeriod(user: JwtPayload, id: string, employeeProfileIds?: string[]) {
     return this.computePayrollPeriod(user, id, employeeProfileIds, false);
   }
@@ -1017,6 +1236,13 @@ export class PayrollService {
         throw new ConflictException(`Payroll generation is blocked: ${statutoryConfigurationIssues.map((issue) => issue.message).join(' ')}`);
       }
 
+      const approvedVariablePay = await tx.payrollVariablePay.findMany({
+        where: { organizationId, payrollPeriodId: id, status: 'APPROVED', ...(employeeProfileIds?.length ? { employeeProfileId: { in: [...new Set(employeeProfileIds)] } } : {}) },
+        orderBy: [{ employeeProfileId: 'asc' }, { effectiveDate: 'asc' }, { id: 'asc' }],
+        select: { id: true, employeeProfileId: true, earningType: true, amount: true, currency: true, effectiveDate: true, description: true, supportingReference: true },
+      });
+      const variablePayByEmployee = new Map<string, typeof approvedVariablePay>();
+      for (const variable of approvedVariablePay) variablePayByEmployee.set(variable.employeeProfileId, [...(variablePayByEmployee.get(variable.employeeProfileId) ?? []), variable]);
       const records: Prisma.PayrollRecordCreateManyInput[] = [];
       const previewResults: Array<{
         employeeProfileId: string;
@@ -1278,6 +1504,13 @@ export class PayrollService {
           lines.push({ code: component.code, type: component.type, calculation: component.calculation, amount: amount.toFixed(2), effectiveFrom: segment.dates[0]!, effectiveTo: segment.dates.at(-1)!, salaryStructure: segment.assignment.salaryStructure.name });
           if (component.type === 'EARNING') grossEarnings = grossEarnings.plus(amount); else totalDeductions = totalDeductions.plus(amount);
         }
+        const employeeVariablePay = variablePayByEmployee.get(employee.id) ?? [];
+        for (const variable of employeeVariablePay) {
+          if (variable.currency !== segments[0]!.assignment.salaryStructure.currency) throw new ConflictException(`Approved variable pay ${variable.id} currency does not match employee ${employee.employeeId} payroll currency`);
+          const amount = roundMoney(variable.amount);
+          grossEarnings = grossEarnings.plus(amount);
+          lines.push({ code: `VARIABLE_${variable.earningType.toUpperCase().replace(/[^A-Z0-9_-]+/g, '_').slice(0, 35)}`, type: 'EARNING', calculation: 'APPROVED_VARIABLE_PAY', amount: amount.toFixed(2), effectiveFrom: variable.effectiveDate.toISOString().slice(0, 10), effectiveTo: variable.effectiveDate.toISOString().slice(0, 10), salaryStructure: variable.earningType });
+        }
         const structure = segments[0]!.assignment.salaryStructure;
         grossEarnings = roundMoney(grossEarnings);
         totalDeductions = roundMoney(totalDeductions);
@@ -1407,6 +1640,7 @@ export class PayrollService {
               includedInBasePayProration: true,
             },
             components: lines,
+            variablePay: employeeVariablePay.map((variable) => ({ id: variable.id, earningType: variable.earningType, amount: roundMoney(variable.amount).toFixed(2), currency: variable.currency, effectiveDate: variable.effectiveDate.toISOString().slice(0, 10), description: variable.description, supportingReference: variable.supportingReference, statusAtCalculation: 'APPROVED' })),
             statutory: statutoryCalculation ? {
               ruleVersions: Object.fromEntries(Object.entries(selectedStatutoryRules).map(([scheme, version]) => [scheme, { id: version?.id, rulesHash: version ? statutoryRuleFingerprint(version) : null, classification: version?.classification, jurisdiction: version?.jurisdiction, taxYear: version?.taxYear, effectiveFrom: version?.effectiveFrom.toISOString().slice(0, 10), effectiveTo: version?.effectiveTo?.toISOString().slice(0, 10) ?? null }])),
               employeeContributions: statutoryCalculation.employeeContributions,
@@ -1544,7 +1778,8 @@ export class PayrollService {
       : this.getOrgId(user);
     const requiredPrevious: Record<PeriodTransition, PayrollPeriodStatus> = {
       REVIEWED: PayrollPeriodStatus.CALCULATED,
-      APPROVED: PayrollPeriodStatus.REVIEWED,
+      PENDING_APPROVAL: PayrollPeriodStatus.REVIEWED,
+      APPROVED: PayrollPeriodStatus.PENDING_APPROVAL,
       FINALIZED: PayrollPeriodStatus.APPROVED,
     };
     const finalized = await this.prisma.$transaction(async (tx) => {
@@ -1697,7 +1932,7 @@ export class PayrollService {
 
   private async paymentBalance(tx: Tx, organizationId: string, recordId: string, netPay: Prisma.Decimal) {
     const [payments, adjustments] = await Promise.all([
-      tx.payrollPayment.aggregate({ where: { organizationId, payrollRecordId: recordId, status: 'RECORDED' }, _sum: { amount: true } }),
+      tx.payrollPayment.aggregate({ where: { organizationId, payrollRecordId: recordId, status: 'RECORDED', executionStatus: 'PAID' }, _sum: { amount: true } }),
       tx.payrollAdjustment.aggregate({ where: { organizationId, payrollRecordId: recordId, status: 'APPROVED' }, _sum: { amount: true } }),
     ]);
     const adjustedAmount = roundMoney(netPay.plus(adjustments._sum.amount ?? MONEY_ZERO));
@@ -1710,13 +1945,78 @@ export class PayrollService {
     };
   }
 
+  private async syncPeriodPaymentStatus(tx: Tx, organizationId: string, periodId: string) {
+    const records = await tx.payrollRecord.findMany({ where: { organizationId, payrollPeriodId: periodId }, select: { id: true, netPay: true } });
+    if (!records.length) return;
+    const balances = await Promise.all(records.map(async (record) => this.paymentBalance(tx, organizationId, record.id, record.netPay)));
+    const payments = await tx.payrollPayment.findMany({ where: { organizationId, payrollRecordId: { in: records.map((record) => record.id) }, status: 'RECORDED' }, select: { executionStatus: true } });
+    const paid = balances.some((balance) => new Prisma.Decimal(balance.paidAmount).gt(0));
+    const allPaid = balances.every((balance) => balance.status === 'PAID');
+    const pending = payments.some((payment) => payment.executionStatus === 'PENDING');
+    const processing = payments.some((payment) => payment.executionStatus === 'PROCESSING');
+    const failed = payments.some((payment) => payment.executionStatus === 'FAILED');
+    const cancelled = payments.some((payment) => payment.executionStatus === 'CANCELLED');
+    const paymentStatus = allPaid ? 'PAID' : paid ? 'PARTIALLY_PAID' : processing ? 'PROCESSING' : pending ? 'PENDING' : failed ? 'FAILED' : cancelled ? 'CANCELLED' : 'NOT_INITIATED';
+    await tx.payrollPeriod.update({ where: { id: periodId }, data: { paymentStatus } });
+  }
+
+  async updatePayrollPaymentStatus(user: JwtPayload, paymentId: string, dto: UpdatePayrollPaymentStatusDto) {
+    const organizationId = this.requireOrganizationPayrollAdmin(user);
+    if ((dto.status === 'FAILED' || dto.status === 'CANCELLED') && !dto.reason?.trim()) throw new BadRequestException('A reason is required for failed or cancelled payments');
+    return this.prisma.$transaction(async (tx) => {
+      const existing = await tx.payrollPayment.findFirst({
+        where: { id: paymentId, organizationId },
+        include: { payrollRecord: { select: { id: true, payrollPeriodId: true, netPay: true, payrollPeriod: { select: { status: true } } } } },
+      });
+      if (!existing) throw new NotFoundException('Payroll payment not found');
+      if (existing.payrollRecord.payrollPeriod.status !== PayrollPeriodStatus.FINALIZED) throw new ConflictException('Payment status can only change for finalized payroll');
+      const transitions: Record<string, string[]> = { PENDING: ['PROCESSING', 'PAID', 'FAILED', 'CANCELLED'], PROCESSING: ['PAID', 'FAILED', 'CANCELLED'] };
+      if (!transitions[existing.executionStatus]?.includes(dto.status)) throw new ConflictException(`Payment cannot transition from ${existing.executionStatus} to ${dto.status}`);
+      const changed = await tx.payrollPayment.updateMany({ where: { id: paymentId, organizationId, executionStatus: existing.executionStatus }, data: { executionStatus: dto.status, failureReason: dto.status === 'FAILED' || dto.status === 'CANCELLED' ? dto.reason!.trim() : null, ...(dto.providerReference ? { providerReference: dto.providerReference.trim() } : {}), ...(dto.reconciliationStatus ? { reconciliationStatus: dto.reconciliationStatus.trim() } : {}) } });
+      if (!changed.count) throw new ConflictException('Payment status changed concurrently; reload and retry');
+      await this.syncPeriodPaymentStatus(tx, organizationId, existing.payrollRecord.payrollPeriodId);
+      const saved = await tx.payrollPayment.findFirst({ where: { id: paymentId, organizationId } });
+      await this.audit(tx, user, 'payroll.payment.status', 'PayrollPayment', paymentId, { executionStatus: existing.executionStatus }, { executionStatus: dto.status, reason: dto.reason?.trim() ?? null, providerReference: dto.providerReference?.trim() ?? null });
+      return saved;
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+  }
+
+  async refreshPayrollPaymentStatus(user: JwtPayload, paymentId: string) {
+    const organizationId = this.requireOrganizationPayrollAdmin(user);
+    const payment = await this.prisma.payrollPayment.findFirst({ where: { id: paymentId, organizationId }, select: { id: true, executionStatus: true, providerReference: true } });
+    if (!payment) throw new NotFoundException('Payroll payment not found');
+    if (!payment.providerReference) throw new ConflictException('Payment has no provider reference to query');
+    const state = await this.getPayrollBankConfiguration(user);
+    const adapter = state.config ? this.bankAdapters?.get(state.config.providerId, state.config.formatId) : null;
+    if (!adapter?.getStatus) throw new ConflictException('The configured provider adapter does not support payment status retrieval');
+    const provider = await adapter.getStatus(payment.providerReference);
+    if (provider.status !== payment.executionStatus) await this.updatePayrollPaymentStatus(user, paymentId, { status: provider.status, reason: provider.failureReason });
+    return { id: paymentId, status: provider.status, failureReason: provider.failureReason ?? null };
+  }
+
+  async reconcilePayrollPayment(user: JwtPayload, paymentId: string) {
+    const organizationId = this.requireOrganizationPayrollAdmin(user);
+    const payment = await this.prisma.payrollPayment.findFirst({ where: { id: paymentId, organizationId }, select: { id: true, executionStatus: true, providerReference: true } });
+    if (!payment) throw new NotFoundException('Payroll payment not found');
+    if (payment.executionStatus !== 'PAID' || !payment.providerReference) throw new ConflictException('Only provider-confirmed paid transactions with a provider reference can be reconciled');
+    const state = await this.getPayrollBankConfiguration(user);
+    const adapter = state.config ? this.bankAdapters?.get(state.config.providerId, state.config.formatId) : null;
+    if (!adapter?.reconcile) throw new ConflictException('The configured provider adapter does not support reconciliation');
+    const result = await adapter.reconcile(payment.providerReference);
+    await this.prisma.$transaction(async (tx) => {
+      await tx.payrollPayment.updateMany({ where: { id: paymentId, organizationId, executionStatus: 'PAID' }, data: { reconciliationStatus: result.reconciled ? 'RECONCILED' : 'UNRECONCILED', ...(result.reference ? { providerReference: result.reference } : {}) } });
+      await this.audit(tx, user, 'payroll.payment.reconcile', 'PayrollPayment', paymentId, undefined, { reconciliationStatus: result.reconciled ? 'RECONCILED' : 'UNRECONCILED', providerReference: result.reference ?? payment.providerReference });
+    });
+    return { id: paymentId, reconciliationStatus: result.reconciled ? 'RECONCILED' : 'UNRECONCILED', reference: result.reference ?? null };
+  }
+
   async recordPayrollPayment(user: JwtPayload, recordId: string, dto: RecordPayrollPaymentDto) {
     const organizationId = this.requireOrganizationPayrollAdmin(user);
     const amount = new Prisma.Decimal(dto.amount);
     if (!amount.greaterThan(0)) throw new BadRequestException('Payment amount must be greater than zero');
     return this.prisma.$transaction(async (tx) => {
       await tx.$queryRaw`SELECT "id" FROM "PayrollRecord" WHERE "id" = ${recordId} AND "organizationId" = ${organizationId} FOR UPDATE`;
-      const record = await tx.payrollRecord.findFirst({ where: { id: recordId, organizationId }, select: { id: true, currency: true, netPay: true, payrollPeriod: { select: { status: true } } } });
+      const record = await tx.payrollRecord.findFirst({ where: { id: recordId, organizationId }, select: { id: true, payrollPeriodId: true, currency: true, netPay: true, payrollPeriod: { select: { status: true } } } });
       if (!record) throw new NotFoundException('Payroll record not found');
       if (record.payrollPeriod.status !== PayrollPeriodStatus.FINALIZED) throw new ConflictException('Payments may only be recorded against finalized payroll');
       const prior = await tx.payrollPayment.findFirst({ where: { organizationId, idempotencyKey: dto.idempotencyKey } });
@@ -1733,6 +2033,7 @@ export class PayrollService {
       const balance = await this.paymentBalance(tx, organizationId, recordId, record.netPay);
       if (amount.greaterThan(balance.outstandingAmount)) throw new ConflictException(`Payment exceeds outstanding balance of ${balance.outstandingAmount} ${record.currency}`);
       const payment = await tx.payrollPayment.create({ data: { organizationId, payrollRecordId: recordId, amount, currency: record.currency, paymentDate: dateOnly(dto.paymentDate), method: dto.method, referenceNumber: dto.referenceNumber?.trim() || null, idempotencyKey: dto.idempotencyKey, createdById: user.sub } });
+      await this.syncPeriodPaymentStatus(tx, organizationId, record.payrollPeriodId);
       const updatedBalance = await this.paymentBalance(tx, organizationId, recordId, record.netPay);
       await this.audit(tx, user, 'payroll.payment.record', 'PayrollPayment', payment.id, undefined, { payrollRecordId: recordId, amount: amount.toFixed(2), currency: record.currency, method: dto.method, paymentDate: dto.paymentDate });
       return { payment, balance: { ...updatedBalance, currency: record.currency }, recordedAsTransfer: false };
@@ -1753,13 +2054,14 @@ export class PayrollService {
   async reversePayrollPayment(user: JwtPayload, paymentId: string, dto: ReversePayrollPaymentDto) {
     const organizationId = this.requireOrganizationPayrollAdmin(user);
     return this.prisma.$transaction(async (tx) => {
-      const initial = await tx.payrollPayment.findFirst({ where: { id: paymentId, organizationId }, select: { payrollRecordId: true } });
+      const initial = await tx.payrollPayment.findFirst({ where: { id: paymentId, organizationId }, select: { payrollRecordId: true, payrollRecord: { select: { payrollPeriodId: true } } } });
       if (!initial) throw new NotFoundException('Payroll payment not found');
       await tx.$queryRaw`SELECT "id" FROM "PayrollRecord" WHERE "id" = ${initial.payrollRecordId} AND "organizationId" = ${organizationId} FOR UPDATE`;
       const payment = await tx.payrollPayment.findFirst({ where: { id: paymentId, organizationId } });
       if (!payment) throw new NotFoundException('Payroll payment not found');
       if (payment.status !== 'RECORDED') throw new ConflictException('Only recorded payments can be reversed');
       const reversed = await tx.payrollPayment.update({ where: { id: paymentId }, data: { status: 'REVERSED', reversedById: user.sub, reversedAt: new Date(), reversalReason: dto.reason.trim() } });
+      await this.syncPeriodPaymentStatus(tx, organizationId, initial.payrollRecord.payrollPeriodId);
       await this.audit(tx, user, 'payroll.payment.reverse', 'PayrollPayment', paymentId, { status: payment.status }, { status: reversed.status, reason: dto.reason.trim() });
       return reversed;
     });
@@ -1792,7 +2094,7 @@ export class PayrollService {
       if (approve) {
         const [existingAdjustments, payments] = await Promise.all([
           tx.payrollAdjustment.aggregate({ where: { organizationId, payrollRecordId: adjustment.payrollRecordId, status: 'APPROVED' }, _sum: { amount: true } }),
-          tx.payrollPayment.aggregate({ where: { organizationId, payrollRecordId: adjustment.payrollRecordId, status: 'RECORDED' }, _sum: { amount: true } }),
+          tx.payrollPayment.aggregate({ where: { organizationId, payrollRecordId: adjustment.payrollRecordId, status: 'RECORDED', executionStatus: 'PAID' }, _sum: { amount: true } }),
         ]);
         const adjustedPay = roundMoney(adjustment.payrollRecord.netPay.plus(existingAdjustments._sum.amount ?? MONEY_ZERO).plus(adjustment.amount));
         if (adjustedPay.isNegative()) throw new ConflictException('Adjustment would make adjusted payroll negative');
@@ -1813,7 +2115,7 @@ export class PayrollService {
 
   async getPeriodPaymentSummary(user: JwtPayload, periodId: string) {
     const organizationId = this.getOrgId(user);
-    const period = await this.prisma.payrollPeriod.findFirst({ where: { id: periodId, organizationId }, select: { id: true, status: true } });
+    const period = await this.prisma.payrollPeriod.findFirst({ where: { id: periodId, organizationId }, select: { id: true, status: true, paymentStatus: true } });
     if (!period) throw new NotFoundException('Payroll period not found');
     const records = await this.prisma.payrollRecord.findMany({
       where: { organizationId, payrollPeriodId: periodId },

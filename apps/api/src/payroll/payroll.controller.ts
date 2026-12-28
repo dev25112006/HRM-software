@@ -2,6 +2,7 @@ import {
   Body,
   Controller,
   Get,
+  InternalServerErrorException,
   Param,
   ParseUUIDPipe,
   Patch,
@@ -26,12 +27,18 @@ import {
   CreatePayrollPeriodDto,
   CreateSalaryComponentDto,
   CreateSalaryStructureDto,
+  CreateVariablePayDto,
+  PayrollBankConfigurationDto,
+  PreparePayrollBankExportDto,
   EndSalaryAssignmentDto,
   PayrollPeriodQueryDto,
   RecordPayrollPaymentDto,
   ReversePayrollPaymentDto,
   ReviewPayrollAdjustmentDto,
+  ReviewVariablePayDto,
   SalaryAssignmentQueryDto,
+  UpdateVariablePayDto,
+  UpdatePayrollPaymentStatusDto,
 } from './dtos';
 import { EmployeePayrollPrivateDetailsDto } from './dto/employee-payroll-private-details.dto';
 import { EmployeeTaxDeclarationDto } from './dto/employee-tax-declaration.dto';
@@ -239,6 +246,36 @@ export class PayrollController {
     return this.service.transitionPayrollPeriod(req.user as JwtPayload, id, 'APPROVED');
   }
 
+  @Post('periods/:id/submit-approval')
+  @Permissions('payroll.review')
+  submitPayrollForApproval(@Req() req: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string) {
+    return this.service.transitionPayrollPeriod(req.user as JwtPayload, id, 'PENDING_APPROVAL');
+  }
+
+  @Get('bank-configuration')
+  @Permissions('payroll.view')
+  getPayrollBankConfiguration(@Req() req: AuthenticatedRequest) {
+    return this.service.getPayrollBankConfiguration(req.user as JwtPayload);
+  }
+
+  @Patch('bank-configuration')
+  @Permissions('payroll.manage.salary')
+  @Roles('org_admin')
+  updatePayrollBankConfiguration(@Req() req: AuthenticatedRequest, @Body() dto: PayrollBankConfigurationDto) {
+    return this.service.updatePayrollBankConfiguration(req.user as JwtPayload, dto);
+  }
+
+  @Post('periods/:id/bank-export')
+  @Permissions('payroll.finalize')
+  @Roles('org_admin')
+  async preparePayrollBankExport(@Req() req: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string, @Body() dto: PreparePayrollBankExportDto, @Res({ passthrough: true }) res: Response) {
+    const result = await this.service.preparePayrollBankExport(req.user as JwtPayload, id, dto);
+    if (!result.generatedOnly || !('content' in result)) return result;
+    if (!result.content) throw new InternalServerErrorException('Generated payroll export content is unavailable.');
+    res.set({ 'Content-Type': result.contentType, 'Content-Disposition': `attachment; filename="payroll-${id}.${result.extension}"`, 'Cache-Control': 'private, no-store', 'X-Payroll-Export-Hash': result.exportHash, 'X-Payroll-Export-Records': String(result.recordCount) });
+    return new StreamableFile(Buffer.from(result.content));
+  }
+
   @Post('periods/:id/finalize')
   @Permissions('payroll.finalize')
   @Roles('org_admin')
@@ -246,10 +283,74 @@ export class PayrollController {
     return this.service.transitionPayrollPeriod(req.user as JwtPayload, id, 'FINALIZED');
   }
 
+  @Get('variable-pay')
+  @Permissions('payroll.view')
+  findVariablePay(@Req() req: AuthenticatedRequest, @Query('payrollPeriodId') payrollPeriodId?: string, @Query('employeeProfileId') employeeProfileId?: string, @Query('status') status?: string) {
+    return this.service.findVariablePay(req.user as JwtPayload, { payrollPeriodId, employeeProfileId, status });
+  }
+
+  @Get('variable-pay/:id/history')
+  @Permissions('payroll.view')
+  findVariablePayHistory(@Req() req: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string) {
+    return this.service.findVariablePayHistory(req.user as JwtPayload, id);
+  }
+
+  @Get('my/variable-pay')
+  findMyVariablePay(@Req() req: AuthenticatedRequest) {
+    return this.service.findVariablePay(req.user as JwtPayload);
+  }
+
+  @Get('my/variable-pay/:id/history')
+  findMyVariablePayHistory(@Req() req: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string) {
+    return this.service.findVariablePayHistory(req.user as JwtPayload, id);
+  }
+
+  @Post('variable-pay')
+  @Permissions('payroll.calculate')
+  createVariablePay(@Req() req: AuthenticatedRequest, @Body() dto: CreateVariablePayDto) {
+    return this.service.createVariablePay(req.user as JwtPayload, dto);
+  }
+
+  @Patch('variable-pay/:id')
+  @Permissions('payroll.calculate')
+  updateVariablePay(@Req() req: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string, @Body() dto: UpdateVariablePayDto) {
+    return this.service.updateVariablePay(req.user as JwtPayload, id, dto);
+  }
+
+  @Post('variable-pay/:id/submit')
+  @Permissions('payroll.calculate')
+  submitVariablePay(@Req() req: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string) {
+    return this.service.submitVariablePay(req.user as JwtPayload, id);
+  }
+
+  @Post('variable-pay/:id/approve')
+  @Permissions('payroll.approve')
+  approveVariablePay(@Req() req: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string, @Body() dto: ReviewVariablePayDto) {
+    return this.service.reviewVariablePay(req.user as JwtPayload, id, true, dto);
+  }
+
+  @Post('variable-pay/:id/reject')
+  @Permissions('payroll.approve')
+  rejectVariablePay(@Req() req: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string, @Body() dto: ReviewVariablePayDto) {
+    return this.service.reviewVariablePay(req.user as JwtPayload, id, false, dto);
+  }
+
+  @Post('variable-pay/:id/cancel')
+  @Permissions('payroll.calculate')
+  cancelVariablePay(@Req() req: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string) {
+    return this.service.cancelVariablePay(req.user as JwtPayload, id);
+  }
+
   @Get('periods/:id/records')
   @Permissions('payroll.view')
   findPeriodRecords(@Req() req: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string) {
     return this.service.findPeriodRecords(req.user as JwtPayload, id);
+  }
+
+  @Get('periods/:id/history')
+  @Permissions('payroll.view')
+  findPayrollPeriodHistory(@Req() req: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string) {
+    return this.service.findPayrollPeriodHistory(req.user as JwtPayload, id);
   }
 
   @Get('periods/:id/payment-summary')
@@ -263,6 +364,27 @@ export class PayrollController {
   @Roles('org_admin')
   recordPayrollPayment(@Req() req: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string, @Body() dto: RecordPayrollPaymentDto) {
     return this.service.recordPayrollPayment(req.user as JwtPayload, id, dto);
+  }
+
+  @Patch('payments/:id/status')
+  @Permissions('payroll.finalize')
+  @Roles('org_admin')
+  updatePayrollPaymentStatus(@Req() req: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string, @Body() dto: UpdatePayrollPaymentStatusDto) {
+    return this.service.updatePayrollPaymentStatus(req.user as JwtPayload, id, dto);
+  }
+
+  @Post('payments/:id/refresh-provider-status')
+  @Permissions('payroll.finalize')
+  @Roles('org_admin')
+  refreshPayrollPaymentStatus(@Req() req: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string) {
+    return this.service.refreshPayrollPaymentStatus(req.user as JwtPayload, id);
+  }
+
+  @Post('payments/:id/reconcile')
+  @Permissions('payroll.finalize')
+  @Roles('org_admin')
+  reconcilePayrollPayment(@Req() req: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string) {
+    return this.service.reconcilePayrollPayment(req.user as JwtPayload, id);
   }
 
   @Get('records/:id/payments')
