@@ -76,6 +76,29 @@ test('a successful mutation invalidates cached reference responses', async () =>
   }
 });
 
+test('department create and archive mutations refresh employee department filters', async () => {
+  const originalFetch = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = async (_url, init) => {
+    if (init?.method && init.method !== 'GET') return new Response(null, { status: 204 });
+    calls += 1;
+    return Response.json([{ call: calls }]);
+  };
+  try {
+    setApiCacheScope('user-a:org-a:org_admin:employees.view');
+    await apiFetch('/employees/departments');
+    await apiFetch('/employees/departments');
+    await apiFetch('/settings/departments', { method: 'POST' });
+    await apiFetch('/employees/departments');
+    await apiFetch('/settings/departments/dep-1/archive', { method: 'PATCH' });
+    await apiFetch('/employees/departments');
+    assert.equal(calls, 3);
+  } finally {
+    globalThis.fetch = originalFetch;
+    invalidateAuthRequests();
+  }
+});
+
 test('create, update and delete mutations all invalidate only after success', async () => {
   const originalFetch = globalThis.fetch;
   let calls = 0;

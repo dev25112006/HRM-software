@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
 import { apiFetch } from '@/lib/http';
+import { selectSetupStep } from '@/lib/setup-navigation';
 
 type SetupItem = { step: number; title: string; required: boolean; complete: boolean; href: string; missing: string[] };
 type SetupState = { currentStep: number; completionPercent: number; complete: boolean; dismissed: boolean; updatedAt: string | null; items: SetupItem[]; skippedSteps: number[]; reviewedSteps: number[] };
@@ -44,9 +45,11 @@ export default function SetupWizardPage() {
   const completeCount = useMemo(() => state?.items.filter((item) => item.complete).length ?? 0, [state]);
   const update = async (payload: { currentStep?: number; skipStep?: number; reviewStep?: number; dismiss?: boolean }) => {
     if (!state) return false;
+    const previousStep = state.currentStep;
+    if (payload.currentStep !== undefined) setState((currentState) => currentState ? selectSetupStep(currentState, payload.currentStep!) : currentState);
     setBusy(true); setError('');
     try { setState(await apiFetch('/settings/setup-wizard', { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) }).then(read<SetupState>)); return true; }
-    catch (cause) { setError(cause instanceof Error ? cause.message : 'Unable to save setup progress.'); return false; }
+    catch (cause) { if (payload.currentStep !== undefined) setState((currentState) => currentState ? { ...currentState, currentStep: previousStep } : currentState); setError(cause instanceof Error ? cause.message : 'Unable to save setup progress.'); return false; }
     finally { setBusy(false); }
   };
   const skipAndExplore = async () => { if (await update({ currentStep: current?.step ?? 1, skipStep: current?.step, dismiss: true })) window.location.assign('/dashboard'); };

@@ -518,7 +518,7 @@ describe('EmployeesService', () => {
     const csv = `firstName,lastName,workEmail,hireDate,employmentType,departmentId\nAsha,Shah,asha@example.com,2026-01-01,FULL_TIME,${departmentId}\n`;
     const result = await service.importCsv(user, { buffer: Buffer.from(csv), size: Buffer.byteLength(csv), mimetype: 'text/csv', originalname: 'staff.csv' });
     expect(result.failed).toBe(1);
-    expect(prisma.department.findFirst).toHaveBeenCalledWith({ where: { id: departmentId, organizationId: 'org-1', deletedAt: null }, select: { id: true, name: true } });
+    expect(prisma.department.findFirst).toHaveBeenCalledWith({ where: { id: departmentId, organizationId: 'org-1', deletedAt: null }, select: { id: true, name: true, isActive: true } });
     expect(prisma.employeeProfile.create).not.toHaveBeenCalled();
   });
 
@@ -761,6 +761,24 @@ describe('EmployeesService', () => {
         }),
       }),
     );
+  });
+
+  it('allows assigning a tenant-owned department with a custom name and records the change', async () => {
+    prisma.employeeProfile.findFirst.mockResolvedValue(existingProfile);
+    prisma.department.findFirst.mockResolvedValue({ id: 'dept-custom', name: 'Platform Operations', isActive: true });
+
+    await service.update(user, 'emp-1', { departmentId: 'dept-custom' } as any);
+
+    expect(prisma.employeeProfile.update).toHaveBeenCalledWith(expect.objectContaining({ where: { id: 'emp-1' }, data: expect.objectContaining({ departmentId: 'dept-custom' }) }));
+    expect(prisma.employmentRecord.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ departmentId: 'dept-custom' }) }));
+  });
+
+  it('rejects assigning a new employee to an archived department', async () => {
+    prisma.employeeProfile.findFirst.mockResolvedValue(existingProfile);
+    prisma.department.findFirst.mockResolvedValue({ id: 'dept-archived', name: 'Old Department', isActive: false });
+
+    await expect(service.update(user, 'emp-1', { departmentId: 'dept-archived' } as any)).rejects.toThrow('Archived departments cannot receive new employee assignments');
+    expect(prisma.employeeProfile.update).not.toHaveBeenCalled();
   });
 
   it('does not record employment history for an unchanged update', async () => {

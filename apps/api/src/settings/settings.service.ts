@@ -198,7 +198,7 @@ export class SettingsService {
     if (subscription.plan.key.toLowerCase() === 'enterprise') return;
     const limit = typeof snapshot.maxDepartments === 'number' ? snapshot.maxDepartments : catalog.maxDepartments;
     if (typeof limit !== 'number') return;
-    const count = await client.department.count({ where: { organizationId, deletedAt: null } });
+    const count = await client.department.count({ where: { organizationId, deletedAt: null, isActive: true } });
     if (count >= limit) throw new BadRequestException({ code: 'DEPARTMENT_LIMIT_REACHED', currentCount: count, limit, message: `Department limit reached (${count}/${limit}). Upgrade your plan to create more departments.` });
   }
 
@@ -216,7 +216,7 @@ export class SettingsService {
           employeeProfiles: { where: { deletedAt: null }, select: { id: true, employeeId: true, employmentStatus: true, user: { select: { firstName: true, lastName: true, email: true } } }, orderBy: { employeeId: 'asc' } },
         },
       }),
-      this.prisma.department.count({ where: { organizationId, deletedAt: null } }),
+      this.prisma.department.count({ where: { organizationId, deletedAt: null, isActive: true } }),
       this.prisma.tenantSubscription.findUnique({ where: { organizationId }, include: { plan: { select: { key: true, entitlements: true } } } }),
     ]);
     const snapshot = subscription?.entitlements && typeof subscription.entitlements === 'object' && !Array.isArray(subscription.entitlements) ? subscription.entitlements as Record<string, unknown> : {};
@@ -278,10 +278,10 @@ export class SettingsService {
     return this.prisma.$transaction(async (tx) => {
       const existing = await tx.department.findFirst({ where: { id: departmentId, organizationId, deletedAt: null } });
       if (!existing) throw new NotFoundException('Department not found');
-      const deletedAt = new Date();
-      const updated = await tx.department.update({ where: { id: departmentId }, data: { isActive: false, deletedAt } });
-      await tx.auditLog.create({ data: { organizationId, userId, action: 'settings.department.delete', entityType: 'Department', entityId: departmentId, oldValues: { name: existing.name, isActive: existing.isActive }, newValues: { name: existing.name, deletedAt: deletedAt.toISOString() } } });
-      return { id: updated.id, deleted: true };
+      if (!existing.isActive) return { id: existing.id, archived: true, changed: false };
+      const updated = await tx.department.update({ where: { id: departmentId }, data: { isActive: false } });
+      await tx.auditLog.create({ data: { organizationId, userId, action: 'settings.department.archive', entityType: 'Department', entityId: departmentId, oldValues: { name: existing.name, isActive: existing.isActive }, newValues: { name: existing.name, isActive: false } } });
+      return { id: updated.id, archived: true, changed: true };
     });
   }
 

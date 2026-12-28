@@ -1,4 +1,6 @@
 import { apiFetch } from '@/lib/http';
+import { standardDepartmentOptions } from './department-options';
+export { standardDepartmentOptions, STANDARD_DEPARTMENTS } from './department-options';
 
 export type EmploymentStatus = 'ACTIVE' | 'PROBATION' | 'LEAVE_WITHOUT_PAY' | 'NOTICE_PERIOD' | 'TERMINATED' | 'RESIGNED' | 'RETIRED' | 'INACTIVE';
 export type EmploymentType = 'FULL_TIME' | 'PART_TIME' | 'CONTRACT' | 'INTERN' | 'SEASONAL' | 'TEMPORARY' | 'FREELANCER';
@@ -162,44 +164,16 @@ export async function fetchEmployeeStats(): Promise<EmployeeStats> {
   return request<EmployeeStats>('/employees/stats');
 }
 
-export const STANDARD_DEPARTMENTS = [
-  'Operations',
-  'Marketing',
-  'Sales',
-  'Finance & Accounting',
-  'Human Resources (HR)',
-  'Information Technology (IT)',
-] as const;
-
-const departmentAliases: Record<(typeof STANDARD_DEPARTMENTS)[number], string[]> = {
-  Operations: ['operations'],
-  Marketing: ['marketing'],
-  Sales: ['sales'],
-  'Finance & Accounting': ['finance & accounting', 'finance', 'accounting'],
-  'Human Resources (HR)': ['human resources (hr)', 'human resources', 'hr'],
-  'Information Technology (IT)': ['information technology (it)', 'information technology', 'it'],
-};
-
-/** Maps existing tenant-owned department IDs to the standard labels without changing stored rows. */
-export function standardDepartmentOptions(rows: { id: string; name: string }[]): { id: string; name: string }[] {
-  const normalizedRows = rows.map((row) => ({ ...row, normalized: row.name.trim().toLocaleLowerCase() }));
-  return STANDARD_DEPARTMENTS.flatMap((name) => {
-    const aliases = departmentAliases[name];
-    const match = normalizedRows.find((row) => aliases.includes(row.normalized));
-    return match ? [{ id: match.id, name }] : [];
-  });
-}
-
 export async function fetchDepartments(): Promise<{ id: string; name: string }[]> {
   return standardDepartmentOptions(await request<{ id: string; name: string }[]>('/employees/departments'));
 }
 
 export async function fetchDepartmentOptions(): Promise<{ id: string; name: string }[]> {
-  const response = await request<{ data: { id: string; name: string }[]; count: number; limit: number | null; reached: boolean }>('/settings/departments');
+  const response = await request<{ data: { id: string; name: string; isActive?: boolean }[]; count: number; limit: number | null; reached: boolean }>('/settings/departments');
   if (!Array.isArray(response.data)) {
     throw new Error('The departments API returned an invalid response.');
   }
-  return standardDepartmentOptions(response.data);
+  return standardDepartmentOptions(response.data.filter((department) => department.isActive !== false));
 }
 
 export async function createDepartment(name: string): Promise<{ id: string; name: string }> {

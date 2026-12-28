@@ -14,7 +14,7 @@ describe('SettingsService role boundaries', () => {
     user: { findFirst: jest.Mock; findUnique: jest.Mock; update: jest.Mock };
     session: { findMany: jest.Mock; findFirst: jest.Mock; updateMany: jest.Mock };
     auditLog: { create: jest.Mock; findMany: jest.Mock };
-    department: { findFirst: jest.Mock; create: jest.Mock; count: jest.Mock };
+    department: { findFirst: jest.Mock; create: jest.Mock; update: jest.Mock; count: jest.Mock };
     branch: { findFirst: jest.Mock; count: jest.Mock };
     employeeProfile: { findFirst: jest.Mock; count: jest.Mock };
     shift: { findMany: jest.Mock };
@@ -40,7 +40,7 @@ describe('SettingsService role boundaries', () => {
       user: { findFirst: jest.fn(), findUnique: jest.fn(), update: jest.fn() },
       session: { findMany: jest.fn().mockResolvedValue([]), findFirst: jest.fn().mockResolvedValue({ organizationId: 'org-1' }), updateMany: jest.fn().mockResolvedValue({ count: 0 }) },
       auditLog: { create: jest.fn(), findMany: jest.fn().mockResolvedValue([]) },
-      department: { findFirst: jest.fn(), create: jest.fn(), count: jest.fn() },
+      department: { findFirst: jest.fn(), create: jest.fn(), update: jest.fn(), count: jest.fn() },
       branch: { findFirst: jest.fn(), count: jest.fn().mockResolvedValue(0) },
       employeeProfile: { findFirst: jest.fn(), count: jest.fn().mockResolvedValue(0) },
       shift: { findMany: jest.fn().mockResolvedValue([]) },
@@ -70,6 +70,16 @@ describe('SettingsService role boundaries', () => {
     expect(prisma.$queryRaw).toHaveBeenCalled();
     expect(prisma.department.count).not.toHaveBeenCalled();
     expect(prisma.department.create).toHaveBeenCalledWith({ data: expect.objectContaining({ organizationId: 'org-1', name: 'People Operations' }) });
+  });
+
+  it('archives a department without deleting employee or historical references', async () => {
+    prisma.organizationMembership.findFirst.mockResolvedValue({ role: { key: 'org_admin', permissions: [] }, organization: { id: 'org-1', settings: {} } });
+    prisma.department.findFirst.mockResolvedValue({ id: 'dept-1', name: 'Platform Operations', isActive: true });
+    prisma.department.update.mockResolvedValue({ id: 'dept-1', isActive: false });
+
+    await expect(service.deleteDepartment('org-1', 'admin-1', 'dept-1')).resolves.toEqual({ id: 'dept-1', archived: true, changed: true });
+    expect(prisma.department.update).toHaveBeenCalledWith({ where: { id: 'dept-1' }, data: { isActive: false } });
+    expect(prisma.auditLog.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ action: 'settings.department.archive', entityId: 'dept-1' }) }));
   });
 
   it('rejects duplicate department names in the same tenant with a useful conflict', async () => {

@@ -220,6 +220,14 @@ export class SettingsController {
     return this.settingsService.updateDepartment(organizationId, this.getUserId(req), id, dto);
   }
 
+  @Patch('departments/:id/archive')
+  @Permissions('employees.update')
+  archiveDepartment(@Req() req: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string) {
+    const organizationId = req.user?.orgId;
+    if (!organizationId) throw new ForbiddenException('Organization ID required');
+    return this.settingsService.deleteDepartment(organizationId, this.getUserId(req), id);
+  }
+
   @Delete('departments/:id')
   @Permissions('employees.delete')
   deleteDepartment(@Req() req: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string) {

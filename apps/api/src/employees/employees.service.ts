@@ -33,7 +33,6 @@ import {
 import { CreateEmployeeProfileOptionDto } from "./dto/employee-profile-option.dto";
 import { CommerceService } from "../commerce/commerce.service";
 import { EmailService } from "../email/email.service";
-import { standardDepartmentLabel } from "./department-standards";
 import { buildEmployeeDataQualityReport } from "./employee-data-quality";
 import { employeeDateValidationIssue, normalizeEmployeeEmail } from "./employee-validation";
 
@@ -629,28 +628,20 @@ export class EmployeesService {
           organizationId: orgId,
           deletedAt: null,
         },
-        select: { id: true, name: true },
+        select: { id: true, name: true, isActive: true },
       });
       if (!dept)
         throw new BadRequestException("Department not found in organization");
-      department = dept;
-      if (!standardDepartmentLabel(dept.name)) {
-        const current = currentEmployeeId
-          ? await client.employeeProfile.findFirst({
-              where: {
-                id: currentEmployeeId,
-                organizationId: orgId,
-                deletedAt: null,
-              },
-              select: { departmentId: true },
-            })
-          : null;
-        if (current?.departmentId !== data.departmentId) {
-          throw new BadRequestException(
-            "Choose one of the supported organization department options",
-          );
-        }
+      if (dept.isActive === false && currentEmployeeId) {
+        const current = await client.employeeProfile.findFirst({
+          where: { id: currentEmployeeId, organizationId: orgId, deletedAt: null },
+          select: { departmentId: true },
+        });
+        if (current?.departmentId !== data.departmentId) throw new BadRequestException('Archived departments cannot receive new employee assignments');
+      } else if (dept.isActive === false) {
+        throw new BadRequestException('Archived departments cannot receive new employee assignments');
       }
+      department = dept;
     }
     if (data.designationId) {
       const des = await client.designation.findFirst({
@@ -2297,7 +2288,7 @@ export class EmployeesService {
   async listDepartments(user: JwtPayload) {
     const orgId = this.getOrgId(user);
     return this.prisma.department.findMany({
-      where: { organizationId: orgId, deletedAt: null },
+      where: { organizationId: orgId, deletedAt: null, isActive: true },
       orderBy: { name: "asc" },
       select: { id: true, name: true },
     });

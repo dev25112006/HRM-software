@@ -66,6 +66,8 @@ function invalidateReferenceCacheAfterMutation(mutationPath: string) {
   const pathname = mutationPath.split('?', 1)[0] ?? mutationPath;
   const affected = pathname.startsWith('/employees/') || pathname === '/employees'
     ? new Set(['/employees/departments', '/employees/branches', '/employees/designations', '/employees/profile-options'])
+    : pathname === '/settings/departments' || pathname.startsWith('/settings/departments/')
+      ? new Set(['/employees/departments', '/settings/departments'])
     : pathname === '/attendance/shifts' || pathname.startsWith('/attendance/shifts/')
       ? new Set(['/attendance/shifts'])
       : pathname === '/documents/types' || pathname.startsWith('/documents/types/')
