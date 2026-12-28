@@ -1,4 +1,4 @@
-import { AttendanceStatus } from '@prisma/client';
+import { AttendanceStatus, AttendanceWorkLocation } from '@prisma/client';
 import { classifyDailyAttendance, proposeStalePunchClosure, summarizeAttendanceRange, summarizeDailyClassifications } from './attendance-summary';
 
 const employee = { id: 'emp-1', hireDate: new Date('2026-01-01T00:00:00Z'), exitDate: null, departmentId: 'dep-1', branchId: null };
@@ -38,6 +38,12 @@ describe('classifyDailyAttendance', () => {
     expect(halfDay.status).toBe('HALF_DAY');
     expect(earlyLeave.status).toBe('EARLY_LEAVE');
     expect(summarizeDailyClassifications([halfDay, earlyLeave])).toMatchObject({ totalEmployees: 2, halfDay: 1, earlyLeave: 1, present: 0, totalRecords: 2 });
+  });
+  it('keeps work location orthogonal to attendance status and counts WFH and remote employee-days', () => {
+    const attended = (workLocation: AttendanceWorkLocation) => classifyDailyAttendance({ ...base, attendance: { status: AttendanceStatus.LATE, workLocation, checkInAt: new Date('2026-12-20T08:00:00Z'), checkOutAt: new Date('2026-12-20T17:00:00Z'), lateMinutes: 4, breaks: [] } });
+    const summary = summarizeDailyClassifications([attended(AttendanceWorkLocation.WFH), attended(AttendanceWorkLocation.REMOTE)]);
+    expect(summary.statusCounts.LATE).toBe(2);
+    expect(summary.workLocationCounts).toEqual({ OFFICE: 0, WFH: 1, REMOTE: 1 });
   });
   it('reconciles eligible employees into mutually exclusive buckets', () => {
     const results = [

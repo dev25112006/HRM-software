@@ -31,6 +31,8 @@ class AttendancePolicyDto {
   @IsOptional() @IsBoolean() geofenceRequired?: boolean;
   @IsOptional() @IsBoolean() allowAdminQuickPunchWithReason?: boolean;
   @IsOptional() @IsBoolean() allowImageUploadFallback?: boolean;
+  @IsOptional() @IsBoolean() allowWfh?: boolean;
+  @IsOptional() @IsBoolean() allowRemote?: boolean;
   @IsOptional() @IsBoolean() lateAffectsPayroll?: boolean;
   @IsOptional() @IsIn(['EXISTING_PRORATION', 'NONE']) payrollAttendanceDeduction?: string;
   @IsOptional() @Matches(/^([01]\d|2[0-3]):[0-5]\d$/) lunchStartTime?: string;

@@ -1,4 +1,4 @@
-import { AttendanceStatus } from '@prisma/client';
+import { AttendanceStatus, AttendanceWorkLocation } from '@prisma/client';
 import { calculateProductiveMinutes } from './attendance-calculation';
 import { organizationWallTimeToUtc } from '../common/organization-timezone';
 
@@ -9,7 +9,7 @@ export type DailyAttendanceInput = {
   employee: { id: string; hireDate: Date; exitDate: Date | null; employmentStatus?: string; employeeId?: string; userId?: string; firstName?: string; lastName?: string; designationName?: string | null; departmentId: string | null; departmentName?: string; branchId: string | null };
   workdays: number[];
   scheduleConfigured?: boolean;
-  attendance: { status: AttendanceStatus; checkInAt: Date | null; checkOutAt: Date | null; lateMinutes: number; breaks: Array<{ startedAt: Date; endedAt: Date | null }> } | null;
+  attendance: { status: AttendanceStatus; workLocation?: AttendanceWorkLocation; checkInAt: Date | null; checkOutAt: Date | null; lateMinutes: number; breaks: Array<{ startedAt: Date; endedAt: Date | null }> } | null;
   approvedLeave: boolean;
   sources?: { attendanceRecordId?: string; attendanceSource?: string; correctionReason?: string | null; correctedById?: string | null; shiftId?: string | null; shiftAssignmentId?: string; shiftAssignmentIds?: string[]; leaveApplicationIds?: string[]; holidayIds?: string[]; issueType?: string; scheduleSource?: 'attendance-shift' | 'employee-shift-assignment' | 'organization-policy' | 'unconfigured'; workdays?: number[] };
   approvedLeavePaid?: boolean;
@@ -31,6 +31,7 @@ export type DailyAttendanceClassification = {
   lateMinutes?: number;
   status: 'PRESENT' | 'LATE' | 'HALF_DAY' | 'EARLY_LEAVE' | 'ABSENT' | 'APPROVED_LEAVE' | 'INCOMPLETE' | 'NOT_SCHEDULED' | 'FUTURE';
   attendanceStatus?: AttendanceStatus;
+  workLocation: AttendanceWorkLocation | null;
   eligible: boolean;
   productiveMinutes: number | null;
   invalidRecord: boolean;
@@ -51,7 +52,7 @@ export function classifyDailyAttendance(input: DailyAttendanceInput): DailyAtten
     && (!employee.exitDate || employee.exitDate.getTime() >= utcDate.getTime())
     && (!terminal.has(employee.employmentStatus ?? '') || Boolean(employee.exitDate && employee.exitDate.getTime() >= utcDate.getTime()));
   const scheduledWorkday = workdays.includes(utcDate.getUTCDay());
-  const base = { employeeProfileId: employee.id, departmentId: employee.departmentId, departmentName: employee.departmentName, employeeId: employee.employeeId, userId: employee.userId, firstName: employee.firstName, lastName: employee.lastName, designationName: employee.designationName, checkInAt: attendance?.checkInAt ?? null, checkOutAt: attendance?.checkOutAt ?? null, lateMinutes: attendance?.lateMinutes ?? 0, eligible, productiveMinutes: null, invalidRecord: false, attendanceDuringApprovedLeave: Boolean(input.approvedLeave && (attendance?.checkInAt || attendance?.checkOutAt)), sourceDetails: input.sources ?? {}, scheduledWorkday, ...(input.approvedLeave ? { approvedLeavePaid: input.approvedLeavePaid ?? true, approvedLeaveHalfDay: input.approvedLeaveHalfDay ?? false, approvedLeaveDays: input.approvedLeaveDays ?? (input.approvedLeaveHalfDay ? 0.5 : 1) } : {}) };
+  const base = { employeeProfileId: employee.id, departmentId: employee.departmentId, departmentName: employee.departmentName, employeeId: employee.employeeId, userId: employee.userId, firstName: employee.firstName, lastName: employee.lastName, designationName: employee.designationName, checkInAt: attendance?.checkInAt ?? null, checkOutAt: attendance?.checkOutAt ?? null, lateMinutes: attendance?.lateMinutes ?? 0, workLocation: attendance?.workLocation ?? null, eligible, productiveMinutes: null, invalidRecord: false, attendanceDuringApprovedLeave: Boolean(input.approvedLeave && (attendance?.checkInAt || attendance?.checkOutAt)), sourceDetails: input.sources ?? {}, scheduledWorkday, ...(input.approvedLeave ? { approvedLeavePaid: input.approvedLeavePaid ?? true, approvedLeaveHalfDay: input.approvedLeaveHalfDay ?? false, approvedLeaveDays: input.approvedLeaveDays ?? (input.approvedLeaveHalfDay ? 0.5 : 1) } : {}) };
   if (!eligible) return { ...base, status: 'NOT_SCHEDULED' };
   if (input.sources?.issueType) return { ...base, status: 'INCOMPLETE', invalidRecord: true };
   if (input.approvedLeave) return { ...base, status: 'APPROVED_LEAVE' };
@@ -83,10 +84,16 @@ export function summarizeDailyClassifications(items: DailyAttendanceClassificati
     PRESENT: count('PRESENT'), LATE: count('LATE'), HALF_DAY: count('HALF_DAY'), EARLY_LEAVE: count('EARLY_LEAVE'),
     ABSENT: count('ABSENT'), APPROVED_LEAVE: count('APPROVED_LEAVE'), INCOMPLETE: count('INCOMPLETE'),
   };
+  const workLocationCounts = {
+    OFFICE: eligible.filter((item) => item.workLocation === AttendanceWorkLocation.OFFICE && item.checkInAt).length,
+    WFH: eligible.filter((item) => item.workLocation === AttendanceWorkLocation.WFH && item.checkInAt).length,
+    REMOTE: eligible.filter((item) => item.workLocation === AttendanceWorkLocation.REMOTE && item.checkInAt).length,
+  };
   const total = Object.values(statusCounts).reduce((sum, value) => sum + value, 0);
   return {
     total,
     statusCounts,
+    workLocationCounts,
     totalEmployees: total,
     present: count('PRESENT'), late: count('LATE'), halfDay: count('HALF_DAY'), earlyLeave: count('EARLY_LEAVE'), absent: count('ABSENT'),
     onLeave: count('APPROVED_LEAVE'), incomplete: count('INCOMPLETE'),
@@ -106,9 +113,15 @@ export function summarizeAttendanceRange(days: Array<{ summary: ReturnType<typeo
   const keys: Array<keyof ReturnType<typeof summarizeDailyClassifications>['statusCounts']> = ['PRESENT', 'LATE', 'HALF_DAY', 'EARLY_LEAVE', 'ABSENT', 'APPROVED_LEAVE', 'INCOMPLETE'];
   const statusCounts = Object.fromEntries(keys.map((key) => [key, days.reduce((sum, day) => sum + day.summary.statusCounts[key], 0)])) as Record<typeof keys[number], number>;
   const total = Object.values(statusCounts).reduce((sum, value) => sum + value, 0);
+  const workLocationCounts = {
+    OFFICE: days.reduce((sum, day) => sum + (day.summary.workLocationCounts?.OFFICE ?? 0), 0),
+    WFH: days.reduce((sum, day) => sum + (day.summary.workLocationCounts?.WFH ?? 0), 0),
+    REMOTE: days.reduce((sum, day) => sum + (day.summary.workLocationCounts?.REMOTE ?? 0), 0),
+  };
   return {
     total,
     statusCounts,
+    workLocationCounts,
     totalEmployees: total,
     present: statusCounts.PRESENT,
     late: statusCounts.LATE,

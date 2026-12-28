@@ -19,6 +19,7 @@ describe('LeaveService', () => {
     prisma = {
       $transaction: jest.fn(async (arg: any) => (typeof arg === 'function' ? arg(prisma) : Promise.all(arg))),
       auditLog: { create: jest.fn().mockResolvedValue({}) },
+      organization: { findUnique: jest.fn().mockResolvedValue({ settings: { timezone: 'UTC' } }) },
       employeeProfile: {
         findFirst: jest.fn(async ({ where }: any) => {
           if (where?.id === 'emp-1' || where?.userId === 'user-1') return employee;
@@ -50,6 +51,14 @@ describe('LeaveService', () => {
   });
 
   // ---- Leave types ----
+  it('uses the configured India business date instead of the UTC date at midnight boundaries', async () => {
+    prisma.organization.findUnique.mockResolvedValue({ settings: { companyCountry: 'India' } });
+    jest.useFakeTimers().setSystemTime(new Date('2026-12-28T20:00:00.000Z'));
+    try {
+      await expect((service as any).todayForOrganization('org-1')).resolves.toEqual(new Date('2026-12-29T00:00:00.000Z'));
+      expect(prisma.organization.findUnique).toHaveBeenCalledWith({ where: { id: 'org-1' }, select: { settings: true } });
+    } finally { jest.useRealTimers(); }
+  });
   it('keeps inactive leave types hidden from employees even if they request them', async () => {
     await service.listLeaveTypes(user, { activeOnly: false, includeInactive: true } as any);
     expect(prisma.leaveType.findMany).toHaveBeenCalledWith(expect.objectContaining({

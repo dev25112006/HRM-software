@@ -22,6 +22,7 @@ import { calculateLeaveBalance, diagnoseLeaveBalanceDiscrepancy } from './leave-
 import { CreateLeavePolicyDto } from './dto/create-leave-policy.dto';
 import { accruedEntitlementDays, countLeaveDays, validateLeavePolicy } from './leave-policy-calculation';
 import { ReconcileLeaveBalanceDto } from './dto/reconcile-leave-balance.dto';
+import { organizationLocalDate } from '../common/organization-timezone';
 
 export interface LeavePaginatedResult<T> {
   data: T[];
@@ -128,7 +129,7 @@ export class LeaveService {
   async getEffectivePolicy(user: JwtPayload, leaveTypeId: string, onDate?: string) {
     const orgId = this.getOrgId(user);
     await this.resolveLeaveType(orgId, leaveTypeId);
-    const effectiveDate = onDate ? this.toDateOnly(onDate) : this.todayUtcStart();
+    const effectiveDate = onDate ? this.toDateOnly(onDate) : await this.todayForOrganization(orgId);
     return this.prisma.leavePolicy.findFirst({ where: { organizationId: orgId, leaveTypeId, effectiveFrom: { lte: effectiveDate } }, orderBy: { effectiveFrom: 'desc' } });
   }
 
@@ -158,9 +159,19 @@ export class LeaveService {
     return policy;
   }
 
-  private todayUtcStart(): Date {
-    const now = new Date();
-    return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+  private async todayForOrganization(organizationId: string): Promise<Date> {
+    const organization = await this.prisma.organization.findUnique({ where: { id: organizationId }, select: { settings: true } });
+    const settings = organization?.settings && typeof organization.settings === 'object' && !Array.isArray(organization.settings)
+      ? organization.settings as Record<string, unknown> : {};
+    const languageSettings = settings.languageSettings && typeof settings.languageSettings === 'object' && !Array.isArray(settings.languageSettings)
+      ? settings.languageSettings as Record<string, unknown> : {};
+    const configuredZone = typeof settings.timezone === 'string' && settings.timezone.trim()
+      ? settings.timezone.trim()
+      : typeof languageSettings.timezone === 'string' && languageSettings.timezone.trim() ? languageSettings.timezone.trim() : null;
+    const country = typeof settings.companyCountry === 'string' ? settings.companyCountry.trim().toLowerCase() : '';
+    let timeZone = configuredZone ?? (country === 'india' ? 'Asia/Kolkata' : 'UTC');
+    try { new Intl.DateTimeFormat('en-US', { timeZone }); } catch { timeZone = 'UTC'; }
+    return this.toDateOnly(organizationLocalDate(new Date(), timeZone));
   }
 
   private async accrualHolidayDates(organizationId: string, asOf: Date, client: any = this.prisma): Promise<Set<string>> {
@@ -398,7 +409,7 @@ export class LeaveService {
       }),
       this.prisma.leaveBalance.count({ where }),
     ]);
-    const asOf = this.todayUtcStart();
+    const asOf = await this.todayForOrganization(orgId);
     const holidayDates = await this.accrualHolidayDates(orgId, asOf);
     const data = items.map((item) => {
       const policy = item.leavePolicy;
@@ -451,7 +462,7 @@ export class LeaveService {
   }
 
   private async currentCalculatedAvailable(tx: any, organizationId: string, balance: any, policy: any, employeeProfile: any): Promise<number> {
-    const asOf = this.todayUtcStart();
+    const asOf = await this.todayForOrganization(organizationId);
     const holidayDates = await this.accrualHolidayDates(organizationId, asOf, tx);
     const carryForward = await this.carryForwardParts(tx, organizationId, balance.id, asOf, balance);
     const calculated = this.calculateBalanceRecord({ ...balance, employeeProfile, carryForwardLots: carryForward.lots }, policy, asOf, holidayDates);
@@ -498,7 +509,7 @@ export class LeaveService {
   }
 
   async calculateBalanceSummaryForReport(organizationId: string, filters: { employeeProfileId?: string; departmentId?: string; designationId?: string } = {}) {
-    const asOf = this.todayUtcStart();
+    const asOf = await this.todayForOrganization(organizationId);
     const holidayDates = await this.accrualHolidayDates(organizationId, asOf);
     const where: Prisma.LeaveBalanceWhereInput = { organizationId, ...(filters.employeeProfileId ? { employeeProfileId: filters.employeeProfileId } : {}), employeeProfile: { deletedAt: null, ...(filters.departmentId ? { departmentId: filters.departmentId } : {}), ...(filters.designationId ? { designationId: filters.designationId } : {}) } };
     let cursor: string | undefined;
@@ -553,7 +564,7 @@ export class LeaveService {
       const issue = validateLeavePolicy(policy as any);
       if (issue) throw new BadRequestException(`Selected policy needs correction: ${issue}`);
       if (Number(balance.carryForwardDays) > 0 && !balance.carryForwardExpiresAt) throw new BadRequestException('Existing carry-forward has no recorded expiry. Resolve its historical grant and expiry before reconciliation; no expiry will be invented.');
-      const asOf = this.todayUtcStart();
+      const asOf = await this.todayForOrganization(organizationId);
       const holidayDates = await this.accrualHolidayDates(organizationId, asOf, tx);
       const scheduled = accruedEntitlementDays(Number(policy.annualEntitlementDays), policy.accrualFrequency, policy.effectiveFrom, asOf, balance.employeeProfile.hireDate, { ...policy, holidayDates }, balance.employeeProfile.profileDetails?.exitDate);
       const activeCarry = balance.carryForwardExpiresAt && balance.carryForwardExpiresAt <= asOf ? 0 : Number(balance.carryForwardDays);
@@ -577,7 +588,7 @@ export class LeaveService {
     const issue = validateLeavePolicy(policy as any);
     if (issue) throw new BadRequestException(`Selected policy needs correction: ${issue}`);
     if (Number(balance.carryForwardDays) > 0 && !balance.carryForwardExpiresAt) throw new BadRequestException('Existing carry-forward has no recorded expiry. Resolve its historical grant and expiry before reconciliation.');
-    const asOf = this.todayUtcStart();
+    const asOf = await this.todayForOrganization(organizationId);
     const holidayDates = await this.accrualHolidayDates(organizationId, asOf);
     const scheduled = accruedEntitlementDays(Number(policy.annualEntitlementDays), policy.accrualFrequency, policy.effectiveFrom, asOf, balance.employeeProfile.hireDate, { ...policy, holidayDates }, balance.employeeProfile.profileDetails?.exitDate);
     const expired = Boolean(balance.carryForwardExpiresAt && balance.carryForwardExpiresAt <= asOf);
@@ -619,7 +630,7 @@ export class LeaveService {
         const accrued = Number(balance?.accruedDays ?? 0);
         const used = Number(balance?.usedDays ?? 0);
         const pending = Number(balance?.pendingDays ?? 0);
-        const asOf = this.todayUtcStart();
+        const asOf = await this.todayForOrganization(orgId);
         const carryForward = balance ? await this.carryForwardParts(tx, orgId, balance.id, asOf, balance) : { carryForwardDays: 0, expiredCarryForwardDays: 0 };
         const available = calculateLeaveBalance({ entitlementDays: entitlement, accruedDays: accrued, openingBalanceDays: Number(balance?.openingBalanceDays ?? 0), adjustmentDays: adjustment, usedDays: used, carryForwardConsumedDays: Number(balance?.carryForwardConsumedDays ?? 0), pendingDays: pending, carryForwardDays: carryForward.carryForwardDays, expiredCarryForwardDays: carryForward.expiredCarryForwardDays, asOf }).availableDays;
         const updated = balance
@@ -679,7 +690,7 @@ export class LeaveService {
     const adjustment = Number(balance?.adjustmentDays ?? 0);
     const used = Number(balance?.usedDays ?? 0);
     const pending = Number(balance?.pendingDays ?? 0);
-    const asOf = this.todayUtcStart();
+    const asOf = await this.todayForOrganization(orgId);
     const carryForward = balance ? await this.carryForwardParts(tx, orgId, balance.id, asOf, balance) : { carryForwardDays: 0, expiredCarryForwardDays: 0 };
     const available = calculateLeaveBalance({ entitlementDays: entitlement, accruedDays: accrued, openingBalanceDays: Number(balance?.openingBalanceDays ?? 0), adjustmentDays: adjustment, usedDays: used, carryForwardConsumedDays: Number(balance?.carryForwardConsumedDays ?? 0), pendingDays: pending, carryForwardDays: carryForward.carryForwardDays, expiredCarryForwardDays: carryForward.expiredCarryForwardDays, asOf }).availableDays;
     const saved = balance
@@ -693,7 +704,7 @@ export class LeaveService {
   }
 
   private async syncEmployeeDepartmentPolicies(user: JwtPayload, orgId: string, employeeId: string, year: number) {
-    const asOf = this.todayUtcStart();
+    const asOf = await this.todayForOrganization(orgId);
     await this.prisma.$transaction(async (tx) => {
       const [versionedPolicies, departmentPolicies] = await Promise.all([
         tx.leavePolicy.findMany({ where: { organizationId: orgId, effectiveFrom: { lte: asOf } }, distinct: ['leaveTypeId'], orderBy: [{ leaveTypeId: 'asc' }, { effectiveFrom: 'desc' }], select: { leaveTypeId: true } }),
@@ -726,7 +737,7 @@ export class LeaveService {
     if (transactionType === LeaveTransactionType.EXPIRY && amount >= 0) throw new BadRequestException('Expiry transactions must be negative.');
     const balanceField = transactionType === LeaveTransactionType.ACCRUAL ? 'accruedDays' : transactionType === LeaveTransactionType.CARRY_FORWARD || transactionType === LeaveTransactionType.EXPIRY ? 'carryForwardDays' : 'adjustmentDays';
     const policy = transactionType === LeaveTransactionType.CARRY_FORWARD || transactionType === LeaveTransactionType.EXPIRY
-      ? await this.policyForDate(orgId, leaveType.id, this.todayUtcStart()) : null;
+      ? await this.policyForDate(orgId, leaveType.id, await this.todayForOrganization(orgId)) : null;
 
     const result = await this.prisma.$transaction(async (tx: any) => {
       const balance = await tx.leaveBalance.findFirst({
@@ -737,7 +748,7 @@ export class LeaveService {
         if (transactionType === LeaveTransactionType.CARRY_FORWARD) throw new NotFoundException('Carry-forward requires an existing balance linked to an explicit leave policy.');
         if (transactionType === LeaveTransactionType.EXPIRY) throw new NotFoundException('No carry-forward balance exists to expire.');
         if (amount <= 0) throw new NotFoundException('No leave allocation exists to adjust. Create a positive initial allocation first.');
-        const today = this.todayUtcStart();
+        const today = await this.todayForOrganization(orgId);
         const periodStart = new Date(Date.UTC(today.getUTCFullYear(), 0, 1));
         const periodEnd = new Date(Date.UTC(today.getUTCFullYear(), 11, 31));
         const initialized = await tx.leaveBalance.upsert({
@@ -753,10 +764,10 @@ export class LeaveService {
       if (transactionType === LeaveTransactionType.CARRY_FORWARD) {
         if (!policy?.carryForwardEligible) throw new BadRequestException('Carry-forward is disabled by the effective leave policy.');
         if (!balance.leavePolicyId) throw new BadRequestException('This legacy balance must be reconciled to an explicit policy before carry-forward can be granted.');
-        const granted = (await this.carryForwardParts(tx, orgId, balance.id, this.todayUtcStart(), balance)).carryForwardDays;
+        const granted = (await this.carryForwardParts(tx, orgId, balance.id, await this.todayForOrganization(orgId), balance)).carryForwardDays;
         if (granted + amount > Number(policy.carryForwardCapDays)) throw new BadRequestException('Carry-forward amount exceeds the configured cap.');
       }
-      const now = this.todayUtcStart();
+      const now = await this.todayForOrganization(orgId);
       const carryForward = await this.carryForwardParts(tx, orgId, balance.id, now, balance);
       if (transactionType === LeaveTransactionType.EXPIRY && -amount > carryForward.legacyCarryForwardDays) throw new BadRequestException('Manual expiry can only reduce legacy carry-forward without linked lots; tracked cohorts expire from their recorded lot dates.');
       if (transactionType === LeaveTransactionType.EXPIRY && (!balance.carryForwardExpiresAt || balance.carryForwardExpiresAt > now)) throw new BadRequestException('Carry-forward cannot be expired before its configured expiry date.');
@@ -936,7 +947,7 @@ export class LeaveService {
 
     const noticeDays = Number(leaveType.advanceNoticeDays ?? 0);
     if (noticeDays > 0) {
-      const today = this.todayUtcStart();
+      const today = await this.todayForOrganization(orgId);
       const earliest = new Date(today.getTime() + noticeDays * 86400000);
       if (start < earliest) throw new BadRequestException(`Leave must be requested at least ${noticeDays} day(s) in advance`);
     }
@@ -959,7 +970,7 @@ export class LeaveService {
         if (overlapping) throw new ConflictException('This request overlaps an existing pending or approved leave application');
         const balance = leaveType.paid ? await this.balanceForDepartmentPolicy(tx, user, orgId, employee.id, leaveType.id, start) : null;
         if (leaveType.paid && !balance) throw new NotFoundException('No leave allocation is configured for this leave type and period. Ask your organization administrator to initialize your leave balance from the organization policy.');
-        const today = this.todayUtcStart();
+        const today = await this.todayForOrganization(orgId);
         const accrualHolidayDates = balance ? await this.accrualHolidayDates(orgId, today, tx) : new Set<string>();
         const policyAccrual = balance ? accruedEntitlementDays(Number(balance.entitlementDays), policy.accrualFrequency, policy.effectiveFrom, today, employee.hireDate, { ...policy, holidayDates: accrualHolidayDates }, employee.profileDetails?.exitDate) : 0;
         const carryForward = balance ? await this.carryForwardParts(tx, orgId, balance.id, today, balance) : null;
@@ -1077,7 +1088,7 @@ export class LeaveService {
       where: { organizationId: orgId, OR: applications.map((application: any) => ({ employeeProfileId: application.employeeProfileId, leaveTypeId: application.leaveTypeId, periodStart: { lte: application.startDate }, periodEnd: { gte: application.startDate } })) },
       select: { id: true, employeeProfileId: true, leaveTypeId: true, leavePolicyId: true, periodStart: true, periodEnd: true, entitlementDays: true, openingBalanceDays: true, accruedDays: true, adjustmentDays: true, usedDays: true, pendingDays: true, carryForwardDays: true, carryForwardConsumedDays: true, carryForwardExpiresAt: true, reconciledAt: true, carryForwardLots: { select: { id: true, grantDays: true, remainingDays: true, expiresAt: true } }, ledgerEntries: { select: { id: true, transactionType: true, leaveApplicationId: true } }, consumptions: { select: { id: true, leaveApplicationId: true, restoredAt: true } } },
     });
-    const asOf = this.todayUtcStart();
+    const asOf = await this.todayForOrganization(orgId);
     const holidayDates = await this.accrualHolidayDates(orgId, asOf);
     return items.map((item: any) => {
       const application = item.leaveApplication;
@@ -1136,7 +1147,7 @@ export class LeaveService {
           if (!application.leavePolicyId) throw new BadRequestException('The approved request has no recorded policy version. Reconcile its history before finalizing approval.');
           const requestableBeforeApproval = availableBeforeApproval - Number(balance.pendingDays ?? 0);
           if (!Number.isFinite(availableBeforeApproval) || availableBeforeApproval < days || requestableBeforeApproval < -0.000001) throw new BadRequestException('Leave balance sources cannot support this approval while pending requests are reserved. Reconcile the balance before finalizing approval.');
-          const carryAllocations = await this.consumeCarryForwardLots(tx, orgId, balance.id, days, this.todayUtcStart());
+          const carryAllocations = await this.consumeCarryForwardLots(tx, orgId, balance.id, days, await this.todayForOrganization(orgId));
           const carryDays = Math.round(carryAllocations.reduce((sum, allocation) => sum + allocation.days, 0) * 100) / 100;
           for (const allocation of carryAllocations) await tx.leaveApplicationConsumption.create({ data: { organizationId: orgId, employeeProfileId: application.employeeProfileId, leaveApplicationId: application.id, leaveBalanceId: balance.id, leavePolicyId: application.leavePolicyId, carryForwardLotId: allocation.lotId, type: 'CARRY_FORWARD', allocationKey: `LOT:${allocation.lotId}`, days: allocation.days, consumedById: user.sub } });
           const baseDays = Math.round((days - carryDays) * 100) / 100;
@@ -1332,7 +1343,7 @@ export class LeaveService {
             const restored = await tx.leaveCarryForwardLot.updateMany({ where: { id: lot.id, organizationId: orgId, remainingDays: { lte: Number(lot.grantDays) - Number(allocation.days) } }, data: { remainingDays: { increment: allocation.days } } });
             if (restored.count !== 1) throw new BadRequestException('The original cohort cannot be restored without exceeding its grant. Reconcile this record before cancelling.');
             carryDays += Number(allocation.days);
-            if (lot.expiresAt > this.todayUtcStart()) availableRestoration += Number(allocation.days);
+            if (lot.expiresAt > await this.todayForOrganization(orgId)) availableRestoration += Number(allocation.days);
           } else {
             throw new BadRequestException('Approved leave consumption has an unknown allocation type. Reconcile this record before cancelling.');
           }

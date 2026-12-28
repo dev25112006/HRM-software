@@ -10,7 +10,7 @@ import { CreateShiftDto } from './dto/create-shift.dto';
 import { UpdateShiftDto } from './dto/update-shift.dto';
 import { AssignShiftDto } from './dto/assign-shift.dto';
 import { AdminAttendanceRosterDto, BulkAdminAttendanceDto } from './dto/admin-attendance.dto';
-import { AttendanceStatus, AttendanceSource, AttendanceRegularisationStatus, OvertimeRequestStatus, Prisma } from '@prisma/client';
+import { AttendanceStatus, AttendanceSource, AttendanceRegularisationStatus, AttendanceWorkLocation, OvertimeRequestStatus, Prisma } from '@prisma/client';
 import { AttendanceEvidenceStorage } from './attendance-evidence.storage';
 import { UploadedFile } from '../common/uploaded-file';
 import { NotificationsService } from '../notifications/notifications.service';
@@ -78,6 +78,8 @@ export class AttendanceService implements OnModuleInit, OnModuleDestroy {
       geofenceRequired: policy.geofenceRequired === true,
       allowAdminQuickPunchWithReason: policy.allowAdminQuickPunchWithReason === true,
       allowImageUploadFallback: policy.allowImageUploadFallback === true,
+      allowWfh: policy.allowWfh === true,
+      allowRemote: policy.allowRemote === true,
       lateMarkAfterMinutes: typeof policy.lateMarkAfterMinutes === 'number' ? policy.lateMarkAfterMinutes : 0,
       halfDayAfterLateMinutes: typeof policy.halfDayAfterLateMinutes === 'number' ? policy.halfDayAfterLateMinutes : null,
       fullDayWorkMinutes: typeof policy.fullDayWorkMinutes === 'number' ? policy.fullDayWorkMinutes : null,
@@ -298,6 +300,8 @@ export class AttendanceService implements OnModuleInit, OnModuleDestroy {
       geofenceRequired: attendancePolicy.geofenceRequired,
       allowImageUploadFallback: attendancePolicy.allowImageUploadFallback,
       allowAdminQuickPunchWithReason: attendancePolicy.allowAdminQuickPunchWithReason,
+      allowWfh: attendancePolicy.allowWfh,
+      allowRemote: attendancePolicy.allowRemote,
       officeLocations: officeLocations.flatMap((office) => office.latitude === null || office.longitude === null || office.allowedRadiusMeters === null ? [] : [{ ...office, latitude: office.latitude, longitude: office.longitude, allowedRadiusMeters: office.allowedRadiusMeters }]),
     };
   }
@@ -582,8 +586,11 @@ export class AttendanceService implements OnModuleInit, OnModuleDestroy {
     const { orgId, employee } = await this.resolveEmployee(user, dto.employeeId, 'attendance.manage');
     const policy = await this.requirements(user);
     const policyValues = await this.getAttendancePolicy(orgId);
+    const workLocation = dto.workLocation ?? AttendanceWorkLocation.OFFICE;
+    if (workLocation === AttendanceWorkLocation.WFH && !policyValues.allowWfh) throw new ForbiddenException('Work-from-home attendance is not enabled by your organization.');
+    if (workLocation === AttendanceWorkLocation.REMOTE && !policyValues.allowRemote) throw new ForbiddenException('Remote attendance is not enabled by your organization.');
     this.validateEvidence(dto, image, policy.requireLocation, policy.maxGpsAccuracyMeters);
-    if (policyValues.geofenceRequired) await this.validateOfficeGeofence(orgId, employee.branchId, dto.latitude!, dto.longitude!, dto.accuracy!);
+    if (policyValues.geofenceRequired && workLocation === AttendanceWorkLocation.OFFICE) await this.validateOfficeGeofence(orgId, employee.branchId, dto.latitude!, dto.longitude!, dto.accuracy!);
     const timeZone = await this.organizationTimeZone(orgId);
     const date = dto.date || this.toDateOnly(new Date(), timeZone);
     const existing = await this.prisma.attendanceRecord.findUnique({
@@ -626,6 +633,7 @@ export class AttendanceService implements OnModuleInit, OnModuleDestroy {
         employeeProfileId: employee.id,
         shiftId: shift?.id,
         date: new Date(`${date}T00:00:00Z`),
+        workLocation,
         checkInAt,
         checkInImageRef: imageRef,
         checkInLatitude: policy.requireLocation ? dto.latitude : undefined,
@@ -642,7 +650,7 @@ export class AttendanceService implements OnModuleInit, OnModuleDestroy {
         shift: { select: { id: true, name: true, startTime: true, endTime: true } },
       },
     });
-    await tx.auditLog.create({ data: { userId: user.sub, organizationId: orgId, action: 'attendance.check_in', entityType: 'AttendanceRecord', entityId: createdRecord.id, newValues: { employeeProfileId: employee.id, hasImage: !!imageRef, hasLocation: dto.latitude !== undefined && dto.longitude !== undefined } } });
+    await tx.auditLog.create({ data: { userId: user.sub, organizationId: orgId, action: 'attendance.check_in', entityType: 'AttendanceRecord', entityId: createdRecord.id, newValues: { employeeProfileId: employee.id, workLocation, hasImage: !!imageRef, hasLocation: dto.latitude !== undefined && dto.longitude !== undefined } } });
     createdNew = true;
     return createdRecord;
     });
@@ -868,6 +876,10 @@ export class AttendanceService implements OnModuleInit, OnModuleDestroy {
     const timeZone = await this.organizationTimeZone(organizationId);
     const organizationDate = organizationLocalDate(new Date(), timeZone);
     if (dto.date > organizationDate) throw new BadRequestException('Future attendance cannot be entered.');
+    const workLocation = dto.workLocation ?? AttendanceWorkLocation.OFFICE;
+    const attendancePolicy = await this.getAttendancePolicy(organizationId);
+    if (workLocation === AttendanceWorkLocation.WFH && !attendancePolicy.allowWfh) throw new ForbiddenException('Work-from-home attendance is not enabled by your organization.');
+    if (workLocation === AttendanceWorkLocation.REMOTE && !attendancePolicy.allowRemote) throw new ForbiddenException('Remote attendance is not enabled by your organization.');
     const parseWallTime = (value: string | null | undefined, field: string) => {
       if (!value) return null;
       const match = /^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2})(?::(\d{2}))?$/.exec(value);
@@ -898,11 +910,11 @@ export class AttendanceService implements OnModuleInit, OnModuleDestroy {
       if (dto.status === AttendanceStatus.ON_LEAVE && !approvedLeave) throw new ConflictException('On-leave attendance requires an approved leave application.');
       const previous = await tx.attendanceRecord.findUnique({ where: { organizationId_employeeProfileId_date: { organizationId, employeeProfileId: employee.id, date } } });
       if (approvedLeave && previous?.status === AttendanceStatus.ON_LEAVE && dto.status !== AttendanceStatus.ON_LEAVE) throw new ConflictException('Approved leave attendance is protected.');
-      const data = { status: dto.status, checkInAt, checkOutAt, source: previous?.source ?? AttendanceSource.MANUAL, correctionReason: reason, correctedById: user.sub };
+      const data = { status: dto.status, workLocation, checkInAt, checkOutAt, source: previous?.source ?? AttendanceSource.MANUAL, correctionReason: reason, correctedById: user.sub };
       const record = previous
         ? await tx.attendanceRecord.update({ where: { id: previous.id }, data })
         : await tx.attendanceRecord.create({ data: { organizationId, employeeProfileId: employee.id, date, ...data } });
-      await tx.auditLog.create({ data: { organizationId, userId: user.sub, action: previous ? 'attendance.manual.correct' : 'attendance.manual.create', entityType: 'AttendanceRecord', entityId: record.id, oldValues: previous ? { status: previous.status, checkInAt: previous.checkInAt?.toISOString() ?? null, checkOutAt: previous.checkOutAt?.toISOString() ?? null, source: previous.source } : Prisma.JsonNull, newValues: { employeeId: employee.employeeId, date: dto.date, status: record.status, checkInAt: record.checkInAt?.toISOString() ?? null, checkOutAt: record.checkOutAt?.toISOString() ?? null, reason, source: record.source } } });
+      await tx.auditLog.create({ data: { organizationId, userId: user.sub, action: previous ? 'attendance.manual.correct' : 'attendance.manual.create', entityType: 'AttendanceRecord', entityId: record.id, oldValues: previous ? { status: previous.status, workLocation: previous.workLocation, checkInAt: previous.checkInAt?.toISOString() ?? null, checkOutAt: previous.checkOutAt?.toISOString() ?? null, source: previous.source } : Prisma.JsonNull, newValues: { employeeId: employee.employeeId, date: dto.date, status: record.status, workLocation, checkInAt: record.checkInAt?.toISOString() ?? null, checkOutAt: record.checkOutAt?.toISOString() ?? null, reason, source: record.source } } });
       return record;
     }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
   }

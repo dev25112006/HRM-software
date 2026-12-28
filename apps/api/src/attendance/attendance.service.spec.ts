@@ -2,7 +2,7 @@ import { Test, TestingModule } from '@nestjs/testing';
 import { BadRequestException, ConflictException, ForbiddenException } from '@nestjs/common';
 import { AttendanceService } from './attendance.service';
 import { PrismaService } from '../prisma/prisma.service';
-import { AttendanceSource, AttendanceStatus, Prisma } from '@prisma/client';
+import { AttendanceSource, AttendanceStatus, AttendanceWorkLocation, Prisma } from '@prisma/client';
 import { AttendanceEvidenceStorage } from './attendance-evidence.storage';
 import { NotificationsService } from '../notifications/notifications.service';
 
@@ -89,6 +89,16 @@ describe('AttendanceService', () => {
     prisma.attendanceRecord.findUnique.mockResolvedValue({ id: 'existing' });
     await expect(service.checkIn(user, { employeeId: 'emp-1' } as any)).rejects.toThrow('Attendance already recorded for this date');
     expect(prisma.attendanceRecord.create).not.toHaveBeenCalled();
+  });
+
+  it('stores an organization-enabled WFH location and rejects WFH when the policy is disabled', async () => {
+    prisma.organization.findUnique.mockResolvedValue({ settings: { attendancePolicy: { allowWfh: true } } });
+    prisma.attendanceRecord.create.mockResolvedValue({ id: 'att-wfh', workLocation: AttendanceWorkLocation.WFH, status: AttendanceStatus.PRESENT, lateMinutes: 0 });
+    await expect(service.checkIn(user, { employeeId: 'emp-1', workLocation: AttendanceWorkLocation.WFH } as any)).resolves.toMatchObject({ workLocation: AttendanceWorkLocation.WFH });
+    expect(prisma.attendanceRecord.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ workLocation: AttendanceWorkLocation.WFH }) }));
+
+    prisma.organization.findUnique.mockResolvedValue({ settings: { attendancePolicy: { allowWfh: false } } });
+    await expect(service.checkIn(user, { employeeId: 'emp-1', workLocation: AttendanceWorkLocation.WFH } as any)).rejects.toBeInstanceOf(ForbiddenException);
   });
 
   it('creates a tenant-scoped attendance regularisation request and records its audit event', async () => {

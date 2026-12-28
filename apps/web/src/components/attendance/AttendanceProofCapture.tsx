@@ -11,6 +11,8 @@ type Requirements = {
   requireLocation: boolean;
   maxGpsAccuracyMeters: number;
   allowImageUploadFallback: boolean;
+  allowWfh: boolean;
+  allowRemote: boolean;
   geofenceRequired: boolean;
   officeLocations: Array<{ id: string; name: string; latitude: number; longitude: number; allowedRadiusMeters: number }>;
 };
@@ -33,6 +35,7 @@ export function AttendanceProofCapture({ employeeId, onComplete, actionMode = 'b
   const [proof, setProof] = useState<Proof | null>(null);
   const [requirements, setRequirements] = useState<Requirements | null>(null);
   const [requirementsReady, setRequirementsReady] = useState(false);
+  const [workLocation, setWorkLocation] = useState<'OFFICE' | 'WFH' | 'REMOTE'>('OFFICE');
   const [busy, setBusy] = useState(false);
   const [cameraAttempt, setCameraAttempt] = useState(0);
   const [cameraError, setCameraError] = useState('');
@@ -92,6 +95,7 @@ export function AttendanceProofCapture({ employeeId, onComplete, actionMode = 'b
     stream.current = null;
     setPunch(null); setProof(null); setPreview(''); setError(''); setCameraError('');
     setRequirements(null); setRequirementsReady(false); setLocationStatus('not-requested');
+    setWorkLocation('OFFICE');
   };
 
   const captureLocation = () => {
@@ -164,6 +168,7 @@ export function AttendanceProofCapture({ employeeId, onComplete, actionMode = 'b
       body.append('locationCapturedAt', proof.location.capturedAt);
     }
     if (employeeId) body.append('employeeId', employeeId);
+    if (punch === 'check-in') body.append('workLocation', workLocation);
     try {
       const response = await apiFetch(`/attendance/${punch}`, { method: 'POST', body });
       if (!response.ok) { const result = await response.json().catch(() => null); setError(friendlyAttendanceError(result?.message, response.status)); return; }
@@ -180,6 +185,7 @@ export function AttendanceProofCapture({ employeeId, onComplete, actionMode = 'b
     {error && !punch && <p role="alert" className="text-sm text-danger">{error}</p>}
     {punch && <div role="dialog" aria-modal="true" aria-labelledby="attendance-proof-title" className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto overscroll-contain bg-black/60 px-4 py-4 sm:items-center"><section className="my-auto max-h-[calc(100dvh_-_2rem)] w-full min-w-0 max-w-xl space-y-4 overflow-y-auto overscroll-contain rounded-2xl bg-card p-5 text-foreground shadow-xl">
       <div className="flex items-start justify-between gap-3"><div><h2 id="attendance-proof-title" className="text-lg font-semibold">{punch === 'check-in' ? 'Punch In' : 'Punch Out'}</h2><p className="text-sm text-muted-foreground">Capture the required attendance photo and location.</p></div><button type="button" disabled={busy} onClick={() => reset()} className="rounded px-2 py-1 disabled:opacity-50" aria-label="Close">×</button></div>
+      {requirementsReady && punch === 'check-in' && <label className="block text-sm font-medium">Work location<select aria-label="Work location" value={workLocation} onChange={(event) => setWorkLocation(event.target.value as typeof workLocation)} disabled={busy} className="mt-1 h-10 w-full rounded-lg border border-border bg-background px-3"><option value="OFFICE">Office</option>{requirements?.allowWfh && <option value="WFH">Work from home</option>}{requirements?.allowRemote && <option value="REMOTE">Remote location</option>}</select><span className="mt-1 block text-xs font-normal text-muted-foreground">Options follow your organization’s attendance policy.</span></label>}
       {!proof ? <><video ref={video} autoPlay playsInline muted className="max-h-72 w-full rounded-xl bg-black object-cover" aria-label="Camera preview"/>{cameraError && <p role="status" className="text-sm text-warning">{cameraError}</p>}<div className="flex flex-wrap gap-2"><Button type="button" disabled={!requirementsReady || busy || Boolean(cameraError)} onClick={capture}>Capture Photo</Button>{cameraError && <Button type="button" variant="outline" disabled={busy} onClick={() => { setCameraError(''); setCameraAttempt((value) => value + 1); }}>Retry camera</Button>}</div>{requirements?.allowImageUploadFallback && <label className="block text-sm">Approved image upload fallback<input type="file" accept="image/jpeg,image/png,image/webp" onChange={useUpload} className="mt-2 block w-full text-sm"/></label>}</> : <><img src={preview} alt="Captured attendance photo preview" className="max-h-72 w-full rounded-xl bg-black object-contain"/><div className="flex flex-wrap gap-2"><Button type="button" variant="outline" disabled={busy} onClick={() => { setProof(null); setPreview(''); setError(''); setCameraError(''); setLocationStatus('not-requested'); setCameraAttempt((value) => value + 1); }}>Retake photo</Button><Button type="button" onClick={submit} disabled={busy || !requirementsReady || !locationReady}>{busy ? 'Submitting…' : `Confirm ${punch === 'check-in' ? 'Punch In' : 'Punch Out'}`}</Button></div></>}
       {requireLocation && <section className="rounded-lg border border-border p-3" aria-live="polite"><div className="flex flex-wrap items-center justify-between gap-2"><p className="text-sm font-medium">Location: {locationStatus === 'captured' ? 'captured' : locationStatus === 'inaccurate' ? 'accuracy too low' : locationStatus === 'denied' ? 'permission denied' : locationStatus === 'unavailable' ? 'unavailable' : locationStatus === 'requesting' ? 'requesting permission…' : 'required'}</p>{proof && <Button type="button" variant="outline" disabled={busy || locationStatus === 'requesting'} onClick={captureLocation}>Retry location</Button>}</div>{proof?.location && <><p className="mt-1 text-xs text-muted-foreground">Accuracy ±{Math.round(proof.location.accuracy)} m · captured {new Date(proof.location.capturedAt).toLocaleTimeString()}</p><a href={mapUrl} target="_blank" rel="noreferrer" className="mt-2 inline-flex text-xs font-semibold text-primary underline">Open location preview in map</a></>}{requirements?.geofenceRequired && <ul className="mt-2 space-y-1 text-xs text-muted-foreground">{requirements.officeLocations.map((office) => <li key={office.id}>{office.name} · allowed radius {office.allowedRadiusMeters} m</li>)}</ul>}</section>}
       {error && <p role="alert" className="text-sm text-danger">{error}</p>}

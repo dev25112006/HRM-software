@@ -1,6 +1,7 @@
 import { apiFetch } from '@/lib/http';
 
 export type AttendanceStatus = 'PRESENT' | 'LATE' | 'ABSENT' | 'ON_LEAVE' | 'HALF_DAY' | 'EARLY_LEAVE';
+export type AttendanceWorkLocation = 'OFFICE' | 'WFH' | 'REMOTE';
 
 export interface AttendanceRecord {
   id: string;
@@ -11,6 +12,7 @@ export interface AttendanceRecord {
   checkInAt?: string | null;
   checkOutAt?: string | null;
   status: AttendanceStatus;
+  workLocation: AttendanceWorkLocation;
   lateMinutes: number;
   actualWorkMinutes?: number | null;
   invalidRecord?: boolean;
@@ -31,6 +33,7 @@ export interface MyAttendanceRecord {
   id: string;
   date: string;
   status: AttendanceStatus;
+  workLocation?: AttendanceWorkLocation;
   checkInAt: string | null;
   checkOutAt: string | null;
   correctionReason?: string | null;
@@ -61,6 +64,7 @@ export interface AttendanceSummary {
   attendanceDuringApprovedLeave?: number;
   total?: number;
   statusCounts?: Record<string, number>;
+  workLocationCounts?: Record<AttendanceWorkLocation, number>;
 }
 
 export interface AttendanceRangeSummary {
@@ -68,12 +72,12 @@ export interface AttendanceRangeSummary {
   to: string;
   timeZone: string;
   summary: {
-    total: number; totalEmployees: number; totalRecords: number; statusCounts: Record<string, number>;
+    total: number; totalEmployees: number; totalRecords: number; statusCounts: Record<string, number>; workLocationCounts: Record<AttendanceWorkLocation, number>;
     present: number; late: number; halfDay: number; earlyLeave: number; absent: number; onLeave: number;
     incomplete: number; notScheduled: number; future: number; totalProductiveMinutes: number;
     unpaidLeaveDays: number; halfDayLeaveCount: number;
   };
-  days?: Array<{ date: string; summary: AttendanceSummary; classifications: Array<{ employeeProfileId: string; employeeId?: string; status: string; eligible: boolean; invalidRecord: boolean; scheduledWorkday: boolean; sourceDetails: { attendanceRecordId?: string; attendanceSource?: string; correctionReason?: string | null; correctedById?: string | null; shiftId?: string | null; shiftAssignmentId?: string; shiftAssignmentIds?: string[]; leaveApplicationIds?: string[]; holidayIds?: string[]; issueType?: string; scheduleSource?: string; workdays?: number[] }; approvedLeavePaid?: boolean; approvedLeaveDays?: number }> }>;
+  days?: Array<{ date: string; summary: AttendanceSummary; classifications: Array<{ employeeProfileId: string; employeeId?: string; status: string; workLocation: AttendanceWorkLocation | null; eligible: boolean; invalidRecord: boolean; scheduledWorkday: boolean; sourceDetails: { attendanceRecordId?: string; attendanceSource?: string; correctionReason?: string | null; correctedById?: string | null; shiftId?: string | null; shiftAssignmentId?: string; shiftAssignmentIds?: string[]; leaveApplicationIds?: string[]; holidayIds?: string[]; issueType?: string; scheduleSource?: string; workdays?: number[] }; approvedLeavePaid?: boolean; approvedLeaveDays?: number }> }>;
 }
 
 export interface AdminAttendanceEmployee {
@@ -173,7 +177,7 @@ export async function fetchAttendanceRequirements() {
   const response = await apiFetch('/attendance/requirements', { cache: 'no-store' });
   const body: unknown = await response.json().catch(() => null);
   if (!response.ok) throw new Error(typeof body === 'object' && body && 'message' in body ? String((body as { message: unknown }).message) : 'Attendance policy could not be loaded.');
-  return body as { requireLocation: boolean; allowAdminQuickPunchWithReason: boolean; geofenceRequired: boolean; maxGpsAccuracyMeters: number; allowImageUploadFallback: boolean; officeLocations: Array<{ id: string; name: string; latitude: number; longitude: number; allowedRadiusMeters: number }> };
+  return body as { requireLocation: boolean; allowAdminQuickPunchWithReason: boolean; geofenceRequired: boolean; maxGpsAccuracyMeters: number; allowImageUploadFallback: boolean; allowWfh: boolean; allowRemote: boolean; officeLocations: Array<{ id: string; name: string; latitude: number; longitude: number; allowedRadiusMeters: number }> };
 }
 
 export async function adminAttendancePunch(action: 'PUNCH_IN' | 'PUNCH_OUT', employeeId: string, reason: string) {
@@ -197,7 +201,7 @@ export async function updateAttendance(id: string, payload: { status?: Attendanc
 }
 
 export type AttendanceAuditEntry = { id: string; action: string; oldValues: Record<string, unknown> | null; newValues: Record<string, unknown> | null; createdAt: string; user: { firstName: string; lastName: string } | null };
-export async function manualManageAttendance(payload: { employeeId: string; date: string; status: AttendanceStatus; checkInAt?: string; checkOutAt?: string; reason: string }) {
+export async function manualManageAttendance(payload: { employeeId: string; date: string; status: AttendanceStatus; workLocation?: AttendanceWorkLocation; checkInAt?: string; checkOutAt?: string; reason: string }) {
   return request<AttendanceRecord>('/attendance/admin/manual', { method: 'POST', body: JSON.stringify(payload) });
 }
 export async function fetchManualAttendanceAudit(id: string) { return request<AttendanceAuditEntry[]>(`/attendance/admin/${encodeURIComponent(id)}/history`); }

@@ -1985,6 +1985,12 @@ enum AttendanceStatus {
   EARLY_LEAVE
 }
 
+enum AttendanceWorkLocation {
+  OFFICE
+  WFH
+  REMOTE
+}
+
 enum AttendanceRegularisationStatus {
   PENDING
   APPROVED
@@ -2115,6 +2121,7 @@ model AttendanceRecord {
   checkOutAccuracy  Float?
   checkOutDevice    String?
   status            AttendanceStatus
+  workLocation      AttendanceWorkLocation @default(OFFICE)
   lateMinutes       Int              @default(0)
   source            AttendanceSource @default(SELF_SERVICE)
   notes             String?
