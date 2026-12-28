@@ -357,6 +357,40 @@ describe('PayrollService', () => {
     expect(tx.auditLog.create).not.toHaveBeenCalled();
   });
 
+  it('previews reviewed payroll from its persisted calculation snapshot', async () => {
+    const record = {
+      id: 'record-1', employeeProfileId: 'employee-1', salaryStructureId: 'structure-1', currency: 'INR',
+      grossEarnings: new Prisma.Decimal('1200.00'), totalDeductions: new Prisma.Decimal('200.00'), netPay: new Prisma.Decimal('1000.00'), unpaidDays: new Prisma.Decimal('0'),
+      calculationDetails: { components: [{ code: 'BASIC', type: 'EARNING', amount: '1200.00' }] },
+      employeeProfile: { id: 'employee-1', employeeId: 'EMP-1', user: { firstName: 'Ada', lastName: 'Lovelace' } },
+    };
+    const tx = {
+      $executeRaw: jest.fn(),
+      payrollPeriod: { findFirst: jest.fn().mockResolvedValue({ id: 'period-1', status: PayrollPeriodStatus.REVIEWED, startDate: new Date('2024-02-01T00:00:00.000Z'), endDate: new Date('2024-02-29T00:00:00.000Z') }) },
+      payrollRecord: { findMany: jest.fn().mockResolvedValue([record]), deleteMany: jest.fn(), createMany: jest.fn() },
+    };
+    const prisma = { $transaction: jest.fn((callback: (client: typeof tx) => Promise<unknown>) => callback(tx)) } as unknown as PrismaService;
+    const result = await new PayrollService(prisma).previewPayrollPeriod(user, 'period-1');
+    expect(result).toMatchObject({ period: { status: PayrollPeriodStatus.REVIEWED }, source: 'persisted-payroll-snapshot', employees: [{ netPay: '1000.00', calculationDetails: record.calculationDetails }] });
+    expect(tx.payrollRecord.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: { organizationId: 'org-1', payrollPeriodId: 'period-1' } }));
+    expect(tx.payrollRecord.deleteMany).not.toHaveBeenCalled();
+    expect(tx.payrollRecord.createMany).not.toHaveBeenCalled();
+  });
+
+  it('prevents the payroll calculator from approving their own payroll', async () => {
+    const tx = {
+      $queryRaw: jest.fn().mockResolvedValue([{ id: 'period-1' }]),
+      payrollPeriod: {
+        findFirst: jest.fn().mockResolvedValue({ id: 'period-1', status: PayrollPeriodStatus.REVIEWED, startDate: new Date('2024-02-01T00:00:00.000Z'), endDate: new Date('2024-02-29T00:00:00.000Z'), createdById: 'creator-1', calculatedById: user.sub }),
+        update: jest.fn(),
+      },
+      auditLog: { create: jest.fn() },
+    };
+    const prisma = { $transaction: jest.fn((callback: (client: typeof tx) => Promise<unknown>) => callback(tx)) } as unknown as PrismaService;
+    await expect(new PayrollService(prisma).transitionPayrollPeriod(user, 'period-1', 'APPROVED')).rejects.toBeInstanceOf(ForbiddenException);
+    expect(tx.payrollPeriod.update).not.toHaveBeenCalled();
+  });
+
   it('blocks finalization while calculated records have unresolved attendance gaps', async () => {
     const tx = {
       $queryRaw: jest.fn().mockResolvedValue([{ id: 'period-1' }]),

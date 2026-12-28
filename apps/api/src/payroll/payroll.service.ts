@@ -899,6 +899,47 @@ export class PayrollService {
         select: { id: true, status: true, startDate: true, endDate: true },
       });
       if (!period) throw new NotFoundException('Payroll period not found');
+      if (preview && period.status !== PayrollPeriodStatus.DRAFT) {
+        const saved = await tx.payrollRecord.findMany({
+          where: { organizationId, payrollPeriodId: id, ...(employeeProfileIds?.length ? { employeeProfileId: { in: [...new Set(employeeProfileIds)] } } : {}) },
+          orderBy: { employeeProfile: { employeeId: 'asc' } },
+          include: { employeeProfile: { select: { id: true, employeeId: true, user: { select: { firstName: true, lastName: true } } } } },
+        });
+        const currencies = [...new Set(saved.map((record) => record.currency))];
+        const totalsByCurrency = currencies.map((currency) => {
+          const currencyRecords = saved.filter((record) => record.currency === currency);
+          const sum = (key: 'grossEarnings' | 'totalDeductions' | 'netPay') => roundMoney(currencyRecords.reduce((total, record) => total.plus(record[key]), MONEY_ZERO)).toFixed(2);
+          return { currency, estimatedGross: sum('grossEarnings'), estimatedDeductions: sum('totalDeductions'), estimatedNet: sum('netPay') };
+        });
+        const employees = saved.map((record) => ({
+          employeeProfileId: record.employeeProfile.id,
+          employeeId: record.employeeProfile.employeeId,
+          employeeName: `${record.employeeProfile.user.firstName} ${record.employeeProfile.user.lastName}`.trim(),
+          salaryStructure: record.salaryStructureId,
+          salaryStructureId: record.salaryStructureId,
+          currency: record.currency,
+          grossEarnings: record.grossEarnings.toFixed(2),
+          deductions: record.totalDeductions.toFixed(2),
+          netPay: record.netPay.toFixed(2),
+          unpaidDays: record.unpaidDays.toFixed(2),
+          calculationDetails: record.calculationDetails,
+          status: 'READY' as const,
+          blockingIssues: [],
+          warnings: [],
+        }));
+        return {
+          period: { id: period.id, startDate: period.startDate, endDate: period.endDate, status: period.status },
+          classification: 'FINALIZABLE',
+          calculationTimestamp: new Date().toISOString(),
+          calculationTimeZone: 'UTC',
+          actualAttendanceThroughDate: period.endDate,
+          projectedRemainingStartDate: null,
+          employees,
+          summary: { selectedEmployees: employees.length, readyEmployees: employees.length, employeesRequiringCorrection: 0, blockedEmployees: 0, estimatedGross: totalsByCurrency.length === 1 ? totalsByCurrency[0].estimatedGross : null, estimatedDeductions: totalsByCurrency.length === 1 ? totalsByCurrency[0].estimatedDeductions : null, estimatedNet: totalsByCurrency.length === 1 ? totalsByCurrency[0].estimatedNet : null, totalsByCurrency, totalsIncludeReadyEmployeesOnly: true },
+          mutating: false,
+          source: 'persisted-payroll-snapshot',
+        };
+      }
       if (period.status !== PayrollPeriodStatus.DRAFT && period.status !== PayrollPeriodStatus.CALCULATED) {
         throw new ConflictException('Only draft or calculated payroll periods may be calculated');
       }
@@ -1480,9 +1521,10 @@ export class PayrollService {
       }
       await tx.payrollRecord.deleteMany({ where: { organizationId, payrollPeriodId: id, ...(employeeProfileIds?.length ? { employeeProfileId: { in: [...new Set(employeeProfileIds)] } } : {}) } });
       if (records.length) await tx.payrollRecord.createMany({ data: records });
+      const calculationUpdateData = { status: PayrollPeriodStatus.CALCULATED, calculatedById: user.sub };
       const updated = await tx.payrollPeriod.update({
         where: { id },
-        data: { status: PayrollPeriodStatus.CALCULATED },
+        data: calculationUpdateData as unknown as Prisma.PayrollPeriodUpdateInput,
       });
       await this.audit(tx, user, 'payroll.period.calculate', 'PayrollPeriod', id, {
         status: period.status,
@@ -1512,11 +1554,14 @@ export class PayrollService {
       `;
       const existing = await tx.payrollPeriod.findFirst({
         where: { id, organizationId },
-        select: { id: true, status: true, startDate: true, endDate: true },
+        select: { id: true, status: true, startDate: true, endDate: true, createdById: true, calculatedById: true },
       });
       if (!existing) throw new NotFoundException('Payroll period not found');
       if (existing.status !== requiredPrevious[next]) {
         throw new ConflictException(`Payroll period must be ${requiredPrevious[next]} before it can be ${next}`);
+      }
+      if (next === 'APPROVED' && (existing.createdById === user.sub || existing.calculatedById === user.sub)) {
+        throw new ForbiddenException('Payroll creators and calculators cannot approve their own payroll');
       }
       if (next === 'FINALIZED') {
         if (!(existing.endDate instanceof Date)) throw new ConflictException('Payroll period end date is unavailable; finalization is blocked.');

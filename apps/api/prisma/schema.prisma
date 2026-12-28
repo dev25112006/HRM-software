@@ -453,6 +453,7 @@ model User {
   interviewFeedbackGiven           InterviewFeedback[]
   recruitmentStageChanges          JobApplicationStageHistory[] @relation("RecruitmentStageChangedBy")
   payrollPeriodsCreated            PayrollPeriod[]              @relation("PayrollPeriodCreatedBy")
+  payrollPeriodsCalculated          PayrollPeriod[]              @relation("PayrollPeriodCalculatedBy")
   payrollPeriodsReviewed           PayrollPeriod[]              @relation("PayrollPeriodReviewedBy")
   payrollPeriodsApproved           PayrollPeriod[]              @relation("PayrollPeriodApprovedBy")
   payrollPeriodsFinalized          PayrollPeriod[]              @relation("PayrollPeriodFinalizedBy")
@@ -3104,6 +3105,8 @@ model PayrollPeriod {
   status         PayrollPeriodStatus @default(DRAFT)
   createdById    String
   createdBy      User                @relation("PayrollPeriodCreatedBy", fields: [createdById], references: [id], onDelete: Restrict)
+  calculatedById String?
+  calculatedBy   User?               @relation("PayrollPeriodCalculatedBy", fields: [calculatedById], references: [id], onDelete: SetNull)
   reviewedById   String?
   reviewedBy     User?               @relation("PayrollPeriodReviewedBy", fields: [reviewedById], references: [id], onDelete: SetNull)
   reviewedAt     DateTime?
