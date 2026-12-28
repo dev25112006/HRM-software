@@ -445,52 +445,17 @@ export class PoliciesService implements OnModuleInit, OnModuleDestroy {
     await this.writeAudience(tx, a, versionId, input);
   }
   private audienceWhere(a: Access): Prisma.PolicyVersionWhereInput {
-    if (!a.employeeProfileId) return { id: "__none__" };
+    const audience: Prisma.PolicyVersionWhereInput[] = [];
+    if (a.employeeProfileId) audience.push(
+      { allEmployees: true },
+      { employees: { some: { employeeProfileId: a.employeeProfileId, organizationId: a.organizationId } } },
+      ...(a.departmentId ? [{ departments: { some: { departmentId: a.departmentId, organizationId: a.organizationId } } }] : []),
+      ...(a.designationId ? [{ designations: { some: { designationId: a.designationId, organizationId: a.organizationId } } }] : []),
+    );
+    if (a.roleId) audience.push({ roles: { some: { roleId: a.roleId, organizationId: a.organizationId } } });
+    if (!audience.length) return { id: "__none__" };
     return {
-      OR: [
-        { allEmployees: true },
-        {
-          employees: {
-            some: {
-              employeeProfileId: a.employeeProfileId,
-              organizationId: a.organizationId,
-            },
-          },
-        },
-        ...(a.departmentId
-          ? [
-              {
-                departments: {
-                  some: {
-                    departmentId: a.departmentId,
-                    organizationId: a.organizationId,
-                  },
-                },
-              },
-            ]
-          : []),
-        ...(a.designationId
-          ? [
-              {
-                designations: {
-                  some: {
-                    designationId: a.designationId,
-                    organizationId: a.organizationId,
-                  },
-                },
-              },
-            ]
-          : []),
-        ...(a.roleId
-          ? [
-              {
-                roles: {
-                  some: { roleId: a.roleId, organizationId: a.organizationId },
-                },
-              },
-            ]
-          : []),
-      ],
+      OR: audience,
     };
   }
   private async assignedEmployees(
@@ -1353,6 +1318,7 @@ export class PoliciesService implements OnModuleInit, OnModuleDestroy {
       },
     });
     if (!policy) throw new NotFoundException("Policy not found.");
+    if (policy.archivedAt && !this.canViewAll(a)) throw new NotFoundException("Policy not found.");
     const version = await this.prisma.policyVersion.findFirst({
       where: {
         ...(versionId
@@ -1413,8 +1379,9 @@ export class PoliciesService implements OnModuleInit, OnModuleDestroy {
   async history(user: JwtPayload, policyId: string) {
     const a = await this.access(user);
     this.requireRead(a);
-    const policy = await this.prisma.policy.findFirst({ where: { id: policyId, organizationId: a.organizationId, deletedAt: null }, select: { id: true } });
+    const policy = await this.prisma.policy.findFirst({ where: { id: policyId, organizationId: a.organizationId, deletedAt: null }, select: { id: true, archivedAt: true } });
     if (!policy) throw new NotFoundException("Policy not found.");
+    if (policy.archivedAt && !this.canViewAll(a)) throw new NotFoundException("Policy not found.");
     const rows = await this.prisma.policyVersion.findMany({
       where: { policyId, organizationId: a.organizationId, ...(this.canViewAll(a) ? {} : { status: "PUBLISHED" }) },
       include: { author: { select: { id: true, firstName: true, lastName: true } }, category: { select: { name: true } } },
@@ -1681,7 +1648,6 @@ export class PoliciesService implements OnModuleInit, OnModuleDestroy {
     await this.seedCategories(a.organizationId);
     const [
       totalPolicies,
-      publishedPolicies,
       draftPolicies,
       archivedPolicies,
       versions,
@@ -1690,14 +1656,6 @@ export class PoliciesService implements OnModuleInit, OnModuleDestroy {
     ] = await Promise.all([
       this.prisma.policy.count({
         where: { organizationId: a.organizationId, deletedAt: null },
-      }),
-      this.prisma.policy.count({
-        where: {
-          organizationId: a.organizationId,
-          deletedAt: null,
-          archivedAt: null,
-          versions: { some: { status: "PUBLISHED" } },
-        },
       }),
       this.prisma.policyVersion.count({
         where: { organizationId: a.organizationId, status: "DRAFT" },
@@ -1813,7 +1771,7 @@ export class PoliciesService implements OnModuleInit, OnModuleDestroy {
     return {
       stats: {
         totalPolicies,
-        publishedPolicies,
+        publishedPolicies: current.length,
         draftPolicies,
         archivedPolicies,
         totalAssigned,

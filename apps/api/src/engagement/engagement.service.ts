@@ -174,12 +174,26 @@ export class EngagementService implements OnModuleInit, OnModuleDestroy {
       ...(query.type ? { type: query.type } : {}),
       AND: [...filters, ...(visibility ? [visibility] : [])],
     };
-    const [data, total, birthdays] = await Promise.all([
+    const publishedWhere: Prisma.EngagementPostWhereInput = {
+      organizationId,
+      deletedAt: null,
+      status: EngagementContentStatus.PUBLISHED,
+      AND: [
+        { OR: [{ publishAt: null }, { publishAt: { lte: now } }] },
+        { OR: [{ expiresAt: null }, { expiresAt: { gt: now } }] },
+        ...(visibility ? [visibility] : []),
+      ],
+    };
+    const [data, total, birthdays, publishedUpdates, drafts, scheduledUpdates, archivedUpdates] = await Promise.all([
       this.prisma.engagementPost.findMany({ where, orderBy: [{ publishAt: 'desc' }, { createdAt: 'desc' }], skip: (query.page - 1) * query.limit, take: query.limit, include: { createdBy: { select: { firstName: true, lastName: true } }, updatedBy: { select: { firstName: true, lastName: true } }, ...audienceRelations } }),
       this.prisma.engagementPost.count({ where }),
       this.listBirthdays(organizationId, undefined, user),
+      this.prisma.engagementPost.count({ where: publishedWhere }),
+      manager ? this.prisma.engagementPost.count({ where: { organizationId, deletedAt: null, status: EngagementContentStatus.DRAFT } }) : 0,
+      manager ? this.prisma.engagementPost.count({ where: { organizationId, deletedAt: null, status: EngagementContentStatus.PUBLISHED, publishAt: { gt: now }, OR: [{ expiresAt: null }, { expiresAt: { gt: now } }] } }) : 0,
+      manager ? this.prisma.engagementPost.count({ where: { organizationId, status: EngagementContentStatus.ARCHIVED } }) : 0,
     ]);
-    return { data: data.map((post) => this.serializePost(post, manager)), birthdays, meta: { page: query.page, pageSize: query.limit, total, totalPages: Math.ceil(total / query.limit) } };
+    return { data: data.map((post) => this.serializePost(post, manager)), birthdays, stats: { published: publishedUpdates, drafts, scheduled: scheduledUpdates, archived: archivedUpdates }, meta: { page: query.page, pageSize: query.limit, total, totalPages: Math.ceil(total / query.limit) } };
   }
 
   async listBirthdays(organizationId: string, month?: number, user?: JwtPayload) {
