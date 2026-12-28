@@ -2286,6 +2286,7 @@ export class EmployeesService {
   }
 
   async listDepartments(user: JwtPayload) {
+    if (user.role === 'employee') throw new ForbiddenException('Employee accounts cannot access the department directory');
     const orgId = this.getOrgId(user);
     return this.prisma.department.findMany({
       where: { organizationId: orgId, deletedAt: null, isActive: true },

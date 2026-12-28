@@ -1,5 +1,5 @@
 import { Test, TestingModule } from '@nestjs/testing';
-import { BadRequestException, ConflictException } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException } from '@nestjs/common';
 import { Logger } from '@nestjs/common';
 import { EmployeesService } from './employees.service';
 import { PrismaService } from '../prisma/prisma.service';
@@ -101,7 +101,7 @@ describe('EmployeesService', () => {
       organization: { findUnique: jest.fn().mockResolvedValue({ name: 'Acme Workspace' }), findFirst: jest.fn().mockResolvedValue({ settings: {} }) },
       employmentRecord: { create: jest.fn(), findFirst: jest.fn(), update: jest.fn() },
       branch: { findFirst: jest.fn(), findMany: jest.fn().mockResolvedValue([]), update: jest.fn() },
-      department: { findFirst: jest.fn(), count: jest.fn().mockResolvedValue(0) },
+      department: { findFirst: jest.fn(), findMany: jest.fn().mockResolvedValue([]), count: jest.fn().mockResolvedValue(0) },
       designation: { findFirst: jest.fn() },
       auditLog: { create: jest.fn().mockResolvedValue({}) },
     };
@@ -319,6 +319,14 @@ describe('EmployeesService', () => {
       'Select a department before creating or saving this employee',
     );
     expect(prisma.employeeProfile.create).not.toHaveBeenCalled();
+  });
+
+  it('returns only active tenant departments to Admin and HR and denies the Employee department directory', async () => {
+    prisma.department.findMany.mockResolvedValue([{ id: 'active-dept', name: 'Operations' }]);
+    const rows = await service.listDepartments({ ...user, role: 'hr_manager', permissions: ['employees.view'] });
+    expect(rows).toEqual([{ id: 'active-dept', name: 'Operations' }]);
+    expect(prisma.department.findMany).toHaveBeenCalledWith({ where: { organizationId: 'org-1', deletedAt: null, isActive: true }, orderBy: { name: 'asc' }, select: { id: true, name: true } });
+    await expect(service.listDepartments({ ...user, role: 'employee', permissions: ['employees.view'] })).rejects.toBeInstanceOf(ForbiddenException);
   });
 
   it('allows an employee without a department when none are configured', async () => {

@@ -220,6 +220,14 @@ export class SettingsController {
     return this.settingsService.updateDepartment(organizationId, this.getUserId(req), id, dto);
   }
 
+  @Get('departments/:id/archive-preview')
+  @Permissions('employees.update')
+  previewDepartmentArchive(@Req() req: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string) {
+    const organizationId = req.user?.orgId;
+    if (!organizationId) throw new ForbiddenException('Organization ID required');
+    return this.settingsService.previewDepartmentArchive(organizationId, this.getUserId(req), id);
+  }
+
   @Patch('departments/:id/archive')
   @Permissions('employees.update')
   archiveDepartment(@Req() req: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string) {

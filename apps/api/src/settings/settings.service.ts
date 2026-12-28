@@ -204,7 +204,7 @@ export class SettingsService {
 
   async listDepartments(organizationId: string, userId: string) {
     const membership = await this.getAuthorizedMembership(organizationId, userId);
-    if (membership.role?.key !== 'org_admin' && !membership.role?.permissions.some(({ permission }) => ['employees.view', 'employees.create', 'employees.update'].includes(permission.key))) throw new ForbiddenException('Department access requires employee management permission');
+    if (membership.role?.key === 'employee' || (membership.role?.key !== 'org_admin' && !membership.role?.permissions.some(({ permission }) => ['employees.view', 'employees.create', 'employees.update'].includes(permission.key)))) throw new ForbiddenException('Department access requires employee management permission');
     const [departments, activeCount, subscription] = await Promise.all([
       this.prisma.department.findMany({
         where: { organizationId, deletedAt: null },
@@ -250,11 +250,12 @@ export class SettingsService {
   }
 
   async updateDepartment(organizationId: string, userId: string, departmentId: string, dto: UpdateDepartmentDto) {
-    await this.getAuthorizedMembership(organizationId, userId);
+    await this.getDepartmentManagerMembership(organizationId, userId);
     try {
       return await this.prisma.$transaction(async (tx) => {
         const existing = await tx.department.findFirst({ where: { id: departmentId, organizationId, deletedAt: null } });
         if (!existing) throw new NotFoundException('Department not found');
+        if (!existing.isActive && dto.isActive === true) await this.enforceDepartmentLimit(tx, organizationId);
         await this.validateDepartmentRelations(tx, organizationId, { branchId: dto.branchId === undefined ? existing.branchId : dto.branchId, headId: dto.headId === undefined ? existing.headId : dto.headId, parentId: dto.parentId === undefined ? existing.parentId : dto.parentId }, departmentId);
         const name = dto.name?.trim();
         if (name && name.toLowerCase() !== existing.name.toLowerCase()) {
@@ -274,7 +275,7 @@ export class SettingsService {
   }
 
   async deleteDepartment(organizationId: string, userId: string, departmentId: string) {
-    await this.getAuthorizedMembership(organizationId, userId);
+    await this.getDepartmentManagerMembership(organizationId, userId);
     return this.prisma.$transaction(async (tx) => {
       const existing = await tx.department.findFirst({ where: { id: departmentId, organizationId, deletedAt: null } });
       if (!existing) throw new NotFoundException('Department not found');
@@ -283,6 +284,38 @@ export class SettingsService {
       await tx.auditLog.create({ data: { organizationId, userId, action: 'settings.department.archive', entityType: 'Department', entityId: departmentId, oldValues: { name: existing.name, isActive: existing.isActive }, newValues: { name: existing.name, isActive: false } } });
       return { id: updated.id, archived: true, changed: true };
     });
+  }
+
+  async previewDepartmentArchive(organizationId: string, userId: string, departmentId: string) {
+    await this.getDepartmentManagerMembership(organizationId, userId);
+    const department = await this.prisma.department.findFirst({
+      where: { id: departmentId, organizationId, deletedAt: null },
+      select: {
+        id: true, name: true, code: true, isActive: true,
+        _count: { select: {
+          employeeProfiles: true, employmentRecords: true, designations: true,
+          engagementAudience: true, documentRequirements: true, leavePolicies: true,
+          supportTickets: true, shiftAssignments: true, jobOpenings: true,
+          policyAudience: true, holidays: true,
+        } },
+      },
+    });
+    if (!department) throw new NotFoundException('Department not found');
+    const [attendanceRecords, leaveApplications, payrollRecords] = await Promise.all([
+      this.prisma.attendanceRecord.count({ where: { organizationId, employeeProfile: { organizationId, departmentId } } }),
+      this.prisma.leaveApplication.count({ where: { organizationId, employeeProfile: { organizationId, departmentId } } }),
+      this.prisma.payrollRecord.count({ where: { organizationId, employeeProfile: { organizationId, departmentId } } }),
+    ]);
+    return {
+      dryRun: true,
+      organizationId,
+      departmentId: department.id,
+      department: { id: department.id, name: department.name, code: department.code, isActive: department.isActive },
+      action: 'ARCHIVE_ONLY' as const,
+      willFreeActiveDepartmentSlot: department.isActive,
+      deletesRecords: false as const,
+      references: { ...department._count, attendanceRecords, leaveApplications, payrollRecords },
+    };
   }
 
   private async requirePlatformAdmin(role: string | null, userId: string) {
@@ -377,6 +410,20 @@ export class SettingsService {
       );
     }
 
+    return membership;
+  }
+
+  private async getDepartmentManagerMembership(organizationId: string, userId: string) {
+    const membership = await this.prisma.organizationMembership.findFirst({
+      where: { userId, organizationId, isActive: true, accountAccessStatus: 'ACTIVE' },
+      include: { role: { include: { permissions: { include: { permission: true } } } } },
+    });
+    if (!membership) throw new ForbiddenException('No active organization membership');
+    const roleKey = membership.role?.key;
+    const canManage = roleKey === 'org_admin' || membership.role?.permissions.some(
+      ({ permission }) => ['employees.view', 'employees.update'].includes(permission.key),
+    );
+    if (!canManage) throw new ForbiddenException('Department access requires employee management permission');
     return membership;
   }
 
