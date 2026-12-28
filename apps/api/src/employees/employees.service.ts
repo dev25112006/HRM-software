@@ -2366,7 +2366,7 @@ export class EmployeesService {
 
   async listBranchDetails(user: JwtPayload) {
     const organizationId = this.getOrgId(user);
-    return this.prisma.branch.findMany({ where: { organizationId, deletedAt: null }, orderBy: { name: 'asc' }, select: { id: true, name: true, address: true, city: true, country: true, phone: true, email: true, isActive: true } });
+    return this.prisma.branch.findMany({ where: { organizationId, deletedAt: null }, orderBy: { name: 'asc' }, select: { id: true, name: true, address: true, city: true, country: true, phone: true, email: true, isActive: true, latitude: true, longitude: true, allowedRadiusMeters: true } });
   }
 
   async listDesignations(user: JwtPayload) {
@@ -2381,6 +2381,9 @@ export class EmployeesService {
   async createBranch(user: JwtPayload, dto: CreateBranchDto) {
     const organizationId = this.getOrgId(user);
     const name = dto.name.normalize("NFKC").trim().replace(/\s+/g, " ");
+    const geofenceValues = [dto.latitude, dto.longitude, dto.allowedRadiusMeters];
+    if (geofenceValues.some((value) => value !== undefined && value !== null) && geofenceValues.some((value) => value === undefined || value === null))
+      throw new BadRequestException('Attendance geofence requires latitude, longitude, and an allowed radius together.');
     return this.prisma.$transaction(async (tx) => {
       await tx.$queryRaw`SELECT "id" FROM "Organization" WHERE "id" = ${organizationId} FOR UPDATE`;
       const existing = await tx.branch.findFirst({
@@ -2398,12 +2401,15 @@ export class EmployeesService {
           organizationId,
           name,
           address: dto.address?.trim() || null,
+          latitude: dto.latitude ?? null,
+          longitude: dto.longitude ?? null,
+          allowedRadiusMeters: dto.allowedRadiusMeters ?? null,
           city: dto.city?.trim() || null,
           country: dto.country?.trim() || null,
           phone: dto.phone?.trim() || null,
           email: dto.email?.trim().toLowerCase() || null,
         },
-        select: { id: true, name: true, address: true, city: true, country: true, phone: true, email: true },
+        select: { id: true, name: true, address: true, city: true, country: true, phone: true, email: true, latitude: true, longitude: true, allowedRadiusMeters: true },
       });
       await tx.auditLog.create({
         data: {
@@ -2421,8 +2427,11 @@ export class EmployeesService {
 
   async updateBranch(user: JwtPayload, id: string, dto: UpdateBranchDto) {
     const organizationId = this.getOrgId(user);
-    const current = await this.prisma.branch.findFirst({ where: { id, organizationId, deletedAt: null }, select: { id: true } });
+    const current = await this.prisma.branch.findFirst({ where: { id, organizationId, deletedAt: null }, select: { id: true, latitude: true, longitude: true, allowedRadiusMeters: true } });
     if (!current) throw new NotFoundException('Location not found in this organization');
+    const geofenceValues = [dto.latitude === undefined ? current.latitude : dto.latitude, dto.longitude === undefined ? current.longitude : dto.longitude, dto.allowedRadiusMeters === undefined ? current.allowedRadiusMeters : dto.allowedRadiusMeters];
+    if (geofenceValues.some((value) => value !== null && value !== undefined) && geofenceValues.some((value) => value === null || value === undefined))
+      throw new BadRequestException('Attendance geofence requires latitude, longitude, and an allowed radius together.');
     const name = dto.name?.normalize('NFKC').trim().replace(/\s+/g, ' ');
     if (name) {
       const duplicate = await this.prisma.branch.findFirst({ where: { organizationId, deletedAt: null, id: { not: id }, name: { equals: name, mode: 'insensitive' } }, select: { id: true } });
@@ -2431,12 +2440,15 @@ export class EmployeesService {
     const updated = await this.prisma.branch.update({ where: { id }, data: {
       name: name || undefined,
       address: dto.address === undefined ? undefined : dto.address?.trim() || null,
+      latitude: dto.latitude,
+      longitude: dto.longitude,
+      allowedRadiusMeters: dto.allowedRadiusMeters,
       city: dto.city === undefined ? undefined : dto.city?.trim() || null,
       country: dto.country === undefined ? undefined : dto.country?.trim() || null,
       phone: dto.phone === undefined ? undefined : dto.phone?.trim() || null,
       email: dto.email === undefined ? undefined : dto.email?.trim().toLowerCase() || null,
       isActive: dto.isActive,
-    }, select: { id: true, name: true, address: true, city: true, country: true, phone: true, email: true, isActive: true } });
+    }, select: { id: true, name: true, address: true, city: true, country: true, phone: true, email: true, isActive: true, latitude: true, longitude: true, allowedRadiusMeters: true } });
     await this.prisma.auditLog.create({ data: { userId: user.sub, organizationId, action: 'employee.branch.update', entityType: 'Branch', entityId: id, newValues: { changedFields: Object.keys(dto).sort() } } });
     return updated;
   }

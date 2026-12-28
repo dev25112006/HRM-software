@@ -20,6 +20,7 @@ import { proposeStalePunchClosure, summarizeAttendanceRange } from './attendance
 import { organizationLocalDate, organizationWallTimeToUtc } from '../common/organization-timezone';
 import { CreateAttendanceRegularisationDto } from './dto/attendance-regularisation.dto';
 import { CreateOvertimeRequestDto } from './dto/overtime.dto';
+import { findContainingGeofence, OfficeGeofence } from './geofence';
 
 // Browser geolocation accuracy is an estimated radius in meters. Keep this
 // configurable per organization, with the product default formerly set to 200m.
@@ -74,6 +75,9 @@ export class AttendanceService implements OnModuleInit, OnModuleDestroy {
     return {
       maxGpsAccuracyMeters: typeof configuredAccuracy === 'number' && Number.isInteger(configuredAccuracy) && configuredAccuracy >= 1 && configuredAccuracy <= 10000
         ? configuredAccuracy : DEFAULT_MAX_GPS_ACCURACY_METERS,
+      geofenceRequired: policy.geofenceRequired === true,
+      allowAdminQuickPunchWithReason: policy.allowAdminQuickPunchWithReason === true,
+      allowImageUploadFallback: policy.allowImageUploadFallback === true,
       lateMarkAfterMinutes: typeof policy.lateMarkAfterMinutes === 'number' ? policy.lateMarkAfterMinutes : 0,
       halfDayAfterLateMinutes: typeof policy.halfDayAfterLateMinutes === 'number' ? policy.halfDayAfterLateMinutes : null,
       fullDayWorkMinutes: typeof policy.fullDayWorkMinutes === 'number' ? policy.fullDayWorkMinutes : null,
@@ -280,12 +284,43 @@ export class AttendanceService implements OnModuleInit, OnModuleDestroy {
       ? snapshot.attendanceLocationRequired
       : subscription.plan.key === 'enterprise';
     const attendancePolicy = await this.getAttendancePolicy(orgId);
+    const geofenceRequired = attendanceLocationRequired || attendancePolicy.geofenceRequired;
+    const officeLocations = attendancePolicy.geofenceRequired ? await this.prisma.branch.findMany({
+      where: { organizationId: orgId, deletedAt: null, isActive: true, latitude: { not: null }, longitude: { not: null }, allowedRadiusMeters: { not: null } },
+      orderBy: { name: 'asc' },
+      select: { id: true, name: true, latitude: true, longitude: true, allowedRadiusMeters: true },
+    }) : [];
     return {
       requireImage: true,
-      requireLocation: attendanceLocationRequired,
+      requireLocation: geofenceRequired,
       planKey: subscription.plan.key,
       maxGpsAccuracyMeters: attendancePolicy.maxGpsAccuracyMeters,
+      geofenceRequired: attendancePolicy.geofenceRequired,
+      allowImageUploadFallback: attendancePolicy.allowImageUploadFallback,
+      allowAdminQuickPunchWithReason: attendancePolicy.allowAdminQuickPunchWithReason,
+      officeLocations: officeLocations.flatMap((office) => office.latitude === null || office.longitude === null || office.allowedRadiusMeters === null ? [] : [{ ...office, latitude: office.latitude, longitude: office.longitude, allowedRadiusMeters: office.allowedRadiusMeters }]),
     };
+  }
+
+  private async validateOfficeGeofence(organizationId: string, employeeBranchId: string | null | undefined, latitude: number, longitude: number, accuracy: number) {
+    const offices = await this.prisma.branch.findMany({
+      where: {
+        organizationId,
+        deletedAt: null,
+        isActive: true,
+        ...(employeeBranchId ? { id: employeeBranchId } : {}),
+        latitude: { not: null },
+        longitude: { not: null },
+        allowedRadiusMeters: { not: null },
+      },
+      select: { id: true, name: true, latitude: true, longitude: true, allowedRadiusMeters: true },
+    });
+    const validOffices: OfficeGeofence[] = offices.flatMap((office) => office.latitude === null || office.longitude === null || office.allowedRadiusMeters === null
+      ? []
+      : [{ id: office.id, name: office.name, latitude: office.latitude, longitude: office.longitude, allowedRadiusMeters: office.allowedRadiusMeters }]);
+    if (!validOffices.length) throw new BadRequestException('Attendance geofencing is required, but no active office geofence is configured for this employee. Contact your administrator.');
+    const match = findContainingGeofence({ latitude, longitude, accuracy }, validOffices);
+    if (!match) throw new ForbiddenException('Your verified location is outside the allowed office attendance radius. Move inside the configured office area and retry.');
   }
 
   private validateEvidence(dto: CheckInDto | CheckOutDto, image: UploadedFile | undefined, requireLocation: boolean, maxGpsAccuracyMeters: number) {
@@ -430,8 +465,12 @@ export class AttendanceService implements OnModuleInit, OnModuleDestroy {
     }), page, pageSize, total, totalPages: Math.ceil(total / pageSize) };
   }
 
-  async adminPunch(user: JwtPayload, employeeId: string, action: 'PUNCH_IN' | 'PUNCH_OUT') {
+  async adminPunch(user: JwtPayload, employeeId: string, action: 'PUNCH_IN' | 'PUNCH_OUT', reason: string) {
     const organizationId = this.getOrgId(user);
+    const policy = await this.getAttendancePolicy(organizationId);
+    const normalizedReason = reason?.trim();
+    if (!policy.allowAdminQuickPunchWithReason) throw new ForbiddenException('Administrative quick punch is disabled by organization attendance policy. Use Manage attendance with verified source evidence.');
+    if (!normalizedReason || normalizedReason.length < 3) throw new BadRequestException('An administrative punch exception reason of at least 3 characters is required.');
     const employee = await this.prisma.employeeProfile.findFirst({
       where: { id: employeeId, organizationId, deletedAt: null, employmentStatus: 'ACTIVE' },
       include: { user: { select: { id: true, firstName: true, lastName: true } }, department: { select: { id: true, name: true } } },
@@ -440,7 +479,6 @@ export class AttendanceService implements OnModuleInit, OnModuleDestroy {
     const timeZone = await this.organizationTimeZone(organizationId);
     const date = this.toDateOnly(new Date(), timeZone);
     const now = new Date();
-    const policy = await this.getAttendancePolicy(organizationId);
 
     if (action === 'PUNCH_IN') {
       const existing = await this.prisma.attendanceRecord.findUnique({ where: { organizationId_employeeProfileId_date: { organizationId, employeeProfileId: employee.id, date: new Date(`${date}T00:00:00.000Z`) } } });
@@ -462,7 +500,7 @@ export class AttendanceService implements OnModuleInit, OnModuleDestroy {
           const currentOpen = await tx.attendanceRecord.findFirst({ where: { organizationId, employeeProfileId: employee.id, checkInAt: { not: null }, checkOutAt: null, source: { not: AttendanceSource.IMPORT } }, select: { id: true } });
           if (currentOpen) throw new ConflictException('An earlier attendance session is still open. Complete its clock-out before starting another workday.');
           const record = await tx.attendanceRecord.create({ data: { organizationId, employeeProfileId: employee.id, shiftId: shift?.id, date: new Date(`${date}T00:00:00.000Z`), checkInAt: now, source: AttendanceSource.MANUAL, status, lateMinutes }, include: { employeeProfile: { include: { user: { select: { firstName: true, lastName: true, email: true } }, department: { select: { id: true, name: true } } } }, shift: true } });
-          await tx.auditLog.create({ data: { organizationId, userId: user.sub, action: 'attendance.admin.punch_in', entityType: 'AttendanceRecord', entityId: record.id, newValues: { employeeProfileId: employee.id, employeeId: employee.employeeId, actedBy: user.sub, action, timestamp: now.toISOString(), date, source: 'MANUAL' } } });
+          await tx.auditLog.create({ data: { organizationId, userId: user.sub, action: 'attendance.admin.punch_in', entityType: 'AttendanceRecord', entityId: record.id, newValues: { employeeProfileId: employee.id, employeeId: employee.employeeId, actedBy: user.sub, action, timestamp: now.toISOString(), date, source: 'MANUAL', reason: normalizedReason } } });
           return record;
         });
       } catch (error) {
@@ -510,7 +548,7 @@ export class AttendanceService implements OnModuleInit, OnModuleDestroy {
       if (changed.count !== 1) throw new ConflictException('Attendance was updated concurrently. Refresh the employee status.');
       const record = await tx.attendanceRecord.findFirst({ where: { id: openRecord.id, organizationId }, include: { employeeProfile: { include: { user: { select: { firstName: true, lastName: true, email: true } }, department: { select: { id: true, name: true } } } }, shift: true } });
       if (!record) throw new NotFoundException('Attendance record not found');
-      await tx.auditLog.create({ data: { organizationId, userId: user.sub, action: 'attendance.admin.punch_out', entityType: 'AttendanceRecord', entityId: record.id, oldValues: { checkInAt: checkInAt.toISOString() }, newValues: { employeeProfileId: employee.id, employeeId: employee.employeeId, actedBy: user.sub, action, timestamp: now.toISOString(), checkOutAt: now.toISOString(), actualWorkMinutes, status } } });
+      await tx.auditLog.create({ data: { organizationId, userId: user.sub, action: 'attendance.admin.punch_out', entityType: 'AttendanceRecord', entityId: record.id, oldValues: { checkInAt: checkInAt.toISOString() }, newValues: { employeeProfileId: employee.id, employeeId: employee.employeeId, actedBy: user.sub, action, timestamp: now.toISOString(), checkOutAt: now.toISOString(), actualWorkMinutes, status, reason: normalizedReason } } });
       return record;
     }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
     } catch (error) {
@@ -529,7 +567,7 @@ export class AttendanceService implements OnModuleInit, OnModuleDestroy {
     for (const employeeId of employeeIds) {
       if (!allowedIds.has(employeeId)) { results.push({ employeeId, status: 'FAILED', reason: 'Employee is not active in the selected organization and department.' }); continue; }
       try {
-        const record = await this.adminPunch(user, employeeId, action);
+        const record = await this.adminPunch(user, employeeId, action, dto.reason);
         results.push({ employeeId, id: record.id, status: 'UPDATED' });
       } catch (error) {
         const reason = error instanceof Error ? error.message : 'Attendance update failed.';
@@ -545,6 +583,7 @@ export class AttendanceService implements OnModuleInit, OnModuleDestroy {
     const policy = await this.requirements(user);
     const policyValues = await this.getAttendancePolicy(orgId);
     this.validateEvidence(dto, image, policy.requireLocation, policy.maxGpsAccuracyMeters);
+    if (policyValues.geofenceRequired) await this.validateOfficeGeofence(orgId, employee.branchId, dto.latitude!, dto.longitude!, dto.accuracy!);
     const timeZone = await this.organizationTimeZone(orgId);
     const date = dto.date || this.toDateOnly(new Date(), timeZone);
     const existing = await this.prisma.attendanceRecord.findUnique({
@@ -634,6 +673,7 @@ export class AttendanceService implements OnModuleInit, OnModuleDestroy {
     const policy = await this.requirements(user);
     const policyValues = await this.getAttendancePolicy(orgId);
     this.validateEvidence(dto, image, policy.requireLocation, policy.maxGpsAccuracyMeters);
+    if (policyValues.geofenceRequired) await this.validateOfficeGeofence(orgId, employee.branchId, dto.latitude!, dto.longitude!, dto.accuracy!);
     const openRecord = await this.prisma.attendanceRecord.findFirst({
       where: { organizationId: orgId, employeeProfileId: employee.id, checkOutAt: null },
       orderBy: { date: 'desc' },

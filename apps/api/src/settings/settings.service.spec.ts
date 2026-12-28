@@ -165,6 +165,16 @@ describe('SettingsService role boundaries', () => {
     expect(prisma.auditLog.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ organizationId: 'org-a', action: 'settings.organization.update' }) }));
   });
 
+  it('merges attendance evidence policy updates without erasing other tenant attendance rules', async () => {
+    const priorPolicy = { workdays: [1, 2, 3, 4, 5], lateMarkAfterMinutes: 10, maxGpsAccuracyMeters: 250 };
+    prisma.organizationMembership.findFirst.mockResolvedValue({ role: { key: 'org_admin', permissions: [] }, organization: { id: 'org-a', name: 'Acme', settings: { attendancePolicy: priorPolicy } } });
+    prisma.organization.update.mockResolvedValue({});
+    prisma.auditLog.create.mockResolvedValue({});
+    await service.updateOrganizationSettings('org-a', 'admin-1', 'org_admin', { attendancePolicy: { geofenceRequired: true, allowImageUploadFallback: true } } as any);
+    const saved = prisma.organization.update.mock.calls[0][0].data.settings;
+    expect(saved.attendancePolicy).toEqual({ ...priorPolicy, geofenceRequired: true, allowImageUploadFallback: true });
+  });
+
   it('persists tenant SEO, record prefixes, and supported locale choices without replacing other settings', async () => {
     const prior = { companyName: 'Acme', timezone: 'UTC' };
     prisma.organizationMembership.findFirst.mockResolvedValue({ role: { key: 'org_admin', permissions: [] }, organization: { id: 'org-a', name: 'Acme', settings: prior } });

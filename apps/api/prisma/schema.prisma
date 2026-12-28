@@ -650,6 +650,9 @@ model Branch {
   name           String
   code           String?
   address        String?
+  latitude       Float?
+  longitude      Float?
+  allowedRadiusMeters Int?
   city           String?
   country        String?
   phone          String?

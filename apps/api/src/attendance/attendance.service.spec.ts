@@ -1,5 +1,5 @@
 import { Test, TestingModule } from '@nestjs/testing';
-import { ConflictException, ForbiddenException } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException } from '@nestjs/common';
 import { AttendanceService } from './attendance.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { AttendanceSource, AttendanceStatus, Prisma } from '@prisma/client';
@@ -33,6 +33,7 @@ describe('AttendanceService', () => {
       attendanceRegularisationRequest: { findFirst: jest.fn(), findMany: jest.fn().mockResolvedValue([]), create: jest.fn(), updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
       overtimeRequest: { findFirst: jest.fn(), findMany: jest.fn().mockResolvedValue([]), create: jest.fn(), updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
       organization: { findUnique: jest.fn().mockResolvedValue({ settings: {} }), findMany: jest.fn().mockResolvedValue([]) },
+      branch: { findMany: jest.fn().mockResolvedValue([]) },
       attendanceBreak: { findFirst: jest.fn(), findMany: jest.fn().mockResolvedValue([]), create: jest.fn(), updateMany: jest.fn() },
       organizationMembership: { findMany: jest.fn().mockResolvedValue([]) },
       employeeShiftAssignment: {
@@ -128,14 +129,26 @@ describe('AttendanceService', () => {
     expect(prisma.auditLog.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ action: 'overtime.approved', entityId: 'ot-1' }) }));
   });
 
-  it('allows an administrator to quick punch in without image or GPS and audits the actor separately', async () => {
-    const result = await service.adminPunch(user, 'emp-2', 'PUNCH_IN');
+  it('rejects quick punch when the organization policy is disabled', async () => {
+    await expect(service.adminPunch(user, 'emp-2', 'PUNCH_IN', 'Verified by HR')).rejects.toBeInstanceOf(ForbiddenException);
+    expect(prisma.attendanceRecord.create).not.toHaveBeenCalled();
+  });
+
+  it('requires an audit reason for a policy-approved administrative exception', async () => {
+    prisma.organization.findUnique.mockResolvedValue({ settings: { attendancePolicy: { allowAdminQuickPunchWithReason: true } } });
+    await expect(service.adminPunch(user, 'emp-2', 'PUNCH_IN', '  ')).rejects.toBeInstanceOf(BadRequestException);
+    expect(prisma.attendanceRecord.create).not.toHaveBeenCalled();
+  });
+
+  it('allows a policy-approved administrative quick punch only with a durable reason audit', async () => {
+    prisma.organization.findUnique.mockResolvedValue({ settings: { attendancePolicy: { allowAdminQuickPunchWithReason: true } } });
+    const result = await service.adminPunch(user, 'emp-2', 'PUNCH_IN', 'Verified source record');
     expect(result.id).toBe('att-1');
     const lockQuery = prisma.$queryRaw.mock.calls[0][0] as Prisma.Sql;
     expect(lockQuery.sql).toContain('FOR UPDATE');
     expect(lockQuery.values).toEqual(expect.arrayContaining(['org-1', 'emp-2']));
     expect(prisma.attendanceRecord.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ organizationId: 'org-1', employeeProfileId: 'emp-2', source: AttendanceSource.MANUAL, checkInAt: expect.any(Date) }) }));
-    expect(prisma.auditLog.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ organizationId: 'org-1', userId: 'user-1', action: 'attendance.admin.punch_in', newValues: expect.objectContaining({ employeeProfileId: 'emp-2', actedBy: 'user-1' }) }) }));
+    expect(prisma.auditLog.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ organizationId: 'org-1', userId: 'user-1', action: 'attendance.admin.punch_in', newValues: expect.objectContaining({ employeeProfileId: 'emp-2', actedBy: 'user-1', reason: 'Verified source record', timestamp: expect.any(String) }) }) }));
     expect(evidence.save).not.toHaveBeenCalled();
   });
 
@@ -155,27 +168,30 @@ describe('AttendanceService', () => {
   });
 
   it('prevents a duplicate admin punch-in and rejects punch-out without an open record', async () => {
+    prisma.organization.findUnique.mockResolvedValue({ settings: { attendancePolicy: { allowAdminQuickPunchWithReason: true } } });
     prisma.attendanceRecord.findUnique.mockResolvedValueOnce({ id: 'att-existing' });
-    await expect(service.adminPunch(user, 'emp-2', 'PUNCH_IN')).rejects.toBeInstanceOf(ConflictException);
+    await expect(service.adminPunch(user, 'emp-2', 'PUNCH_IN', 'Verified source record')).rejects.toBeInstanceOf(ConflictException);
     prisma.attendanceRecord.findFirst.mockResolvedValueOnce(null);
-    await expect(service.adminPunch(user, 'emp-2', 'PUNCH_OUT')).rejects.toThrow('Punch in is required before punch out');
+    await expect(service.adminPunch(user, 'emp-2', 'PUNCH_OUT', 'Verified source record')).rejects.toThrow('Punch in is required before punch out');
     expect(prisma.attendanceRecord.create).not.toHaveBeenCalled();
     expect(prisma.attendanceRecord.updateMany).not.toHaveBeenCalled();
   });
 
   it('allows an administrator to punch out an open record and calculates worked minutes', async () => {
+    prisma.organization.findUnique.mockResolvedValue({ settings: { attendancePolicy: { allowAdminQuickPunchWithReason: true } } });
     const checkInAt = new Date(Date.now() - 2 * 60 * 60 * 1000);
     const open = { id: 'att-open', checkInAt, checkOutAt: null, shiftId: 'shift-1', date: new Date(), status: 'PRESENT', notes: null };
     prisma.attendanceRecord.findFirst.mockResolvedValue(open);
     prisma.attendanceRecord.updateMany.mockResolvedValue({ count: 1 });
-    await service.adminPunch(user, 'emp-2', 'PUNCH_OUT');
+    await service.adminPunch(user, 'emp-2', 'PUNCH_OUT', 'Verified source record');
     expect(prisma.attendanceRecord.updateMany).toHaveBeenCalledWith(expect.objectContaining({ where: { id: 'att-open', organizationId: 'org-1', checkOutAt: null }, data: expect.objectContaining({ checkOutAt: expect.any(Date), actualWorkMinutes: expect.any(Number) }) }));
-    expect(prisma.auditLog.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ userId: 'user-1', action: 'attendance.admin.punch_out', newValues: expect.objectContaining({ employeeProfileId: 'emp-2', actedBy: 'user-1' }) }) }));
+    expect(prisma.auditLog.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ userId: 'user-1', action: 'attendance.admin.punch_out', newValues: expect.objectContaining({ employeeProfileId: 'emp-2', actedBy: 'user-1', reason: 'Verified source record', timestamp: expect.any(String) }) }) }));
     expect(evidence.save).not.toHaveBeenCalled();
   });
 
   it('rejects administrative attendance for employees outside the active organization', async () => {
-    await expect(service.adminPunch(user, 'foreign-employee', 'PUNCH_IN')).rejects.toThrow('Active employee not found in this organization');
+    prisma.organization.findUnique.mockResolvedValue({ settings: { attendancePolicy: { allowAdminQuickPunchWithReason: true } } });
+    await expect(service.adminPunch(user, 'foreign-employee', 'PUNCH_IN', 'Verified source record')).rejects.toThrow('Active employee not found in this organization');
     expect(prisma.employeeProfile.findFirst).toHaveBeenCalledWith(expect.objectContaining({ where: { id: 'foreign-employee', organizationId: 'org-1', deletedAt: null, employmentStatus: 'ACTIVE' } }));
   });
 
@@ -215,8 +231,9 @@ describe('AttendanceService', () => {
   it('refuses quick punch-out for a stale open record from an earlier attendance date', async () => {
     jest.useFakeTimers({ now: new Date('2026-12-26T12:00:00.000Z') });
     try {
+      prisma.organization.findUnique.mockResolvedValue({ settings: { attendancePolicy: { allowAdminQuickPunchWithReason: true } } });
       prisma.attendanceRecord.findFirst.mockResolvedValue({ id: 'stale-open', date: new Date('2026-12-20T00:00:00.000Z'), checkInAt: new Date('2026-12-20T11:00:00.000Z'), checkOutAt: null, shiftId: null });
-      await expect(service.adminPunch(user, 'emp-2', 'PUNCH_OUT')).rejects.toThrow('This punch belongs to an earlier attendance date');
+      await expect(service.adminPunch(user, 'emp-2', 'PUNCH_OUT', 'Verified source record')).rejects.toThrow('This punch belongs to an earlier attendance date');
       expect(prisma.attendanceRecord.updateMany).not.toHaveBeenCalled();
     } finally { jest.useRealTimers(); }
   });
@@ -274,9 +291,10 @@ describe('AttendanceService', () => {
   });
 
   it('returns per-employee results for a mixed bulk punch without rolling back successful records', async () => {
+    prisma.organization.findUnique.mockResolvedValue({ settings: { attendancePolicy: { allowAdminQuickPunchWithReason: true } } });
     prisma.employeeProfile.findMany.mockResolvedValue([{ id: 'emp-1', employeeId: 'E-1' }, { id: 'emp-2', employeeId: 'E-2' }]);
     prisma.attendanceRecord.findUnique.mockImplementation(async ({ where }: any) => where.organizationId_employeeProfileId_date.employeeProfileId === 'emp-1' ? { id: 'already-punched' } : null);
-    const result = await service.bulkAdminPunch(user, { employeeIds: ['emp-1', 'emp-2', 'foreign-employee'] } as any, 'PUNCH_IN');
+    const result = await service.bulkAdminPunch(user, { employeeIds: ['emp-1', 'emp-2', 'foreign-employee'], reason: 'Verified roster source' } as any, 'PUNCH_IN');
     expect(result.updated).toBe(1);
     expect(result.skipped).toBe(1);
     expect(result.failed).toBe(1);
@@ -284,10 +302,11 @@ describe('AttendanceService', () => {
   });
 
   it('processes department bulk punch-out with a per-employee outcome', async () => {
+    prisma.organization.findUnique.mockResolvedValue({ settings: { attendancePolicy: { allowAdminQuickPunchWithReason: true } } });
     prisma.employeeProfile.findMany.mockResolvedValue([{ id: 'emp-1', employeeId: 'E-1' }, { id: 'emp-2', employeeId: 'E-2' }]);
     const open = { id: 'att-open', checkInAt: new Date(Date.now() - 2 * 60 * 60 * 1000), checkOutAt: null, shiftId: 'shift-1', date: new Date(), status: 'PRESENT', notes: null };
     prisma.attendanceRecord.findFirst.mockResolvedValueOnce(open).mockResolvedValueOnce(open).mockResolvedValueOnce(null);
-    const result = await service.bulkAdminPunch(user, { employeeIds: ['emp-1', 'emp-2'], departmentId: 'dept-1' } as any, 'PUNCH_OUT');
+    const result = await service.bulkAdminPunch(user, { employeeIds: ['emp-1', 'emp-2'], departmentId: 'dept-1', reason: 'Verified roster source' } as any, 'PUNCH_OUT');
     expect(result.departmentId).toBe('dept-1');
     expect(result.updated).toBe(1);
     expect(result.skipped).toBe(1);
@@ -386,6 +405,31 @@ describe('AttendanceService', () => {
     prisma.tenantSubscription.findUnique.mockResolvedValue({ plan: { key: 'enterprise', entitlements: {} }, entitlements: { attendanceLocationRequired: true } });
     prisma.organization.findUnique.mockResolvedValue({ settings: { attendancePolicy: { maxGpsAccuracyMeters: 450 } } });
     await expect(service.requirements(user)).resolves.toMatchObject({ requireLocation: true, maxGpsAccuracyMeters: 450 });
+  });
+
+  it('revalidates an organization office geofence on the server and scopes it to the employee branch', async () => {
+    (employee as any).branchId = 'branch-1';
+    prisma.organization.findUnique.mockResolvedValue({ settings: { attendancePolicy: { geofenceRequired: true, maxGpsAccuracyMeters: 100 } } });
+    prisma.branch.findMany.mockResolvedValue([{ id: 'branch-1', name: 'Bengaluru office', latitude: 12.9716, longitude: 77.5946, allowedRadiusMeters: 200 }]);
+    await rawCheckIn(user, { latitude: 12.972, longitude: 77.5946, accuracy: 20, locationCapturedAt: new Date().toISOString() } as any, testImage);
+    expect(prisma.branch.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({ organizationId: 'org-1', id: 'branch-1', isActive: true }) }));
+    expect(prisma.attendanceRecord.create).toHaveBeenCalled();
+    delete (employee as any).branchId;
+  });
+
+  it('rejects coordinates outside the configured geofence and does not store evidence', async () => {
+    prisma.organization.findUnique.mockResolvedValue({ settings: { attendancePolicy: { geofenceRequired: true } } });
+    prisma.branch.findMany.mockResolvedValue([{ id: 'branch-1', name: 'Bengaluru office', latitude: 12.9716, longitude: 77.5946, allowedRadiusMeters: 200 }]);
+    await expect(rawCheckIn(user, { latitude: 12.98, longitude: 77.5946, accuracy: 5, locationCapturedAt: new Date().toISOString() } as any, testImage)).rejects.toBeInstanceOf(ForbiddenException);
+    expect(evidence.save).not.toHaveBeenCalled();
+    expect(prisma.attendanceRecord.create).not.toHaveBeenCalled();
+  });
+
+  it('fails closed when geofencing is mandatory but no office geofence is configured', async () => {
+    prisma.organization.findUnique.mockResolvedValue({ settings: { attendancePolicy: { geofenceRequired: true } } });
+    prisma.branch.findMany.mockResolvedValue([]);
+    await expect(rawCheckIn(user, { latitude: 12.9716, longitude: 77.5946, accuracy: 5, locationCapturedAt: new Date().toISOString() } as any, testImage)).rejects.toThrow('no active office geofence is configured');
+    expect(prisma.attendanceRecord.create).not.toHaveBeenCalled();
   });
 
   it.each(['employee', 'hr_admin', 'org_admin', 'platform_admin'])('applies the same 200 meter GPS limit to %s users', async (role) => {

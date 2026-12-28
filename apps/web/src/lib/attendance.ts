@@ -169,11 +169,18 @@ export async function fetchAdminAttendanceRoster(params: { date?: string; depart
   return request<AdminAttendanceRoster>(`/attendance/admin/roster?${search.toString()}`);
 }
 
-export async function adminAttendancePunch(action: 'PUNCH_IN' | 'PUNCH_OUT', employeeId: string) {
-  return request<AttendanceRecord>(`/attendance/admin/${action === 'PUNCH_IN' ? 'punch-in' : 'punch-out'}`, { method: 'POST', body: JSON.stringify({ employeeId }) });
+export async function fetchAttendanceRequirements() {
+  const response = await apiFetch('/attendance/requirements', { cache: 'no-store' });
+  const body: unknown = await response.json().catch(() => null);
+  if (!response.ok) throw new Error(typeof body === 'object' && body && 'message' in body ? String((body as { message: unknown }).message) : 'Attendance policy could not be loaded.');
+  return body as { requireLocation: boolean; allowAdminQuickPunchWithReason: boolean; geofenceRequired: boolean; maxGpsAccuracyMeters: number; allowImageUploadFallback: boolean; officeLocations: Array<{ id: string; name: string; latitude: number; longitude: number; allowedRadiusMeters: number }> };
 }
 
-export async function bulkAdminAttendance(action: 'PUNCH_IN' | 'PUNCH_OUT', payload: { employeeIds: string[]; departmentId?: string }) {
+export async function adminAttendancePunch(action: 'PUNCH_IN' | 'PUNCH_OUT', employeeId: string, reason: string) {
+  return request<AttendanceRecord>(`/attendance/admin/${action === 'PUNCH_IN' ? 'punch-in' : 'punch-out'}`, { method: 'POST', body: JSON.stringify({ employeeId, reason }) });
+}
+
+export async function bulkAdminAttendance(action: 'PUNCH_IN' | 'PUNCH_OUT', payload: { employeeIds: string[]; departmentId?: string; reason: string }) {
   return request<AdminBulkAttendanceResult>(`/attendance/admin/bulk-punch-${action === 'PUNCH_IN' ? 'in' : 'out'}`, { method: 'POST', body: JSON.stringify(payload) });
 }
 

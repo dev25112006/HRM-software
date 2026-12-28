@@ -690,6 +690,7 @@ export class SettingsService {
       ...(dto.recordPrefixes ? { recordPrefixes: { ...(currentSettings.recordPrefixes as object ?? {}), ...dto.recordPrefixes } } : {}),
       ...(dto.languageSettings ? { languageSettings: { ...(currentSettings.languageSettings as object ?? {}), ...dto.languageSettings } } : {}),
       ...(dto.modulePreferences ? { modulePreferences: { ...(currentSettings.modulePreferences as object ?? {}), ...dto.modulePreferences } } : {}),
+      ...(dto.attendancePolicy ? { attendancePolicy: { ...(currentSettings.attendancePolicy as object ?? {}), ...dto.attendancePolicy } } : {}),
     };
 
     const changedKeys = Object.keys(updates);

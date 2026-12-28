@@ -216,7 +216,7 @@ export class AttendanceController {
   adminPunchIn(@Req() req: AuthenticatedRequest, @Body() dto: AdminAttendancePunchDto) {
     const user = this.getUser(req);
     this.requireAnyPermission(user, 'attendance.manage');
-    return this.service.adminPunch(user, dto.employeeId, 'PUNCH_IN');
+    return this.service.adminPunch(user, dto.employeeId, 'PUNCH_IN', dto.reason);
   }
 
   @Post('admin/punch-out')
@@ -224,7 +224,7 @@ export class AttendanceController {
   adminPunchOut(@Req() req: AuthenticatedRequest, @Body() dto: AdminAttendancePunchDto) {
     const user = this.getUser(req);
     this.requireAnyPermission(user, 'attendance.manage');
-    return this.service.adminPunch(user, dto.employeeId, 'PUNCH_OUT');
+    return this.service.adminPunch(user, dto.employeeId, 'PUNCH_OUT', dto.reason);
   }
 
   @Post('admin/bulk-punch-in')

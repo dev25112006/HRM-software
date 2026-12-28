@@ -4,6 +4,7 @@ import {
   IsEmail,
   IsIn,
   IsInt,
+  IsNumber,
   IsOptional,
   IsString,
   IsUUID,
@@ -12,6 +13,7 @@ import {
   MaxLength,
   Min,
 } from 'class-validator';
+import { Transform } from 'class-transformer';
 
 const PHONE = /^(?=(?:\D*\d){7,15}\D*$)\+?[\d\s().-]{7,40}$/;
 
@@ -46,6 +48,9 @@ export class EmployeeProfileDetailsDto {
 export class CreateBranchDto {
   @IsString() @MaxLength(120) @Matches(/\S/) name!: string;
   @IsOptional() @IsString() @MaxLength(500) address?: string;
+  @IsOptional() @Transform(({ value }) => value === null || value === undefined || value === '' ? value : Number(value)) @IsNumber() @Min(-90) @Max(90) latitude?: number | null;
+  @IsOptional() @Transform(({ value }) => value === null || value === undefined || value === '' ? value : Number(value)) @IsNumber() @Min(-180) @Max(180) longitude?: number | null;
+  @IsOptional() @Transform(({ value }) => value === null || value === undefined || value === '' ? value : Number(value)) @IsInt() @Min(1) @Max(10000) allowedRadiusMeters?: number | null;
   @IsOptional() @IsString() @MaxLength(120) city?: string;
   @IsOptional() @IsString() @MaxLength(120) country?: string;
   @IsOptional() @IsString() @MaxLength(40) phone?: string;
@@ -55,6 +60,9 @@ export class CreateBranchDto {
 export class UpdateBranchDto {
   @IsOptional() @IsString() @MaxLength(120) @Matches(/\S/) name?: string;
   @IsOptional() @IsString() @MaxLength(500) address?: string | null;
+  @IsOptional() @Transform(({ value }) => value === null || value === undefined || value === '' ? value : Number(value)) @IsNumber() @Min(-90) @Max(90) latitude?: number | null;
+  @IsOptional() @Transform(({ value }) => value === null || value === undefined || value === '' ? value : Number(value)) @IsNumber() @Min(-180) @Max(180) longitude?: number | null;
+  @IsOptional() @Transform(({ value }) => value === null || value === undefined || value === '' ? value : Number(value)) @IsInt() @Min(1) @Max(10000) allowedRadiusMeters?: number | null;
   @IsOptional() @IsString() @MaxLength(120) city?: string | null;
   @IsOptional() @IsString() @MaxLength(120) country?: string | null;
   @IsOptional() @IsString() @MaxLength(40) phone?: string | null;

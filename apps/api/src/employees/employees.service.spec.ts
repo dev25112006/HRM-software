@@ -142,7 +142,7 @@ describe('EmployeesService', () => {
   it('updates location address and contact fields only after tenant-scoped lookup', async () => {
     prisma.branch.findFirst.mockResolvedValueOnce({ id: 'branch-1' }).mockResolvedValueOnce(null);
     await expect(service.updateBranch(user, 'branch-1', { address: '  10 Market Road ', city: ' Pune ', country: 'India', email: ' LOCATION@EXAMPLE.TEST ' } as any)).resolves.toMatchObject({ id: 'branch-1', address: '10 Market Road', city: 'Pune', country: 'India', email: 'location@example.test' });
-    expect(prisma.branch.findFirst).toHaveBeenNthCalledWith(1, { where: { id: 'branch-1', organizationId: 'org-1', deletedAt: null }, select: { id: true } });
+    expect(prisma.branch.findFirst).toHaveBeenNthCalledWith(1, { where: { id: 'branch-1', organizationId: 'org-1', deletedAt: null }, select: { id: true, latitude: true, longitude: true, allowedRadiusMeters: true } });
     expect(prisma.branch.update).toHaveBeenCalledWith(expect.objectContaining({ where: { id: 'branch-1' }, data: expect.objectContaining({ address: '10 Market Road', email: 'location@example.test' }) }));
     expect(prisma.auditLog.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ action: 'employee.branch.update', organizationId: 'org-1' }) }));
   });
@@ -153,9 +153,15 @@ describe('EmployeesService', () => {
     expect(prisma.branch.update).not.toHaveBeenCalled();
   });
 
+  it('rejects incomplete geofence configuration for a branch', async () => {
+    prisma.branch.findFirst.mockResolvedValueOnce({ id: 'branch-1', latitude: null, longitude: null, allowedRadiusMeters: null });
+    await expect(service.updateBranch(user, 'branch-1', { latitude: 12.9716 } as any)).rejects.toThrow('requires latitude, longitude, and an allowed radius together');
+    expect(prisma.branch.update).not.toHaveBeenCalled();
+  });
+
   it('lists detailed location records only for the authenticated organization management route', async () => {
     await expect(service.listBranchDetails(user)).resolves.toEqual([]);
-    expect(prisma.branch.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: { organizationId: 'org-1', deletedAt: null }, select: expect.objectContaining({ address: true, email: true }) }));
+    expect(prisma.branch.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: { organizationId: 'org-1', deletedAt: null }, select: expect.objectContaining({ address: true, email: true, latitude: true, longitude: true, allowedRadiusMeters: true }) }));
   });
 
   it('builds a tenant-scoped, read-only data-quality report without returning contact details', async () => {
