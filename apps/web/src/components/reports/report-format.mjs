@@ -32,6 +32,7 @@ function formatDate(value, field, timeZone) {
 
 export function formatReportValue(value, field = '', requestedTimeZone = 'UTC') {
   if (value == null) return '—';
+  if (typeof value === 'boolean') return value ? 'Yes' : 'No';
   const timeZone = safeTimeZone(requestedTimeZone);
   if (value instanceof Date) return formatDate(value, field, timeZone);
   if (typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value)) return formatDate(value, 'date', 'UTC');
@@ -57,6 +58,9 @@ export function formatReportValue(value, field = '', requestedTimeZone = 'UTC') 
         return `${key.replace(/([A-Z])/g, ' $1')}: ${formatted}`;
       })
       .join(' · ');
+  }
+  if (typeof value === 'string' && /^(?:status|state|stage|employmentStatus|workLocation|priority|type)$/.test(field) && /^[A-Z][A-Z0-9_]*$/.test(value)) {
+    return value.toLowerCase().replace(/(?:^|_)([a-z0-9])/g, (_, letter) => ` ${letter.toUpperCase()}`).trim();
   }
   return String(value);
 }

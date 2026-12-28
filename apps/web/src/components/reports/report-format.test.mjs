@@ -4,7 +4,7 @@ import { formatReportValue } from './report-format.mjs';
 
 test('formats nested report values as readable labels instead of JSON', () => {
   const formatted = formatReportValue({ employeeProfile: { employeeId: 'EMP-7', user: { firstName: 'Mina', lastName: 'Rao' } }, tasks: [{ status: 'COMPLETED' }] });
-  assert.equal(formatted, 'employee Profile: employee Id: EMP-7 · user: Mina Rao · tasks: status: COMPLETED');
+  assert.equal(formatted, 'employee Profile: employee Id: EMP-7 · user: Mina Rao · tasks: status: Completed');
   assert.equal(formatted.includes('first Name'), false);
   assert.equal(formatted.includes('last Name'), false);
   assert.equal(formatted.startsWith('{'), false);
@@ -30,4 +30,12 @@ test('formats payroll amounts with their own reported currency', () => {
   assert.match(formatted, /₹|INR/);
   assert.match(formatted, /10,000/);
   assert.match(formatted, /9,000/);
+});
+
+test('formats booleans and enum values as readable report labels', () => {
+  assert.equal(formatReportValue(true, 'isActive'), 'Yes');
+  assert.equal(formatReportValue(false, 'hasRequirements'), 'No');
+  assert.equal(formatReportValue('EARLY_LEAVE', 'status'), 'Early Leave');
+  assert.equal(formatReportValue('FULL_TIME', 'employmentStatus'), 'Full Time');
+  assert.equal(formatReportValue('EMP-7', 'employeeId'), 'EMP-7');
 });
