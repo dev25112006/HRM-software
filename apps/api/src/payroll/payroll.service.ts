@@ -1945,17 +1945,36 @@ export class PayrollService {
     };
   }
 
+  private async paymentBalances(tx: Pick<Tx, 'payrollPayment' | 'payrollAdjustment'> | PrismaService, organizationId: string, records: Array<{ id: string; netPay: Prisma.Decimal }>) {
+    const balances = new Map<string, { adjustedAmount: string; paidAmount: string; outstandingAmount: string; status: string }>();
+    const executionStatuses = new Set<string>();
+    if (!records.length) return { balances, executionStatuses };
+    const recordIds = records.map((record) => record.id);
+    const [paymentGroups, adjustmentGroups] = await Promise.all([
+      tx.payrollPayment.groupBy({ by: ['payrollRecordId', 'executionStatus'], where: { organizationId, payrollRecordId: { in: recordIds }, status: 'RECORDED' }, _sum: { amount: true }, _count: { _all: true } }),
+      tx.payrollAdjustment.groupBy({ by: ['payrollRecordId'], where: { organizationId, payrollRecordId: { in: recordIds }, status: 'APPROVED' }, _sum: { amount: true } }),
+    ]);
+    for (const row of paymentGroups) executionStatuses.add(row.executionStatus);
+    for (const record of records) {
+      const paidAmount = roundMoney(paymentGroups.filter((row) => row.payrollRecordId === record.id && row.executionStatus === 'PAID').reduce((sum, row) => sum.plus(row._sum.amount ?? MONEY_ZERO), MONEY_ZERO));
+      const adjustmentAmount = roundMoney(adjustmentGroups.find((row) => row.payrollRecordId === record.id)?._sum.amount ?? MONEY_ZERO);
+      const adjustedAmount = roundMoney(record.netPay.plus(adjustmentAmount));
+      balances.set(record.id, { adjustedAmount: adjustedAmount.toFixed(2), paidAmount: paidAmount.toFixed(2), outstandingAmount: roundMoney(adjustedAmount.minus(paidAmount)).toFixed(2), status: paidAmount.isZero() ? 'UNPAID' : paidAmount.equals(adjustedAmount) ? 'PAID' : 'PARTIALLY_PAID' });
+    }
+    return { balances, executionStatuses };
+  }
+
   private async syncPeriodPaymentStatus(tx: Tx, organizationId: string, periodId: string) {
     const records = await tx.payrollRecord.findMany({ where: { organizationId, payrollPeriodId: periodId }, select: { id: true, netPay: true } });
     if (!records.length) return;
-    const balances = await Promise.all(records.map(async (record) => this.paymentBalance(tx, organizationId, record.id, record.netPay)));
-    const payments = await tx.payrollPayment.findMany({ where: { organizationId, payrollRecordId: { in: records.map((record) => record.id) }, status: 'RECORDED' }, select: { executionStatus: true } });
+    const { balances: balancesById, executionStatuses: states } = await this.paymentBalances(tx, organizationId, records);
+    const balances = records.map((record) => balancesById.get(record.id)!);
     const paid = balances.some((balance) => new Prisma.Decimal(balance.paidAmount).gt(0));
     const allPaid = balances.every((balance) => balance.status === 'PAID');
-    const pending = payments.some((payment) => payment.executionStatus === 'PENDING');
-    const processing = payments.some((payment) => payment.executionStatus === 'PROCESSING');
-    const failed = payments.some((payment) => payment.executionStatus === 'FAILED');
-    const cancelled = payments.some((payment) => payment.executionStatus === 'CANCELLED');
+    const pending = states.has('PENDING');
+    const processing = states.has('PROCESSING');
+    const failed = states.has('FAILED');
+    const cancelled = states.has('CANCELLED');
     const paymentStatus = allPaid ? 'PAID' : paid ? 'PARTIALLY_PAID' : processing ? 'PROCESSING' : pending ? 'PENDING' : failed ? 'FAILED' : cancelled ? 'CANCELLED' : 'NOT_INITIATED';
     await tx.payrollPeriod.update({ where: { id: periodId }, data: { paymentStatus } });
   }
@@ -2122,14 +2141,15 @@ export class PayrollService {
       orderBy: { employeeProfile: { employeeId: 'asc' } },
       select: { id: true, employeeProfile: { select: { id: true, employeeId: true, user: { select: { firstName: true, lastName: true } } } }, netPay: true, currency: true },
     });
-    const details = await Promise.all(records.map(async (record) => ({
+    const { balances } = await this.paymentBalances(this.prisma, organizationId, records);
+    const details = records.map((record) => ({
       payrollRecordId: record.id,
       employeeProfileId: record.employeeProfile.id,
       employeeId: record.employeeProfile.employeeId,
       employeeName: `${record.employeeProfile.user.firstName} ${record.employeeProfile.user.lastName}`.trim(),
-      ...(await this.prisma.$transaction(async (tx) => this.paymentBalance(tx, organizationId, record.id, record.netPay))),
+      ...balances.get(record.id)!,
       currency: record.currency,
-    })));
+    }));
     const totalsByCurrency = [...new Set(details.map((item) => item.currency))].map((currency) => {
       const items = details.filter((item) => item.currency === currency);
       const sum = (key: 'adjustedAmount' | 'paidAmount' | 'outstandingAmount') => roundMoney(items.reduce((value, item) => value.plus(item[key]), MONEY_ZERO)).toFixed(2);

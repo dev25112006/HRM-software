@@ -3274,6 +3274,7 @@ model PayrollPayment {
   @@unique([organizationId, idempotencyKey])
   @@unique([id, organizationId])
   @@index([organizationId, payrollRecordId, paymentDate])
+  @@index([organizationId, payrollRecordId, status, executionStatus])
   @@index([organizationId, status])
 }
 

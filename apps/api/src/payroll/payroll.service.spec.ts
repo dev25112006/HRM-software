@@ -194,6 +194,47 @@ function createConcurrencyHarness(
 }
 
 describe('PayrollService', () => {
+  it('keeps period payment status recalculation query count constant as record count grows', async () => {
+    const records = Array.from({ length: 20 }, (_, index) => ({ id: `record-${index}`, netPay: new Prisma.Decimal('100.00') }));
+    const tx = {
+      payrollRecord: { findMany: jest.fn().mockResolvedValue(records) },
+      payrollPayment: { groupBy: jest.fn().mockResolvedValue([
+        ...records.slice(0, 10).map((record) => ({ payrollRecordId: record.id, executionStatus: 'PAID', _sum: { amount: new Prisma.Decimal('100.00') }, _count: { _all: 1 } })),
+        ...records.slice(10).map((record) => ({ payrollRecordId: record.id, executionStatus: 'PENDING', _sum: { amount: new Prisma.Decimal('0.00') }, _count: { _all: 1 } })),
+      ]) },
+      payrollAdjustment: { groupBy: jest.fn().mockResolvedValue([]) },
+      payrollPeriod: { update: jest.fn().mockResolvedValue({}) },
+    };
+    const service = new PayrollService({} as PrismaService);
+
+    await (service as unknown as { syncPeriodPaymentStatus: (client: Prisma.TransactionClient, organizationId: string, periodId: string) => Promise<void> }).syncPeriodPaymentStatus(tx as unknown as Prisma.TransactionClient, 'org-1', 'period-1');
+
+    expect(tx.payrollRecord.findMany).toHaveBeenCalledTimes(1);
+    expect(tx.payrollPayment.groupBy).toHaveBeenCalledTimes(1);
+    expect(tx.payrollAdjustment.groupBy).toHaveBeenCalledTimes(1);
+    expect(tx.payrollPeriod.update).toHaveBeenCalledWith({ where: { id: 'period-1' }, data: { paymentStatus: 'PARTIALLY_PAID' } });
+  });
+
+  it('loads period payment summary balances with two grouped queries instead of one transaction per employee', async () => {
+    const records = Array.from({ length: 20 }, (_, index) => ({ id: `record-${index}`, employeeProfile: { id: `employee-${index}`, employeeId: `E-${index}`, user: { firstName: 'Test', lastName: String(index) } }, netPay: new Prisma.Decimal('100.00'), currency: 'INR' }));
+    const prisma = {
+      payrollPeriod: { findFirst: jest.fn().mockResolvedValue({ id: 'period-1', status: 'FINALIZED', paymentStatus: 'PARTIALLY_PAID' }) },
+      payrollRecord: { findMany: jest.fn().mockResolvedValue(records) },
+      payrollPayment: { groupBy: jest.fn().mockResolvedValue([{ payrollRecordId: 'record-0', executionStatus: 'PAID', _sum: { amount: new Prisma.Decimal('100.00') }, _count: { _all: 1 } }]) },
+      payrollAdjustment: { groupBy: jest.fn().mockResolvedValue([]) },
+      $transaction: jest.fn(),
+    };
+    const service = new PayrollService(prisma as unknown as PrismaService);
+
+    const result = await service.getPeriodPaymentSummary(user, 'period-1');
+
+    expect(result.records).toHaveLength(20);
+    expect(result.records[0]).toMatchObject({ paidAmount: '100.00', outstandingAmount: '0.00', status: 'PAID' });
+    expect(prisma.payrollPayment.groupBy).toHaveBeenCalledTimes(1);
+    expect(prisma.payrollAdjustment.groupBy).toHaveBeenCalledTimes(1);
+    expect(prisma.$transaction).not.toHaveBeenCalled();
+  });
+
   it('reports active headcount separately from employees eligible for payroll', async () => {
     const payrollPeriod = {
       groupBy: jest.fn().mockResolvedValue([{ status: PayrollPeriodStatus.DRAFT, _count: { _all: 2 } }]),
