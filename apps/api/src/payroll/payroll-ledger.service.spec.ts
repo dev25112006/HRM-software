@@ -14,6 +14,18 @@ function createHarness(options: { status?: PayrollPeriodStatus; otherTenant?: bo
   const auditLog = { create: jest.fn().mockResolvedValue({}) };
   const payrollPayment = {
     aggregate: jest.fn(async ({ where }: any) => ({ _sum: { amount: payments.filter((payment) => payment.status === where.status && payment.executionStatus === where.executionStatus && payment.payrollRecordId === where.payrollRecordId && payment.organizationId === where.organizationId).reduce((sum, payment) => sum.plus(payment.amount), new Prisma.Decimal(0)) } })),
+    groupBy: jest.fn(async ({ by, where }: any) => {
+      const rows = payments.filter((payment) => payment.organizationId === where.organizationId && payment.status === where.status && where.payrollRecordId.in.includes(payment.payrollRecordId));
+      const grouped = new Map<string, { payrollRecordId: string; executionStatus?: string; amount: Prisma.Decimal; count: number }>();
+      for (const payment of rows) {
+        const key = by.includes('executionStatus') ? `${payment.payrollRecordId}:${payment.executionStatus}` : payment.payrollRecordId;
+        const current = grouped.get(key) ?? { payrollRecordId: payment.payrollRecordId, ...(by.includes('executionStatus') ? { executionStatus: payment.executionStatus } : {}), amount: new Prisma.Decimal(0), count: 0 };
+        current.amount = current.amount.plus(payment.amount);
+        current.count += 1;
+        grouped.set(key, current);
+      }
+      return [...grouped.values()].map(({ amount, count, ...row }) => ({ ...row, _sum: { amount }, _count: { _all: count } }));
+    }),
     findFirst: jest.fn(async ({ where, include }: any) => { const payment = payments.find((item) => Object.entries(where).every(([key, value]) => item[key] === value)); return payment && include ? { ...payment, payrollRecord: { id: payment.payrollRecordId, payrollPeriodId: 'period-1', payrollPeriod: { status: options.status ?? PayrollPeriodStatus.FINALIZED } } } : payment ?? null; }),
     findMany: jest.fn(async ({ where }: any) => payments.filter((payment) => payment.organizationId === where.organizationId && (where.payrollRecordId?.in ? where.payrollRecordId.in.includes(payment.payrollRecordId) : payment.payrollRecordId === where.payrollRecordId))),
     create: jest.fn(async ({ data }: any) => { const payment = { id: `payment-${payments.length + 1}`, status: 'RECORDED', executionStatus: 'PAID', payrollRecord: { payrollPeriodId: 'period-1' }, ...data }; payments.push(payment); return payment; }),
@@ -22,6 +34,16 @@ function createHarness(options: { status?: PayrollPeriodStatus; otherTenant?: bo
   };
   const payrollAdjustment = {
     aggregate: jest.fn(async ({ where }: any) => ({ _sum: { amount: adjustments.filter((item) => item.status === where.status && item.payrollRecordId === where.payrollRecordId && item.organizationId === where.organizationId).reduce((sum, item) => sum.plus(item.amount), new Prisma.Decimal(0)) } })),
+    groupBy: jest.fn(async ({ where }: any) => {
+      const rows = adjustments.filter((item) => item.organizationId === where.organizationId && item.status === where.status && where.payrollRecordId.in.includes(item.payrollRecordId));
+      const grouped = new Map<string, { payrollRecordId: string; amount: Prisma.Decimal }>();
+      for (const item of rows) {
+        const current = grouped.get(item.payrollRecordId) ?? { payrollRecordId: item.payrollRecordId, amount: new Prisma.Decimal(0) };
+        current.amount = current.amount.plus(item.amount);
+        grouped.set(item.payrollRecordId, current);
+      }
+      return [...grouped.values()].map(({ amount, ...row }) => ({ ...row, _sum: { amount } }));
+    }),
     findFirst: jest.fn(async ({ where, include }: any) => { const item = adjustments.find((adjustment) => adjustment.id === where.id && adjustment.organizationId === where.organizationId); return item && include ? { ...item, payrollRecord: { netPay, currency: 'USD' } } : item ?? null; }),
     findMany: jest.fn(async ({ where }: any) => adjustments.filter((item) => item.payrollRecordId === where.payrollRecordId && item.organizationId === where.organizationId)),
     create: jest.fn(async ({ data }: any) => { const adjustment = { id: `adjustment-${adjustments.length + 1}`, status: 'PENDING', ...data }; adjustments.push(adjustment); return adjustment; }),
