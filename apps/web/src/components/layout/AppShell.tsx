@@ -54,6 +54,7 @@ function isPublicRoute(pathname: string): boolean {
   const publicRoutes = [
     '/',
     '/login',
+    '/auth/logout',
     '/register',
     '/verify-email',
     '/forgot-password',
@@ -279,6 +280,9 @@ export function AppShell({
 
   // Logout.
   const handleLogout = useCallback(() => {
+    // Remove protected content from the render tree before the network logout
+    // begins. The auth module also clears permission and response caches.
+    setAuthLoading(true);
     void (async () => {
       setUser(null);
       try {

@@ -61,7 +61,7 @@ export function canOpenApplicationRoute(pathname: string, role: ApplicationRole,
   }
 
   if (pathname === '/settings/account-access' || pathname.startsWith('/settings/account-access/')) return role === 'org_admin' || role === 'hr_manager';
-  if (pathname === '/settings/roles' || pathname.startsWith('/settings/roles/')) return role === 'org_admin' || hasAny(permissions, ['roles.manage', 'settings.roles.manage']);
+  if (pathname === '/settings/roles' || pathname.startsWith('/settings/roles/')) return organizationManager(role) && (role === 'org_admin' || hasAny(permissions, ['roles.manage', 'settings.roles.manage']));
   if (pathname === '/settings/email' || pathname.startsWith('/settings/email/')) return role === 'org_admin' || permissions.includes('settings.hr.manage');
   if (pathname === '/settings/organization' || pathname.startsWith('/settings/organization/')) return role !== 'employee' && (role === 'org_admin' || hasAny(permissions, ['settings.organization.view', 'settings.hr.manage', 'hr:manage', 'attendance.manage', 'attendance.view', 'leave.manage', 'leave.view', 'payroll.view', 'payroll.manage.salary', 'recruitment.view.dashboard', 'recruitment.manage.job-openings']));
   return true;

@@ -38,6 +38,7 @@ const settingsGroups: { name: string; accent: string; entries: SettingsEntry[] }
     { name: 'Custom Fields', scope: 'organization', permission: 'employees.update' },
   ] },
   { name: 'System Settings', accent: 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/30 dark:text-emerald-300', entries: [
+    { name: 'Role and permission management', href: '/settings/roles', scope: 'organization', permission: ['roles.manage', 'settings.roles.manage'] },
     { name: 'Email Settings', href: '/settings/email', scope: 'organization', permission: 'settings.hr.manage' }, { name: 'Email Templates', scope: 'organization', permission: 'settings.hr.manage' },
     { name: 'SMS Settings', scope: 'organization', permission: 'settings.hr.manage' }, { name: 'SMS Templates', scope: 'organization', permission: 'settings.hr.manage' },
     { name: 'OTP', scope: 'organization', permission: 'settings.hr.manage' }, { name: 'GDPR Cookies', scope: 'organization', permission: 'settings.hr.manage' },
