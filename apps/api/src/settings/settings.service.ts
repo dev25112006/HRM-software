@@ -16,6 +16,7 @@ import { CreateDepartmentDto, UpdateDepartmentDto } from './department.dto';
 import { buildSetupReadiness, SETUP_STEP_COUNT, type StoredSetupProgress } from './setup-readiness';
 import { DocumentStorage } from '../documents/document-storage';
 import { UploadedFile } from '../common/uploaded-file';
+import { organizationPreferences } from '../common/organization-preferences';
 
 export const PROFILE_PHOTO_MAX_BYTES = 5 * 1024 * 1024;
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
@@ -500,9 +501,7 @@ export class SettingsService {
     const settings = this.getSettingsObject(
       membership.organization.settings,
     );
-    const isIndianOrganization = typeof settings.companyCountry === 'string'
-      && ['india', 'à¤­à¤¾à¤°à¤¤'].includes(settings.companyCountry.trim().toLowerCase());
-    const defaultTimezone = isIndianOrganization ? 'Asia/Kolkata' : 'UTC';
+    const preferences = organizationPreferences(settings);
 
     const result = {
       organizationId: membership.organization.id,
@@ -517,12 +516,12 @@ export class SettingsService {
       companyPostalCode: typeof settings.companyPostalCode === 'string' ? settings.companyPostalCode : '',
       companyWebsite: typeof settings.companyWebsite === 'string' ? settings.companyWebsite : '',
       companyLogoRef: typeof settings.companyLogoRef === 'string' ? settings.companyLogoRef : null,
-      timezone: typeof settings.timezone === 'string' ? settings.timezone : defaultTimezone,
-      currency: typeof settings.currency === 'string' ? settings.currency : isIndianOrganization ? 'INR' : 'USD',
-      locale: settings.locale ?? 'en',
+      timezone: preferences.timeZone,
+      currency: preferences.currency,
+      locale: preferences.locale,
       seoSettings: settings.seoSettings ?? { metaTitle: '', metaKeywords: '', metaDescription: '', canonicalUrl: '', ogTitle: '', ogDescription: '', ogImageUrl: '' },
       recordPrefixes: settings.recordPrefixes ?? { employee: 'EMP-', invoice: 'INV-', candidate: 'CAND-', referral: 'REF-', client: 'CLI-', ticket: 'TIC-', job: 'JOB-', asset: 'AST-' },
-      languageSettings: settings.languageSettings ?? { defaultLanguage: 'en', availableLanguages: ['en'], languageSwitcher: false, timezone: defaultTimezone, dateFormat: 'DD/MM/YYYY', timeFormat: '24h', financialYearStart: 'APRIL', startingMonth: 'JANUARY' },
+      languageSettings: settings.languageSettings ?? { defaultLanguage: 'en', availableLanguages: ['en'], languageSwitcher: false, timezone: preferences.timeZone, dateFormat: 'DD/MM/YYYY', timeFormat: '24h', financialYearStart: 'APRIL', startingMonth: 'JANUARY' },
       modulePreferences: settings.modulePreferences ?? { employees: true, clients: true, projects: true, contacts: true, companies: true, deals: true, leads: true, pipeline: true, activities: true, sales: true, accounting: true, reports: true },
       branchManagement: settings.branchManagement ?? true,
       departmentManagement: settings.departmentManagement ?? true,
@@ -579,13 +578,14 @@ export class SettingsService {
     });
     if (!membership) throw new ForbiddenException('No active organization membership');
     const settings = this.getSettingsObject(membership.organization.settings);
+    const preferences = organizationPreferences(settings);
     const language = settings.languageSettings && typeof settings.languageSettings === 'object' && !Array.isArray(settings.languageSettings)
       ? settings.languageSettings as Record<string, unknown> : {};
     const requested = Array.isArray(language.availableLanguages) ? language.availableLanguages : ['en'];
     const availableLanguages = requested.filter((value): value is 'en' | 'hi' => value === 'en' || value === 'hi');
     const safeLanguages = availableLanguages.length ? availableLanguages : ['en'];
     const defaultLanguage = safeLanguages.includes(language.defaultLanguage as 'en' | 'hi') ? language.defaultLanguage as 'en' | 'hi' : safeLanguages[0]!;
-    return { defaultLanguage, availableLanguages: safeLanguages, languageSwitcher: language.languageSwitcher === true };
+    return { defaultLanguage, availableLanguages: safeLanguages, languageSwitcher: language.languageSwitcher === true, currency: preferences.currency, timeZone: preferences.timeZone, formatLocale: preferences.locale };
   }
 
   async updateOrganizationSettings(

@@ -36,6 +36,7 @@ import { EmployeeTaxDeclarationDto } from './dto/employee-tax-declaration.dto';
 import { PayrollApplicabilityStatusDto, PayrollStatutoryConfigurationDto } from './dto/payroll-statutory-configuration.dto';
 import { EmailService } from '../email/email.service';
 import { dateOnlyInTimeZone, payrollEmployeeDateWindow, payrollPeriodIsProjected, payrollWindowDateKeys } from './payroll-attendance-window';
+import { organizationPreferences } from '../common/organization-preferences';
 import { calculateStatutoryDeductions, selectStatutoryRuleVersion, statutoryRuleFingerprint, StatutoryRuleError, type StatutoryRuleVersion, type StatutoryScheme } from './statutory-rule-engine';
 import { classifyDailyAttendance } from '../attendance/attendance-summary';
 import { AttendanceReconciliationEngine } from '../attendance/attendance-reconciliation';
@@ -927,6 +928,7 @@ export class PayrollService {
           blockingIssues: [],
           warnings: [],
         }));
+        const soleCurrencyTotals = totalsByCurrency.length === 1 ? totalsByCurrency[0] : null;
         return {
           period: { id: period.id, startDate: period.startDate, endDate: period.endDate, status: period.status },
           classification: 'FINALIZABLE',
@@ -935,7 +937,7 @@ export class PayrollService {
           actualAttendanceThroughDate: period.endDate,
           projectedRemainingStartDate: null,
           employees,
-          summary: { selectedEmployees: employees.length, readyEmployees: employees.length, employeesRequiringCorrection: 0, blockedEmployees: 0, estimatedGross: totalsByCurrency.length === 1 ? totalsByCurrency[0].estimatedGross : null, estimatedDeductions: totalsByCurrency.length === 1 ? totalsByCurrency[0].estimatedDeductions : null, estimatedNet: totalsByCurrency.length === 1 ? totalsByCurrency[0].estimatedNet : null, totalsByCurrency, totalsIncludeReadyEmployeesOnly: true },
+          summary: { selectedEmployees: employees.length, readyEmployees: employees.length, employeesRequiringCorrection: 0, blockedEmployees: 0, estimatedGross: soleCurrencyTotals?.estimatedGross ?? null, estimatedDeductions: soleCurrencyTotals?.estimatedDeductions ?? null, estimatedNet: soleCurrencyTotals?.estimatedNet ?? null, totalsByCurrency, totalsIncludeReadyEmployeesOnly: true },
           mutating: false,
           source: 'persisted-payroll-snapshot',
         };
@@ -1546,28 +1548,29 @@ export class PayrollService {
       FINALIZED: PayrollPeriodStatus.APPROVED,
     };
     const finalized = await this.prisma.$transaction(async (tx) => {
-      await tx.$queryRaw<{ id: string }[]>`
-        SELECT "id"
+      const lockedPeriod = await tx.$queryRaw<{ id: string; createdById: string; calculatedById: string | null }[]>`
+        SELECT "id", "createdById", "calculatedById"
         FROM "PayrollPeriod"
         WHERE "id" = ${id} AND "organizationId" = ${organizationId}
         FOR UPDATE
       `;
       const existing = await tx.payrollPeriod.findFirst({
         where: { id, organizationId },
-        select: { id: true, status: true, startDate: true, endDate: true, createdById: true, calculatedById: true },
+        select: { id: true, status: true, startDate: true, endDate: true },
       });
       if (!existing) throw new NotFoundException('Payroll period not found');
       if (existing.status !== requiredPrevious[next]) {
         throw new ConflictException(`Payroll period must be ${requiredPrevious[next]} before it can be ${next}`);
       }
-      if (next === 'APPROVED' && (existing.createdById === user.sub || existing.calculatedById === user.sub)) {
+      const actorMetadata = lockedPeriod[0];
+      if (next === 'APPROVED' && actorMetadata && (actorMetadata.createdById === user.sub || actorMetadata.calculatedById === user.sub)) {
         throw new ForbiddenException('Payroll creators and calculators cannot approve their own payroll');
       }
       if (next === 'FINALIZED') {
         if (!(existing.endDate instanceof Date)) throw new ConflictException('Payroll period end date is unavailable; finalization is blocked.');
         const org = await tx.organization.findUnique({ where: { id: organizationId }, select: { settings: true, syntheticPayrollTestOnly: true } });
         const settings = org?.settings && typeof org.settings === 'object' && !Array.isArray(org.settings) ? org.settings as Record<string, unknown> : {};
-        const timeZone = typeof settings.timezone === 'string' && settings.timezone.trim() ? settings.timezone.trim() : 'UTC';
+        const timeZone = organizationPreferences(settings).timeZone;
         if (dateOnlyInTimeZone(new Date(), timeZone) <= dateOnly(existing.endDate.toISOString())) {
           throw new ConflictException('Payroll cannot be finalized before the payroll period has ended in the organization timezone.');
         }

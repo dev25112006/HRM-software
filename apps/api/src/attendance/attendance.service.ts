@@ -21,6 +21,7 @@ import { organizationLocalDate, organizationWallTimeToUtc } from '../common/orga
 import { CreateAttendanceRegularisationDto } from './dto/attendance-regularisation.dto';
 import { CreateOvertimeRequestDto } from './dto/overtime.dto';
 import { findContainingGeofence, OfficeGeofence } from './geofence';
+import { organizationPreferences } from '../common/organization-preferences';
 
 // Browser geolocation accuracy is an estimated radius in meters. Keep this
 // configurable per organization, with the product default formerly set to 200m.
@@ -109,7 +110,7 @@ export class AttendanceService implements OnModuleInit, OnModuleDestroy {
     const organizations = await this.prisma.organization.findMany({ where: { id: { in: organizationIds } }, select: { id: true, settings: true } });
     const zones = new Map((organizations as Array<{ id: string; settings: unknown }>).map((organization) => {
       const settings = organization.settings && typeof organization.settings === 'object' && !Array.isArray(organization.settings) ? organization.settings as Record<string, unknown> : {};
-      const candidate = typeof settings.timezone === 'string' && settings.timezone.trim() ? settings.timezone.trim() : 'UTC';
+      const candidate = organizationPreferences(settings).timeZone;
       try { new Intl.DateTimeFormat('en-US', { timeZone: candidate }); return [organization.id, candidate] as const; }
       catch { return [organization.id, 'UTC'] as const; }
     }));
@@ -417,7 +418,7 @@ export class AttendanceService implements OnModuleInit, OnModuleDestroy {
     const organization = await this.prisma.organization.findUnique({ where: { id: organizationId }, select: { settings: true } });
     const settings = organization?.settings && typeof organization.settings === 'object' && !Array.isArray(organization.settings)
       ? organization.settings as Record<string, unknown> : {};
-    const candidate = typeof settings.timezone === 'string' ? settings.timezone : 'UTC';
+    const candidate = organizationPreferences(settings).timeZone;
     try { new Intl.DateTimeFormat('en-US', { timeZone: candidate }); return candidate; } catch { return 'UTC'; }
   }
 

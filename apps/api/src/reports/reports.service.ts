@@ -11,6 +11,7 @@ import type { DailyAttendanceClassification } from '../attendance/attendance-sum
 import { calculateProductiveMinutes } from '../attendance/attendance-calculation';
 import { LeaveService } from '../leave/leave.service';
 import { organizationWallTimeToUtc } from '../common/organization-timezone';
+import { organizationPreferences } from '../common/organization-preferences';
 import { createOverviewExportTable, createPersonalExportTable, createPlatformExportTable, createReportExportTable, reportExportSchema } from './report-export-schema';
 
 type Actor = JwtPayload;
@@ -50,7 +51,7 @@ export class ReportsService {
   private async attendanceDateRange(organizationId: string, query: ReportQueryDto) {
     const organization = await this.prisma.organization.findFirst({ where: { id: organizationId, deletedAt: null }, select: { settings: true } });
     const settings = organization?.settings && typeof organization.settings === 'object' && !Array.isArray(organization.settings) ? organization.settings as Record<string, unknown> : {};
-    const candidateTimeZone = typeof settings.timezone === 'string' && settings.timezone.trim() ? settings.timezone.trim() : 'UTC';
+    const candidateTimeZone = organizationPreferences(settings).timeZone;
     let timeZone = 'UTC';
     try { new Intl.DateTimeFormat('en', { timeZone: candidateTimeZone }); timeZone = candidateTimeZone; } catch { /* Invalid legacy setting falls back to UTC. */ }
     const dateKeyInZone = (date: Date) => {
@@ -79,7 +80,7 @@ export class ReportsService {
     const utcRange = this.range(query);
     const organization = await this.prisma.organization.findFirst({ where: { id: organizationId, deletedAt: null }, select: { settings: true } });
     const settings = organization?.settings && typeof organization.settings === 'object' && !Array.isArray(organization.settings) ? organization.settings as Record<string, unknown> : {};
-    const configuredTimeZone = typeof settings.timezone === 'string' ? settings.timezone : 'UTC';
+    const configuredTimeZone = organizationPreferences(settings).timeZone;
     let timeZone = 'UTC';
     try { new Intl.DateTimeFormat('en', { timeZone: configuredTimeZone }); timeZone = configuredTimeZone; } catch { /* Invalid legacy setting: use UTC. */ }
     const from = query.from && /^\d{4}-\d{2}-\d{2}$/.test(query.from) ? organizationWallTimeToUtc(query.from, '00:00', timeZone) : utcRange.from;
@@ -135,7 +136,7 @@ export class ReportsService {
       this.prisma.organization.findFirst({ where: { id: ctx.organizationId, deletedAt: null }, select: { settings: true } }),
     ]);
     const settings = organization?.settings && typeof organization.settings === 'object' && !Array.isArray(organization.settings) ? organization.settings as Record<string, unknown> : {};
-    const candidateTimeZone = typeof settings.timezone === 'string' ? settings.timezone : 'UTC';
+    const candidateTimeZone = organizationPreferences(settings).timeZone;
     let timeZone = 'UTC';
     try { new Intl.DateTimeFormat('en', { timeZone: candidateTimeZone }); timeZone = candidateTimeZone; } catch { /* Invalid legacy setting: use UTC. */ }
     const currentYear = new Date().getUTCFullYear();
@@ -332,7 +333,7 @@ export class ReportsService {
     ]);
     const settings = organization?.settings && typeof organization.settings === 'object' && !Array.isArray(organization.settings)
       ? organization.settings as Record<string, unknown> : {};
-    const configuredTimeZone = typeof settings.timezone === 'string' ? settings.timezone : 'UTC';
+    const configuredTimeZone = organizationPreferences(settings).timeZone;
     let timeZone = 'UTC';
     try { new Intl.DateTimeFormat('en-US', { timeZone: configuredTimeZone }); timeZone = configuredTimeZone; } catch { /* invalid legacy setting: use UTC */ }
     const localDateParts = new Intl.DateTimeFormat('en-US', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(new Date());
@@ -789,7 +790,7 @@ export class ReportsService {
       const organization = await this.prisma.organization.findFirst({ where: { id: actor.orgId, deletedAt: null }, select: { name: true, settings: true } });
       organizationName = organization?.name ?? organizationName;
       const settings = organization?.settings && typeof organization.settings === 'object' && !Array.isArray(organization.settings) ? organization.settings as Record<string, unknown> : {};
-      const candidate = typeof settings.timezone === 'string' ? settings.timezone : 'UTC';
+      const candidate = organizationPreferences(settings).timeZone;
       try { new Intl.DateTimeFormat('en', { timeZone: candidate }); reportTimeZone = candidate; } catch { reportTimeZone = 'UTC'; }
     }
     const filters = [

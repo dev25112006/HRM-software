@@ -379,9 +379,9 @@ describe('PayrollService', () => {
 
   it('prevents the payroll calculator from approving their own payroll', async () => {
     const tx = {
-      $queryRaw: jest.fn().mockResolvedValue([{ id: 'period-1' }]),
+      $queryRaw: jest.fn().mockResolvedValue([{ id: 'period-1', createdById: 'creator-1', calculatedById: user.sub }]),
       payrollPeriod: {
-        findFirst: jest.fn().mockResolvedValue({ id: 'period-1', status: PayrollPeriodStatus.REVIEWED, startDate: new Date('2024-02-01T00:00:00.000Z'), endDate: new Date('2024-02-29T00:00:00.000Z'), createdById: 'creator-1', calculatedById: user.sub }),
+        findFirst: jest.fn().mockResolvedValue({ id: 'period-1', status: PayrollPeriodStatus.REVIEWED, startDate: new Date('2024-02-01T00:00:00.000Z'), endDate: new Date('2024-02-29T00:00:00.000Z') }),
         update: jest.fn(),
       },
       auditLog: { create: jest.fn() },

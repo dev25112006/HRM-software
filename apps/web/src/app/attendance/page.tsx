@@ -29,8 +29,8 @@ type ReconciliationReport = {
 const dateOnly = (value: Date) => `${value.getFullYear()}-${String(value.getMonth() + 1).padStart(2, '0')}-${String(value.getDate()).padStart(2, '0')}`;
 const monthStart = (value: Date) => `${value.getFullYear()}-${String(value.getMonth() + 1).padStart(2, '0')}-01`;
 const label = (value: string) => value.toLowerCase().replaceAll('_', ' ').replace(/\b\w/g, (letter) => letter.toUpperCase());
-const time = (value?: string | null, timeZone = 'UTC') => value ? new Intl.DateTimeFormat('en-US', { hour: '2-digit', minute: '2-digit', hour12: true, timeZone }).format(new Date(value)) : '—';
-const dateLabel = (value: string) => new Intl.DateTimeFormat('en-GB', { day: '2-digit', month: 'short', year: 'numeric', timeZone: 'UTC' }).format(new Date(`${value.slice(0, 10)}T00:00:00.000Z`));
+const time = (value?: string | null, timeZone = 'Asia/Kolkata') => value ? new Intl.DateTimeFormat('en-IN', { hour: '2-digit', minute: '2-digit', hour12: true, timeZone }).format(new Date(value)) : '—';
+const dateLabel = (value: string) => new Intl.DateTimeFormat('en-IN', { day: '2-digit', month: 'short', year: 'numeric', timeZone: 'UTC' }).format(new Date(`${value.slice(0, 10)}T00:00:00.000Z`));
 const duration = (value?: number | null) => value == null ? '—' : !Number.isInteger(value) || value < 0 || value > 1440 ? 'Review required' : `${Math.floor(value / 60)}h ${String(value % 60).padStart(2, '0')}m`;
 
 async function getJson<T>(path: string): Promise<T> {
@@ -126,7 +126,7 @@ function AdminDashboard({ user, onError }: { user: User; onError: (value: string
   useEffect(() => { void fetchDepartments().then(setDepartments).catch(() => setDepartments([])); }, []);
 
   const dayTrends = useMemo(() => report?.trend ?? [], [report?.trend]);
-  const timeZone = summary?.timeZone ?? 'UTC';
+  const timeZone = summary?.timeZone ?? 'Asia/Kolkata';
   const monthlyTrends = useMemo(() => {
     const result = new Map<string, number>();
     for (const day of dayTrends) {
@@ -244,7 +244,7 @@ function EmployeeDashboard({ user, onError }: { user: User; onError: (value: str
   const onLeave = monthSummary?.onLeave ?? records.filter((record) => record.status === 'ON_LEAVE').length;
   const totalMinutes = records.reduce((sum, record) => sum + (record.actualWorkMinutes ?? 0), 0);
   const averageHours = present ? totalMinutes / present / 60 : 0;
-  const timeZone = summary?.timeZone ?? 'UTC';
+  const timeZone = summary?.timeZone ?? 'Asia/Kolkata';
   const monthly = useMemo(() => { const result = new Map<string, number>(); records.forEach((record) => { const day = record.date.slice(0, 10); result.set(day, record.actualWorkMinutes ?? 0); }); return [...result].slice(-14); }, [records]);
   const maxMinutes = Math.max(1, ...monthly.map(([, minutes]) => minutes));
   const avatar = resolveAvatarUrl(user.avatarUrl, user.id);

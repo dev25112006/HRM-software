@@ -99,13 +99,31 @@ describe('SettingsService role boundaries', () => {
 
   it('uses India organization defaults only when currency and timezone are not configured', async () => {
     prisma.organizationMembership.findFirst.mockResolvedValue({ role: { key: 'org_admin', permissions: [] }, organization: { id: 'org-in', name: 'India Org', settings: { companyCountry: 'India' } } });
-    await expect(service.getOrganizationSettings('org-in', 'admin-in', 'org_admin')).resolves.toMatchObject({ currency: 'INR', timezone: 'Asia/Kolkata' });
+    await expect(service.getOrganizationSettings('org-in', 'admin-in', 'org_admin')).resolves.toMatchObject({ currency: 'INR', timezone: 'Asia/Kolkata', locale: 'en-IN' });
 
     prisma.organizationMembership.findFirst.mockResolvedValue({ role: { key: 'org_admin', permissions: [] }, organization: { id: 'org-us', name: 'US Org', settings: { companyCountry: 'United States' } } });
     await expect(service.getOrganizationSettings('org-us', 'admin-us', 'org_admin')).resolves.toMatchObject({ currency: 'USD', timezone: 'UTC' });
 
     prisma.organizationMembership.findFirst.mockResolvedValue({ role: { key: 'org_admin', permissions: [] }, organization: { id: 'org-in-custom', name: 'India Org with explicit settings', settings: { companyCountry: 'India', currency: 'EUR', timezone: 'Asia/Dubai' } } });
-    await expect(service.getOrganizationSettings('org-in-custom', 'admin-in', 'org_admin')).resolves.toMatchObject({ currency: 'EUR', timezone: 'Asia/Dubai' });
+    await expect(service.getOrganizationSettings('org-in-custom', 'admin-in', 'org_admin')).resolves.toMatchObject({ currency: 'EUR', timezone: 'Asia/Dubai', locale: 'en-IN' });
+  });
+
+  it('exposes organization locale, timezone and currency to employees without payroll access', async () => {
+    prisma.organizationMembership.findFirst.mockResolvedValue({
+      organization: { settings: { companyCountry: 'India' } },
+    });
+    await expect(service.getOrganizationLanguageSettings('org-in', 'employee-1')).resolves.toMatchObject({
+      defaultLanguage: 'en', currency: 'INR', timeZone: 'Asia/Kolkata', formatLocale: 'en-IN',
+    });
+  });
+
+  it('preserves explicit organization currency, timezone and locale preferences', async () => {
+    prisma.organizationMembership.findFirst.mockResolvedValue({
+      organization: { settings: { companyCountry: 'India', currency: 'EUR', timezone: 'Asia/Dubai', locale: 'en-GB' } },
+    });
+    await expect(service.getOrganizationLanguageSettings('org-in', 'employee-1')).resolves.toMatchObject({
+      currency: 'EUR', timeZone: 'Asia/Dubai', formatLocale: 'en-GB',
+    });
   });
 
   it('returns tenant-scoped setup readiness without treating skipped steps as completed', async () => {

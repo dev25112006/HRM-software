@@ -8,7 +8,7 @@ import { useTheme, type AppearanceColor, appearanceColors } from '@/app/theme-pr
 type LanguageSettings = { defaultLanguage: 'en' | 'hi'; availableLanguages: Array<'en' | 'hi'>; languageSwitcher: boolean; timezone: string; dateFormat: string; timeFormat: '12h' | '24h'; financialYearStart: string; startingMonth: string; currencySymbol: string; currencyPosition: 'before' | 'after'; decimalSeparator: '.' | ','; thousandSeparator: ',' | '.' | ' ' };
 type ModulePreferences = Record<'employees' | 'projects' | 'leads' | 'pipeline' | 'activities' | 'accounting' | 'reports', boolean>;
 type OrganizationSettings = { languageSettings: LanguageSettings; currency: string; modulePreferences: ModulePreferences };
-const defaultLanguage: LanguageSettings = { defaultLanguage: 'en', availableLanguages: ['en'], languageSwitcher: false, timezone: 'UTC', dateFormat: 'DD/MM/YYYY', timeFormat: '24h', financialYearStart: 'APRIL', startingMonth: 'JANUARY', currencySymbol: '$', currencyPosition: 'before', decimalSeparator: '.', thousandSeparator: ',' };
+const defaultLanguage: LanguageSettings = { defaultLanguage: 'en', availableLanguages: ['en'], languageSwitcher: false, timezone: 'Asia/Kolkata', dateFormat: 'DD/MM/YYYY', timeFormat: '24h', financialYearStart: 'APRIL', startingMonth: 'JANUARY', currencySymbol: '₹', currencyPosition: 'before', decimalSeparator: '.', thousandSeparator: ',' };
 const defaultPreferences: ModulePreferences = { employees: true, projects: true, leads: true, pipeline: true, activities: true, accounting: true, reports: true };
 const modules: Array<[keyof ModulePreferences, string, string | null]> = [
   ['employees', 'Employees', 'employees'], ['projects', 'Projects', 'projects'],
@@ -28,7 +28,7 @@ function Field({ label, children }: { label: string; children: ReactNode }) {
 }
 
 function useOrganizationSettings() {
-  const [value, setValue] = useState<OrganizationSettings>({ languageSettings: defaultLanguage, currency: 'USD', modulePreferences: defaultPreferences });
+  const [value, setValue] = useState<OrganizationSettings>({ languageSettings: defaultLanguage, currency: 'INR', modulePreferences: defaultPreferences });
   const [saved, setSaved] = useState(value);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -38,7 +38,7 @@ function useOrganizationSettings() {
     let active = true;
     void apiFetch('/settings/organization').then(read<Partial<OrganizationSettings>>).then((data) => {
       if (!active) return;
-      const next = { languageSettings: { ...defaultLanguage, ...data.languageSettings }, currency: data.currency ?? 'USD', modulePreferences: { ...defaultPreferences, ...data.modulePreferences } };
+      const next = { languageSettings: { ...defaultLanguage, ...data.languageSettings }, currency: data.currency ?? 'INR', modulePreferences: { ...defaultPreferences, ...data.modulePreferences } };
       setValue(next); setSaved(next);
     }).catch((cause) => { if (active) setError(cause instanceof Error ? cause.message : 'Unable to load organization settings.'); }).finally(() => { if (active) setLoading(false); });
     return () => { active = false; };

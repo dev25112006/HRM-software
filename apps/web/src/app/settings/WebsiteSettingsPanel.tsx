@@ -13,7 +13,7 @@ type Panel = 'SEO Settings' | 'Prefixes' | 'Language';
 const empty: OrganizationSettings = {
   seoSettings: { metaTitle: '', metaKeywords: '', metaDescription: '', canonicalUrl: '', ogTitle: '', ogDescription: '', ogImageUrl: '' },
   recordPrefixes: { employee: 'EMP-', candidate: 'CAND-', referral: 'REF-', ticket: 'TIC-', job: 'JOB-', asset: 'AST-' },
-  languageSettings: { defaultLanguage: 'en', availableLanguages: ['en'], languageSwitcher: false, timezone: 'UTC', dateFormat: 'DD/MM/YYYY', timeFormat: '24h', financialYearStart: 'APRIL', startingMonth: 'JANUARY' },
+  languageSettings: { defaultLanguage: 'en', availableLanguages: ['en'], languageSwitcher: false, timezone: 'Asia/Kolkata', dateFormat: 'DD/MM/YYYY', timeFormat: '24h', financialYearStart: 'APRIL', startingMonth: 'JANUARY' },
 };
 
 async function readJson<T>(response: Response): Promise<T> {
