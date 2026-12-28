@@ -160,6 +160,26 @@ test('attendance shift mutation invalidates shift references without invalidatin
   }
 });
 
+test('successful setup mutations notify readiness listeners once; failed mutations do not', async () => {
+  const originalFetch = globalThis.fetch;
+  const originalWindow = globalThis.window;
+  const events = [];
+  globalThis.window = { dispatchEvent: (event) => { events.push(event.type); return true; } };
+  let status = 409;
+  globalThis.fetch = async () => new Response(null, { status });
+  try {
+    await apiFetch('/payroll/salary-structures', { method: 'POST' });
+    assert.deepEqual(events, []);
+    status = 201;
+    await apiFetch('/payroll/salary-structures', { method: 'POST' });
+    assert.deepEqual(events, ['organization-setup-readiness-invalidated']);
+  } finally {
+    globalThis.fetch = originalFetch;
+    globalThis.window = originalWindow;
+    invalidateAuthRequests();
+  }
+});
+
 test('a reference GET started before a successful mutation is re-read before returning', async () => {
   const originalFetch = globalThis.fetch;
   const staleResponse = deferred();

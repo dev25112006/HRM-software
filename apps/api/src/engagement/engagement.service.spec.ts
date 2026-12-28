@@ -41,7 +41,7 @@ describe('EngagementService', () => {
     await expect(service.audienceOptions(employee)).rejects.toBeInstanceOf(ForbiddenException);
   });
 
-  it('limits birthday results to the next seven days and hides them without employee visibility permission', async () => {
+  it('limits birthday results to the next seven days for engagement viewers without requiring employee directory access', async () => {
     const now = new Date();
     const today = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
     const inSevenDays = new Date(today + 7 * 86_400_000);
@@ -56,8 +56,23 @@ describe('EngagementService', () => {
       expect.objectContaining({ id: 'today', daysUntil: 0 }),
       expect.objectContaining({ id: 'soon', daysUntil: 7 }),
     ]));
-    await expect(service.listBirthdays('org-a', undefined, { ...employee, permissions: ['engagement.view'] })).resolves.toEqual([]);
-    expect(prisma.employeeProfile.findMany).toHaveBeenCalledTimes(1);
+    await expect(service.listBirthdays('org-a', undefined, { ...employee, permissions: ['engagement.view'] })).resolves.toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: 'today', daysUntil: 0 }),
+      expect.objectContaining({ id: 'soon', daysUntil: 7 }),
+    ]));
+    await expect(service.listBirthdays('org-a', undefined, { ...employee, role: 'org_admin', permissions: [] })).resolves.toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: 'today', daysUntil: 0 }),
+      expect.objectContaining({ id: 'soon', daysUntil: 7 }),
+    ]));
+    expect(prisma.employeeProfile.findMany).toHaveBeenCalledTimes(3);
+  });
+
+  it('rejects birthday queries outside the active tenant and invalid month boundaries', async () => {
+    await expect(service.listBirthdays('org-b', 1, employee)).rejects.toBeInstanceOf(ForbiddenException);
+    await expect(service.listBirthdays('org-a', 0, employee)).rejects.toThrow('Month must be a number from 1 to 12');
+    await expect(service.listBirthdays('org-a', 13, employee)).rejects.toThrow('Month must be a number from 1 to 12');
+    await expect(service.listBirthdays('org-a', 1, { ...employee, permissions: [] })).rejects.toBeInstanceOf(ForbiddenException);
+    expect(prisma.employeeProfile.findMany).not.toHaveBeenCalled();
   });
 
   it('sends one idempotent annual greeting to the birthday employee and team notices to coworkers', async () => {

@@ -13,13 +13,12 @@ import { OrganizationSettingsDto } from './organization-settings.dto';
 import { PersonalSettingsDto } from './personal-settings.dto';
 import { PlatformSettingsDto } from './platform-settings.dto';
 import { CreateDepartmentDto, UpdateDepartmentDto } from './department.dto';
+import { buildSetupReadiness, SETUP_STEP_COUNT, type StoredSetupProgress } from './setup-readiness';
 import { DocumentStorage } from '../documents/document-storage';
 import { UploadedFile } from '../common/uploaded-file';
 
 export const PROFILE_PHOTO_MAX_BYTES = 5 * 1024 * 1024;
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
-const SETUP_STEP_COUNT = 10;
-
 type SetupWizardProgress = {
   currentStep: number;
   skippedSteps: number[];
@@ -401,88 +400,65 @@ export class SettingsService {
 
     const organization = await this.prisma.organization.findFirst({
       where: { id: organizationId, deletedAt: null },
-      select: {
-        id: true, name: true, email: true, settings: true,
-        _count: { select: { branches: true, departments: true, designations: true, shifts: true, holidays: true, leaveTypes: true, employeeProfiles: true, documentTypes: true, policies: true, memberships: true } },
-        emailConfiguration: { select: { notificationSettings: true } },
-      },
+      select: { id: true, name: true, settings: true, _count: { select: { branches: true, departments: true, designations: true, shifts: true, holidays: true, leaveTypes: true, employeeProfiles: true, documentTypes: true, policies: true, memberships: true } } },
     });
     if (!organization) throw new NotFoundException('Organization not found');
     const settings = this.getSettingsObject(organization.settings);
-    const emailConfig = organization.emailConfiguration?.notificationSettings;
-    const emailSettings = emailConfig && typeof emailConfig === 'object' && !Array.isArray(emailConfig)
-      ? emailConfig as Record<string, unknown> : {};
-    const emailReadiness = emailSettings.__emailReadiness && typeof emailSettings.__emailReadiness === 'object' && !Array.isArray(emailSettings.__emailReadiness)
-      ? emailSettings.__emailReadiness as Record<string, unknown> : {};
-    const [subscription, activeBranches, activeDepartments, activeEmployees, activeMembers] = await Promise.all([
+    const [subscription, activeBranches, activeDepartments, activeEmployees, activeMembers, activeMembersWithRole, designationUsageCount, employeesWithActiveDesignation, activeShifts, currentLeavePolicies, permissionedOrganizationRoles, activeSalaryStructures] = await Promise.all([
       this.prisma.tenantSubscription.findUnique({ where: { organizationId }, select: { entitlements: true, plan: { select: { entitlements: true } } } }),
       this.prisma.branch.count({ where: { organizationId, deletedAt: null, isActive: true } }),
       this.prisma.department.count({ where: { organizationId, deletedAt: null, isActive: true } }),
-      this.prisma.employeeProfile.count({ where: { organizationId, deletedAt: null } }),
-      this.prisma.organizationMembership.count({ where: { organizationId, isActive: true } }),
+      this.prisma.employeeProfile.count({ where: { organizationId, deletedAt: null, employmentStatus: 'ACTIVE' } }),
+      this.prisma.organizationMembership.count({ where: { organizationId, isActive: true, accountAccessStatus: 'ACTIVE' } }),
+      this.prisma.organizationMembership.count({ where: { organizationId, isActive: true, accountAccessStatus: 'ACTIVE', roleId: { not: null }, role: { scope: RoleScope.ORGANIZATION, permissions: { some: {} } } } }),
+      this.prisma.employeeProfile.count({ where: { organizationId, deletedAt: null, employmentStatus: 'ACTIVE', designationId: { not: null } } }),
+      this.prisma.employeeProfile.count({ where: { organizationId, deletedAt: null, employmentStatus: 'ACTIVE', designationId: { not: null }, designation: { is: { isActive: true, deletedAt: null } } } }),
+      this.prisma.shift.findMany({ where: { organizationId, isActive: true }, select: { workdays: true } }),
+      this.prisma.leavePolicy.count({ where: { organizationId, effectiveFrom: { lte: new Date() }, leaveType: { is: { organizationId, isActive: true, deletedAt: null } } } }),
+      this.prisma.role.count({ where: { organizationId, scope: RoleScope.ORGANIZATION, permissions: { some: {} } } }),
+      this.prisma.salaryStructure.count({ where: { organizationId, isActive: true } }),
     ]);
-    const entitlement = subscription?.entitlements ?? subscription?.plan?.entitlements;
-    const modules = entitlement && typeof entitlement === 'object' && !Array.isArray(entitlement) && 'modules' in entitlement ? entitlement.modules : [];
+    const planEntitlements = subscription?.plan?.entitlements && typeof subscription.plan.entitlements === 'object' && !Array.isArray(subscription.plan.entitlements)
+      ? subscription.plan.entitlements as Record<string, unknown> : {};
+    const tenantEntitlements = subscription?.entitlements && typeof subscription.entitlements === 'object' && !Array.isArray(subscription.entitlements)
+      ? subscription.entitlements as Record<string, unknown> : {};
+    const modules = { ...planEntitlements, ...tenantEntitlements }.modules;
     const payrollEntitled = Array.isArray(modules) && modules.some((module) => typeof module === 'string' && ['payroll', 'payroll-management'].includes(module));
     const isIndia = typeof settings.companyCountry === 'string' && ['india', 'भारत'].includes(settings.companyCountry.trim().toLowerCase());
-    const companyComplete = Boolean(organization.name.trim() && settings.companyAddress && settings.companyCountry && settings.timezone && settings.currency && (!isIndia || settings.timezone === 'Asia/Kolkata'));
-    const emailReady = Boolean(emailReadiness.connectionVerifiedAt && emailReadiness.testAcceptedAt && emailReadiness.testDeliveredAt && emailReadiness.senderDomainVerified === true && emailReadiness.spfVerified === true && emailReadiness.dkimVerified === true && emailReadiness.dmarcStatus === 'record_found');
-    const complete = [
-      companyComplete,
-      activeBranches > 0 && activeDepartments > 0,
-      organization._count.shifts > 0 && organization._count.holidays > 0,
-      organization._count.leaveTypes > 0,
-      !payrollEntitled || (settings.payrollPaymentDay !== undefined && settings.payrollConfiguration === true),
-      emailReady,
-      false,
-      false,
-      organization._count.documentTypes > 0 && organization._count.policies > 0,
-      false,
-    ];
+    const organizationProfileComplete = Boolean(organization.name.trim() && typeof settings.companyAddress === 'string' && settings.companyAddress.trim() && typeof settings.companyCountry === 'string' && settings.companyCountry.trim() && typeof settings.timezone === 'string' && settings.timezone.trim() && typeof settings.currency === 'string' && settings.currency.trim() && (!isIndia || settings.timezone === 'Asia/Kolkata'));
+    const hasWorkdays = (value: unknown) => Array.isArray(value) && value.length > 0 && value.every((day) => Number.isInteger(day) && day >= 0 && day <= 6);
+    const attendancePolicy = settings.attendancePolicy && typeof settings.attendancePolicy === 'object' && !Array.isArray(settings.attendancePolicy) ? settings.attendancePolicy as Record<string, unknown> : {};
+    const attendanceConfigured = hasWorkdays(attendancePolicy.workdays) || hasWorkdays(settings.workingDays) || activeShifts.some((shift) => hasWorkdays(shift.workdays));
     const stored = settings.__setupWizard && typeof settings.__setupWizard === 'object' && !Array.isArray(settings.__setupWizard)
-      ? settings.__setupWizard as Partial<SetupWizardProgress> : {};
-    const reviewedSteps = Array.isArray(stored.reviewedSteps) ? stored.reviewedSteps.filter((step): step is number => Number.isInteger(step) && step >= 1 && step <= SETUP_STEP_COUNT) : [];
-    complete[6] = activeEmployees > 0;
-    complete[7] = activeMembers > 1;
-    complete[9] = complete.slice(0, 9).every(Boolean);
-    const completedSteps = complete.flatMap((isComplete, index) => isComplete ? [index + 1] : []);
-    const skippedSteps = Array.isArray(stored.skippedSteps) ? stored.skippedSteps.filter((step): step is number => Number.isInteger(step) && step >= 1 && step <= SETUP_STEP_COUNT) : [];
-    const currentStep = Number.isInteger(stored.currentStep) && stored.currentStep! >= 1 && stored.currentStep! <= SETUP_STEP_COUNT ? stored.currentStep! : 1;
-    const allComplete = completedSteps.length === SETUP_STEP_COUNT;
+      ? settings.__setupWizard as StoredSetupProgress : {};
+    const readiness = buildSetupReadiness({
+      organizationProfileComplete,
+      activeDepartments,
+      designationUsageCount,
+      employeesWithActiveDesignation,
+      activeEmployees,
+      attendanceConfigured,
+      leavePoliciesConfigured: currentLeavePolicies > 0,
+      payrollEntitled,
+      payrollConfigured: activeSalaryStructures > 0,
+      activeMemberships: activeMembers,
+      activeMembershipsWithPermissionedOrganizationRole: activeMembersWithRole,
+      permissionedOrganizationRoles,
+    }, stored);
     return {
       organizationId: organization.id,
-      currentStep: allComplete ? SETUP_STEP_COUNT : currentStep,
-      completedSteps,
-      skippedSteps,
-      reviewedSteps,
-      dismissed: stored.dismissed === true,
-      completionPercent: Math.round(completedSteps.length / SETUP_STEP_COUNT * 100),
-      complete: allComplete,
-      updatedAt: typeof stored.updatedAt === 'string' ? stored.updatedAt : null,
-      items: [
-        { step: 1, title: 'Company details', required: true, complete: complete[0], href: '/settings#business-settings', missing: complete[0] ? [] : ['Company name, address, country, timezone and currency'] },
-        { step: 2, title: 'Locations and departments', required: true, complete: complete[1], href: '/settings/departments', missing: complete[1] ? [] : ['Add an actual office location and at least one active department for employee assignment and helpdesk routing'] },
-        { step: 3, title: 'Shifts and holidays', required: true, complete: complete[2], href: '/attendance/shifts', missing: complete[2] ? [] : ['At least one shift and one holiday'] },
-        { step: 4, title: 'Leave configuration', required: true, complete: complete[3], href: '/leave/types', missing: complete[3] ? [] : ['At least one leave type'] },
-        { step: 5, title: 'Payroll and statutory setup', required: payrollEntitled, complete: complete[4], href: '/payroll', missing: complete[4] ? [] : ['Payroll payment day and statutory setup where entitled'] },
-        { step: 6, title: 'Email test', required: true, complete: complete[5], href: '/settings/email', missing: complete[5] ? [] : ['Verified sender, domain checks, successful connection, accepted and delivered test'] },
-        { step: 7, title: 'Import employees', required: true, complete: complete[6], href: '/employees', missing: complete[6] ? [] : ['Import employees or review the existing employee roster'] },
-        { step: 8, title: 'Invites and roles', required: true, complete: complete[7], href: '/settings/roles', missing: complete[7] ? [] : ['Review role access and add another organization member'] },
-        { step: 9, title: 'Documents and policies', required: true, complete: complete[8], href: '/documents', missing: complete[8] ? [] : ['Configure at least one document type and one company policy'] },
-        { step: 10, title: 'Go-live check', required: true, complete: complete[9], href: '/setup', missing: complete[9] ? [] : ['Resolve all required setup items'] },
-      ],
-      counts: { ...organization._count, branches: activeBranches, departments: activeDepartments, employeeProfiles: activeEmployees, memberships: activeMembers },
+      ...readiness,
+      counts: { ...organization._count, branches: activeBranches, departments: activeDepartments, employeeProfiles: activeEmployees, memberships: activeMembers, membershipsWithOrganizationRole: activeMembersWithRole, designationUsage: designationUsageCount, employeesWithActiveDesignation, currentLeavePolicies, permissionedOrganizationRoles, activeSalaryStructures },
       payrollEntitled,
     };
   }
-
   async updateSetupWizard(organizationId: string, userId: string, role: string | null, input: { currentStep?: number; skipStep?: number; reviewStep?: number; dismiss?: boolean }) {
     if (role === 'platform_admin') throw new ForbiddenException('Organization setup is available to organization administrators');
     const membership = await this.getAuthorizedMembership(organizationId, userId);
     if (membership.role?.key !== 'org_admin') throw new ForbiddenException('Only organization administrators can manage setup readiness');
-    if (input.currentStep !== undefined && (!Number.isInteger(input.currentStep) || input.currentStep < 1 || input.currentStep > SETUP_STEP_COUNT)) throw new BadRequestException('Choose a setup step from 1 to 10');
-    for (const step of [input.skipStep, input.reviewStep]) if (step !== undefined && (!Number.isInteger(step) || step < 1 || step > SETUP_STEP_COUNT)) throw new BadRequestException('Choose a setup step from 1 to 10');
-    if (input.reviewStep !== undefined && ![7, 8].includes(input.reviewStep)) throw new BadRequestException('Only employee roster and role review can be confirmed manually');
+    if (input.currentStep !== undefined && (!Number.isInteger(input.currentStep) || input.currentStep < 1 || input.currentStep > SETUP_STEP_COUNT)) throw new BadRequestException(`Choose a setup step from 1 to ${SETUP_STEP_COUNT}`);
+    for (const step of [input.skipStep, input.reviewStep]) if (step !== undefined && (!Number.isInteger(step) || step < 1 || step > SETUP_STEP_COUNT)) throw new BadRequestException(`Choose a setup step from 1 to ${SETUP_STEP_COUNT}`);
+    if (input.reviewStep !== undefined && ![4, 8].includes(input.reviewStep)) throw new BadRequestException('Only employee roster and role review can be confirmed manually');
     const settings = this.getSettingsObject(membership.organization.settings);
     const existing = settings.__setupWizard && typeof settings.__setupWizard === 'object' && !Array.isArray(settings.__setupWizard)
       ? settings.__setupWizard as Partial<SetupWizardProgress> : {};
@@ -525,7 +501,7 @@ export class SettingsService {
       membership.organization.settings,
     );
     const isIndianOrganization = typeof settings.companyCountry === 'string'
-      && ['india', 'भारत'].includes(settings.companyCountry.trim().toLowerCase());
+      && ['india', 'à¤­à¤¾à¤°à¤¤'].includes(settings.companyCountry.trim().toLowerCase());
     const defaultTimezone = isIndianOrganization ? 'Asia/Kolkata' : 'UTC';
 
     const result = {

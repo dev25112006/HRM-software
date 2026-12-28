@@ -349,7 +349,7 @@ describe('ReportsService access boundaries', () => {
       date: '2026-12-14',
       summary: { totalEmployees: 9, present: 3, late: 1, halfDay: 1, earlyLeave: 1, absent: 2, onLeave: 1, incomplete: 0, notScheduled: 0, future: 0, invalidRecords: 0, totalRecords: 8, totalProductiveMinutes: 2100 },
       classifications: [
-        ...Array.from({ length: 3 }, (_, index) => ({ employeeProfileId: `p${index}`, departmentId: 'd1', departmentName: 'HR', status: 'PRESENT', attendanceStatus: 'PRESENT', eligible: true, productiveMinutes: 420, invalidRecord: false })),
+        ...Array.from({ length: 3 }, (_, index) => ({ employeeProfileId: `p${index}`, employeeId: `EMP-${index}`, firstName: index === 0 ? 'Asha' : 'Team', lastName: 'Member', designationName: 'People Partner', departmentId: 'd1', departmentName: 'HR', status: 'PRESENT', attendanceStatus: 'PRESENT', eligible: true, productiveMinutes: 420, invalidRecord: false, checkInAt: new Date('2026-12-14T03:30:00.000Z'), checkOutAt: new Date('2026-12-14T12:00:00.000Z') })),
         { employeeProfileId: 'l', departmentId: 'd1', departmentName: 'HR', status: 'LATE', attendanceStatus: 'LATE', eligible: true, productiveMinutes: 420, invalidRecord: false },
         { employeeProfileId: 'h', departmentId: 'd1', departmentName: 'HR', status: 'HALF_DAY', attendanceStatus: 'HALF_DAY', eligible: true, productiveMinutes: 420, invalidRecord: false },
         { employeeProfileId: 'e', departmentId: 'd1', departmentName: 'HR', status: 'EARLY_LEAVE', attendanceStatus: 'EARLY_LEAVE', eligible: true, productiveMinutes: 420, invalidRecord: false },
@@ -361,9 +361,25 @@ describe('ReportsService access boundaries', () => {
     expect(attendanceSummary.summarizeRange).toHaveBeenCalledWith('org-own', '2026-12-14', '2026-12-14', { departmentId: undefined, designationId: undefined });
     expect(result).toMatchObject({ totalRecords: 9, present: 3, late: 1, halfDay: 1, earlyLeave: 1, absent: 2, attendancePercent: 67, attendanceRateNumeratorEmployeeDays: 6, attendancePercentDenominatorEmployeeDays: 9, trend: [{ date: '2026-12-14', count: 9 }], byStatus: expect.arrayContaining([{ status: 'HALF_DAY', count: 1 }, { status: 'EARLY_LEAVE', count: 1 }]), byDepartment: [{ department: 'HR', count: 9 }] });
     expect(result.trend[0]?.count).toBe(Object.values(result.byStatus).reduce((sum, item) => sum + item.count, 0));
+    expect(result.history[0]).toMatchObject({ employeeId: 'EMP-0', firstName: 'Asha', lastName: 'Member', designation: 'People Partner', department: 'HR', checkInAt: new Date('2026-12-14T03:30:00.000Z') });
 
     const filtered = await service.attendance({ ...actor, role: 'org_admin' }, { from: '2026-12-14', to: '2026-12-14', status: 'PRESENT', page: 1, limit: 25 } as never);
     expect(filtered).toMatchObject({ totalRecords: 3, attendancePercent: 67, attendancePercentDenominatorEmployeeDays: 9, trend: [{ date: '2026-12-14', count: 3 }] });
+  });
+
+  it('uses organization calendar days for attendance timestamp filters and defaults', async () => {
+    prisma.organization.findFirst.mockResolvedValue({ settings: { timezone: 'Asia/Kuala_Lumpur' } });
+    attendanceSummary.summarizeRange.mockResolvedValue([]);
+    await service.attendance({ ...actor, role: 'org_admin' }, { from: '2026-12-31T16:00:00.000Z', to: '2026-12-31T16:00:00.000Z', page: 1, limit: 25 } as never);
+    expect(attendanceSummary.summarizeRange).toHaveBeenLastCalledWith('org-own', '2027-01-01', '2027-01-01', { departmentId: undefined, designationId: undefined });
+
+    jest.useFakeTimers().setSystemTime(new Date('2026-12-31T18:00:00.000Z'));
+    try {
+      await service.attendance({ ...actor, role: 'org_admin' }, { page: 1, limit: 25 } as never);
+      expect(attendanceSummary.summarizeRange).toHaveBeenLastCalledWith('org-own', '2027-01-01', '2027-01-01', { departmentId: undefined, designationId: undefined });
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   it('derives the personal profile from the session user and active organization', async () => {

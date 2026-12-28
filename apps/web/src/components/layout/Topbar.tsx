@@ -64,12 +64,17 @@ export function Topbar({
       const settings = await response.json() as { companyName?: string };
       if (active && typeof settings.companyName === 'string' && settings.companyName.trim()) setOrganizationName(settings.companyName.trim());
     }).catch(() => undefined);
-    if (user?.role === 'org_admin') void apiFetch('/settings/setup-wizard').then(async (response) => {
-      if (response.ok && active) setSetupProgress(await response.json() as SetupProgress);
-    }).catch(() => undefined);
+    const loadSetupProgress = () => {
+      if (user?.role !== 'org_admin') return;
+      void apiFetch('/settings/setup-wizard', { cache: 'no-store' }).then(async (response) => {
+        if (response.ok && active) setSetupProgress(await response.json() as SetupProgress);
+      }).catch(() => undefined);
+    };
+    loadSetupProgress();
+    window.addEventListener('organization-setup-readiness-invalidated', loadSetupProgress);
     const updateLogo = (event: Event) => setHasOrganizationLogo(Boolean((event as CustomEvent<string | null>).detail));
     window.addEventListener('company-logo-updated', updateLogo);
-    return () => { active = false; window.removeEventListener('company-logo-updated', updateLogo); };
+    return () => { active = false; window.removeEventListener('company-logo-updated', updateLogo); window.removeEventListener('organization-setup-readiness-invalidated', loadSetupProgress); };
   }, [user?.organization?.id, user?.organization?.name, user?.role]);
   const loadNotifications = useCallback(async () => {
     if (!user?.organization) { setNotificationsLoading(false); return; }

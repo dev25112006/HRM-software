@@ -183,7 +183,11 @@ export class EngagementService implements OnModuleInit, OnModuleDestroy {
   }
 
   async listBirthdays(organizationId: string, month?: number, user?: JwtPayload) {
-    if (user && !user.permissions?.some((permission) => ['employees.view', 'employees.view.team', 'employees.view.all'].includes(permission))) return [];
+    if (month !== undefined && (!Number.isInteger(month) || month < 1 || month > 12)) throw new BadRequestException('Month must be a number from 1 to 12');
+    if (user) {
+      if (this.organizationId(user) !== organizationId) throw new ForbiddenException('Birthday visibility is limited to the active organization');
+      if (user.role !== 'org_admin' && !user.permissions?.some((permission) => ['engagement.view', 'engagement.manage'].includes(permission))) throw new ForbiddenException('Engagement permission is required');
+    }
     const today = new Date();
     const organization = await this.prisma.organization.findFirst({ where: { id: organizationId, deletedAt: null }, select: { settings: true } });
     const settings = organization?.settings && typeof organization.settings === 'object' && !Array.isArray(organization.settings) ? organization.settings as Record<string, unknown> : {};

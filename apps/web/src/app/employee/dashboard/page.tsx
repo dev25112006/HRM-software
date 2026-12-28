@@ -516,7 +516,7 @@ export default function EmployeeDashboard() {
       : Promise.resolve({ data: [], meta: { page: 1, pageSize: 0, total: 0, totalPages: 1 } });
     const trainingRequest = trainingAllowed ? getJson<TrainingEnrollment[]>('/training/me') : Promise.resolve(null);
     const birthdaysRequest = engagementAllowed
-      ? getJson<Birthday[]>(`/engagement/birthdays?month=${new Date().getMonth() + 1}`)
+      ? getJson<Birthday[]>('/engagement/birthdays')
       : Promise.resolve(null);
     const notificationsRequest = getJson<DashboardNotification[]>('/notifications');
     const teamRequest = employeesAllowed

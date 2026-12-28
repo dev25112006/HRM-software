@@ -20,6 +20,7 @@ import { UploadedFile as UploadedBinaryFile } from '../common/uploaded-file';
 import type { Request } from 'express';
 
 import { PROFILE_PHOTO_MAX_BYTES, SettingsService } from './settings.service';
+import { SETUP_STEP_COUNT } from './setup-readiness';
 import { fileUploadLimitBytes } from '../documents/file-upload-limits';
 import { PlatformSettingsDto } from './platform-settings.dto';
 import { OrganizationSettingsDto } from './organization-settings.dto';
@@ -34,9 +35,9 @@ import { PlatformPermissions } from '../platform/platform.decorator';
 import { IsBoolean, IsInt, IsOptional, Max, Min } from 'class-validator';
 
 class SetupWizardUpdateDto {
-  @IsOptional() @IsInt() @Min(1) @Max(10) currentStep?: number;
-  @IsOptional() @IsInt() @Min(1) @Max(10) skipStep?: number;
-  @IsOptional() @IsInt() @Min(1) @Max(10) reviewStep?: number;
+  @IsOptional() @IsInt() @Min(1) @Max(SETUP_STEP_COUNT) currentStep?: number;
+  @IsOptional() @IsInt() @Min(1) @Max(SETUP_STEP_COUNT) skipStep?: number;
+  @IsOptional() @IsInt() @Min(1) @Max(SETUP_STEP_COUNT) reviewStep?: number;
   @IsOptional() @IsBoolean() dismiss?: boolean;
 }
 

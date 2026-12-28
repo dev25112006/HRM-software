@@ -46,6 +46,35 @@ export class ReportsService {
     return { from, to };
   }
 
+  /** Attendance is classified by organization calendar dates, so timestamps and defaults resolve to complete local days. */
+  private async attendanceDateRange(organizationId: string, query: ReportQueryDto) {
+    const organization = await this.prisma.organization.findFirst({ where: { id: organizationId, deletedAt: null }, select: { settings: true } });
+    const settings = organization?.settings && typeof organization.settings === 'object' && !Array.isArray(organization.settings) ? organization.settings as Record<string, unknown> : {};
+    const candidateTimeZone = typeof settings.timezone === 'string' && settings.timezone.trim() ? settings.timezone.trim() : 'UTC';
+    let timeZone = 'UTC';
+    try { new Intl.DateTimeFormat('en', { timeZone: candidateTimeZone }); timeZone = candidateTimeZone; } catch { /* Invalid legacy setting falls back to UTC. */ }
+    const dateKeyInZone = (date: Date) => {
+      if (!Number.isFinite(date.getTime())) throw new BadRequestException('Invalid report date range');
+      const parts = new Intl.DateTimeFormat('en-US', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(date);
+      return `${parts.find((part) => part.type === 'year')?.value}-${parts.find((part) => part.type === 'month')?.value}-${parts.find((part) => part.type === 'day')?.value}`;
+    };
+    const today = dateKeyInZone(new Date());
+    const dateKey = (value: string | undefined, fallback: string) => {
+      if (!value) return fallback;
+      const key = /^\d{4}-\d{2}-\d{2}$/.test(value) ? value : dateKeyInZone(new Date(value));
+      const parsed = new Date(`${key}T00:00:00.000Z`);
+      if (!Number.isFinite(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== key) throw new BadRequestException('Invalid report date range');
+      return key;
+    };
+    const fromKey = dateKey(query.from, `${today.slice(0, 7)}-01`);
+    const toKey = dateKey(query.to, today);
+    const from = new Date(`${fromKey}T00:00:00.000Z`);
+    const to = new Date(`${toKey}T00:00:00.000Z`);
+    if (from > to) throw new BadRequestException('Invalid report date range');
+    if (to.getTime() - from.getTime() > 366 * 3 * 24 * 60 * 60 * 1000) throw new BadRequestException('Report date range cannot exceed three years');
+    return { fromKey, toKey, from, to, timeZone };
+  }
+
   private async timestampRange(organizationId: string, query: ReportQueryDto) {
     const utcRange = this.range(query);
     const organization = await this.prisma.organization.findFirst({ where: { id: organizationId, deletedAt: null }, select: { settings: true } });
@@ -235,9 +264,9 @@ export class ReportsService {
   }
 
   async attendance(actor: Actor, query: ReportQueryDto) {
-    const { organizationId } = await this.authorize(actor, 'attendance'); const { from, to } = this.range(query);
+    const { organizationId } = await this.authorize(actor, 'attendance'); const { fromKey, toKey } = await this.attendanceDateRange(organizationId, query);
     if (query.status && !Object.values(AttendanceStatus).includes(query.status as AttendanceStatus) && query.status !== 'INCOMPLETE') throw new BadRequestException('Invalid attendance status filter');
-    const summaries = await this.requireAttendanceSummary().summarizeRange(organizationId, from.toISOString().slice(0, 10), to.toISOString().slice(0, 10), { departmentId: query.departmentId, designationId: query.designationId });
+    const summaries = await this.requireAttendanceSummary().summarizeRange(organizationId, fromKey, toKey, { departmentId: query.departmentId, designationId: query.designationId });
     const counts = { PRESENT: 0, LATE: 0, HALF_DAY: 0, EARLY_LEAVE: 0, ABSENT: 0, ON_LEAVE: 0, INCOMPLETE: 0 };
     const departmentCounts = new Map<string, number>();
     const trendByStatus: Array<{ date: string; status: string; count: number }> = [];
@@ -649,7 +678,7 @@ export class ReportsService {
   }
 
   async personal(actor: Actor, query: ReportQueryDto) {
-    const ctx = await this.context(actor); const { from, to } = this.range(query);
+    const ctx = await this.context(actor); const { from, to } = await this.attendanceDateRange(ctx.organizationId, query);
     const profile = await this.prisma.employeeProfile.findFirst({ where: { organizationId: ctx.organizationId, userId: actor.sub, deletedAt: null }, select: { id: true, departmentId: true, designationId: true, employmentType: true } });
     if (!profile) throw new ForbiddenException('Your active employee profile was not found');
     const requirementDimensions: Prisma.DocumentRequirementWhereInput[] = [

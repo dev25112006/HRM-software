@@ -8,7 +8,7 @@ describe('SettingsService role boundaries', () => {
     organizationMembership: { findFirst: jest.Mock; count: jest.Mock };
     organization: { update: jest.Mock; findFirst: jest.Mock };
     platformSetting: { findUnique: jest.Mock; upsert: jest.Mock };
-    role: { findFirst: jest.Mock; findMany: jest.Mock; create: jest.Mock };
+    role: { findFirst: jest.Mock; findMany: jest.Mock; create: jest.Mock; count: jest.Mock };
     permission: { findMany: jest.Mock };
     rolePermission: { findMany: jest.Mock; deleteMany: jest.Mock; createMany: jest.Mock };
     user: { findFirst: jest.Mock; findUnique: jest.Mock; update: jest.Mock };
@@ -17,6 +17,9 @@ describe('SettingsService role boundaries', () => {
     department: { findFirst: jest.Mock; create: jest.Mock; count: jest.Mock };
     branch: { findFirst: jest.Mock; count: jest.Mock };
     employeeProfile: { findFirst: jest.Mock; count: jest.Mock };
+    shift: { findMany: jest.Mock };
+    leavePolicy: { count: jest.Mock };
+    salaryStructure: { count: jest.Mock };
     employeeProfileDetails: { upsert: jest.Mock };
     tenantSubscription: { findUnique: jest.Mock };
     $queryRaw: jest.Mock;
@@ -31,7 +34,7 @@ describe('SettingsService role boundaries', () => {
       organizationMembership: { findFirst: jest.fn(), count: jest.fn().mockResolvedValue(1) },
       organization: { update: jest.fn(), findFirst: jest.fn() },
       platformSetting: { findUnique: jest.fn(), upsert: jest.fn() },
-      role: { findFirst: jest.fn(), findMany: jest.fn(), create: jest.fn() },
+      role: { findFirst: jest.fn(), findMany: jest.fn(), create: jest.fn(), count: jest.fn().mockResolvedValue(1) },
       permission: { findMany: jest.fn() },
       rolePermission: { findMany: jest.fn(), deleteMany: jest.fn(), createMany: jest.fn() },
       user: { findFirst: jest.fn(), findUnique: jest.fn(), update: jest.fn() },
@@ -40,6 +43,9 @@ describe('SettingsService role boundaries', () => {
       department: { findFirst: jest.fn(), create: jest.fn(), count: jest.fn() },
       branch: { findFirst: jest.fn(), count: jest.fn().mockResolvedValue(0) },
       employeeProfile: { findFirst: jest.fn(), count: jest.fn().mockResolvedValue(0) },
+      shift: { findMany: jest.fn().mockResolvedValue([]) },
+      leavePolicy: { count: jest.fn().mockResolvedValue(0) },
+      salaryStructure: { count: jest.fn().mockResolvedValue(0) },
       employeeProfileDetails: { upsert: jest.fn() },
       tenantSubscription: { findUnique: jest.fn() },
       $queryRaw: jest.fn().mockResolvedValue([{ acquired: true }]),
@@ -110,10 +116,14 @@ describe('SettingsService role boundaries', () => {
     expect(setup).toMatchObject({ organizationId: 'org-a', currentStep: 3, skippedSteps: [2], complete: false, payrollEntitled: false });
     expect(setup.completedSteps).not.toContain(2);
     expect(setup.items[1]).toMatchObject({ required: true, complete: false, href: '/settings/departments' });
-    expect(setup.items[6]).toMatchObject({ complete: false });
-    expect(setup.items[7]).toMatchObject({ complete: false });
-    expect(setup.items[1]?.missing.join(' ')).toContain('helpdesk routing');
-    expect(setup.items[4]).toMatchObject({ required: false, complete: true });
+    expect(setup.items[2]).toMatchObject({ required: false, complete: true });
+    expect(setup.items[3]).toMatchObject({ complete: false });
+    expect(setup.items[4]).toMatchObject({ complete: false });
+    expect(setup.items[5]).toMatchObject({ complete: false });
+    expect(setup.items[6]).toMatchObject({ required: false, complete: true });
+    expect(setup.items[7]).toMatchObject({ complete: true });
+    expect(setup.items[1]?.missing.join(' ')).toContain('active department');
+    expect(prisma.salaryStructure.count).toHaveBeenCalledWith({ where: { organizationId: 'org-a', isActive: true } });
     expect(prisma.organization.findFirst).toHaveBeenCalledWith(expect.objectContaining({ where: { id: 'org-a', deletedAt: null } }));
   });
 
@@ -127,11 +137,34 @@ describe('SettingsService role boundaries', () => {
 
     const setup = await service.getSetupWizard('org-a', 'admin-a', 'org_admin');
     expect(setup.items[1]?.complete).toBe(true);
-    expect(setup.items[6]?.complete).toBe(true);
+    expect(setup.items[3]?.complete).toBe(true);
     expect(setup.items[7]?.complete).toBe(true);
-    expect(setup.counts).toMatchObject({ branches: 1, departments: 1, employeeProfiles: 1, memberships: 2 });
+    expect(setup.counts).toMatchObject({ branches: 1, departments: 1, employeeProfiles: 1, memberships: 2, membershipsWithOrganizationRole: 2 });
+    expect(prisma.organizationMembership.count).toHaveBeenCalledWith({ where: { organizationId: 'org-a', isActive: true, accountAccessStatus: 'ACTIVE', roleId: { not: null }, role: { scope: 'ORGANIZATION', permissions: { some: {} } } } });
     expect(prisma.department.count).toHaveBeenCalledWith({ where: { organizationId: 'org-a', deletedAt: null, isActive: true } });
-    expect(prisma.employeeProfile.count).toHaveBeenCalledWith({ where: { organizationId: 'org-a', deletedAt: null } });
+    expect(prisma.employeeProfile.count).toHaveBeenCalledWith({ where: { organizationId: 'org-a', deletedAt: null, employmentStatus: 'ACTIVE' } });
+  });
+
+  it('recalculates readiness from live tenant configuration instead of stored navigation progress', async () => {
+    const settings = { companyAddress: 'Address', companyCountry: 'Malaysia', timezone: 'Asia/Kuala_Lumpur', currency: 'MYR', attendancePolicy: { workdays: [1, 2, 3, 4, 5] }, __setupWizard: { currentStep: 8, skippedSteps: [5, 6, 7] } };
+    prisma.organizationMembership.findFirst.mockResolvedValue({ role: { key: 'org_admin', permissions: [] }, organization: { id: 'org-live', name: 'Acme', settings } });
+    prisma.organization.findFirst.mockResolvedValue({ id: 'org-live', name: 'Acme', settings, _count: {}, emailConfiguration: null });
+    prisma.department.count.mockResolvedValue(1);
+    prisma.employeeProfile.count.mockResolvedValue(1);
+    prisma.organizationMembership.count.mockResolvedValue(1);
+    prisma.tenantSubscription.findUnique.mockResolvedValue({ entitlements: { modules: ['payroll'] }, plan: { entitlements: { modules: ['payroll'] } } });
+
+    prisma.salaryStructure.count.mockResolvedValue(0);
+    const before = await service.getSetupWizard('org-live', 'admin-live', 'org_admin');
+    expect(before.items[4]?.complete).toBe(true);
+    expect(before.items[6]).toMatchObject({ required: true, complete: false });
+    expect(before.completionPercent).toBe(75);
+
+    prisma.salaryStructure.count.mockResolvedValue(1);
+    const after = await service.getSetupWizard('org-live', 'admin-live', 'org_admin');
+    expect(after.items[6]).toMatchObject({ required: true, complete: true });
+    expect(after.completionPercent).toBe(88);
+    expect(after.skippedSteps).toEqual([5, 6, 7]);
   });
 
   it('persists setup navigation and skipped steps only for an organization administrator', async () => {
@@ -146,6 +179,12 @@ describe('SettingsService role boundaries', () => {
     expect(prisma.auditLog.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ organizationId: 'org-a', action: 'setup_wizard.progress.update' }) }));
     prisma.organizationMembership.findFirst.mockResolvedValue({ role: { key: 'hr_manager', permissions: [{ permission: { key: 'settings.hr.manage' } }] }, organization: { id: 'org-a', name: 'Acme', settings } });
     await expect(service.updateSetupWizard('org-a', 'hr-user', 'hr_manager', { currentStep: 1 })).rejects.toBeInstanceOf(ForbiddenException);
+  });
+
+  it('rejects setup progress outside the centralized eight step range', async () => {
+    prisma.organizationMembership.findFirst.mockResolvedValue({ role: { key: 'org_admin', permissions: [] }, organization: { id: 'org-a', name: 'Acme', settings: {} } });
+    await expect(service.updateSetupWizard('org-a', 'admin-a', 'org_admin', { currentStep: 9 })).rejects.toBeInstanceOf(BadRequestException);
+    await expect(service.updateSetupWizard('org-a', 'admin-a', 'org_admin', { skipStep: 9 })).rejects.toBeInstanceOf(BadRequestException);
   });
 
   it('limits HR manager writes to a field backed by the assigned permission', async () => {

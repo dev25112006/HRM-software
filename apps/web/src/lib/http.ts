@@ -247,6 +247,15 @@ export async function apiFetch(path: string, init: RequestInit = {}, retry = tru
     while (responseCache.size > 100) responseCache.delete(responseCache.keys().next().value!);
   } else if (!isGet && res.ok) {
     invalidateReferenceCacheAfterMutation(normalizedPath);
+    const mutationPath = normalizedPath.split('?', 1)[0] ?? normalizedPath;
+    const setupRelevant = mutationPath.startsWith('/settings/organization')
+      || mutationPath.startsWith('/settings/departments')
+      || mutationPath.startsWith('/settings/roles')
+      || mutationPath === '/employees' || mutationPath.startsWith('/employees/')
+      || mutationPath.startsWith('/attendance/shifts')
+      || mutationPath.startsWith('/payroll/')
+      || mutationPath.startsWith('/leave/');
+    if (setupRelevant && typeof window !== 'undefined') window.dispatchEvent(new Event('organization-setup-readiness-invalidated'));
   }
 
   return res;

@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
 import { Activity, AlertCircle, Calendar, Check, ChevronLeft, ChevronRight, Clock3, Download, Home, Search, Users, User, UserX, Timer, Umbrella } from 'lucide-react';
 import { fetchMe } from '@/lib/auth';
@@ -94,17 +94,21 @@ function AdminDashboard({ user, onError }: { user: User; onError: (value: string
   const [total, setTotal] = useState(0);
   const [loading, setLoading] = useState(true);
   const [range, setRange] = useState<'1D' | '7D' | '1M' | '1Y'>('1Y');
+  const monthManuallySelected = useRef(false);
 
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const end = new Date(`${month}-01T00:00:00`);
-      const today = new Date();
-      const isCurrentMonth = month === dateOnly(today).slice(0, 7);
-      const reportEnd = isCurrentMonth ? dateOnly(today) : dateOnly(new Date(end.getFullYear(), end.getMonth() + 1, 0));
-      const reportStart = dateOnly(new Date(end.getFullYear(), end.getMonth() - 11, 1));
-      const [daily, aggregate, list, diagnostic] = await Promise.all([
-        A.fetchAttendanceSummary(isCurrentMonth ? dateOnly(today) : reportEnd),
+      const daily = await A.fetchAttendanceSummary();
+      const activeMonth = monthManuallySelected.current ? month : daily.date.slice(0, 7);
+      if (!monthManuallySelected.current && month !== activeMonth) setMonth(activeMonth);
+      const [yearText, monthText] = activeMonth.split('-');
+      const year = Number(yearText); const monthIndex = Number(monthText) - 1;
+      const reportStart = new Date(Date.UTC(year, monthIndex - 11, 1)).toISOString().slice(0, 10);
+      const reportEnd = activeMonth === daily.date.slice(0, 7)
+        ? daily.date
+        : new Date(Date.UTC(year, monthIndex + 1, 0)).toISOString().slice(0, 10);
+      const [aggregate, list, diagnostic] = await Promise.all([
         getJson<Report>(`/reports/attendance?from=${reportStart}&to=${reportEnd}&page=1&limit=100`),
         A.fetchAttendance({ page, pageSize, dateFrom: filters.from, dateTo: filters.to, status: filters.status, search: filters.search.trim(), departmentId: filters.departmentId }),
         canManage ? getJson<ReconciliationReport>(`/attendance/admin/reconciliation?dateFrom=${filters.from}&dateTo=${filters.to}`) : Promise.resolve(null),
@@ -159,7 +163,7 @@ function AdminDashboard({ user, onError }: { user: User; onError: (value: string
   const statusTotal = status.reduce((sum, item) => sum + (item[1] ?? 0), 0);
 
   return <div className="space-y-5">
-    <header className="flex flex-wrap items-start justify-between gap-4"><div><h1 className="text-[25px] font-semibold leading-tight text-[#142b4e]">Attendance Dashboard</h1><p className="mt-1 flex items-center gap-2 text-sm text-[#5e6f83]"><Home className="h-3.5 w-3.5"/><span>›</span><Link href="/dashboard">Dashboard</Link><span>›</span><span className="text-[#142b4e]">Attendance Dashboard</span></p></div><div className="flex flex-wrap items-center gap-2"><span className="rounded-md bg-[#eceeef] px-3 py-2 text-sm text-[#142b4e]">• <b>{summary?.onLeave ?? 0}</b> Total Leaves</span><DateControls value={month} onChange={(value) => value && setMonth(value)}/><button type="button" onClick={() => document.getElementById("attendance-actions")?.scrollIntoView({ behavior: "smooth" })} className="inline-flex h-10 items-center gap-2 rounded-md bg-[#fb6120] px-4 text-sm font-semibold text-white hover:bg-[#e95313]">Manage Attendance</button></div></header>
+    <header className="flex flex-wrap items-start justify-between gap-4"><div><h1 className="text-[25px] font-semibold leading-tight text-[#142b4e]">Attendance Dashboard</h1><p className="mt-1 flex items-center gap-2 text-sm text-[#5e6f83]"><Home className="h-3.5 w-3.5"/><span>›</span><Link href="/dashboard">Dashboard</Link><span>›</span><span className="text-[#142b4e]">Attendance Dashboard</span></p></div><div className="flex flex-wrap items-center gap-2"><span className="rounded-md bg-[#eceeef] px-3 py-2 text-sm text-[#142b4e]">• <b>{summary?.onLeave ?? 0}</b> Total Leaves</span><DateControls value={month} onChange={(value) => { if (value) { monthManuallySelected.current = true; setMonth(value); } }}/><button type="button" onClick={() => document.getElementById("attendance-actions")?.scrollIntoView({ behavior: "smooth" })} className="inline-flex h-10 items-center gap-2 rounded-md bg-[#fb6120] px-4 text-sm font-semibold text-white hover:bg-[#e95313]">Manage Attendance</button></div></header>
     <div className="grid min-w-0 gap-5 xl:grid-cols-[minmax(0,1.15fr)_minmax(0,1fr)] xl:items-start">
     <div className="min-w-0 space-y-5">
     <Section title="Overview Statistics" action={<span className="rounded-full border border-[#e6e9ed] px-4 py-2 text-xs text-[#506076]">Today</span>}>

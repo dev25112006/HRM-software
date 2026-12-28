@@ -20,3 +20,10 @@ export function dashboardAttendancePoints(summary: DashboardAttendanceSummary) {
     { label: 'INCOMPLETE', value: summary.incomplete },
   ].filter((point) => point.value > 0);
 }
+
+export function dashboardAttendanceOverview(summary: DashboardAttendanceSummary) {
+  return {
+    checkedIn: summary.present + summary.late + summary.halfDay + summary.earlyLeave,
+    eligibleEmployeeDays: summary.totalEmployees,
+  };
+}
