@@ -1,5 +1,5 @@
-import { calculateBillingTotalMinor, calculateMonthlyTotalMinor, getConfiguredEmployeeLimit, getConfiguredUserLimit, getPerUserMonthlyFeeMinor } from './subscription-billing';
-import { calculateEmployeeSubscriptionTotalMinor, getBillableEmployeeQuantity } from '@hrm/shared';
+import { calculateBillingTotalMinor, calculateMonthlyTotalMinor, getConfiguredEmployeeLimit, getConfiguredUserLimit, getPerUserMonthlyFeeMinor, getPricingRules } from './subscription-billing';
+import { calculateEmployeeSubscriptionTotalMinor, calculateSubscriptionPrice, getBillableEmployeeQuantity } from '@hrm/shared';
 
 describe('subscription billing', () => {
   it('calculates monthly totals with integer minor units', () => {
@@ -44,5 +44,24 @@ describe('subscription billing', () => {
     expect(calculateEmployeeSubscriptionTotalMinor(6_599_900, 5900, 9, 'YEARLY').totalMinor).toBe(7_307_900);
     expect(calculateEmployeeSubscriptionTotalMinor(6599900, 5900, 10, 'YEARLY').billableEmployees).toBe(10);
     expect(calculateEmployeeSubscriptionTotalMinor(6599900, 5900, 11, 'YEARLY').totalMinor).toBe(7_378_700);
+  });
+
+  it('supports configured minimums and included employees without changing absent legacy configuration', () => {
+    expect(getPricingRules({})).toMatchObject({ minimumBillableEmployees: 10, includedEmployees: 0, discountBasisPoints: null, creditMinor: 0, taxRateBasisPoints: null });
+    expect(calculateBillingTotalMinor(1000, 50, 3, 'MONTHLY', getPricingRules({ minimumBillableEmployees: 5, includedEmployees: 2 }))).toBe(1150);
+    expect(calculateBillingTotalMinor(1000, 50, 3, 'MONTHLY', getPricingRules({ minimumBillableEmployees: 0, includedEmployees: 2 }))).toBe(1050);
+  });
+
+  it('applies configured discount, credit and exclusive tax with deterministic minor-unit rounding', () => {
+    expect(calculateSubscriptionPrice({ planPriceMinor: 10001, perEmployeeMonthlyFeeMinor: 0, activeEmployees: 0, interval: 'MONTHLY', minimumBillableEmployees: 0, discountBasisPoints: 1000, creditMinor: 1, taxRateBasisPoints: 1800, taxMode: 'EXCLUSIVE' })).toMatchObject({ subtotalMinor: 10001, discountMinor: 1000, creditMinor: 1, taxableMinor: 9000, taxMinor: 1620, totalMinor: 10620 });
+  });
+
+  it('calculates inclusive tax after discount and preserves the invoiced total', () => {
+    expect(calculateSubscriptionPrice({ planPriceMinor: 11800, perEmployeeMonthlyFeeMinor: 0, activeEmployees: 0, interval: 'MONTHLY', minimumBillableEmployees: 0, discountBasisPoints: 0, taxRateBasisPoints: 1800, taxMode: 'INCLUSIVE' })).toMatchObject({ taxableMinor: 10000, taxMinor: 1800, totalMinor: 11800 });
+  });
+
+  it('rejects credits above the discounted total and rates outside their configured range', () => {
+    expect(() => calculateSubscriptionPrice({ planPriceMinor: 100, perEmployeeMonthlyFeeMinor: 0, activeEmployees: 0, interval: 'MONTHLY', minimumBillableEmployees: 0, creditMinor: 101 })).toThrow('SUBSCRIPTION_CREDIT_EXCEEDS_DISCOUNTED_SUBTOTAL');
+    expect(() => calculateSubscriptionPrice({ planPriceMinor: 100, perEmployeeMonthlyFeeMinor: 0, activeEmployees: 0, interval: 'MONTHLY', discountBasisPoints: 10001 })).toThrow('INVALID_SUBSCRIPTION_DISCOUNT');
   });
 });

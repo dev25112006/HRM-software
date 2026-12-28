@@ -1,9 +1,11 @@
+import { calculateFixedQuantityCharge, calculateProratedAmountMinor, calculateSubscriptionPrice, MIN_BILLABLE_EMPLOYEES, taxInclusiveBreakdown as sharedTaxInclusiveBreakdown } from '@hrm/shared';
+
 export type PricingRegion = 'IN' | 'SA' | 'AE' | 'ROW';
 export type PricingPlan = 'essential' | 'complete-ai';
 export type PricingCycle = 'YEARLY' | 'SIX_MONTHLY';
 export type PricingCurrency = 'INR' | 'SAR' | 'AED' | 'USD';
 
-export const MINIMUM_EMPLOYEES = 10;
+export const MINIMUM_EMPLOYEES = MIN_BILLABLE_EMPLOYEES;
 
 const PRICES: Record<PricingPlan, Record<PricingRegion, Partial<Record<PricingCycle, number>>>> = {
   essential: { IN: { YEARLY: 19_900, SIX_MONTHLY: 23_900 }, SA: { YEARLY: 3_800 }, AE: { YEARLY: 3_700 }, ROW: { YEARLY: 1_000 } },
@@ -38,10 +40,8 @@ export function getApprovedPrice(plan: PricingPlan, region: PricingRegion, cycle
 export function calculateApprovedTotal(plan: PricingPlan, region: PricingRegion, cycle: PricingCycle, employees: number) {
   if (!Number.isSafeInteger(employees) || employees < 0) throw new Error('INVALID_EMPLOYEE_COUNT');
   const price = getApprovedPrice(plan, region, cycle);
-  const billableEmployees = Math.max(MINIMUM_EMPLOYEES, employees);
-  const amountMinor = BigInt(price.monthlyMinor) * BigInt(price.months) * BigInt(billableEmployees);
-  if (amountMinor > BigInt(Number.MAX_SAFE_INTEGER)) throw new Error('PRICE_EXCEEDS_SAFE_INTEGER');
-  return { ...price, activeEmployees: employees, billableEmployees, employees: billableEmployees, amountMinor: Number(amountMinor) };
+  const result = calculateSubscriptionPrice({ planPriceMinor: 0, perEmployeeMonthlyFeeMinor: price.monthlyMinor, activeEmployees: employees, interval: 'MONTHLY', periodMonths: price.months, minimumBillableEmployees: MINIMUM_EMPLOYEES });
+  return { ...price, activeEmployees: employees, billableEmployees: result.billableEmployees, employees: result.billableEmployees, amountMinor: result.totalMinor };
 }
 
 export function getApprovedAddOnPrice(plan: PricingPlan, region: PricingRegion, cycle: PricingCycle) {
@@ -53,30 +53,16 @@ export function getApprovedAddOnPrice(plan: PricingPlan, region: PricingRegion, 
 export function calculateAddOnCharge(plan: PricingPlan, region: PricingRegion, cycle: PricingCycle, quantity: number, remainingMonths: number) {
   if (!Number.isSafeInteger(quantity) || quantity < 1 || !Number.isSafeInteger(remainingMonths) || remainingMonths < 1) throw new Error('INVALID_ADD_ON_QUANTITY_OR_PERIOD');
   const price = getApprovedAddOnPrice(plan, region, cycle);
-  const amountMinor = BigInt(price.monthlyMinor) * BigInt(quantity) * BigInt(remainingMonths);
-  if (amountMinor > BigInt(Number.MAX_SAFE_INTEGER)) throw new Error('PRICE_EXCEEDS_SAFE_INTEGER');
-  return { ...price, quantity, remainingMonths, amountMinor: Number(amountMinor) };
+  return { ...price, quantity, remainingMonths, amountMinor: calculateFixedQuantityCharge(price.monthlyMinor, quantity, remainingMonths) };
 }
 
 /** Linear time proration: exact milliseconds remaining / exact milliseconds in the active period, rounded half-up to one currency minor unit. */
 export function calculateProratedMonthlyCharge(monthlyMinor: number, quantity: number, cycleMonths: 6 | 12, periodStart: Date, periodEnd: Date, now: Date) {
   if (!Number.isSafeInteger(monthlyMinor) || monthlyMinor < 0 || !Number.isSafeInteger(quantity) || quantity < 1 ||
     !Number.isFinite(periodStart.getTime()) || !Number.isFinite(periodEnd.getTime()) || !Number.isFinite(now.getTime()) || periodEnd <= periodStart) throw new Error('INVALID_PRORATION_INPUT');
-  const totalMs = BigInt(periodEnd.getTime() - periodStart.getTime());
-  const remainingMs = BigInt(Math.max(0, periodEnd.getTime() - Math.max(now.getTime(), periodStart.getTime())));
-  const numerator = BigInt(monthlyMinor) * BigInt(quantity) * BigInt(cycleMonths) * remainingMs;
-  const denominator = totalMs;
-  const amountMinor = Number((numerator + denominator / 2n) / denominator);
-  if (!Number.isSafeInteger(amountMinor)) throw new Error('PRICE_EXCEEDS_SAFE_INTEGER');
-  return { amountMinor, remainingMilliseconds: Number(remainingMs), periodMilliseconds: Number(totalMs), rounding: 'nearest minor unit, half up' as const };
+  return calculateProratedAmountMinor(monthlyMinor, quantity, cycleMonths, periodStart, periodEnd, now);
 }
 
 export function taxInclusiveBreakdown(totalMinor: number, taxRateBasisPoints: number | null) {
-  if (!Number.isSafeInteger(totalMinor) || totalMinor < 0) throw new Error('INVALID_TAX_INCLUSIVE_TOTAL');
-  if (taxRateBasisPoints === null) return { totalMinor, taxableMinor: null, taxMinor: null, taxRateBasisPoints: null, breakdownAvailable: false };
-  if (!Number.isSafeInteger(taxRateBasisPoints) || taxRateBasisPoints < 0) throw new Error('INVALID_TAX_RATE');
-  const numerator = BigInt(totalMinor) * 10_000n;
-  const denominator = BigInt(10_000 + taxRateBasisPoints);
-  const taxableMinor = Number((numerator + denominator / 2n) / denominator);
-  return { totalMinor, taxableMinor, taxMinor: totalMinor - taxableMinor, taxRateBasisPoints, breakdownAvailable: true };
+  return sharedTaxInclusiveBreakdown(totalMinor, taxRateBasisPoints);
 }

@@ -6,7 +6,7 @@ import { fetchMe, type AuthUser } from '@/lib/auth';
 import { apiFetch } from '@/lib/http';
 import { formatCurrency } from '@/lib/currency';
 import { exceededPlanUsage } from '@/lib/plan-usage';
-import { calculateEmployeeSubscriptionTotalMinor, getBillableEmployeeQuantity, MIN_BILLABLE_EMPLOYEES } from '@hrm/shared';
+import { calculateSubscriptionPrice, getBillableEmployeeQuantity, MIN_BILLABLE_EMPLOYEES } from '@hrm/shared';
 
 type Price = { id: string; amountMinor: number; currency: string; billingInterval: 'MONTHLY' | 'YEARLY' | 'ONE_TIME' };
 type Plan = { id: string; key: string; name: string; description?: string | null; tierRank: number; isActive: boolean; entitlements?: Record<string, unknown> | null; prices: Price[] };
@@ -252,9 +252,22 @@ export default function SubscriptionPage() {
             const modules = Array.isArray(ent.modules) ? ent.modules.filter((module): module is string => typeof module === 'string') : [];
             const price = plan.prices.find((item) => item.billingInterval === selectedCycle);
             const activeEmployees = current?.quantityReconciliation?.actualEmployees ?? usage?.employeeCount ?? 0;
-            const billableEmployees = getBillableEmployeeQuantity(activeEmployees);
-            const estimateMinor = price && perEmployee !== null && (selectedCycle === 'MONTHLY' || selectedCycle === 'YEARLY') ? calculateEmployeeSubscriptionTotalMinor(price.amountMinor, perEmployee, activeEmployees, selectedCycle).totalMinor : null;
+            const minEmployees = typeof ent.minimumBillableEmployees === 'number' && Number.isSafeInteger(ent.minimumBillableEmployees) && ent.minimumBillableEmployees >= 0 ? ent.minimumBillableEmployees : MIN_BILLABLE_EMPLOYEES;
+            const billableEmployees = getBillableEmployeeQuantity(activeEmployees, minEmployees);
+            let estimateMinor: number | null = null;
+            if (price && perEmployee !== null && (selectedCycle === 'MONTHLY' || selectedCycle === 'YEARLY')) {
+              try {
+                estimateMinor = calculateSubscriptionPrice({ planPriceMinor: price.amountMinor, perEmployeeMonthlyFeeMinor: perEmployee, activeEmployees, interval: selectedCycle, minimumBillableEmployees: minEmployees, includedEmployees: typeof ent.includedEmployees === 'number' ? ent.includedEmployees : 0, discountBasisPoints: typeof ent.discountBasisPoints === 'number' ? ent.discountBasisPoints : null, creditMinor: typeof ent.creditMinor === 'number' ? ent.creditMinor : 0, taxRateBasisPoints: typeof ent.taxRateBasisPoints === 'number' ? ent.taxRateBasisPoints : null, taxMode: ent.taxMode === 'INCLUSIVE' ? 'INCLUSIVE' : 'EXCLUSIVE' }).totalMinor;
+              } catch { estimateMinor = null; }
+            }
             const monthlyPrice = plan.prices.find((item) => item.billingInterval === 'MONTHLY'); const yearlyPrice = plan.prices.find((item) => item.billingInterval === 'YEARLY');
+            const estimateFor = (candidate: Price | undefined) => {
+              if (!candidate || perEmployee === null || (candidate.billingInterval !== 'MONTHLY' && candidate.billingInterval !== 'YEARLY')) return null;
+              try { return calculateSubscriptionPrice({ planPriceMinor: candidate.amountMinor, perEmployeeMonthlyFeeMinor: perEmployee, activeEmployees, interval: candidate.billingInterval, minimumBillableEmployees: minEmployees, includedEmployees: typeof ent.includedEmployees === 'number' ? ent.includedEmployees : 0, discountBasisPoints: typeof ent.discountBasisPoints === 'number' ? ent.discountBasisPoints : null, creditMinor: typeof ent.creditMinor === 'number' ? ent.creditMinor : 0, taxRateBasisPoints: typeof ent.taxRateBasisPoints === 'number' ? ent.taxRateBasisPoints : null, taxMode: ent.taxMode === 'INCLUSIVE' ? 'INCLUSIVE' : 'EXCLUSIVE' }).totalMinor; }
+              catch { return null; }
+            };
+            const monthlyEstimateMinor = estimateFor(monthlyPrice);
+            const yearlyEstimateMinor = estimateFor(yearlyPrice);
             const isScheduled = scheduled?.targetPlanId === plan.id;
             const isRecommended = plan.key === 'enterprise';
             const canRenewEnterprise = isRecommended && isCurrent && canPay && Boolean(price && subscription?.expiresAt) &&
@@ -267,10 +280,10 @@ export default function SubscriptionPage() {
               {isRecommended && <span className="absolute -top-3 right-4 rounded-full bg-amber-700 px-3 py-1 text-[10px] font-bold uppercase tracking-wide text-white shadow-sm">Recommended</span>}
               <div className="flex items-start justify-between gap-2"><div className="flex items-center gap-3"><span className={`flex h-10 w-10 items-center justify-center rounded-xl ${isRecommended ? 'bg-amber-100 text-amber-700' : 'bg-slate-100 text-slate-600'}`}>{isRecommended ? <Crown size={19}/> : <ShieldCheck size={19}/>}</span><div><h3 className="font-bold text-[#252943]">{plan.name}</h3><p className="text-xs text-slate-500">{ent.maxEmployees == null && ent.employeeLimit == null ? 'Employee limit not configured' : `Up to ${ent.maxEmployees ?? ent.employeeLimit} employees`}</p>{typeof ent.maxUsers === 'number' && <p className="text-[11px] text-slate-400">Up to {ent.maxUsers} registered users</p>}</div></div>{isCurrent && <span className="whitespace-nowrap rounded-full bg-emerald-50 px-2.5 py-1 text-[10px] font-bold text-emerald-700">Current plan</span>}</div>
               <div className="mt-3 flex gap-2"><button type="button" disabled={!isCurrent && action !== 'SUBSCRIBE'} onClick={() => setBillingInterval('MONTHLY')} className={`rounded-md px-3 py-1.5 text-xs font-semibold ${selectedCycle === 'MONTHLY' ? 'bg-amber-700 text-white' : 'bg-slate-100 text-slate-600'} disabled:cursor-not-allowed disabled:opacity-70`}>Monthly</button><button type="button" disabled={!isCurrent && action !== 'SUBSCRIBE'} onClick={() => setBillingInterval('YEARLY')} className={`rounded-md px-3 py-1.5 text-xs font-semibold ${selectedCycle === 'YEARLY' ? 'bg-amber-700 text-white' : 'bg-slate-100 text-slate-600'} disabled:cursor-not-allowed disabled:opacity-70`}>Yearly</button></div>
-              {selectedCycle === 'YEARLY' && monthlyPrice && yearlyPrice && monthlyPrice.amountMinor * 12 > yearlyPrice.amountMinor && <p className="mt-1 text-xs font-semibold text-emerald-700">Save {money(monthlyPrice.amountMinor * 12 - yearlyPrice.amountMinor)} on yearly billing</p>}
+              {selectedCycle === 'YEARLY' && monthlyEstimateMinor !== null && yearlyEstimateMinor !== null && monthlyEstimateMinor * 12 > yearlyEstimateMinor && <p className="mt-1 text-xs font-semibold text-emerald-700">Save {money(monthlyEstimateMinor * 12 - yearlyEstimateMinor)} on yearly billing</p>}
               <div className="mt-5 flex items-end gap-1"><span className="text-[28px] font-extrabold tracking-tight text-[#252943]">{price ? money(price.amountMinor, price.currency) : 'Price unavailable'}</span>{price && <span className="pb-1 text-xs text-slate-500">/ {selectedCycle.toLowerCase()}</span>}</div>
-              <p className="mt-1 text-xs text-slate-500">{perEmployee === null ? 'Per-employee fee unavailable' : `${money(perEmployee)} per billable employee / month · minimum ${MIN_BILLABLE_EMPLOYEES}`}</p>
-              <div className="mt-2 rounded-lg bg-slate-50 px-3 py-2 text-xs leading-5 text-slate-600"><p>Active employees: {activeEmployees} · billable employees: {billableEmployees}</p><p>Estimated {selectedCycle.toLowerCase()} total: {estimateMinor === null ? 'Unavailable' : money(estimateMinor, price?.currency)} = plan price + monthly employee fee × {billableEmployees}{selectedCycle === 'YEARLY' ? ' × 12' : ''}.</p></div>
+              <p className="mt-1 text-xs text-slate-500">{perEmployee === null ? 'Per-employee fee unavailable' : `${money(perEmployee)} per billable employee / month · minimum ${minEmployees}`}</p>
+              <div className="mt-2 rounded-lg bg-slate-50 px-3 py-2 text-xs leading-5 text-slate-600"><p>Active employees: {activeEmployees} · billable employees: {billableEmployees}</p><p>Estimated {selectedCycle.toLowerCase()} total: {estimateMinor === null ? 'Unavailable' : money(estimateMinor, price?.currency)} using configured inclusions and pricing adjustments.</p></div>
               <div className="my-4 border-t border-[#eeecf4]"/><p className="mb-2 text-[11px] font-bold uppercase tracking-wide text-slate-400">Included features</p>
               <ul className="flex-1 space-y-2">{planModules.map((label, index) => <li key={`${label}-${index}`} className="flex items-start gap-2 text-xs leading-5 text-slate-600"><Check size={15} className="mt-0.5 shrink-0 text-emerald-600"/>{label}</li>)}</ul>
               <p className="mt-3 flex items-start gap-2 rounded-lg bg-slate-50 px-3 py-2 text-[11px] leading-4 text-slate-600"><span className="mt-0.5 shrink-0">📷</span>{plan.key === 'enterprise' ? 'Attendance: image capture with location tracking.' : 'Attendance: image capture with optional location.'}</p>

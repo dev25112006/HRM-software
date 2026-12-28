@@ -1,7 +1,7 @@
 ﻿import { Injectable, NotFoundException, BadRequestException, ConflictException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { getSubscriptionLifecycle } from '../auth/subscription-lifecycle';
-import { calculateBillingTotalMinor, calculateMonthlyTotalMinor, getConfiguredEmployeeLimit, getConfiguredUserLimit, getPerUserMonthlyFeeMinor } from './subscription-billing';
+import { calculateBillingTotalMinor, calculateMonthlyTotalMinor, getConfiguredEmployeeLimit, getConfiguredUserLimit, getPerUserMonthlyFeeMinor, getPricingRules } from './subscription-billing';
 import { findLatestPlanChange, parseScheduledDowngrade } from './scheduled-plan-change';
 
 @Injectable()
@@ -33,6 +33,8 @@ export class SubscriptionsService {
       ? organization.settings as Record<string, unknown> : {};
     const billing = settings.billing && typeof settings.billing === 'object' && !Array.isArray(settings.billing)
       ? settings.billing as Record<string, unknown> : {};
+    const subscriptionEntitlements = subscription?.entitlements ?? subscription?.plan.entitlements;
+    const pricingRules = getPricingRules(subscriptionEntitlements);
     const purchasedQuantity = Number.isSafeInteger(billing.billableEmployeesAtPurchase) && (billing.billableEmployeesAtPurchase as number) >= 0
       ? billing.billableEmployeesAtPurchase as number : null;
     const estimatedQuantity = Number.isSafeInteger(billing.employeeCountAtPurchase) && (billing.employeeCountAtPurchase as number) >= 0
@@ -40,9 +42,9 @@ export class SubscriptionsService {
     const quantityReconciliation = {
       estimatedEmployeesAtSignup: estimatedQuantity,
       actualEmployees: employeeCount,
-      minimumBillableEmployees: 10,
+      minimumBillableEmployees: pricingRules.minimumBillableEmployees,
       purchasedBillableEmployees: purchasedQuantity,
-      currentBillableEmployees: Math.max(10, employeeCount),
+      currentBillableEmployees: Math.max(pricingRules.minimumBillableEmployees, employeeCount),
       additionalEmployeesRequiringConfirmation: purchasedQuantity === null ? 0 : Math.max(0, employeeCount - purchasedQuantity),
       removalEffectiveAt: subscription?.endsAt ?? null,
       changeRequiresAdministratorConfirmation: purchasedQuantity !== null && employeeCount > purchasedQuantity,
@@ -55,7 +57,7 @@ export class SubscriptionsService {
       quantityReconciliation,
     };
     const lifecycle = getSubscriptionLifecycle(subscription);
-    const snapshot = subscription.entitlements ?? subscription.plan.entitlements;
+    const snapshot = subscriptionEntitlements;
     const entitlements = snapshot && typeof snapshot === 'object' && !Array.isArray(snapshot)
       ? snapshot as Record<string, unknown>
       : {};
@@ -64,10 +66,10 @@ export class SubscriptionsService {
     const configuredPerUserFee = entitlements.perUserMonthlyFeeMinor;
     const perUserMonthlyFeeMinor = typeof configuredPerUserFee === 'number' && Number.isSafeInteger(configuredPerUserFee) && configuredPerUserFee >= 0 ? configuredPerUserFee : null;
     const flatMonthlyFeeMinor = subscription.price?.billingInterval === 'MONTHLY' ? subscription.price.amountMinor : null;
-    const monthlyTotalMinor = flatMonthlyFeeMinor === null || perUserMonthlyFeeMinor === null ? null : calculateMonthlyTotalMinor(flatMonthlyFeeMinor, perUserMonthlyFeeMinor, employeeCount);
+    const monthlyTotalMinor = flatMonthlyFeeMinor === null || perUserMonthlyFeeMinor === null ? null : calculateMonthlyTotalMinor(flatMonthlyFeeMinor, perUserMonthlyFeeMinor, employeeCount, pricingRules);
     const billingInterval = subscription.price?.billingInterval === 'YEARLY' ? 'YEARLY' : subscription.price?.billingInterval === 'MONTHLY' ? 'MONTHLY' : null;
     const billingTotalMinor = subscription.price && billingInterval && perUserMonthlyFeeMinor !== null
-      ? calculateBillingTotalMinor(subscription.price.amountMinor, perUserMonthlyFeeMinor, employeeCount, billingInterval)
+      ? calculateBillingTotalMinor(subscription.price.amountMinor, perUserMonthlyFeeMinor, employeeCount, billingInterval, pricingRules)
       : null;
     const latestChange = await findLatestPlanChange(this.prisma, orgId, subscription.id);
     const scheduledChange = parseScheduledDowngrade(latestChange);

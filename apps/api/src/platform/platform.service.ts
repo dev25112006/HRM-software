@@ -12,7 +12,7 @@ import { ProvisioningService } from '../provisioning/provisioning.service';
 import { AuthService } from '../auth/auth.service';
 import { PlatformOrganizationsQueryDto } from './dto/platform-organizations-query.dto';
 import { PlatformSubscriptionsQueryDto } from './dto/platform-subscriptions-query.dto';
-import { calculateBillingTotalMinor, calculateMonthlyTotalMinor, getConfiguredEmployeeLimit, getConfiguredUserLimit, getPerUserMonthlyFeeMinor } from './subscription-billing';
+import { calculateBillingTotalMinor, calculateMonthlyTotalMinor, getConfiguredEmployeeLimit, getConfiguredUserLimit, getPerUserMonthlyFeeMinor, getPricingRules } from './subscription-billing';
 
 @Injectable()
 export class PlatformService {
@@ -199,13 +199,14 @@ export class PlatformService {
         const seatLimit = getConfiguredUserLimit(entitlements);
         const employeeLimit = getConfiguredEmployeeLimit(entitlements);
         const perUserMonthlyFeeMinor = getPerUserMonthlyFeeMinor(entitlements);
+        const pricingRules = getPricingRules(entitlements);
         const flatMonthlyFeeMinor = tenantSubscription.price?.amountMinor ?? null;
         const billingInterval = tenantSubscription.price?.billingInterval ?? null;
         const latest = await findLatestPlanChange(tx, organization.id, tenantSubscription.id);
         const billingTotalMinor = flatMonthlyFeeMinor !== null && (billingInterval === 'MONTHLY' || billingInterval === 'YEARLY')
-          ? calculateBillingTotalMinor(flatMonthlyFeeMinor, perUserMonthlyFeeMinor, employeeCount, billingInterval)
+          ? calculateBillingTotalMinor(flatMonthlyFeeMinor, perUserMonthlyFeeMinor, employeeCount, billingInterval, pricingRules)
           : null;
-        return { organization, subscription: { ...tenantSubscription, scheduledChange: parseScheduledDowngrade(latest), usage: { registeredUsers, employeeCount, seatLimit, employeeLimit, availableSeats: seatLimit === null ? null : Math.max(0, seatLimit - registeredUsers), availableEmployees: employeeLimit === null ? null : Math.max(0, employeeLimit - employeeCount), flatMonthlyFeeMinor, perUserMonthlyFeeMinor, billingInterval, billingTotalMinor, monthlyTotalMinor: tenantSubscription.price?.billingInterval === 'MONTHLY' && flatMonthlyFeeMinor !== null ? calculateMonthlyTotalMinor(flatMonthlyFeeMinor, perUserMonthlyFeeMinor, employeeCount) : null } } };
+        return { organization, subscription: { ...tenantSubscription, scheduledChange: parseScheduledDowngrade(latest), usage: { registeredUsers, employeeCount, seatLimit, employeeLimit, availableSeats: seatLimit === null ? null : Math.max(0, seatLimit - registeredUsers), availableEmployees: employeeLimit === null ? null : Math.max(0, employeeLimit - employeeCount), flatMonthlyFeeMinor, perUserMonthlyFeeMinor, billingInterval, billingTotalMinor, monthlyTotalMinor: tenantSubscription.price?.billingInterval === 'MONTHLY' && flatMonthlyFeeMinor !== null ? calculateMonthlyTotalMinor(flatMonthlyFeeMinor, perUserMonthlyFeeMinor, employeeCount, pricingRules) : null } } };
       }));
       return {
         data,

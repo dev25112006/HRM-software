@@ -5,8 +5,9 @@ import Link from 'next/link';
 import { useSearchParams } from 'next/navigation';
 import { BrandLogo } from '@/components/branding/BrandLogo';
 import { formatCurrency } from '@/lib/currency';
+import { calculateSubscriptionPrice } from '@hrm/shared';
 
-type Catalog = { minimumEmployees: number; plans: Array<{ key: string; name: string; purchaseAvailable: boolean; pricing: Array<{ region: string; cycle: string; currency: string; monthlyMinor: number; months: number; tax: { taxableMinor: number | null; taxMinor: number | null; breakdownAvailable: boolean } }> }> };
+type Catalog = { minimumEmployees: number; plans: Array<{ key: string; name: string; purchaseAvailable: boolean; pricing: Array<{ region: string; cycle: string; currency: string; monthlyMinor: number; months: number; tax: { taxableMinor: number | null; taxMinor: number | null; taxRateBasisPoints: number | null; breakdownAvailable: boolean } }> }> };
 const API = (process.env.NEXT_PUBLIC_API_BASE_URL ?? 'http://localhost:4000').replace(/\/$/, '');
 
 export default function CheckoutPage() {
@@ -27,13 +28,14 @@ export default function CheckoutPage() {
   useEffect(() => { fetch(`${API}/api/v1/pricing/approved`).then(async (r) => { if (!r.ok) throw new Error('Approved pricing is unavailable.'); return r.json() as Promise<Catalog>; }).then(setCatalog).catch((e: unknown) => setError(e instanceof Error ? e.message : 'Could not load approved prices.')); }, []);
   const selectedPlan = catalog?.plans.find((p) => p.key === planKey);
   const price = selectedPlan?.pricing.find((p) => p.region === 'IN' && p.cycle === cycle);
-  const quantity = Math.max(catalog?.minimumEmployees ?? 10, employeeCount);
-  const total = price ? price.monthlyMinor * price.months * quantity : 0;
-  const tax = useMemo(() => {
-    if (!price?.tax.breakdownAvailable) return null;
-    const taxable = Math.round(total * 10000 / 11800);
-    return { taxable, gst: total - taxable };
-  }, [price, total]);
+  const pricing = useMemo(() => {
+    if (!price) return null;
+    try { return calculateSubscriptionPrice({ planPriceMinor: 0, perEmployeeMonthlyFeeMinor: price.monthlyMinor, activeEmployees: employeeCount, interval: 'MONTHLY', periodMonths: price.months, minimumBillableEmployees: catalog?.minimumEmployees ?? 10, taxRateBasisPoints: price.tax.taxRateBasisPoints, taxMode: 'INCLUSIVE' }); }
+    catch { return null; }
+  }, [catalog?.minimumEmployees, employeeCount, price]);
+  const quantity = pricing?.billableEmployees ?? Math.max(catalog?.minimumEmployees ?? 10, employeeCount);
+  const total = pricing?.totalMinor ?? 0;
+  const tax = pricing?.taxableMinor != null && pricing.taxMinor != null ? { taxable: pricing.taxableMinor, gst: pricing.taxMinor } : null;
 
   async function submit(event: React.FormEvent) {
     event.preventDefault(); setError(''); setBusy(true);
@@ -76,8 +78,8 @@ export default function CheckoutPage() {
       <label className="grid gap-1 text-sm">Workspace slug<input className="rounded-md border p-2" value={organizationSlug} onChange={(e) => setOrganizationSlug(e.target.value)} required minLength={2} /></label>
       <label className="grid gap-1 text-sm">Owner name<input className="rounded-md border p-2" value={ownerName} onChange={(e) => setOwnerName(e.target.value)} required minLength={2} /></label>
       <label className="grid gap-1 text-sm">Owner email<input className="rounded-md border p-2" type="email" value={ownerEmail} onChange={(e) => setOwnerEmail(e.target.value)} required /></label>
-      <section className="md:col-span-2 rounded-lg border bg-slate-50 p-4"><p className="text-lg font-semibold">{price ? formatCurrency(total / 100, price.currency) : 'This selection is unavailable'} total</p><p className="mt-1 text-sm text-slate-600">{price ? `${formatCurrency(price.monthlyMinor / 100, price.currency)} × ${price.months} months × ${quantity} employees` : ''}</p>{tax && <p className="mt-2 text-xs text-slate-600">Included GST: taxable value {formatCurrency(tax.taxable / 100, price!.currency)} + GST {formatCurrency(tax.gst / 100, price!.currency)}.</p>}</section>
-      <div className="md:col-span-2 flex items-center justify-between gap-4 border-t pt-5"><p className="text-xs text-slate-500">Plan 2 remains unavailable until clearance.</p><button disabled={busy || !price || !selectedPlan?.purchaseAvailable} className="rounded-lg bg-blue-700 px-5 py-3 font-medium text-white disabled:opacity-50">{busy ? 'Preparing secure payment…' : 'Continue to secure payment'}</button></div>
+      <section className="md:col-span-2 rounded-lg border bg-slate-50 p-4"><p className="text-lg font-semibold">{price && pricing ? formatCurrency(total / 100, price.currency) : 'This selection is unavailable'} total</p><p className="mt-1 text-sm text-slate-600">{price && pricing ? `${formatCurrency(price.monthlyMinor / 100, price.currency)} × ${price.months} months × ${quantity} employees` : 'Check the employee count and configured pricing before continuing.'}</p>{tax && <p className="mt-2 text-xs text-slate-600">Included tax: taxable value {formatCurrency(tax.taxable / 100, price!.currency)} + tax {formatCurrency(tax.gst / 100, price!.currency)}.</p>}</section>
+      <div className="md:col-span-2 flex items-center justify-between gap-4 border-t pt-5"><p className="text-xs text-slate-500">Plan 2 remains unavailable until clearance.</p><button disabled={busy || !price || !pricing || !selectedPlan?.purchaseAvailable} className="rounded-lg bg-blue-700 px-5 py-3 font-medium text-white disabled:opacity-50">{busy ? 'Preparing secure payment…' : 'Continue to secure payment'}</button></div>
     </form>}
   </div></main>;
 }

@@ -9,6 +9,12 @@ type EntitlementDraft = {
   employeeLimit: string;
   userLimit: string;
   perUserMonthlyFee: string;
+  minimumBillableEmployees: string;
+  includedEmployees: string;
+  discountBasisPoints: string;
+  creditMinor: string;
+  taxRateBasisPoints: string;
+  taxMode: 'INCLUSIVE' | 'EXCLUSIVE';
   storageLimit: string;
   documentLimit: string;
   attendanceLocationRequired: boolean | null;
@@ -23,7 +29,7 @@ const FEATURE_ENTITLEMENTS = [
   ['aiChatbot', 'AI chatbot'], ['assetManagement', 'Asset management'], ['employeeHelpdesk', 'Employee helpdesk'],
   ['trainingDevelopment', 'Training and development'], ['advancedAnalytics', 'Advanced analytics'],
 ] as const;
-const blankEntitlements: EntitlementDraft = { employeeLimit: '', userLimit: '', perUserMonthlyFee: '', storageLimit: '', documentLimit: '', attendanceLocationRequired: null, features: {}, modules: [] };
+const blankEntitlements: EntitlementDraft = { employeeLimit: '', userLimit: '', perUserMonthlyFee: '', minimumBillableEmployees: '', includedEmployees: '', discountBasisPoints: '', creditMinor: '', taxRateBasisPoints: '', taxMode: 'EXCLUSIVE', storageLimit: '', documentLimit: '', attendanceLocationRequired: null, features: {}, modules: [] };
 const blank: PlanEdit = { name: '', description: '', tierRank: '0', entitlements: blankEntitlements, isActive: false };
 
 function asPlanEdit(plan: P.PlatformPlan): PlanEdit {
@@ -37,6 +43,12 @@ function asPlanEdit(plan: P.PlatformPlan): PlanEdit {
       employeeLimit: values.maxEmployees == null ? String(values.employeeLimit ?? values.maxUsers ?? '') : String(values.maxEmployees),
       userLimit: values.maxUsers == null ? '' : String(values.maxUsers),
       perUserMonthlyFee: values.perUserMonthlyFeeMinor == null ? '' : String(values.perUserMonthlyFeeMinor),
+      minimumBillableEmployees: values.minimumBillableEmployees == null ? '' : String(values.minimumBillableEmployees),
+      includedEmployees: values.includedEmployees == null ? '' : String(values.includedEmployees),
+      discountBasisPoints: values.discountBasisPoints == null ? '' : String(values.discountBasisPoints),
+      creditMinor: values.creditMinor == null ? '' : String(values.creditMinor),
+      taxRateBasisPoints: values.taxRateBasisPoints == null ? '' : String(values.taxRateBasisPoints),
+      taxMode: values.taxMode === 'INCLUSIVE' ? 'INCLUSIVE' : 'EXCLUSIVE',
       storageLimit: values.maxStorageMb == null ? '' : String(values.maxStorageMb),
       documentLimit: values.maxDocumentsPerEmployee == null ? '' : String(values.maxDocumentsPerEmployee),
       attendanceLocationRequired: typeof values.attendanceLocationRequired === 'boolean' ? values.attendanceLocationRequired : null,
@@ -56,6 +68,20 @@ function buildEntitlements(draft: EntitlementDraft) {
     if (!Number.isSafeInteger(fee) || fee < 0) throw new Error('Per-user monthly price must be a non-negative whole number of paise.');
     entitlements.perUserMonthlyFeeMinor = fee;
   }
+  const pricingFields = [
+    ['minimumBillableEmployees', draft.minimumBillableEmployees, 0, 'Minimum billable employees'],
+    ['includedEmployees', draft.includedEmployees, 0, 'Included employees'],
+    ['discountBasisPoints', draft.discountBasisPoints, 10000, 'Discount (basis points)'],
+    ['creditMinor', draft.creditMinor, Number.MAX_SAFE_INTEGER, 'Credit (currency minor units)'],
+    ['taxRateBasisPoints', draft.taxRateBasisPoints, 1000000, 'Tax rate (basis points)'],
+  ] as const;
+  for (const [key, raw, maximum, label] of pricingFields) {
+    if (!raw) continue;
+    const value = Number(raw);
+    if (!Number.isSafeInteger(value) || value < 0 || value > maximum) throw new Error(`${label} must be a non-negative whole number${maximum === Number.MAX_SAFE_INTEGER ? '' : ` no greater than ${maximum}`}.`);
+    entitlements[key] = value;
+  }
+  if (draft.taxRateBasisPoints !== '') entitlements.taxMode = draft.taxMode;
   if (draft.storageLimit !== '') {
     const storage = Number(draft.storageLimit);
     if (!Number.isSafeInteger(storage) || storage < 0) throw new Error('Storage limit must be a non-negative whole number in MB.');
@@ -218,6 +244,12 @@ export default function PlatformPlansPage() {
                   <label className="text-xs text-slate-600">Maximum registered users<input type="number" min="1" step="1" value={edit.entitlements.userLimit} onChange={(event) => updateEntitlements(plan.id, { userLimit: event.target.value })} className="mt-1 w-full rounded border px-3 py-2 text-sm" /></label>
                   <label className="flex items-center gap-2 text-xs text-slate-600"><input type="checkbox" checked={edit.entitlements.attendanceLocationRequired === true} onChange={(event) => updateEntitlements(plan.id, { attendanceLocationRequired: event.target.checked })} />Require location for attendance</label>
                   <label className="text-xs text-slate-600">Per-user monthly fee (paise)<input type="number" min="0" step="1" value={edit.entitlements.perUserMonthlyFee} onChange={(event) => updateEntitlements(plan.id, { perUserMonthlyFee: event.target.value })} className="mt-1 w-full rounded border px-3 py-2 text-sm" /></label>
+                  <label className="text-xs text-slate-600">Minimum billable employees (blank uses existing default)<input type="number" min="0" step="1" value={edit.entitlements.minimumBillableEmployees} onChange={(event) => updateEntitlements(plan.id, { minimumBillableEmployees: event.target.value })} className="mt-1 w-full rounded border px-3 py-2 text-sm" /></label>
+                  <label className="text-xs text-slate-600">Employees included in plan<input type="number" min="0" step="1" value={edit.entitlements.includedEmployees} onChange={(event) => updateEntitlements(plan.id, { includedEmployees: event.target.value })} className="mt-1 w-full rounded border px-3 py-2 text-sm" /></label>
+                  <label className="text-xs text-slate-600">Discount (basis points)<input type="number" min="0" max="10000" step="1" value={edit.entitlements.discountBasisPoints} onChange={(event) => updateEntitlements(plan.id, { discountBasisPoints: event.target.value })} className="mt-1 w-full rounded border px-3 py-2 text-sm" /></label>
+                  <label className="text-xs text-slate-600">Credit (currency minor units)<input type="number" min="0" step="1" value={edit.entitlements.creditMinor} onChange={(event) => updateEntitlements(plan.id, { creditMinor: event.target.value })} className="mt-1 w-full rounded border px-3 py-2 text-sm" /></label>
+                  <label className="text-xs text-slate-600">Tax rate (basis points, blank means unconfigured)<input type="number" min="0" max="1000000" step="1" value={edit.entitlements.taxRateBasisPoints} onChange={(event) => updateEntitlements(plan.id, { taxRateBasisPoints: event.target.value })} className="mt-1 w-full rounded border px-3 py-2 text-sm" /></label>
+                  <label className="text-xs text-slate-600">Tax mode<select value={edit.entitlements.taxMode} onChange={(event) => updateEntitlements(plan.id, { taxMode: event.target.value as 'INCLUSIVE' | 'EXCLUSIVE' })} className="mt-1 w-full rounded border px-3 py-2 text-sm"><option value="EXCLUSIVE">Added to price</option><option value="INCLUSIVE">Included in price</option></select></label>
                   <label className="text-xs text-slate-600">Storage limit (MB, blank means unset)<input type="number" min="0" step="1" value={edit.entitlements.storageLimit} onChange={(event) => updateEntitlements(plan.id, { storageLimit: event.target.value })} className="mt-1 w-full rounded border px-3 py-2 text-sm" /></label>
                   <label className="text-xs text-slate-600">Document limit per employee (blank means unset)<input type="number" min="0" step="1" value={edit.entitlements.documentLimit} onChange={(event) => updateEntitlements(plan.id, { documentLimit: event.target.value })} className="mt-1 w-full rounded border px-3 py-2 text-sm" /></label>
                 </div>

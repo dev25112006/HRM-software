@@ -103,4 +103,13 @@ describe('SubscriptionsService scheduled downgrades', () => {
     expect(result.usage).toMatchObject({ billableUsers: 4, employeeCount: 3, monthlyTotalMinor: 658900, billingTotalMinor: 658900 });
     expect(result.quantityReconciliation).toMatchObject({ actualEmployees: 3, minimumBillableEmployees: 10, currentBillableEmployees: 10 });
   });
+
+  it('uses saved tenant pricing rules for minimums, inclusions, discounts, credits and tax', async () => {
+    prisma.employeeProfile.count.mockResolvedValue(3);
+    current.price.amountMinor = 1000;
+    current.entitlements = { minimumBillableEmployees: 5, includedEmployees: 2, perUserMonthlyFeeMinor: 100, discountBasisPoints: 1000, creditMinor: 20, taxRateBasisPoints: 1000, taxMode: 'EXCLUSIVE' };
+    const result = await service.findCurrent('org-1');
+    expect(result.usage).toMatchObject({ monthlyTotalMinor: 1265, billingTotalMinor: 1265 });
+    expect(result.quantityReconciliation).toMatchObject({ minimumBillableEmployees: 5, currentBillableEmployees: 5 });
+  });
 });

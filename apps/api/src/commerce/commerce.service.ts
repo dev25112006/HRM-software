@@ -9,9 +9,9 @@ import { getSubscriptionLifecycle } from '../auth/subscription-lifecycle';
 import { PayuFields, payuCommandHash, payuRequestHash, payuResponseHash, safelyMatchesPayuHash } from './payu-hash';
 import { calculateApprovedTotal, getApprovedAddOnPrice, getApprovedPrice, isPlan2SalesEnabled, taxInclusiveBreakdown, type PricingCycle, type PricingPlan, type PricingRegion } from './approved-pricing';
 import { assertSellablePlan, validatePlanEntitlements } from '../platform/plan-configuration';
-import { calculateBillingTotalMinor, getBillableEmployeeQuantity, getConfiguredEmployeeLimit, getConfiguredUserLimit, getPerUserMonthlyFeeMinor } from '../platform/subscription-billing';
+import { calculateBillingBreakdownMinor, calculateBillingTotalMinor, getBillableEmployeeQuantity, getConfiguredEmployeeLimit, getConfiguredUserLimit, getPerUserMonthlyFeeMinor, getPricingRules } from '../platform/subscription-billing';
 import { findLatestPlanChange, parseScheduledDowngrade } from '../platform/scheduled-plan-change';
-import { billableEmployeeMembershipWhere } from '../services/plan-entitlement.service';
+import { calculateFixedQuantityCharge } from '@hrm/shared';
 
 type NewOrder = { productSlug: string; planKey: string; interval: 'MONTHLY' | 'YEARLY' | 'ONE_TIME'; currency: string; organizationName: string; organizationSlug: string; ownerName: string; ownerEmail: string };
 type ApprovedOrder = { plan: PricingPlan; billingCountry: string; billingCycle: PricingCycle; employeeCount: number; organizationName: string; organizationSlug: string; ownerName: string; ownerEmail: string };
@@ -38,12 +38,12 @@ function calculateAdditionalUserCharge(perUserMonthlyFeeMinor: number, quantity:
     throw new BadRequestException('ADDITIONAL_USER_PRICE_OR_QUANTITY_INVALID');
   }
   const months = interval === 'YEARLY' ? 12 : 1;
-  const unitAmountMinor = BigInt(perUserMonthlyFeeMinor) * BigInt(months);
-  const amountMinor = unitAmountMinor * BigInt(quantity);
-  if (unitAmountMinor > 2_147_483_647n || amountMinor > 2_147_483_647n) {
+  const unitAmountMinor = calculateFixedQuantityCharge(perUserMonthlyFeeMinor, 1, months);
+  const amountMinor = calculateFixedQuantityCharge(perUserMonthlyFeeMinor, quantity, months);
+  if (unitAmountMinor > 2_147_483_647 || amountMinor > 2_147_483_647) {
     throw new BadRequestException('ADDITIONAL_USER_AMOUNT_EXCEEDS_SUPPORTED_RANGE');
   }
-  return { unitAmountMinor: Number(unitAmountMinor), amountMinor: Number(amountMinor) };
+  return { unitAmountMinor, amountMinor };
 }
 
 function addBillingInterval(start: Date, interval: BillingInterval): Date {
@@ -236,7 +236,7 @@ export class CommerceService implements OnModuleInit, OnModuleDestroy {
         try {
           const price = getApprovedPrice(plan, region, cycle);
           const total = calculateApprovedTotal(plan, region, cycle, 10);
-          return [{ ...price, amountForMinimumEmployeesMinor: total.amountMinor, minimumEmployees: total.employees, tax: taxInclusiveBreakdown(price.monthlyMinor, region === 'IN' ? 1800 : null), addOn: getApprovedAddOnPrice(plan, region, cycle) }];
+          return [{ ...price, amountForMinimumEmployeesMinor: total.amountMinor, minimumEmployees: total.employees, tax: taxInclusiveBreakdown(total.amountMinor, region === 'IN' ? 1800 : null), addOn: getApprovedAddOnPrice(plan, region, cycle) }];
         } catch { return []; }
       })) })),
     };
@@ -449,13 +449,14 @@ export class CommerceService implements OnModuleInit, OnModuleDestroy {
       throw new BadRequestException('PURCHASED_USER_CAPACITY_EXCEEDS_SUPPORTED_RANGE');
     }
     if (userLimit !== null && billableUsers > userLimit) throw new BadRequestException(`This workspace has ${billableUsers} registered users, above the ${userLimit}-seat limit. Remove memberships or select a plan with enough seats before checkout.`);
-    const employeeCount = await this.prisma.organizationMembership.count({ where: billableEmployeeMembershipWhere(organizationId) });
     const activeEmployeeCount = await this.prisma.employeeProfile.count({ where: { organizationId, deletedAt: null, employmentStatus: { notIn: ['TERMINATED', 'RESIGNED', 'RETIRED', 'INACTIVE'] } } });
-    const billableEmployeeQuantity = getBillableEmployeeQuantity(activeEmployeeCount);
+    const pricingRules = getPricingRules(plan.entitlements);
+    const billableEmployeeQuantity = getBillableEmployeeQuantity(activeEmployeeCount, pricingRules.minimumBillableEmployees);
     const employeeLimit = getConfiguredEmployeeLimit(plan.entitlements);
-    if (employeeLimit !== null && employeeCount > employeeLimit) throw new BadRequestException(`This workspace has ${employeeCount} employees, above the ${employeeLimit}-employee limit. Remove or deactivate employee records before checkout.`);
+    if (employeeLimit !== null && activeEmployeeCount > employeeLimit) throw new BadRequestException(`This workspace has ${activeEmployeeCount} employees, above the ${employeeLimit}-employee limit. Remove or deactivate employee records before checkout.`);
     const perUserMonthlyFeeMinor = getPerUserMonthlyFeeMinor(plan.entitlements);
-    const amountMinor = calculateBillingTotalMinor(price.amountMinor, perUserMonthlyFeeMinor, activeEmployeeCount, price.billingInterval);
+    const priceBreakdown = calculateBillingBreakdownMinor(price.amountMinor, perUserMonthlyFeeMinor, activeEmployeeCount, price.billingInterval, pricingRules);
+    const amountMinor = priceBreakdown.totalMinor;
 
     const lifecycle = current ? getSubscriptionLifecycle(current) : null;
     const latestChange = current ? await findLatestPlanChange(this.prisma, organizationId, current.id) : null;
@@ -474,7 +475,7 @@ export class CommerceService implements OnModuleInit, OnModuleDestroy {
       const renewable = Boolean(current && lifecycle && ['ACTIVE', 'PAST_DUE'].includes(lifecycle.effectiveStatus) && (current.planId === plan.id || isScheduledTarget) && current.endsAt);
       if (!renewable) throw new ConflictException('RENEWAL_REQUIRES_THE_CURRENT_PLAN_AND_AN_EXPIRING_OR_OVERDUE_SUBSCRIPTION');
       if (isScheduledTarget && scheduledDowngrade!.seatLimit !== null && billableUsers > scheduledDowngrade!.seatLimit) throw new BadRequestException(`This workspace has ${billableUsers} registered users, above the ${scheduledDowngrade!.targetPlanName} limit of ${scheduledDowngrade!.seatLimit}. Remove memberships before renewal. No users will be deleted automatically.`);
-      if (isScheduledTarget && scheduledDowngrade!.employeeLimit !== null && employeeCount > scheduledDowngrade!.employeeLimit) throw new BadRequestException(`This workspace has ${employeeCount} employees, above the ${scheduledDowngrade!.targetPlanName} limit of ${scheduledDowngrade!.employeeLimit}. Reduce employee records before renewal.`);
+      if (isScheduledTarget && scheduledDowngrade!.employeeLimit !== null && activeEmployeeCount > scheduledDowngrade!.employeeLimit) throw new BadRequestException(`This workspace has ${activeEmployeeCount} employees, above the ${scheduledDowngrade!.targetPlanName} limit of ${scheduledDowngrade!.employeeLimit}. Reduce employee records before renewal.`);
       if (!isScheduledTarget && current?.price?.billingInterval !== price.billingInterval) throw new BadRequestException('RENEWAL_REQUIRES_THE_CURRENT_BILLING_INTERVAL');
     } else if (input.action === 'SWITCH_CYCLE') {
       if (!current || !lifecycle || lifecycle.effectiveStatus !== 'ACTIVE' || current.status !== SubscriptionStatus.ACTIVE) {
@@ -513,7 +514,8 @@ export class CommerceService implements OnModuleInit, OnModuleDestroy {
       organizationId, subscriptionId: current?.id ?? null, currentPlanId: current?.planId ?? null, currentPriceId: current?.priceId ?? null,
       planId: plan.id, planKey: plan.key, planName: plan.name, priceId: price.id,
       amountMinor, catalogAmountMinor: price.amountMinor, currentCycleAmountMinor: current?.price?.amountMinor ?? null,
-      pricingFormulaVersion: 2, billableUsers, activeEmployeeCount, billableEmployees: billableEmployeeQuantity, employeeLimit, perUserMonthlyFeeMinor,
+      pricingFormulaVersion: 3, billableUsers, activeEmployeeCount, billableEmployees: billableEmployeeQuantity, employeeLimit, perUserMonthlyFeeMinor,
+      pricingBreakdown: priceBreakdown,
       currency: price.currency, billingInterval: price.billingInterval,
       scheduledChangeEventId: input.action === 'RENEW' && scheduledDowngrade?.targetPlanId === plan.id ? scheduledDowngrade.eventId : null,
       entitlements: (() => {
@@ -964,10 +966,11 @@ export class CommerceService implements OnModuleInit, OnModuleDestroy {
       purpose?: string; action?: SubscriptionCheckoutAction; organizationId?: string; subscriptionId?: string | null;
       scheduledChangeEventId?: string | null;
       currentPlanId?: string | null; currentPriceId?: string | null; planId?: string; priceId?: string;
-      pricingFormulaVersion?: number; amountMinor?: number; catalogAmountMinor?: number; currentCycleAmountMinor?: number | null; billableUsers?: number; billableEmployees?: number; employeeLimit?: number | null; perUserMonthlyFeeMinor?: number;
+      pricingFormulaVersion?: number; amountMinor?: number; catalogAmountMinor?: number; currentCycleAmountMinor?: number | null; billableUsers?: number; billableEmployees?: number; employeeLimit?: number | null; perUserMonthlyFeeMinor?: number; pricingBreakdown?: unknown;
       currency?: string; billingInterval?: BillingInterval; entitlements?: Prisma.InputJsonValue; initiatedByUserId?: string;
     };
-    const billingQuantity = snapshot.pricingFormulaVersion === 2 ? snapshot.billableEmployees : snapshot.billableUsers;
+    const usesEmployeeBillingFormula = (snapshot.pricingFormulaVersion ?? 0) >= 2;
+    const billingQuantity = usesEmployeeBillingFormula ? snapshot.billableEmployees : snapshot.billableUsers;
     if (snapshot.purpose !== 'ORGANIZATION_SUBSCRIPTION' || !order.organizationId || order.organizationId !== snapshot.organizationId ||
       !snapshot.planId || !snapshot.priceId || !snapshot.action || !snapshot.billingInterval ||
       order.planId !== snapshot.planId || order.priceId !== snapshot.priceId || order.amountMinor !== snapshot.amountMinor ||
@@ -976,16 +979,18 @@ export class CommerceService implements OnModuleInit, OnModuleDestroy {
     }
     const catalogPrice = await tx.planPrice.findUnique({ where: { id: snapshot.priceId } });
     const targetPlanRecord = await tx.subscriptionPlan.findUnique({ where: { id: snapshot.planId } });
+    const snapshotPricingRules = getPricingRules(snapshot.entitlements);
     if (targetPlanRecord?.key?.toLowerCase() === 'enterprise' && !isPlan2SalesEnabled()) throw new ConflictException('PLAN_2_SALES_PENDING_OWNER_CLEARANCE');
     if (!catalogPrice || catalogPrice.planId !== snapshot.planId || catalogPrice.amountMinor !== snapshot.catalogAmountMinor ||
       catalogPrice.currency !== snapshot.currency || catalogPrice.billingInterval !== snapshot.billingInterval ||
       !targetPlanRecord || getPerUserMonthlyFeeMinor(targetPlanRecord.entitlements) !== snapshot.perUserMonthlyFeeMinor ||
-      !Number.isSafeInteger(billingQuantity) || billingQuantity! < (snapshot.pricingFormulaVersion === 2 ? 10 : 0) ||
+      JSON.stringify(getPricingRules(targetPlanRecord.entitlements)) !== JSON.stringify(snapshotPricingRules) ||
+      !Number.isSafeInteger(billingQuantity) || billingQuantity! < (usesEmployeeBillingFormula ? snapshotPricingRules.minimumBillableEmployees : 0) ||
       !['MONTHLY', 'YEARLY'].includes(snapshot.billingInterval) ||
-      calculateBillingTotalMinor(catalogPrice.amountMinor, snapshot.perUserMonthlyFeeMinor ?? 0, billingQuantity ?? 0, snapshot.billingInterval as 'MONTHLY' | 'YEARLY') !== snapshot.amountMinor) {
+      calculateBillingTotalMinor(catalogPrice.amountMinor, snapshot.perUserMonthlyFeeMinor ?? 0, billingQuantity ?? 0, snapshot.billingInterval as 'MONTHLY' | 'YEARLY', snapshotPricingRules) !== snapshot.amountMinor) {
       throw new ConflictException('SUBSCRIPTION_ORDER_CATALOG_MISMATCH');
     }
-    const employeeCount = await tx.organizationMembership.count({ where: billableEmployeeMembershipWhere(order.organizationId) });
+    const employeeCount = await tx.employeeProfile.count({ where: { organizationId: order.organizationId, deletedAt: null, employmentStatus: { notIn: ['TERMINATED', 'RESIGNED', 'RETIRED', 'INACTIVE'] } } });
     const employeeLimit = getConfiguredEmployeeLimit(snapshot.entitlements);
     if (employeeLimit !== null && employeeCount > employeeLimit) throw new ConflictException('SUBSCRIPTION_EMPLOYEE_LIMIT_EXCEEDED');
     const current = await tx.tenantSubscription.findUnique({ where: { organizationId: order.organizationId }, include: { plan: true, price: true } });
@@ -1012,7 +1017,7 @@ export class CommerceService implements OnModuleInit, OnModuleDestroy {
       endsAt = addBillingInterval(startsAt, snapshot.billingInterval);
     } else if (snapshot.action === 'UPGRADE') {
       if (!current || current.planId !== snapshot.currentPlanId || current.priceId !== snapshot.currentPriceId ||
-        !current.price || snapshot.amountMinor !== calculateBillingTotalMinor(snapshot.catalogAmountMinor!, snapshot.perUserMonthlyFeeMinor ?? 0, billingQuantity ?? 0, snapshot.billingInterval as 'MONTHLY' | 'YEARLY')) {
+        !current.price || snapshot.amountMinor !== calculateBillingTotalMinor(snapshot.catalogAmountMinor!, snapshot.perUserMonthlyFeeMinor ?? 0, billingQuantity ?? 0, snapshot.billingInterval as 'MONTHLY' | 'YEARLY', snapshotPricingRules)) {
         throw new ConflictException('SUBSCRIPTION_UPGRADE_TARGET_CHANGED');
       }
       const targetPlan = await tx.subscriptionPlan.findUnique({ where: { id: snapshot.planId } });
@@ -1020,7 +1025,7 @@ export class CommerceService implements OnModuleInit, OnModuleDestroy {
       startsAt = current.startsAt;
       endsAt = current.endsAt;
     } else if (snapshot.action === 'SWITCH_CYCLE') {
-      if (!current || current.planId !== snapshot.currentPlanId || current.priceId !== snapshot.currentPriceId || current.planId !== snapshot.planId || !current.price || current.price.billingInterval === snapshot.billingInterval || current.price.currency !== snapshot.currency || snapshot.amountMinor !== calculateBillingTotalMinor(snapshot.catalogAmountMinor!, snapshot.perUserMonthlyFeeMinor ?? 0, billingQuantity ?? 0, snapshot.billingInterval as 'MONTHLY' | 'YEARLY')) {
+      if (!current || current.planId !== snapshot.currentPlanId || current.priceId !== snapshot.currentPriceId || current.planId !== snapshot.planId || !current.price || current.price.billingInterval === snapshot.billingInterval || current.price.currency !== snapshot.currency || snapshot.amountMinor !== calculateBillingTotalMinor(snapshot.catalogAmountMinor!, snapshot.perUserMonthlyFeeMinor ?? 0, billingQuantity ?? 0, snapshot.billingInterval as 'MONTHLY' | 'YEARLY', snapshotPricingRules)) {
         throw new ConflictException('SUBSCRIPTION_BILLING_CYCLE_TARGET_CHANGED');
       }
       startsAt = now;
