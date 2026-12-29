@@ -18,13 +18,13 @@ outside database or storage service is needed.
 Log in as a user with `sudo`, then:
 
 ```bash
-git clone --branch <branch> https://github.com/dev25112006/HRM-software.git /tmp/hrm-install
-sudo HRM_DOMAIN=hrm.example.com HRM_CERT_EMAIL=you@example.com HRM_BRANCH=<branch> \
+git clone https://github.com/dev25112006/HRM-software.git /tmp/hrm-install
+sudo HRM_DOMAIN=hrm.example.com HRM_CERT_EMAIL=you@example.com \
   bash /tmp/hrm-install/deploy/vps/install.sh
 ```
 
-Use the branch that contains this folder. The other options are listed at the
-top of `install.sh`. Running it again is safe: it keeps the secrets, data and
+The server follows the `main` branch. The other options are listed at the top of
+`install.sh`. Running it again is safe: it keeps the secrets, data and
 nginx site. If the DNS record is not ready, the app is still installed; run the
 same command again later to get the HTTPS certificate. Sign-in only works over HTTPS.
 
