@@ -8,6 +8,7 @@ import {
 } from 'react';
 
 import type { ReactNode } from 'react';
+import dynamic from 'next/dynamic';
 import { usePathname, useRouter } from 'next/navigation';
 
 import { Sidebar } from './Sidebar';
@@ -16,22 +17,35 @@ import { Breadcrumbs } from './Breadcrumbs';
 
 import {
   fetchMe,
+  getCachedAuthUser,
   logout as apiLogout,
   AuthError,
 } from '@/lib/auth';
 
 import type { AuthUser } from '@/lib/auth';
-import { DashboardSubscriptionBar } from '@/components/dashboard/DashboardSubscriptionBar';
 import { apiFetch } from '@/lib/http';
-import { EnterpriseEmployeeChatbot } from '@/components/employee/EnterpriseEmployeeChatbot';
+import { Skeleton } from '@/components/ui/Skeleton';
 import {
   hasAccessibleEnterpriseEngagement,
   hasVerifiedEnterpriseLifecycleEntitlement,
 } from '@/lib/employee-lifecycle-access';
 import { EngagementAccessProvider } from '@/lib/engagement-access-context';
 import { DashboardFooter } from './DashboardFooter';
+import { canOpenApplicationRoute } from '@/lib/route-access';
 
 export type { AuthUser };
+
+// These optional tools are not needed to render the shared HRM shell. Keeping
+// them in deferred chunks reduces JavaScript downloaded on every authenticated
+// route, especially for users without AI reporting enabled.
+const DashboardSubscriptionBar = dynamic(
+  () => import('@/components/dashboard/DashboardSubscriptionBar').then((module) => module.DashboardSubscriptionBar),
+  { ssr: false, loading: () => null },
+);
+const EnterpriseEmployeeChatbot = dynamic(
+  () => import('@/components/employee/EnterpriseEmployeeChatbot').then((module) => module.EnterpriseEmployeeChatbot),
+  { ssr: false, loading: () => null },
+);
 
 /**
  * Public routes must not display the authenticated HRM shell.
@@ -40,6 +54,7 @@ function isPublicRoute(pathname: string): boolean {
   const publicRoutes = [
     '/',
     '/login',
+    '/auth/logout',
     '/register',
     '/verify-email',
     '/forgot-password',
@@ -83,13 +98,13 @@ export function AppShell({
 
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
-  const [user, setUser] = useState<AuthUser | null>(null);
+  const [user, setUser] = useState<AuthUser | null>(() => getCachedAuthUser());
   useEffect(() => {
     const updatePhoto = (event: Event) => { const photo = (event as CustomEvent<string | null>).detail; setUser((current) => current ? { ...current, avatarUrl: photo } : current); };
     window.addEventListener('profile-photo-updated', updatePhoto);
     return () => window.removeEventListener('profile-photo-updated', updatePhoto);
   }, []);
-  const [authLoading, setAuthLoading] = useState(true);
+  const [authLoading, setAuthLoading] = useState(() => getCachedAuthUser() === null);
   const [lifecycleEntitlement, setLifecycleEntitlement] = useState<'checking' | 'allowed' | 'denied'>('checking');
   const [lifecycleEntitlementError, setLifecycleEntitlementError] = useState('');
   const [engagementEntitlement, setEngagementEntitlement] = useState<'checking' | 'allowed' | 'denied'>('checking');
@@ -103,6 +118,7 @@ export function AppShell({
 
   const isPlatformRoute = pathname.startsWith('/platform');
   const isPublic = isPublicRoute(pathname);
+  const subscriptionPage = pathname.startsWith('/subscription');
   const requiredPermissions = (() => {
     if (pathname.startsWith('/lifecycle/templates')) return ['lifecycle.templates.manage'];
     if (pathname.startsWith('/lifecycle')) {
@@ -170,7 +186,8 @@ export function AppShell({
     engagementRoute &&
     (user.role === 'platform_admin' || !user.organization),
   );
-  const routeIsDenied = routeDenied || lifecyclePermissionDenied || lifecyclePlanDenied || engagementPlanDenied || engagementRoleDenied;
+  const applicationRouteDenied = Boolean(user && !canOpenApplicationRoute(pathname, user.role, user.permissions));
+  const routeIsDenied = routeDenied || applicationRouteDenied || lifecyclePermissionDenied || lifecyclePlanDenied || engagementPlanDenied || engagementRoleDenied;
 
   useEffect(() => {
     if (!user?.organization?.id || user.role === 'platform_admin') {
@@ -263,14 +280,17 @@ export function AppShell({
 
   // Logout.
   const handleLogout = useCallback(() => {
+    // Remove protected content from the render tree before the network logout
+    // begins. The auth module also clears permission and response caches.
+    setAuthLoading(true);
     void (async () => {
+      setUser(null);
       try {
         await apiLogout();
       } catch {
         // Clear local state even if the API request fails.
       }
 
-      setUser(null);
       router.replace('/login');
     })();
   }, [router]);
@@ -287,7 +307,13 @@ export function AppShell({
         return;
       }
 
-      setAuthLoading(true);
+      const cachedUser = getCachedAuthUser();
+      if (cachedUser) {
+        setUser(cachedUser);
+        setAuthLoading(false);
+      } else {
+        setAuthLoading(true);
+      }
 
       try {
         const me = await fetchMe();
@@ -296,7 +322,6 @@ export function AppShell({
 
         setUser(me);
         window.dispatchEvent(new CustomEvent('auth-user-locale', { detail: me.locale ?? 'en' }));
-
       } catch (error) {
         if (cancelled) return;
 
@@ -333,7 +358,7 @@ export function AppShell({
 
   // The API guard is authoritative; this redirect keeps restricted tenants in the accessible billing flow.
   useEffect(() => {
-    if (!user || !['org_admin', 'hr_manager'].includes(user.role ?? '') || pathname.startsWith('/subscription')) return;
+    if (!user || !['org_admin', 'hr_manager'].includes(user.role ?? '') || subscriptionPage) return;
     let cancelled = false;
     void (async () => {
       try {
@@ -344,7 +369,7 @@ export function AppShell({
       } catch { /* Subscription API failures remain visible through the normal guarded API behavior. */ }
     })();
     return () => { cancelled = true; };
-  }, [user, pathname, router]);
+  }, [user, subscriptionPage, router]);
 
   // Public and platform routes use their own page layouts.
   if (isPublic || isPlatformRoute) {
@@ -368,6 +393,7 @@ export function AppShell({
           setSidebarCollapsed((value) => !value)
         }
         user={user}
+        loading={authLoading || !user}
         lifecycleEnabled={lifecycleEntitlement === 'allowed'}
         engagementEnabled={engagementEntitlement === 'allowed'}
         onLogout={handleLogout}
@@ -379,6 +405,7 @@ export function AppShell({
             setSidebarOpen((value) => !value)
           }
           user={user}
+          authLoading={authLoading}
           onLogout={handleLogout}
           lifecycleEnabled={lifecycleEntitlement === 'allowed'}
           engagementEnabled={engagementEntitlement === 'allowed'}
@@ -392,8 +419,15 @@ export function AppShell({
 
         <main className="min-w-0 flex-1 px-4 py-6 sm:px-5 lg:px-6">
           {authLoading && !user ? (
-            <div className="w-full min-w-0 text-sm text-muted-foreground">
-              Checking session...
+            <div aria-busy="true" aria-label="Application content" className="w-full min-w-0 space-y-5">
+              <div className="flex items-center justify-between gap-4">
+                <Skeleton className="h-8 w-52" />
+                <Skeleton className="h-9 w-28" />
+              </div>
+              <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+                {Array.from({ length: 4 }, (_, index) => <Skeleton key={index} className="h-28 rounded-xl" />)}
+              </div>
+              <Skeleton className="h-72 rounded-xl" />
             </div>
           ) : (
             <div className="w-full min-w-0">
@@ -412,7 +446,9 @@ export function AppShell({
                         : lifecyclePlanDenied
                           ? lifecycleEntitlementError || 'Onboarding & Offboarding requires an active Enterprise subscription with the employee-management entitlement.'
                           : planDenied
-                            ? 'This feature is not included in your current plan. Upgrade to Enterprise to unlock it.'
+                            ? pathname.startsWith('/payroll') && user?.subscriptionPlanKey?.toLowerCase() === 'enterprise'
+                              ? 'Payroll access is awaiting global Plan 2 availability. Contact your platform administrator; reloading will not change this status.'
+                              : 'This feature is not included in your current plan. Upgrade to Enterprise to unlock it.'
                             : 'Your organization role does not have permission to open this module.'}
                   </p>
                   {(planDenied || engagementPlanDenied) && user && (user.role === 'org_admin' || user.permissions.includes('subscriptions.billing.manage')) && <button type="button" onClick={() => router.push('/subscription')} className="mt-4 rounded-lg bg-blue-700 px-4 py-2 text-sm font-semibold text-white">View subscription</button>}

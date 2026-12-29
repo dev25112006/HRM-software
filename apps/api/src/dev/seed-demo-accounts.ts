@@ -49,7 +49,6 @@ const TENANT_ROLE_PERMISSIONS = {
     'payroll.calculate',
     'payroll.review',
     'vendors.view',
-    'vendors.manage',
     'documents.self',
     'documents.view',
     'documents.upload',

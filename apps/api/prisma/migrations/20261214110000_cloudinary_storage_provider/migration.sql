@@ -1,20 +1,13 @@
-BEGIN;
-
+-- Keep the column change in a single statement. Concurrent index builds are
+-- placed in the following one-statement migrations so PostgreSQL does not
+-- treat this file as a multi-statement implicit transaction.
 ALTER TABLE "StoredFile"
-  ADD COLUMN "assetId" TEXT,
-  ADD COLUMN "resourceType" TEXT,
-  ADD COLUMN "deliveryType" TEXT,
-  ADD COLUMN "format" TEXT,
-  ADD COLUMN "cloudinaryMigrationStatus" TEXT NOT NULL DEFAULT 'NOT_STARTED',
-  ADD COLUMN "cloudinaryMigratedAt" TIMESTAMPTZ,
-  ADD COLUMN "cloudinaryMigrationError" TEXT,
-  ADD COLUMN "migrationSourceProvider" TEXT,
-  ADD COLUMN "migrationSourceObjectKey" TEXT;
-
-CREATE UNIQUE INDEX "StoredFile_assetId_key" ON "StoredFile"("assetId");
-CREATE INDEX "StoredFile_provider_cloudinaryMigrationStatus_createdAt_idx"
-  ON "StoredFile"("provider", "cloudinaryMigrationStatus", "createdAt");
-CREATE INDEX "StoredFile_organizationId_category_createdAt_idx"
-  ON "StoredFile"("organizationId", "category", "createdAt");
-
-COMMIT;
+  ADD COLUMN IF NOT EXISTS "assetId" TEXT,
+  ADD COLUMN IF NOT EXISTS "resourceType" TEXT,
+  ADD COLUMN IF NOT EXISTS "deliveryType" TEXT,
+  ADD COLUMN IF NOT EXISTS "format" TEXT,
+  ADD COLUMN IF NOT EXISTS "cloudinaryMigrationStatus" TEXT NOT NULL DEFAULT 'NOT_STARTED',
+  ADD COLUMN IF NOT EXISTS "cloudinaryMigratedAt" TIMESTAMPTZ,
+  ADD COLUMN IF NOT EXISTS "cloudinaryMigrationError" TEXT,
+  ADD COLUMN IF NOT EXISTS "migrationSourceProvider" TEXT,
+  ADD COLUMN IF NOT EXISTS "migrationSourceObjectKey" TEXT;

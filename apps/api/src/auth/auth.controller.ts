@@ -129,7 +129,7 @@ export class AuthController {
     this.attempts.delete(key);
   }
 
-  private setCookies(res: Response, accessToken: string, refreshToken: string, rememberMe = true) {
+  private setCookies(res: Response, accessToken: string, refreshToken: string, rememberMe = false) {
     // Production startup requires an explicit policy. Lax is appropriate for
     // the documented same-site app/API custom-domain topology; cross-site
     // cookies require None + Secure and may still be blocked by browser policy.
@@ -186,14 +186,21 @@ export class AuthController {
         userAgent: req.headers['user-agent'],
         previousAccessTokens: this.cookieValues(req, 'access_token'),
         previousRefreshTokens: this.cookieValues(req, 'refresh_token'),
+        rememberMe: dto.rememberMe ?? false,
       });
     } catch (error) {
-      if (error instanceof UnauthorizedException) this.recordFailedAttempt(key);
+      if (error instanceof UnauthorizedException) {
+        this.recordFailedAttempt(key);
+        await this.auth.recordFailedLoginAttempt({ ipAddress: ip, userAgent: req.headers['user-agent'] });
+      }
       throw error;
     }
     this.clearFailedAttempts(key);
+    if ('challengeToken' in result) {
+      return { mfaRequired: true, challengeToken: result.challengeToken };
+    }
     this.clearAuthCookies(res, req);
-    this.setCookies(res, result.accessToken, result.refreshToken, dto.rememberMe ?? true);
+    this.setCookies(res, result.accessToken, result.refreshToken, dto.rememberMe ?? false);
     return {
       user: result.user,
       organization: result.organization,

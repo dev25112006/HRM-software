@@ -1,17 +1,19 @@
 import { deflateRawSync, inflateRawSync } from 'node:zlib';
 import { BadRequestException } from '@nestjs/common';
 
+export type TableCell = string | number | boolean | null;
 export type Table = { headers: string[]; rows: string[][] };
+export type SpreadsheetTable = { headers: string[]; rows: TableCell[][] };
 const MAX_EXPANDED_BYTES = 16 * 1024 * 1024;
 
 export function csvCell(value: unknown): string {
   const text = value instanceof Date ? value.toISOString() : String(value ?? '');
-  const safe = /^[\s]*[=+\-@]/.test(text) ? `'${text}` : text;
+  const safe = !(typeof value === 'number' && Number.isFinite(value)) && /^[\s]*[=+\-@]/.test(text) ? `'${text}` : text;
   return `"${safe.replace(/"/g, '""')}"`;
 }
 
-export function renderCsv(table: Table): Buffer {
-  return Buffer.from([table.headers, ...table.rows].map((row) => row.map(csvCell).join(',')).join('\r\n'), 'utf8');
+export function renderCsv(table: SpreadsheetTable): Buffer {
+  return Buffer.from(`\uFEFF${[table.headers, ...table.rows].map((row) => row.map(csvCell).join(',')).join('\r\n')}`, 'utf8');
 }
 
 function xml(value: unknown): string {
@@ -45,8 +47,20 @@ function makeZip(files: Array<[string, string]>): Buffer {
   return Buffer.concat([...local, centralBytes, end]);
 }
 
-export function renderXlsx(table: Table, sheetName = 'Report'): Buffer {
-  const rows = [table.headers, ...table.rows].map((row, r) => `<row r="${r + 1}">${row.map((cell, c) => `<c r="${columnName(c)}${r + 1}" t="inlineStr"${r === 0 ? ' s="1"' : ''}><is><t xml:space="preserve">${xml(cell)}</t></is></c>`).join('')}</row>`).join('');
+export function renderXlsx(table: SpreadsheetTable, sheetName = 'Report'): Buffer {
+  const allRows = [table.headers, ...table.rows];
+  const widths = table.headers.map((header, column) => {
+    const longest = allRows.reduce((maximum, row) => Math.max(maximum, String(row[column] ?? '').length), header.length);
+    return Math.min(60, Math.max(12, longest + 2));
+  });
+  const columns = `<cols>${widths.map((width, index) => `<col min="${index + 1}" max="${index + 1}" width="${width}" customWidth="1"/>`).join('')}</cols>`;
+  const rows = allRows.map((row, r) => `<row r="${r + 1}">${row.map((cell, c) => {
+    const reference = `${columnName(c)}${r + 1}`;
+    const style = r === 0 ? ' s="1"' : '';
+    if (typeof cell === 'number' && Number.isFinite(cell)) return `<c r="${reference}"${style}><v>${cell}</v></c>`;
+    if (typeof cell === 'boolean') return `<c r="${reference}" t="b"${style}><v>${cell ? 1 : 0}</v></c>`;
+    return `<c r="${reference}" t="inlineStr"${style}><is><t xml:space="preserve">${xml(cell)}</t></is></c>`;
+  }).join('')}</row>`).join('');
   const safeSheet = xml(sheetName.slice(0, 31).replace(/[\\/?*\[\]:]/g, ' '));
   return makeZip([
     ['[Content_Types].xml', '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/></Types>'],
@@ -54,7 +68,7 @@ export function renderXlsx(table: Table, sheetName = 'Report'): Buffer {
     ['xl/workbook.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="${safeSheet}" sheetId="1" r:id="rId1"/></sheets></workbook>`],
     ['xl/_rels/workbook.xml.rels', '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>'],
     ['xl/styles.xml', '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><fonts count="2"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><name val="Calibri"/></font></fonts><fills count="1"><fill><patternFill patternType="none"/></fill></fills><borders count="1"><border/></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="2"><xf xfId="0"/><xf xfId="0" fontId="1" applyFont="1"/></cellXfs></styleSheet>'],
-    ['xl/worksheets/sheet1.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>${rows}</sheetData></worksheet>`],
+    ['xl/worksheets/sheet1.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">${columns}<sheetData>${rows}</sheetData></worksheet>`],
   ]);
 }
 
@@ -130,17 +144,18 @@ export function parseXlsx(buffer: Buffer): Table {
       const type = /\bt="([^"]+)"/.exec(cell[1]!)?.[1];
       const raw = /<v>([\s\S]*?)<\/v>/.exec(cell[2]!)?.[1];
       const inline = [...cell[2]!.matchAll(/<t(?:\s[^>]*)?>([\s\S]*?)<\/t>/g)].map((part) => unxml(part[1]!)).join('');
-      cells[index] = type === 's' ? shared[Number(raw)] ?? '' : type === 'inlineStr' ? inline : unxml(raw ?? '');
+      cells[index] = type === 's' ? shared[Number(raw)] ?? '' : type === 'inlineStr' ? inline : type === 'b' ? (raw === '1' ? 'TRUE' : 'FALSE') : unxml(raw ?? '');
     }
     return cells;
   }).filter((row) => row.some((cell) => cell));
-  if (rows.length < 2) throw new BadRequestException('XLSX must include a header and at least one data row');
+  if (rows.length < 1) throw new BadRequestException('XLSX must include a header row');
   const headers = rows[0]!.map((value) => value.trim());
   if (headers.some((value) => !value) || new Set(headers).size !== headers.length) throw new BadRequestException('XLSX headers must be non-empty and unique');
   return { headers, rows: rows.slice(1).map((row) => headers.map((_, i) => row[i] ?? '')) };
 }
 
 export function parseCsv(input: string): Table {
+  input = input.replace(/^\uFEFF/, '');
   const rows: string[][] = []; let row: string[] = [], field = '', quoted = false;
   for (let i = 0; i < input.length; i += 1) {
     const char = input[i]!;
@@ -152,7 +167,7 @@ export function parseCsv(input: string): Table {
   }
   if (quoted) throw new BadRequestException('CSV contains an unterminated quoted field');
   row.push(field.trim()); if (row.some(Boolean)) rows.push(row);
-  if (rows.length < 2) throw new BadRequestException('CSV must include a header and at least one data row');
+  if (rows.length < 1) throw new BadRequestException('CSV must include a header row');
   const headers = rows[0]!.map((value) => value.replace(/^\uFEFF/, '').trim());
   if (headers.some((value) => !value) || new Set(headers).size !== headers.length) throw new BadRequestException('CSV headers must be non-empty and unique');
   return { headers, rows: rows.slice(1).map((cells, index) => { if (cells.length !== headers.length) throw new BadRequestException(`Row ${index + 2} has ${cells.length} columns; expected ${headers.length}`); return cells; }) };

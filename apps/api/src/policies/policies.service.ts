@@ -3,6 +3,7 @@ import {
   ConflictException,
   ForbiddenException,
   Injectable,
+  Logger,
   NotFoundException,
   OnModuleDestroy,
   OnModuleInit,
@@ -86,7 +87,10 @@ const DEFAULT_CATEGORIES = [
 
 @Injectable()
 export class PoliciesService implements OnModuleInit, OnModuleDestroy {
+  private readonly logger = new Logger(PoliciesService.name);
   private reminderTimer?: NodeJS.Timeout;
+  private reminderFailures = 0;
+  private lastReminderFailureLogAt = 0;
   constructor(
     private readonly prisma: PrismaService,
     private readonly storage: DocumentStorage,
@@ -126,7 +130,24 @@ export class PoliciesService implements OnModuleInit, OnModuleDestroy {
         try { await this.email.enqueue(this.prisma, { organizationId: ack.version.policy.organizationId, recipient: ack.employeeProfile.user.email, category: "POLICY_COMPLIANCE", templateKey: "policy_assignment", data: { employeeName: `${ack.employeeProfile.user.firstName} ${ack.employeeProfile.user.lastName}`, policyTitle: `${overdue ? "Overdue acknowledgement: " : "Due soon: "}${ack.version.title}`, version: String(ack.version.version) }, relatedEntityType: "Policy", relatedEntityId: ack.version.policy.id, idempotencyKey: `policy:${ack.version.id}:${ack.employeeProfile.userId}:${overdue ? "overdue" : "deadline-soon"}:email` }); }
         catch (error) { console.error("Policy reminder email could not be queued", { organizationId: ack.version.policy.organizationId, versionId: ack.version.id, errorName: error instanceof Error ? error.name : "UnknownError" }); }
       }));
-    } catch (error) { console.error("Policy acknowledgement reminders failed", { errorName: error instanceof Error ? error.name : "UnknownError" }); }
+      this.reminderFailures = 0;
+    } catch (error) {
+      this.reminderFailures += 1;
+      const now = Date.now();
+      if (this.reminderFailures === 1 || now - this.lastReminderFailureLogAt >= 5 * 60_000) {
+        const known = error instanceof Prisma.PrismaClientKnownRequestError ? error : null;
+        const meta = known?.meta as Record<string, unknown> | undefined;
+        this.logger.error(JSON.stringify({
+          event: 'policy.reminder.failed',
+          errorType: error instanceof Error ? error.name : 'UnknownError',
+          ...(known?.code ? { prismaCode: known.code } : {}),
+          ...(typeof meta?.code === 'string' ? { sqlState: meta.code } : {}),
+          ...(typeof meta?.modelName === 'string' ? { modelName: meta.modelName } : {}),
+          failures: this.reminderFailures,
+        }));
+        this.lastReminderFailureLogAt = now;
+      }
+    }
   }
 
   private async access(user: JwtPayload): Promise<Access> {
@@ -424,52 +445,17 @@ export class PoliciesService implements OnModuleInit, OnModuleDestroy {
     await this.writeAudience(tx, a, versionId, input);
   }
   private audienceWhere(a: Access): Prisma.PolicyVersionWhereInput {
-    if (!a.employeeProfileId) return { id: "__none__" };
+    const audience: Prisma.PolicyVersionWhereInput[] = [];
+    if (a.employeeProfileId) audience.push(
+      { allEmployees: true },
+      { employees: { some: { employeeProfileId: a.employeeProfileId, organizationId: a.organizationId } } },
+      ...(a.departmentId ? [{ departments: { some: { departmentId: a.departmentId, organizationId: a.organizationId } } }] : []),
+      ...(a.designationId ? [{ designations: { some: { designationId: a.designationId, organizationId: a.organizationId } } }] : []),
+    );
+    if (a.roleId) audience.push({ roles: { some: { roleId: a.roleId, organizationId: a.organizationId } } });
+    if (!audience.length) return { id: "__none__" };
     return {
-      OR: [
-        { allEmployees: true },
-        {
-          employees: {
-            some: {
-              employeeProfileId: a.employeeProfileId,
-              organizationId: a.organizationId,
-            },
-          },
-        },
-        ...(a.departmentId
-          ? [
-              {
-                departments: {
-                  some: {
-                    departmentId: a.departmentId,
-                    organizationId: a.organizationId,
-                  },
-                },
-              },
-            ]
-          : []),
-        ...(a.designationId
-          ? [
-              {
-                designations: {
-                  some: {
-                    designationId: a.designationId,
-                    organizationId: a.organizationId,
-                  },
-                },
-              },
-            ]
-          : []),
-        ...(a.roleId
-          ? [
-              {
-                roles: {
-                  some: { roleId: a.roleId, organizationId: a.organizationId },
-                },
-              },
-            ]
-          : []),
-      ],
+      OR: audience,
     };
   }
   private async assignedEmployees(
@@ -1332,6 +1318,7 @@ export class PoliciesService implements OnModuleInit, OnModuleDestroy {
       },
     });
     if (!policy) throw new NotFoundException("Policy not found.");
+    if (policy.archivedAt && !this.canViewAll(a)) throw new NotFoundException("Policy not found.");
     const version = await this.prisma.policyVersion.findFirst({
       where: {
         ...(versionId
@@ -1392,8 +1379,9 @@ export class PoliciesService implements OnModuleInit, OnModuleDestroy {
   async history(user: JwtPayload, policyId: string) {
     const a = await this.access(user);
     this.requireRead(a);
-    const policy = await this.prisma.policy.findFirst({ where: { id: policyId, organizationId: a.organizationId, deletedAt: null }, select: { id: true } });
+    const policy = await this.prisma.policy.findFirst({ where: { id: policyId, organizationId: a.organizationId, deletedAt: null }, select: { id: true, archivedAt: true } });
     if (!policy) throw new NotFoundException("Policy not found.");
+    if (policy.archivedAt && !this.canViewAll(a)) throw new NotFoundException("Policy not found.");
     const rows = await this.prisma.policyVersion.findMany({
       where: { policyId, organizationId: a.organizationId, ...(this.canViewAll(a) ? {} : { status: "PUBLISHED" }) },
       include: { author: { select: { id: true, firstName: true, lastName: true } }, category: { select: { name: true } } },
@@ -1660,7 +1648,6 @@ export class PoliciesService implements OnModuleInit, OnModuleDestroy {
     await this.seedCategories(a.organizationId);
     const [
       totalPolicies,
-      publishedPolicies,
       draftPolicies,
       archivedPolicies,
       versions,
@@ -1669,14 +1656,6 @@ export class PoliciesService implements OnModuleInit, OnModuleDestroy {
     ] = await Promise.all([
       this.prisma.policy.count({
         where: { organizationId: a.organizationId, deletedAt: null },
-      }),
-      this.prisma.policy.count({
-        where: {
-          organizationId: a.organizationId,
-          deletedAt: null,
-          archivedAt: null,
-          versions: { some: { status: "PUBLISHED" } },
-        },
       }),
       this.prisma.policyVersion.count({
         where: { organizationId: a.organizationId, status: "DRAFT" },
@@ -1792,7 +1771,7 @@ export class PoliciesService implements OnModuleInit, OnModuleDestroy {
     return {
       stats: {
         totalPolicies,
-        publishedPolicies,
+        publishedPolicies: current.length,
         draftPolicies,
         archivedPolicies,
         totalAssigned,

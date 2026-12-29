@@ -61,10 +61,12 @@ async function main() {
 
   const auth = new AuthService(prisma as never);
   const platformLogin = await auth.login('enterprise-demo-superadmin@peoplepilot.local', localPassword('Local Demo Super Admin'), { ipAddress: '127.0.0.1', userAgent: 'enterprise-demo-verification' });
+  if ('mfaRequired' in platformLogin) throw new Error('Demo verification account requires an interactive MFA challenge');
   requireCondition(platformLogin.role === 'platform_admin' && platformLogin.organization === null && platformLogin.permissions.length === 3 && platformLogin.permissions.includes('platform.tenants.view') && platformLogin.permissions.includes('platform.tenants.manage') && platformLogin.permissions.includes('platform.plans.manage'), 'Local Super Admin login or minimal permissions are invalid.');
   const results: Array<{ email: string; role: string; permissions: string[]; accessToken: string; userId: string }> = [];
   for (const account of ACCOUNTS) {
     const login = await auth.login(account.email, localPassword(account.heading), { ipAddress: '127.0.0.1', userAgent: 'enterprise-demo-verification' });
+    if ('mfaRequired' in login) throw new Error('Demo verification account requires an interactive MFA challenge');
     requireCondition(login.role === account.role && login.organization?.id === organization.id && login.organization.slug === ORG_SLUG, `Login context mismatch for ${account.email}.`);
     const jwt = verifyJwt(login.accessToken, process.env.JWT_SECRET);
     requireCondition(jwt?.role === account.role && jwt.orgId === organization.id, `Signed tenant context mismatch for ${account.email}.`);
@@ -77,7 +79,8 @@ async function main() {
   const employee = results[2]!;
   requireCondition(admin.permissions.every((permission) => !permission.startsWith('platform.')), 'Organization Admin has platform-admin privileges.');
   requireCondition(hr.permissions.every((permission) => !permission.startsWith('platform.') && permission !== 'subscriptions.billing.manage'), 'HR Manager has platform or billing permissions.');
-  requireCondition(['employees.create', 'attendance.manage', 'leave.approve', 'payroll.manage.salary', 'vendors.manage', 'documents.review', 'reports.view', 'training.self', 'training.manage', 'helpdesk.self', 'helpdesk.manage', 'assets.self', 'assets.manage'].every((permission) => hr.permissions.includes(permission)), 'HR Manager is missing an expected HR permission.');
+  requireCondition(['employees.create', 'attendance.manage', 'leave.approve', 'payroll.manage.salary', 'vendors.view', 'documents.review', 'reports.view', 'training.self', 'training.manage', 'helpdesk.self', 'helpdesk.manage', 'assets.self', 'assets.manage'].every((permission) => hr.permissions.includes(permission)), 'HR Manager is missing an expected HR permission.');
+  requireCondition(!hr.permissions.includes('vendors.manage'), 'HR Manager unexpectedly has vendor administration access.');
   requireCondition(['training.self', 'training.manage', 'helpdesk.self', 'helpdesk.manage', 'assets.self', 'assets.manage'].every((permission) => admin.permissions.includes(permission)), 'Organization Admin is missing an expected Enterprise module permission.');
   requireCondition(EMPLOYEE_PERMISSIONS.every((permission) => employee.permissions.includes(permission)) && employee.permissions.every((permission) => EMPLOYEE_PERMISSIONS.includes(permission)), 'Employee permissions differ from the self-service allowlist.');
   requireCondition(!employee.permissions.some((permission) => permission.startsWith('platform.') || permission.startsWith('subscriptions.') || ['employees.create', 'employees.update', 'employees.deactivate', 'payroll.view'].includes(permission)), 'Employee account has administrative, billing, platform, or broad payroll permissions.');

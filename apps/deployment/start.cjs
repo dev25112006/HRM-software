@@ -2,6 +2,7 @@
 
 const { spawn } = require('node:child_process');
 const path = require('node:path');
+const { childEnvironment } = require('./child-env.cjs');
 
 const root = path.resolve(__dirname, '../..');
 const node = process.execPath;
@@ -18,7 +19,7 @@ let shutdownTimer;
 function start(name, args, cwd, extraEnv = {}) {
   const child = spawn(node, args, {
     cwd: path.join(root, cwd),
-    env: { ...process.env, ...extraEnv },
+    env: childEnvironment(process.env, extraEnv),
     stdio: 'inherit',
   });
   children.set(name, child);
@@ -64,7 +65,9 @@ process.on('SIGINT', () => fail(0));
 start('api', ['dist/main.js'], 'apps/api', {
   PORT: '4000',
   API_PORT: '4000',
-  API_HOST: '127.0.0.1',
+  // Keep the API reachable on the container network. The public web process
+  // remains the only process bound to Render's externally routed PORT.
+  API_HOST: '0.0.0.0',
 });
 start('web', [
   require.resolve('next/dist/bin/next', { paths: [path.join(root, 'apps/web')] }),

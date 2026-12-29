@@ -7,6 +7,8 @@ describe('AttendanceController authorization', () => {
     checkOut: jest.fn(),
     findAll: jest.fn(),
     summary: jest.fn(),
+    mySummaryRange: jest.fn(),
+    reconciliationReport: jest.fn(),
     myHistory: jest.fn(),
     listShiftAssignments: jest.fn(),
     adminRoster: jest.fn(),
@@ -48,6 +50,17 @@ describe('AttendanceController authorization', () => {
     expect(service.myHistory).toHaveBeenCalledWith(req.user, query);
   });
 
+  it('scopes range summaries to check-in users and reconciliation reports to attendance managers', () => {
+    const employee: any = { user: { sub: 'employee-1', orgId: 'org-1', permissions: ['attendance.checkin'] } };
+    controller.mySummaryRange(employee, { dateFrom: '2026-12-01', dateTo: '2026-12-31' } as any);
+    expect(service.mySummaryRange).toHaveBeenCalledWith(employee.user, '2026-12-01', '2026-12-31');
+
+    const manager: any = { user: { sub: 'hr-1', orgId: 'org-1', permissions: ['attendance.manage'] } };
+    controller.reconciliationReport(manager, { dateFrom: '2026-12-01', dateTo: '2026-12-31' } as any);
+    expect(service.reconciliationReport).toHaveBeenCalledWith(manager.user, '2026-12-01', '2026-12-31');
+    expect(() => controller.reconciliationReport(employee, {} as any)).toThrow(ForbiddenException);
+  });
+
   it('allows attendance viewers to list shift assignments and rejects unrelated roles', () => {
     const req: any = { user: { sub: 'manager-1', orgId: 'org-1', permissions: ['attendance.view'] } };
 
@@ -60,19 +73,19 @@ describe('AttendanceController authorization', () => {
 
   it('restricts administrative punch and bulk routes to attendance managers', () => {
     const manager: any = { user: { sub: 'hr-1', orgId: 'org-1', permissions: ['attendance.manage'] } };
-    controller.adminPunchIn(manager, { employeeId: 'employee-1' } as any);
-    controller.adminPunchOut(manager, { employeeId: 'employee-1' } as any);
-    controller.bulkAdminPunchIn(manager, { employeeIds: ['employee-1'] } as any);
-    controller.bulkAdminPunchOut(manager, { employeeIds: ['employee-1'] } as any);
+    controller.adminPunchIn(manager, { employeeId: 'employee-1', reason: 'Verified source' } as any);
+    controller.adminPunchOut(manager, { employeeId: 'employee-1', reason: 'Verified source' } as any);
+    controller.bulkAdminPunchIn(manager, { employeeIds: ['employee-1'], reason: 'Verified source' } as any);
+    controller.bulkAdminPunchOut(manager, { employeeIds: ['employee-1'], reason: 'Verified source' } as any);
     controller.adminRoster(manager, {} as any);
-    expect(service.adminPunch).toHaveBeenNthCalledWith(1, manager.user, 'employee-1', 'PUNCH_IN');
-    expect(service.adminPunch).toHaveBeenNthCalledWith(2, manager.user, 'employee-1', 'PUNCH_OUT');
-    expect(service.bulkAdminPunch).toHaveBeenNthCalledWith(1, manager.user, { employeeIds: ['employee-1'] }, 'PUNCH_IN');
-    expect(service.bulkAdminPunch).toHaveBeenNthCalledWith(2, manager.user, { employeeIds: ['employee-1'] }, 'PUNCH_OUT');
+    expect(service.adminPunch).toHaveBeenNthCalledWith(1, manager.user, 'employee-1', 'PUNCH_IN', 'Verified source');
+    expect(service.adminPunch).toHaveBeenNthCalledWith(2, manager.user, 'employee-1', 'PUNCH_OUT', 'Verified source');
+    expect(service.bulkAdminPunch).toHaveBeenNthCalledWith(1, manager.user, { employeeIds: ['employee-1'], reason: 'Verified source' }, 'PUNCH_IN');
+    expect(service.bulkAdminPunch).toHaveBeenNthCalledWith(2, manager.user, { employeeIds: ['employee-1'], reason: 'Verified source' }, 'PUNCH_OUT');
     expect(service.adminRoster).toHaveBeenCalledWith(manager.user, {});
 
     const employee: any = { user: { sub: 'employee-1', permissions: ['attendance.checkin'] } };
-    expect(() => controller.adminPunchIn(employee, { employeeId: 'employee-2' } as any)).toThrow(ForbiddenException);
-    expect(() => controller.bulkAdminPunchOut(employee, { employeeIds: ['employee-2'] } as any)).toThrow(ForbiddenException);
+    expect(() => controller.adminPunchIn(employee, { employeeId: 'employee-2', reason: 'Verified source' } as any)).toThrow(ForbiddenException);
+    expect(() => controller.bulkAdminPunchOut(employee, { employeeIds: ['employee-2'], reason: 'Verified source' } as any)).toThrow(ForbiddenException);
   });
 });

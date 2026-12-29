@@ -29,16 +29,17 @@ export class AccountAccessService {
     const latestInvites = new Map<string, (typeof invitations)[number]>();
     for (const invite of invitations) if (!latestInvites.has(invite.email.toLowerCase())) latestInvites.set(invite.email.toLowerCase(), invite);
     const inviteIds = [...latestInvites.values()].map(({ id }) => id);
-    const deliveryEvents = inviteIds.length ? await this.prisma.emailNotification.findMany({ where: { organizationId, relatedEntityType: 'OrganizationInvitation', relatedEntityId: { in: inviteIds }, category: 'EMPLOYEE_WELCOME' }, orderBy: { createdAt: 'desc' }, select: { relatedEntityId: true, status: true, createdAt: true } }) : [];
-    const deliveryByInvitation = new Map<string, (typeof deliveryEvents)[number]>();
-    for (const event of deliveryEvents) if (event.relatedEntityId && !deliveryByInvitation.has(event.relatedEntityId)) deliveryByInvitation.set(event.relatedEntityId, event);
+    const deliveryEvents = inviteIds.length ? await this.prisma.emailNotification.findMany({ where: { organizationId, relatedEntityType: 'OrganizationInvitation', relatedEntityId: { in: inviteIds }, category: { in: ['ACCOUNT_ACCESS', 'EMPLOYEE_WELCOME'] } }, orderBy: { createdAt: 'desc' }, select: { relatedEntityId: true, category: true, status: true, createdAt: true } }) : [];
+    const deliveryByInvitationAndCategory = new Map<string, (typeof deliveryEvents)[number]>();
+    for (const event of deliveryEvents) if (event.relatedEntityId && !deliveryByInvitationAndCategory.has(`${event.relatedEntityId}:${event.category}`)) deliveryByInvitationAndCategory.set(`${event.relatedEntityId}:${event.category}`, event);
     return memberships.map((membership) => {
       const invite = latestInvites.get(membership.user.email.toLowerCase());
-      const delivery = invite ? deliveryByInvitation.get(invite.id) : null;
+      const invitationDelivery = invite ? deliveryByInvitationAndCategory.get(`${invite.id}:ACCOUNT_ACCESS`) : null;
+      const welcomeDelivery = invite ? deliveryByInvitationAndCategory.get(`${invite.id}:EMPLOYEE_WELCOME`) : null;
       const invitationStatus = invite?.status === 'PENDING' && invite.expiresAt <= new Date() ? 'EXPIRED' : invite?.status ?? 'NONE';
       const profile = membership.user.employeeProfiles[0];
-      const deliveryStatus = delivery?.status === 'SENT' ? 'SENT' : delivery?.status === 'FAILED' ? 'FAILED' : delivery ? 'QUEUED' : invite ? 'NOT_SENT' : 'NONE';
-      return { ...membership, employeeId: profile?.employeeId ?? null, department: profile?.department?.name ?? null, employmentStatus: profile?.employmentRecords[0]?.employmentStatus ?? null, accountStatus: !membership.isActive ? 'DEACTIVATED' : membership.accountAccessStatus === 'BLOCKED' ? 'SUSPENDED' : membership.user.isActive ? 'ACTIVE' : 'PENDING', invitationStatus, invitationDeliveryStatus: deliveryStatus, invitationSentAt: delivery?.status === 'SENT' ? delivery.createdAt : null, invitationExpiresAt: invite?.expiresAt ?? null, lastLoginAt: membership.user.lastLoginAt, accountCreatedAt: membership.user.createdAt };
+      const toDeliveryStatus = (delivery: typeof invitationDelivery) => delivery?.status === 'SENT' ? 'SENT' : delivery?.status === 'FAILED' ? 'FAILED' : delivery ? 'QUEUED' : invite ? 'NOT_SENT' : 'NONE';
+      return { ...membership, employeeId: profile?.employeeId ?? null, department: profile?.department?.name ?? null, employmentStatus: profile?.employmentRecords[0]?.employmentStatus ?? null, accountStatus: !membership.isActive ? 'DEACTIVATED' : membership.accountAccessStatus === 'BLOCKED' ? 'SUSPENDED' : membership.user.isActive ? 'ACTIVE' : 'PENDING', invitationStatus, invitationDeliveryStatus: toDeliveryStatus(invitationDelivery), welcomeDeliveryStatus: toDeliveryStatus(welcomeDelivery), invitationSentAt: invitationDelivery?.status === 'SENT' ? invitationDelivery.createdAt : null, welcomeSentAt: welcomeDelivery?.status === 'SENT' ? welcomeDelivery.createdAt : null, invitationExpiresAt: invite?.expiresAt ?? null, lastLoginAt: membership.user.lastLoginAt, accountCreatedAt: membership.user.createdAt };
     });
   }
 

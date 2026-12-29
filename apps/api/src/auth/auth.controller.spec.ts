@@ -37,7 +37,9 @@ describe('AuthController (e2e)', () => {
       user: { findUnique: jest.fn() },
       organizationMembership: { findFirst: jest.fn() },
       tenantSubscription: { findUnique: jest.fn().mockResolvedValue(null) },
-      session: { create: jest.fn(), findFirst: jest.fn(), update: jest.fn(), updateMany: jest.fn() },
+      session: { create: jest.fn(), findFirst: jest.fn(), update: jest.fn(), updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
+      $transaction: jest.fn(async (callback: (tx: any) => unknown) => callback(prisma)),
+      auditLog: { create: jest.fn().mockResolvedValue({}) },
     };
     prisma.user.findUnique.mockResolvedValue(baseUser);
     prisma.organizationMembership.findFirst.mockResolvedValue(membership);
@@ -127,6 +129,15 @@ describe('AuthController (e2e)', () => {
         .expect(400);
     });
 
+    it('rejects a non-string password before calling authentication', async () => {
+      const login = jest.spyOn(app.get(AuthService), 'login');
+      await request(app.getHttpServer())
+        .post('/auth/login')
+        .send({ email: 'jane@example.com', password: { value: 'not-a-password' } })
+        .expect(400);
+      expect(login).not.toHaveBeenCalled();
+    });
+
     it('rejects oversized passwords before password hashing', async () => {
       const auth = app.get(AuthService);
       const login = jest.spyOn(auth, 'login');
@@ -142,6 +153,60 @@ describe('AuthController (e2e)', () => {
         .send({ token: 'a'.repeat(64), password: 'x'.repeat(1025), confirmPassword: 'x'.repeat(1025) })
         .expect(400);
       expect(reset).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('POST /auth/login Remember Me cookie persistence', () => {
+    beforeEach(() => {
+      jest.spyOn(app.get(AuthService), 'login').mockResolvedValue({
+        accessToken: 'access-test-token', refreshToken: 'refresh-test-token',
+        user: { id: 'user-1', email: 'jane@example.com', firstName: 'Jane', lastName: 'Doe' },
+        organization: org, role: 'org_admin', permissions: [], mustChangePassword: false, sessionId: 'session-1',
+      });
+    });
+
+    it('defaults to session cookies when Remember Me is omitted', async () => {
+      const response = await request(app.getHttpServer())
+        .post('/auth/login').send({ email: 'jane@example.com', password: 'test-password' }).expect(201);
+      const cookies = (response.headers['set-cookie'] ?? []) as string[];
+      const last = (name: string) => cookies.filter((cookie) => cookie.startsWith(`${name}=`)).at(-1)!;
+      expect(last('access_token')).not.toContain('Max-Age=');
+      expect(last('refresh_token')).not.toContain('Max-Age=');
+      expect(last('remember_me')).toContain('remember_me=0;');
+      expect(last('remember_me')).not.toContain('Max-Age=');
+    });
+
+    it('sets the documented 15-minute access and rolling 7-day refresh persistence when selected', async () => {
+      const response = await request(app.getHttpServer())
+        .post('/auth/login').send({ email: 'jane@example.com', password: 'test-password', rememberMe: true }).expect(201);
+      const cookies = (response.headers['set-cookie'] ?? []) as string[];
+      const last = (name: string) => cookies.filter((cookie) => cookie.startsWith(`${name}=`)).at(-1)!;
+      expect(last('access_token')).toContain('Max-Age=900');
+      expect(last('refresh_token')).toContain('Max-Age=604800');
+      expect(last('remember_me')).toContain('remember_me=1;');
+      expect(last('remember_me')).toContain('Max-Age=604800');
+    });
+  });
+
+  describe('POST /auth/refresh Remember Me persistence', () => {
+    beforeEach(() => {
+      jest.spyOn(app.get(AuthService), 'refresh').mockResolvedValue({ accessToken: 'rotated-access', refreshToken: 'rotated-refresh' });
+    });
+
+    it('keeps rotated cookies session-only for a non-remembered login', async () => {
+      const response = await request(app.getHttpServer())
+        .post('/auth/refresh').set('Cookie', ['refresh_token=old-refresh', 'remember_me=0']).expect(201);
+      const cookies = (response.headers['set-cookie'] ?? []) as string[];
+      expect(cookies.find((cookie) => cookie.startsWith('access_token=rotated-access'))).not.toContain('Max-Age=');
+      expect(cookies.find((cookie) => cookie.startsWith('refresh_token=rotated-refresh'))).not.toContain('Max-Age=');
+    });
+
+    it('keeps rotated cookies persistent for a remembered login', async () => {
+      const response = await request(app.getHttpServer())
+        .post('/auth/refresh').set('Cookie', ['refresh_token=old-refresh', 'remember_me=1']).expect(201);
+      const cookies = (response.headers['set-cookie'] ?? []) as string[];
+      expect(cookies.find((cookie) => cookie.startsWith('access_token=rotated-access'))).toContain('Max-Age=900');
+      expect(cookies.find((cookie) => cookie.startsWith('refresh_token=rotated-refresh'))).toContain('Max-Age=604800');
     });
   });
 
@@ -217,6 +282,12 @@ describe('AuthController (e2e)', () => {
         .post('/auth/login')
         .send({ email: 'jane@example.com', password: 'wrong' })
         .expect(401);
+      expect(prisma.auditLog.create).toHaveBeenCalledWith({ data: expect.objectContaining({
+        action: 'auth.login.failed', entityType: 'AuthenticationAttempt',
+        newValues: { reason: 'credentials_or_account_state' },
+      }) });
+      expect(JSON.stringify(prisma.auditLog.create.mock.calls)).not.toContain('wrong');
+      expect(JSON.stringify(prisma.auditLog.create.mock.calls)).not.toContain('jane@example.com');
     } finally {
       jest.restoreAllMocks();
     }
@@ -278,7 +349,8 @@ describe('AuthController (e2e)', () => {
         organization: org, role: 'org_admin', permissions: [], mustChangePassword: false, sessionId: 'session-1',
       });
       try {
-        const response = await request(app.getHttpServer()).post('/auth/login').send({ email: 'jane@example.com', password: 'test-password' }).expect(201);
+        const response = await request(app.getHttpServer()).post('/auth/login').send({ email: 'jane@example.com', password: 'test-password', rememberMe: true }).expect(201);
+        expect(auth.login).toHaveBeenCalledWith('jane@example.com', 'test-password', expect.objectContaining({ ipAddress: expect.any(String) }));
         const cookies = (response.headers['set-cookie'] ?? []) as string[];
         for (const name of ['access_token=', 'refresh_token=', 'remember_me=']) {
           const cookie = cookies.filter((value) => value.startsWith(name)).at(-1);

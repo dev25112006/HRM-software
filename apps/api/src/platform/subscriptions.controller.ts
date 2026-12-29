@@ -18,6 +18,8 @@ import { Permissions } from '../auth/permissions.decorator';
 import { SubscriptionsService } from './subscriptions.service';
 import { RolesGuard } from '../auth/roles.guard';
 import { CommerceService } from '../commerce/commerce.service';
+import { PlatformGuard } from './platform.guard';
+import { PlatformPermissions } from './platform.decorator';
 
 class SubscriptionCheckoutDto {
   @IsString() planKey!: string;
@@ -31,7 +33,7 @@ class AdditionalUserCheckoutDto {
 class ScheduleDowngradeDto { @IsString() @MinLength(2) planKey!: string; }
 
 @Controller('subscriptions')
-@UseGuards(RolesGuard)
+@UseGuards(RolesGuard, PlatformGuard)
 @Roles('platform_admin')
 export class SubscriptionsController {
   constructor(private readonly subscriptionsService: SubscriptionsService, private readonly commerce: CommerceService) {}
@@ -98,16 +100,19 @@ export class SubscriptionsController {
   }
 
   @Get(':orgId')
+  @PlatformPermissions('platform.tenants.view')
   async get(@Param('orgId', ParseUUIDPipe) orgId: string) {
     return this.subscriptionsService.findOne(orgId);
   }
 
   @Get()
+  @PlatformPermissions('platform.tenants.view')
   async list(@Query() params: { status?: string; page?: number; limit?: number }) {
     return this.subscriptionsService.list(params);
   }
 
   @Post(':orgId/status')
+  @PlatformPermissions('platform.tenants.manage')
   async updateStatus(
     @Param('orgId', ParseUUIDPipe) orgId: string,
     @Body() body: { status: string },

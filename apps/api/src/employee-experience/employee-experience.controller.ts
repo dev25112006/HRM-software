@@ -34,7 +34,8 @@ export class HelpdeskController {
   @Get('management') @Permissions('helpdesk.manage') management(@Req() req: AuthenticatedRequest) { return this.service.manageTickets(req.user!); }
   @Get('management/departments') @Permissions('helpdesk.manage') managementDepartments(@Req() req: AuthenticatedRequest) { return this.service.helpdeskDepartments(req.user!, true); }
   @Get('departments') @Permissions('helpdesk.self') departments(@Req() req: AuthenticatedRequest) { return this.service.helpdeskDepartments(req.user!); }
-  @Post() @Permissions('helpdesk.self') create(@Req() req: AuthenticatedRequest, @Body() input: CreateSupportTicketDto) { return this.service.createTicket(req.user!, input); }
+  // The service authorizes self-service employees and helpdesk managers separately.
+  @Post() create(@Req() req: AuthenticatedRequest, @Body() input: CreateSupportTicketDto) { return this.service.createTicket(req.user!, input); }
   @Get('attachments/:attachmentId') async attachment(@Req() req: AuthenticatedRequest, @Param('attachmentId', ParseUUIDPipe) id: string, @Res({ passthrough: true }) response: Response) {
     const file = await this.service.ticketAttachment(req.user!, id);
     response.setHeader('Content-Type', file.mimeType); response.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(file.filename)}`);

@@ -55,6 +55,7 @@ export default function EmployeeProfile() {
   const [payrollError, setPayrollError] = useState('');
   const [statusChanging, setStatusChanging] = useState(false);
   const [statusChangeError, setStatusChangeError] = useState<string | null>(null);
+  const [statusChangeNotice, setStatusChangeNotice] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -84,11 +85,20 @@ export default function EmployeeProfile() {
 
   const handleStatusChange = async (status: EmploymentStatus) => {
     if (!employee || statusChanging) return;
+    if (status === 'INACTIVE' && !window.confirm('Deactivate this employee’s employment? Sign-in access is managed separately.')) return;
+    if (status === 'ACTIVE' && !window.confirm('Reactivate this employee’s employment? Sign-in access will remain unchanged.')) return;
+    const reason = status === 'INACTIVE' ? window.prompt('Reason for deactivation (required):')?.trim() : undefined;
+    if (status === 'INACTIVE' && (!reason || reason.length < 3)) {
+      setStatusChangeError('Enter a deactivation reason of at least 3 characters.');
+      return;
+    }
     setStatusChanging(true);
     setStatusChangeError(null);
+    setStatusChangeNotice(null);
     try {
-      const updatedEmployee = await updateEmployeeStatus(employee.id, status);
+      const updatedEmployee = await updateEmployeeStatus(employee.id, status, reason);
       setEmployee((current) => current ? { ...current, ...updatedEmployee } : current);
+      setStatusChangeNotice(status === 'INACTIVE' ? 'Employment deactivated. Sign-in access remains managed separately.' : 'Employment reactivated. Sign-in access was not changed.');
     } catch (cause) {
       setStatusChangeError(cause instanceof Error ? cause.message : 'Failed to update employee status');
     } finally {
@@ -123,6 +133,7 @@ export default function EmployeeProfile() {
       />
 
       {statusChangeError && <div className="rounded-xl border border-danger/20 bg-danger/5 px-4 py-3 text-sm text-danger" role="alert">{statusChangeError}</div>}
+      {statusChangeNotice && <div className="rounded-xl border border-emerald-600/20 bg-emerald-50 px-4 py-3 text-sm text-emerald-800" role="status">{statusChangeNotice}</div>}
       <div className="grid items-start gap-5 xl:grid-cols-[320px_minmax(0,1fr)]">
       <Card className="overflow-hidden rounded-md border-[#e5e7eb] p-0 shadow-[0_1px_1px_rgba(15,23,42,.08)]">
         <div className="h-24 bg-gradient-to-r from-[#ed4a0b] via-[#ffb51a] to-[#f05a10]" />
@@ -145,12 +156,12 @@ export default function EmployeeProfile() {
           <div className="grid grid-cols-2 gap-2 border-b border-[#e8eaed] pb-5">
             {canEdit && <Link href={`/employees/${employee.id}/edit`}><Button variant="solid" size="sm" className="w-full bg-[#111827] hover:bg-[#273449]">Edit Info</Button></Link>}
             <a href={`mailto:${employee.user.email}`}><Button variant="solid" size="sm" className="w-full bg-[#fb6120] hover:bg-[#e95313]">Message</Button></a>
-            {canDeactivate && <Button
+            {canDeactivate && ['ACTIVE', 'INACTIVE'].includes(employee.employmentStatus) && <Button
               variant={employee.employmentStatus === 'ACTIVE' ? 'danger' : 'solid'}
               size="sm"
               disabled={statusChanging}
-              onClick={() => void handleStatusChange(employee.employmentStatus === 'ACTIVE' ? 'TERMINATED' : 'ACTIVE')}
-            >{statusChanging ? 'Updating…' : employee.employmentStatus === 'ACTIVE' ? 'Deactivate' : 'Reactivate'}</Button>}
+              onClick={() => void handleStatusChange(employee.employmentStatus === 'ACTIVE' ? 'INACTIVE' : 'ACTIVE')}
+            >{statusChanging ? 'Updating…' : employee.employmentStatus === 'ACTIVE' ? 'Deactivate' : employee.employmentStatus === 'INACTIVE' ? 'Reactivate' : 'Separated'}</Button>}
           </div>
         </div>
       </Card>

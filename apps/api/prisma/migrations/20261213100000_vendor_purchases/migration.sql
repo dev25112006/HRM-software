@@ -1,3 +1,5 @@
+BEGIN;
+
 -- Purchase history is tenant scoped and retains records independently of vendor archival.
 -- The composite unique key supports the tenant-safe VendorPurchase foreign key.
 ALTER TABLE "Vendor" ADD COLUMN IF NOT EXISTS "taxId" TEXT;
@@ -28,3 +30,5 @@ CREATE INDEX "VendorPurchase_organizationId_status_idx" ON "VendorPurchase"("org
 
 ALTER TABLE "VendorPurchase" ADD CONSTRAINT "VendorPurchase_organizationId_fkey" FOREIGN KEY ("organizationId") REFERENCES "Organization"("id") ON DELETE CASCADE ON UPDATE CASCADE;
 ALTER TABLE "VendorPurchase" ADD CONSTRAINT "VendorPurchase_vendorId_organizationId_fkey" FOREIGN KEY ("vendorId", "organizationId") REFERENCES "Vendor"("id", "organizationId") ON DELETE RESTRICT ON UPDATE CASCADE;
+
+COMMIT;

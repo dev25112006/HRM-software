@@ -12,6 +12,7 @@ import {
   StreamableFile,
   UploadedFile,
   UseInterceptors,
+  UseGuards,
   Header,
 } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
@@ -19,15 +20,26 @@ import { UploadedFile as UploadedBinaryFile } from '../common/uploaded-file';
 import type { Request } from 'express';
 
 import { PROFILE_PHOTO_MAX_BYTES, SettingsService } from './settings.service';
+import { SETUP_STEP_COUNT } from './setup-readiness';
 import { fileUploadLimitBytes } from '../documents/file-upload-limits';
 import { PlatformSettingsDto } from './platform-settings.dto';
 import { OrganizationSettingsDto } from './organization-settings.dto';
 import { PersonalSettingsDto } from './personal-settings.dto';
-import { UpdateRolePermissionsDto } from './role-permissions.dto';
+import { CreateOrganizationRoleDto, UpdateRolePermissionsDto } from './role-permissions.dto';
 import { CreateDepartmentDto, UpdateDepartmentDto } from './department.dto';
 import { Permissions } from '../auth/decorators/permissions.decorator';
 import { Public } from '../auth/decorators/public.decorator';
 import { IsString, Matches, MinLength } from 'class-validator';
+import { PlatformGuard } from '../platform/platform.guard';
+import { PlatformPermissions } from '../platform/platform.decorator';
+import { IsBoolean, IsInt, IsOptional, Max, Min } from 'class-validator';
+
+class SetupWizardUpdateDto {
+  @IsOptional() @IsInt() @Min(1) @Max(SETUP_STEP_COUNT) currentStep?: number;
+  @IsOptional() @IsInt() @Min(1) @Max(SETUP_STEP_COUNT) skipStep?: number;
+  @IsOptional() @IsInt() @Min(1) @Max(SETUP_STEP_COUNT) reviewStep?: number;
+  @IsOptional() @IsBoolean() dismiss?: boolean;
+}
 
 class ChangePasswordDto {
   @IsString() currentPassword!: string;
@@ -71,11 +83,15 @@ export class SettingsController {
   }
 
   @Get('platform')
+  @UseGuards(PlatformGuard)
+  @PlatformPermissions('platform.tenants.view')
   async getPlatformSettings(@Req() req: AuthenticatedRequest) {
     return this.settingsService.getPlatformSettings(req.user?.role ?? null, this.getUserId(req));
   }
 
   @Patch('platform')
+  @UseGuards(PlatformGuard)
+  @PlatformPermissions('platform.tenants.manage')
   async updatePlatformSettings(
     @Body() dto: PlatformSettingsDto,
     @Req() req: AuthenticatedRequest,
@@ -99,6 +115,20 @@ export class SettingsController {
       userId,
       req.user?.role ?? null,
     );
+  }
+
+  @Get('setup-wizard')
+  getSetupWizard(@Req() req: AuthenticatedRequest) {
+    const organizationId = req.user?.orgId;
+    if (!organizationId) throw new ForbiddenException('Organization ID required');
+    return this.settingsService.getSetupWizard(organizationId, this.getUserId(req), req.user?.role ?? null);
+  }
+
+  @Patch('setup-wizard')
+  updateSetupWizard(@Body() dto: SetupWizardUpdateDto, @Req() req: AuthenticatedRequest) {
+    const organizationId = req.user?.orgId;
+    if (!organizationId) throw new ForbiddenException('Organization ID required');
+    return this.settingsService.updateSetupWizard(organizationId, this.getUserId(req), req.user?.role ?? null, dto);
   }
 
   @Get('organization/languages')
@@ -190,6 +220,22 @@ export class SettingsController {
     return this.settingsService.updateDepartment(organizationId, this.getUserId(req), id, dto);
   }
 
+  @Get('departments/:id/archive-preview')
+  @Permissions('employees.update')
+  previewDepartmentArchive(@Req() req: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string) {
+    const organizationId = req.user?.orgId;
+    if (!organizationId) throw new ForbiddenException('Organization ID required');
+    return this.settingsService.previewDepartmentArchive(organizationId, this.getUserId(req), id);
+  }
+
+  @Patch('departments/:id/archive')
+  @Permissions('employees.update')
+  archiveDepartment(@Req() req: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string) {
+    const organizationId = req.user?.orgId;
+    if (!organizationId) throw new ForbiddenException('Organization ID required');
+    return this.settingsService.deleteDepartment(organizationId, this.getUserId(req), id);
+  }
+
   @Delete('departments/:id')
   @Permissions('employees.delete')
   deleteDepartment(@Req() req: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string) {
@@ -206,6 +252,11 @@ export class SettingsController {
   @Get('organization/permissions')
   async getOrganizationPermissions(@Req() req: AuthenticatedRequest) {
     return this.settingsService.getOrganizationPermissions(req.user?.orgId ?? null, this.getUserId(req));
+  }
+
+  @Post('organization/roles')
+  async createOrganizationRole(@Req() req: AuthenticatedRequest, @Body() dto: CreateOrganizationRoleDto) {
+    return this.settingsService.createOrganizationRole(req.user?.orgId ?? null, this.getUserId(req), dto);
   }
 
   @Patch('organization/roles/:roleId/permissions')

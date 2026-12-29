@@ -1,5 +1,6 @@
 import { Injectable, InternalServerErrorException, Logger, OnModuleInit, ServiceUnavailableException } from '@nestjs/common';
 import { v2 as cloudinary, type UploadApiResponse } from 'cloudinary';
+import { createHash, timingSafeEqual } from 'node:crypto';
 
 export type CloudinaryResourceType = 'image' | 'video' | 'raw';
 export type CloudinaryUpload = {
@@ -154,10 +155,25 @@ export class CloudinaryStorageProvider implements OnModuleInit {
     }
   }
 
-  async healthCheck(): Promise<boolean> {
+  async verifyContent(publicId: string, resourceType: CloudinaryResourceType, format: string, expected: Buffer): Promise<boolean> {
+    if (!expected.length) return false;
+    try {
+      const downloaded = await this.read(publicId, resourceType, format);
+      if (downloaded.length !== expected.length) return false;
+      return timingSafeEqual(createHash('sha256').update(downloaded).digest(), createHash('sha256').update(expected).digest());
+    } catch {
+      return false;
+    }
+  }
+
+  async healthCheck(timeoutMs: number): Promise<boolean> {
     if (!this.isConfigured()) return false;
-    this.ensureConfigured();
-    try { await cloudinary.api.ping(); return true; }
+    if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return false;
+    try {
+      this.ensureConfigured();
+      await cloudinary.api.ping({ timeout: timeoutMs });
+      return true;
+    }
     catch { return false; }
   }
 }

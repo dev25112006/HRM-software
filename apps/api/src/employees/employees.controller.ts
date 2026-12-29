@@ -8,6 +8,7 @@ import {
   Query,
   ParseUUIDPipe,
   Req,
+  UseGuards,
   UseInterceptors,
   UploadedFile,
   Delete,
@@ -20,11 +21,14 @@ import { JwtPayload } from '../auth/crypto';
 import { CreateEmployeeDto } from './dto/create-employee.dto';
 import { UpdateEmployeeDto } from './dto/update-employee.dto';
 import { UpdateStatusDto } from './dto/update-status.dto';
+import { EmployeeArchiveDto } from './dto/employee-archive.dto';
 import { QueryEmployeesDto } from './dto/query-employees.dto';
 import { UpdateOwnProfileDto } from './dto/update-own-profile.dto';
-import { CreateBranchDto, CreateDesignationDto } from './dto/employee-profile-details.dto';
+import { CreateBranchDto, CreateDesignationDto, UpdateBranchDto } from './dto/employee-profile-details.dto';
 import { CreateEmployeeProfileOptionDto } from './dto/employee-profile-option.dto';
 import { Permissions } from '../auth/decorators/permissions.decorator';
+import { Roles } from '../auth/roles.decorator';
+import { RolesGuard } from '../auth/roles.guard';
 
 @Controller('employees')
 export class EmployeesController {
@@ -40,6 +44,14 @@ export class EmployeesController {
   @Permissions('employees.view')
   getStats(@Req() req: AuthenticatedRequest) {
     return this.service.getStats(req.user as JwtPayload);
+  }
+
+  @Get('data-quality')
+  @Permissions('employees.view')
+  @Roles('org_admin', 'hr_manager')
+  @UseGuards(RolesGuard)
+  getDataQualityReport(@Req() req: AuthenticatedRequest) {
+    return this.service.getDataQualityReport(req.user as JwtPayload);
   }
 
   // The service binds this lookup to the authenticated user and organization;
@@ -90,6 +102,18 @@ export class EmployeesController {
     return this.service.createBranch(req.user as JwtPayload, dto);
   }
 
+  @Get('branches/management')
+  @Permissions('employees.update')
+  listBranchDetails(@Req() req: AuthenticatedRequest) {
+    return this.service.listBranchDetails(req.user as JwtPayload);
+  }
+
+  @Patch('branches/:id')
+  @Permissions('employees.update')
+  updateBranch(@Req() req: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string, @Body() dto: UpdateBranchDto) {
+    return this.service.updateBranch(req.user as JwtPayload, id, dto);
+  }
+
   @Post('designations')
   @Permissions('employees.create')
   createDesignation(@Req() req: AuthenticatedRequest, @Body() dto: CreateDesignationDto) {
@@ -124,7 +148,7 @@ export class EmployeesController {
   @Post()
   @Permissions('employees.create')
   create(@Req() req: AuthenticatedRequest, @Body() dto: CreateEmployeeDto) {
-    return this.service.create(req.user as JwtPayload, dto);
+    return this.service.create(req.user as JwtPayload, dto, (req as AuthenticatedRequest & { requestId?: string }).requestId);
   }
 
   @Post('import-csv')
@@ -144,6 +168,23 @@ export class EmployeesController {
   @Permissions('employees.deactivate')
   updateStatus(@Req() req: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string, @Body() dto: UpdateStatusDto) {
     return this.service.updateStatus(req.user as JwtPayload, id, dto);
+  }
+
+  @Post(':id/archive')
+  @Permissions('employees.deactivate')
+  archive(@Req() req: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string, @Body() dto: EmployeeArchiveDto) {
+    return this.service.archive(req.user as JwtPayload, id, dto.reason);
+  }
+
+  @Post(':id/restore')
+  @Permissions('employees.deactivate')
+  restore(@Req() req: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string) {
+    return this.service.restore(req.user as JwtPayload, id);
+  }
+
+  @Delete(':id')
+  deletePermanently(@Req() req: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string) {
+    return this.service.deletePermanently(req.user as JwtPayload, id);
   }
 }
 

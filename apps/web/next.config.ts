@@ -1,19 +1,66 @@
-import type { NextConfig } from 'next';
+﻿import type { NextConfig } from 'next';
 import { PHASE_DEVELOPMENT_SERVER } from 'next/constants';
 import path from 'node:path';
 
 const nextConfig = (phase: string): NextConfig => {
   const configuredApiHostPort = process.env.API_INTERNAL_HOSTPORT?.trim();
-  const configuredApiUrl = configuredApiHostPort
-    ? `http://${configuredApiHostPort}`
-    : process.env.API_INTERNAL_URL?.trim() || 'http://127.0.0.1:4000';
+  const configuredApiUrl = process.env.API_INTERNAL_URL?.trim();
+  const configuredPublicApiUrl = process.env.API_PUBLIC_URL?.trim();
+
   let apiInternalOrigin: string;
-  try {
-    const apiUrl = new URL(configuredApiUrl);
-    if (apiUrl.protocol !== 'http:' || apiUrl.username || apiUrl.password || apiUrl.pathname !== '/' || apiUrl.search || apiUrl.hash) throw new Error();
-    apiInternalOrigin = apiUrl.origin;
-  } catch {
-    throw new Error('API_INTERNAL_URL must be an internal HTTP origin without credentials, path, query, or fragment.');
+
+  if (configuredApiHostPort || configuredApiUrl) {
+    const configuredUrl = configuredApiHostPort
+      ? `http://${configuredApiHostPort}`
+      : configuredApiUrl!;
+
+    try {
+      const apiUrl = new URL(configuredUrl);
+
+      if (
+        apiUrl.protocol !== 'http:' ||
+        apiUrl.username ||
+        apiUrl.password ||
+        apiUrl.pathname !== '/' ||
+        apiUrl.search ||
+        apiUrl.hash
+      ) {
+        throw new Error();
+      }
+
+      apiInternalOrigin = apiUrl.origin;
+    } catch {
+      throw new Error(
+        'API_INTERNAL_HOSTPORT must be a valid host:port, or API_INTERNAL_URL must be an HTTP origin.'
+      );
+    }
+  } else if (configuredPublicApiUrl) {
+    try {
+      const apiUrl = new URL(configuredPublicApiUrl);
+
+      if (
+        apiUrl.protocol !== 'https:' ||
+        apiUrl.username ||
+        apiUrl.password ||
+        apiUrl.pathname !== '/' ||
+        apiUrl.search ||
+        apiUrl.hash
+      ) {
+        throw new Error();
+      }
+
+      apiInternalOrigin = apiUrl.origin;
+    } catch {
+      throw new Error(
+        'API_PUBLIC_URL must be an HTTPS origin without credentials, path, query, or fragment.'
+      );
+    }
+  } else if (phase === PHASE_DEVELOPMENT_SERVER) {
+    apiInternalOrigin = 'http://127.0.0.1:4000';
+  } else {
+    throw new Error(
+      'Set API_INTERNAL_HOSTPORT, API_INTERNAL_URL, or API_PUBLIC_URL for production builds.'
+    );
   }
 
   let publicOrigin: string | undefined;

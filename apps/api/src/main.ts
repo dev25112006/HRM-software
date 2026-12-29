@@ -4,7 +4,11 @@ import { type INestApplication } from '@nestjs/common';
 import { config as loadEnv } from 'dotenv';
 import compression from 'compression';
 import { resolve } from 'node:path';
-import { validateEnv } from './config/env.validation';
+import { randomUUID } from 'node:crypto';
+import { performance } from 'node:perf_hooks';
+import { EnvValidationError, validateEnv } from './config/env.validation';
+import { resolveHttpBinding } from './config/http-binding';
+import { PrismaRequestExceptionFilter } from './common/prisma-request-exception.filter';
 
 loadEnv({ path: resolve(process.cwd(), '..', '..', '.env') });
 
@@ -17,12 +21,22 @@ function logStage(event: string, details: Record<string, unknown> = {}) {
 function safeErrorDetails(error: unknown) {
   if (!error || typeof error !== 'object') return { errorType: typeof error };
   const value = error as { name?: unknown; code?: unknown; errorCode?: unknown };
-  return {
+  const details = {
     errorType: typeof value.name === 'string' ? value.name : 'Error',
     ...(typeof value.errorCode === 'string'
       ? { errorCode: value.errorCode }
       : typeof value.code === 'string' ? { errorCode: value.code } : {}),
   };
+  if (error instanceof EnvValidationError) {
+    return {
+      ...details,
+      validationIssues: error.issues,
+      // Stack frames are useful when locating the validator but omit the first
+      // line, which contains arbitrary error text. Never log raw env values.
+      stack: error.stack?.split('\n').slice(1),
+    };
+  }
+  return details;
 }
 
 process.on('SIGTERM', () => logStage('api.process.signal_received', { signal: 'SIGTERM' }));
@@ -62,7 +76,10 @@ async function bootstrap() {
     logStage('api.bootstrap.stage_started', { stage });
     const expressApp = app.getHttpAdapter().getInstance();
     expressApp.disable('x-powered-by');
-    app.use((_request: unknown, response: { setHeader(name: string, value: string): void }, next: () => void) => {
+    app.use((request: { requestId?: string; method?: string; route?: { path?: string } }, response: { setHeader(name: string, value: string): void; once(event: string, listener: () => void): void; statusCode?: number; getHeader(name: string): number | string | string[] | undefined }, next: () => void) => {
+      const startedAt = performance.now();
+      request.requestId = randomUUID();
+      response.setHeader('X-Request-Id', request.requestId);
       response.setHeader('X-Content-Type-Options', 'nosniff');
       response.setHeader('X-Frame-Options', 'DENY');
       response.setHeader('Referrer-Policy', 'no-referrer');
@@ -71,6 +88,17 @@ async function bootstrap() {
       if (process.env.NODE_ENV === 'production') {
         response.setHeader('Strict-Transport-Security', 'max-age=31536000');
       }
+      response.once('finish', () => {
+        bootstrapLogger.log(JSON.stringify({
+          event: 'http.request.completed',
+          requestId: request.requestId,
+          method: request.method ?? 'UNKNOWN',
+          route: request.route?.path ?? 'unmatched',
+          statusCode: response.statusCode ?? 0,
+          durationMs: Math.round((performance.now() - startedAt) * 10) / 10,
+          responseBytes: Number(response.getHeader('content-length') ?? 0) || null,
+        }));
+      });
       next();
     });
     app.use(compression({ threshold: 1024 }));
@@ -106,7 +134,7 @@ async function bootstrap() {
         }
       },
       credentials: true,
-      exposedHeaders: ['X-Payslip-Success', 'X-Payslip-Failed'],
+      exposedHeaders: ['X-Payslip-Success', 'X-Payslip-Failed', 'X-Request-Id'],
       methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
       allowedHeaders: ['Content-Type', 'Authorization', 'Idempotency-Key', 'X-Payment-Timestamp', 'X-Payment-Signature'],
     });
@@ -118,13 +146,10 @@ async function bootstrap() {
         transform: true,
       }),
     );
+    app.useGlobalFilters(new PrismaRequestExceptionFilter());
     logStage('api.bootstrap.stage_completed', { stage });
 
-    const port = Number(process.env.PORT ?? process.env.API_PORT ?? 4000);
-    const host = process.env.API_HOST ?? '0.0.0.0';
-    if (!Number.isInteger(port) || port < 1 || port > 65535) {
-      throw new Error('PORT must be a valid TCP port.');
-    }
+    const { port, host } = resolveHttpBinding(process.env);
     stage = 'http_listen';
     logStage('api.bootstrap.listen_started', { port, host });
     await app.listen(port, host);

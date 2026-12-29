@@ -142,6 +142,21 @@ describe('DocumentStorage', () => {
     }
   });
 
+  it('does not delete stored metadata when external object deletion fails', async () => {
+    const storageKey = 'c3fbd000-0000-4000-8000-000000000001.enc';
+    const prisma = {
+      $queryRaw: jest.fn().mockResolvedValue([{ content: null, provider: 'cloudinary', objectKey: 'private/assets/file', resourceType: 'raw', migrationSourceProvider: null, migrationSourceObjectKey: null }]),
+      $executeRaw: jest.fn().mockResolvedValue(1),
+    };
+    const cloudinary = { remove: jest.fn().mockRejectedValue(new Error('provider failure')) };
+    const storage = new DocumentStorage(prisma as never, undefined, cloudinary as never);
+
+    await expect(storage.remove(storageKey)).rejects.toThrow();
+
+    expect(cloudinary.remove).toHaveBeenCalledWith('private/assets/file', 'raw');
+    expect(prisma.$executeRaw).not.toHaveBeenCalled();
+  });
+
   it('rejects SVG image uploads', async () => {
     await expect(storage.save({ buffer: Buffer.from('<svg/>'), originalname: 'photo.svg', mimetype: 'image/svg+xml', size: 6 }))
       .rejects.toBeInstanceOf(BadRequestException);

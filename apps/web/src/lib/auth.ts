@@ -1,4 +1,6 @@
-import { API_BASE_URL, apiFetch } from '@/lib/http';
+import { API_BASE_URL, apiFetch, clearAuthSession, invalidateAuthRequests, runAuthMutation, setApiCacheScope } from '@/lib/http';
+import { createLoginRequestPayload, LoginRequestValidationError, REMEMBER_ME_DEFAULT } from '@/lib/login-request';
+import { readFreshSessionCache, SESSION_CACHE_TTL_MS } from './session-cache';
 
 export type OrganizationRef = { id: string; name: string; slug: string };
 export type AuthUser = {
@@ -44,28 +46,41 @@ export interface MeResponse {
 }
 
 export class AuthError extends Error {
-  constructor(message: string, readonly status?: number) {
+  readonly status?: number;
+
+  constructor(message: string, status?: number) {
     super(message);
     this.name = 'AuthError';
+    this.status = status;
   }
 }
 
 // Keep session discovery fast while moving between protected client routes.
 // The API still revalidates session, membership, and permissions on every call.
-const ME_CACHE_TTL_MS = 15_000;
 let cachedMe: { user: AuthUser; expiresAt: number } | null = null;
 let meRequest: Promise<AuthUser> | null = null;
 let meCacheGeneration = 0;
 
 function cacheAuthUser(user: AuthUser, generation = meCacheGeneration): AuthUser {
-  if (generation === meCacheGeneration) cachedMe = { user, expiresAt: Date.now() + ME_CACHE_TTL_MS };
+  if (generation === meCacheGeneration) {
+    cachedMe = { user, expiresAt: Date.now() + SESSION_CACHE_TTL_MS };
+    setApiCacheScope(`${user.id}:${user.organization?.id ?? 'platform'}:${user.role ?? 'none'}:${[...user.permissions].sort().join(',')}`);
+  }
   return user;
+}
+
+/** Returns the short-lived, generation-bound session result for warm route changes. */
+export function getCachedAuthUser(): AuthUser | null {
+  return readFreshSessionCache(cachedMe);
 }
 
 function clearMeCache() {
   meCacheGeneration += 1;
   cachedMe = null;
   meRequest = null;
+  setApiCacheScope(null);
+  invalidateAuthRequests();
+  return meCacheGeneration;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -104,58 +119,90 @@ function mapMe(body: unknown): AuthUser {
   };
 }
 
-export async function login(email: string, password: string, rememberMe = true): Promise<AuthUser> {
-  // A prior account may be active in this browser. End it before asking the
-  // server to issue the next role's session, so old cookies cannot win a race.
+export type MfaLoginChallenge = { mfaRequired: true; challengeToken: string };
+
+export async function login(email: string, password: string, rememberMe = REMEMBER_ME_DEFAULT): Promise<AuthUser | MfaLoginChallenge> {
+  let payload: ReturnType<typeof createLoginRequestPayload>;
   try {
-    await logout();
-  } catch {
-    // Session cleanup is best-effort. A failed logout request must not prevent
-    // the actual login request from reaching the API.
+    payload = createLoginRequestPayload(email, password, rememberMe);
+  } catch (error) {
+    if (error instanceof LoginRequestValidationError) {
+      throw new AuthError(error.message, 400);
+    }
+    throw error;
   }
-  const res = await fetch(`${API_BASE_URL}/auth/login`, {
-    method: 'POST',
-    credentials: 'include',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ email, password, rememberMe }),
+
+  const generation = clearMeCache();
+  return runAuthMutation(async () => {
+    if (generation !== meCacheGeneration) throw new AuthError('Sign-in was superseded by another authentication operation.');
+    // Login itself revokes any prior cookie sessions after credentials and the
+    // new session have been validated. Avoid awaiting a separate logout request
+    // before credential submission; login already handles prior cookie sessions.
+    const res = await fetch(`${API_BASE_URL}/auth/login`, {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) {
+      let responseMessage: unknown;
+      try {
+        const b: unknown = await res.json();
+        if (isRecord(b)) responseMessage = b.message ?? b.error;
+      } catch {}
+
+      const messages = Array.isArray(responseMessage)
+        ? responseMessage.filter((item): item is string => typeof item === 'string')
+        : typeof responseMessage === 'string' ? [responseMessage] : [];
+      const serverMessage = messages.join(', ');
+      const safeAccountMessages: Record<string, string> = {
+        ACCOUNT_BLOCKED: 'This account is currently blocked. Contact your organization administrator.',
+        TEMPORARY_CREDENTIAL_EXPIRED: 'Your temporary password has expired. Ask an administrator to issue a new one.',
+        'No active organization membership': 'This account has no active organization access. Contact your administrator.',
+      };
+
+      if (res.status === 401) {
+        const message = safeAccountMessages[serverMessage] ?? 'Invalid email or password.';
+        throw new AuthError(message, res.status);
+      }
+      if (res.status === 403) {
+        throw new AuthError('This account is not authorized to sign in. Contact your administrator.', res.status);
+      }
+      if (res.status >= 500) {
+        throw new AuthError('The HRM API encountered a server error. Please try again later.', res.status);
+      }
+      if (res.status === 429) {
+        throw new AuthError('Too many sign-in attempts. Please wait and try again.', res.status);
+      }
+      if (res.status === 400 && serverMessage) {
+        throw new AuthError(serverMessage, res.status);
+      }
+      throw new AuthError('Unable to sign in. Please check your details and try again.', res.status);
+    }
+    const body: unknown = await res.json();
+    if (generation !== meCacheGeneration) throw new AuthError('Sign-in was superseded by another authentication operation.');
+    if (isRecord(body) && body.mfaRequired === true && typeof body.challengeToken === 'string') return { mfaRequired: true, challengeToken: body.challengeToken };
+    const user = mapMe(body as MeResponse);
+    // The login response intentionally omits subscription entitlements. Do not
+    // cache it as a complete identity; the post-login /auth/me call must load
+    // permissions and plan modules before the sidebar filters navigation.
+    return user;
+  });
+}
+
+export async function verifyMfaLogin(challengeToken: string, code: string): Promise<AuthUser> {
+  const res = await fetch(`${API_BASE_URL}/auth/mfa/challenge`, {
+    method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ challengeToken, code }),
   });
   if (!res.ok) {
-    let responseMessage: unknown;
-    try {
-      const b: unknown = await res.json();
-      if (isRecord(b)) responseMessage = b.message ?? b.error;
-    } catch {}
-
-    const messages = Array.isArray(responseMessage)
-      ? responseMessage.filter((item): item is string => typeof item === 'string')
-      : typeof responseMessage === 'string' ? [responseMessage] : [];
-    const serverMessage = messages.join(', ');
-    const safeAccountMessages: Record<string, string> = {
-      ACCOUNT_BLOCKED: 'This account is currently blocked. Contact your organization administrator.',
-      TEMPORARY_CREDENTIAL_EXPIRED: 'Your temporary password has expired. Ask an administrator to issue a new one.',
-      'No active organization membership': 'This account has no active organization access. Contact your administrator.',
-    };
-
-    if (res.status === 401) {
-      const message = safeAccountMessages[serverMessage] ?? 'Invalid email or password.';
-      throw new AuthError(message, res.status);
-    }
-    if (res.status === 403) {
-      throw new AuthError('This account is not authorized to sign in. Contact your administrator.', res.status);
-    }
-    if (res.status >= 500) {
-      throw new AuthError('The HRM API encountered a server error. Please try again later.', res.status);
-    }
-    if (res.status === 429) {
-      throw new AuthError('Too many sign-in attempts. Please wait and try again.', res.status);
-    }
-    if (res.status === 400 && serverMessage) {
-      throw new AuthError(serverMessage, res.status);
-    }
-    throw new AuthError('Unable to sign in. Please check your details and try again.', res.status);
+    let message = 'The verification code is invalid or expired.';
+    try { const body: unknown = await res.json(); if (isRecord(body) && typeof body.message === 'string') message = body.message; } catch { /* Keep a generic challenge error. */ }
+    throw new AuthError(message, res.status);
   }
-  const body: MeResponse = (await res.json()) as MeResponse;
-  return mapMe(body);
+  const user = mapMe(await res.json() as MeResponse);
+  clearMeCache();
+  return user;
 }
 
 export async function requestPasswordReset(email: string): Promise<void> {
@@ -203,33 +250,40 @@ export async function changeFirstLoginPassword(currentPassword: string, password
 }
 
 export async function demoLogin(role: DemoRoleKey): Promise<AuthUser> {
-  clearMeCache();
-  const res = await apiFetch('/auth/demo-login', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ role }),
-  });
-  if (!res.ok) {
-    let message = 'Demo login failed';
-    try {
-      const body: unknown = await res.json();
-      if (isRecord(body)) message = String(body.message ?? body.error ?? message);
-    } catch {
-      // Keep the endpoint-specific fallback when an error body is not JSON.
+  const generation = clearMeCache();
+  return runAuthMutation(async () => {
+    if (generation !== meCacheGeneration) throw new AuthError('Sign-in was superseded by another authentication operation.');
+    const res = await fetch(`${API_BASE_URL}/auth/demo-login`, {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ role }),
+    });
+    if (!res.ok) {
+      let message = 'Demo login failed';
+      try {
+        const body: unknown = await res.json();
+        if (isRecord(body)) message = String(body.message ?? body.error ?? message);
+      } catch {
+        // Keep the endpoint-specific fallback when an error body is not JSON.
+      }
+      throw new AuthError(Array.isArray(message) ? message.join(', ') : message);
     }
-    throw new AuthError(Array.isArray(message) ? message.join(', ') : message);
-  }
-  const body: MeResponse = (await res.json()) as MeResponse;
-  return mapMe(body);
+    const body: MeResponse = (await res.json()) as MeResponse;
+    if (generation !== meCacheGeneration) throw new AuthError('Sign-in was superseded by another authentication operation.');
+    const user = mapMe(body);
+    return user;
+  });
 }
 
 export async function logout(): Promise<void> {
   clearMeCache();
-  await fetch(`${API_BASE_URL}/auth/logout`, { method: 'POST', credentials: 'include' });
+  await clearAuthSession();
 }
 
 export async function fetchMe(): Promise<AuthUser> {
-  if (cachedMe && cachedMe.expiresAt > Date.now()) return cachedMe.user;
+  const freshUser = getCachedAuthUser();
+  if (freshUser) return freshUser;
   if (!meRequest) {
     const generation = meCacheGeneration;
     const pending = (async () => {
@@ -239,6 +293,7 @@ export async function fetchMe(): Promise<AuthUser> {
         throw new AuthError(message, res.status);
       }
       const body: MeResponse = (await res.json()) as MeResponse;
+      if (generation !== meCacheGeneration) return fetchMe();
       return cacheAuthUser(mapMe(body), generation);
     })();
     meRequest = pending;

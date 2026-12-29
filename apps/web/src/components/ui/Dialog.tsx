@@ -3,6 +3,7 @@
 import { useEffect } from 'react';
 import { IconX } from '@/components/ui/icons';
 import { Button } from '@/components/ui/Button';
+import { DIALOG_OVERLAY_SCROLL, DIALOG_PANEL_SCROLL } from '@/lib/dialog-viewport';
 
 export interface DialogProps {
   open: boolean;
@@ -39,9 +40,9 @@ export function Dialog({ open, onClose, title, description, children, footer, si
   if (!open) return null;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center px-4" role="dialog" aria-modal="true">
+    <div className={`fixed inset-0 z-50 flex items-start justify-center px-4 py-4 sm:items-center ${DIALOG_OVERLAY_SCROLL}`} role="dialog" aria-modal="true">
       <button type="button" className="absolute inset-0 bg-black/40 backdrop-blur-sm" aria-label="Close dialog" onClick={onClose} />
-      <div className={`relative w-full ${sizes[size]} animate-scale-in overflow-hidden rounded-2xl border border-border bg-card shadow-dropdown`}>
+      <div className={`relative my-auto w-full ${sizes[size]} ${DIALOG_PANEL_SCROLL} animate-scale-in rounded-2xl border border-border bg-card shadow-dropdown`}>
         {(title || description) && (
           <div className="flex items-start justify-between gap-4 border-b border-border px-5 py-4">
             <div>

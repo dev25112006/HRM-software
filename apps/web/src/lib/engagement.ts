@@ -12,7 +12,7 @@ export type EngagementAudienceOptions = {
 };
 export type EngagementPost = { id: string; type: EngagementPostType; status: EngagementPostStatus; audienceType?: EngagementAudienceType; audience?: EngagementAudience; title: string; content: string; publishAt: string | null; expiresAt: string | null; createdAt: string; createdBy: { firstName: string; lastName: string }; };
 export type EngagementBirthday = { id: string; employeeName: string; department: string; date: string; daysUntil: number };
-export type EngagementFeed = { data: EngagementPost[]; birthdays: EngagementBirthday[]; meta: { page: number; pageSize: number; total: number; totalPages: number } };
+export type EngagementFeed = { data: EngagementPost[]; birthdays: EngagementBirthday[]; stats: { published: number; drafts: number; scheduled: number; archived: number }; meta: { page: number; pageSize: number; total: number; totalPages: number } };
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await apiFetch(path, { ...init, headers: { 'Content-Type': 'application/json', ...(init?.headers ?? {}) } });

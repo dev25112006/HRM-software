@@ -10,10 +10,13 @@ import { PLAN_MODULES } from './plan-configuration';
 describe('PlatformService', () => {
   let service: PlatformService;
   let prisma: any;
+  let previousNodeEnv: string | undefined;
 
   const platformUser: any = { sub: 'platform-user', orgId: null, permissions: [] };
 
   beforeEach(async () => {
+    previousNodeEnv = process.env.NODE_ENV;
+    process.env.NODE_ENV = 'test';
     prisma = {
       $queryRaw: jest.fn(),
       $transaction: jest.fn(async (arg: any) => (typeof arg === 'function' ? arg(prisma) : Promise.all(arg))),
@@ -89,7 +92,9 @@ describe('PlatformService', () => {
         findUnique: jest.fn().mockResolvedValue(null),
         count: jest.fn().mockResolvedValue(3),
       },
+      employeeProfile: { count: jest.fn().mockResolvedValue(3) },
       provisioningRequest: { findUnique: jest.fn(), findMany: jest.fn(), update: jest.fn() },
+      emailNotification: { findMany: jest.fn().mockResolvedValue([]) },
       session: { updateMany: jest.fn() },
     };
 
@@ -105,6 +110,20 @@ describe('PlatformService', () => {
     }).compile();
 
     service = module.get<PlatformService>(PlatformService);
+  });
+
+  it('shows the central email outbox status for provisioning welcome messages', async () => {
+    prisma.user.findUnique.mockResolvedValue({ id: 'platform-user', isActive: true, platformRole: { scope: 'PLATFORM', permissions: [{ permission: { key: 'platform.tenants.view' } }] } });
+    const createdAt = new Date('2026-12-28T12:00:00Z');
+    prisma.provisioningRequest.findMany.mockResolvedValue([{ id: 'provision-1', order: { id: 'order-1', emailAttempts: [] }, organization: {}, primaryAdmin: null }]);
+    prisma.emailNotification.findMany.mockResolvedValue([{ id: 'email-1', relatedEntityId: 'order-1', status: 'PENDING', createdAt, sentAt: null }]);
+    const rows = await service.listPendingAccountProvisioning(platformUser);
+    expect(rows[0].order.emailAttempts).toEqual([{ kind: 'MANUAL_WELCOME', status: 'PENDING', createdAt, sentAt: null }]);
+  });
+
+  afterEach(() => {
+    if (previousNodeEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = previousNodeEnv;
   });
 
   it('allows an authorized platform tenant manager to create a manual workspace without returning the invite token', async () => {
@@ -227,6 +246,17 @@ describe('PlatformService', () => {
     await expect(service.listOrganizations(platformUser, { page: 1, limit: 25, search: 'not-found', status: undefined }))
       .resolves.toEqual({ data: [], meta: { page: 1, pageSize: 25, total: 0, totalPages: 1 } });
     expect(prisma.organization.findMany).toHaveBeenCalledWith(expect.objectContaining({ skip: 0, take: 25 }));
+  });
+
+  it('uses the authoritative billable employee count for organization usage', async () => {
+    prisma.user.findUnique.mockResolvedValue({ id: 'platform-user', isActive: true, platformRole: { scope: 'PLATFORM', permissions: [{ permission: { key: 'platform.tenants.view' } }] } });
+    prisma.tenantSubscription.findUnique.mockResolvedValue({ status: 'ACTIVE', trialEndsAt: null, plan: { key: 'professional', name: 'Professional' } });
+    prisma.employeeProfile = { count: jest.fn().mockResolvedValue(99) };
+    jest.spyOn((service as any).planEntitlementService, 'countBillableEmployees').mockResolvedValue(7);
+    jest.spyOn((service as any).planEntitlementService, 'getPlanEntitlement').mockResolvedValue({ isActive: true, employeeLimit: 10 });
+
+    await expect(service.getOrganizationUsage(platformUser, 'org-1')).resolves.toMatchObject({ employeeCount: 7, employeeLimit: 10, isWithinLimit: true });
+    expect(prisma.employeeProfile.count).not.toHaveBeenCalled();
   });
 
   it('returns a bounded joined subscription page with stable organization sorting', async () => {
@@ -488,6 +518,43 @@ describe('PlatformService', () => {
     jest.spyOn((service as any).planEntitlementService, 'countBillableEmployees').mockResolvedValue(0);
     await expect(service.assignSubscription(platformUser, 'org-1', { planKey: 'professional', priceId: 'price-1', status: 'ACTIVE' })).rejects.toThrow('has 16 registered users and the plan allows 15');
     expect(prisma.tenantSubscription.upsert).not.toHaveBeenCalled();
+  });
+
+  it('only accepts a current positive recurring INR catalog price when assigning an active subscription', async () => {
+    prisma.user.findUnique.mockResolvedValue({ id: 'platform-user', isActive: true, platformRole: { scope: 'PLATFORM', permissions: [{ permission: { key: 'platform.tenants.manage' } }] } });
+    prisma.organization.findFirst.mockResolvedValue({ id: 'org-1' });
+    prisma.subscriptionPlan.findFirst.mockResolvedValue({ id: 'plan-1', key: 'professional', entitlements: { maxUsers: 15, maxEmployees: 15, perUserMonthlyFeeMinor: 4900 } });
+    prisma.planPrice.findFirst.mockResolvedValue(null);
+
+    await expect(service.assignSubscription(platformUser, 'org-1', { planKey: 'professional', priceId: 'one-time-usd-price', status: 'ACTIVE' })).rejects.toThrow('Select an active price for the chosen plan');
+    expect(prisma.planPrice.findFirst).toHaveBeenCalledWith({ where: { id: 'one-time-usd-price', planId: 'plan-1', isActive: true, amountMinor: { gt: 0 }, currency: 'INR', billingInterval: { in: ['MONTHLY', 'YEARLY'] } } });
+    expect(prisma.tenantSubscription.upsert).not.toHaveBeenCalled();
+  });
+
+  it('does not allow status-only activation without a valid recurring price', async () => {
+    prisma.user.findUnique.mockResolvedValue({ id: 'platform-user', isActive: true, platformRole: { scope: 'PLATFORM', permissions: [{ permission: { key: 'platform.tenants.manage' } }] } });
+    prisma.tenantSubscription.findUnique.mockResolvedValue({ id: 'sub-1', status: 'SUSPENDED', plan: { name: 'Professional', entitlements: { maxUsers: 15, maxEmployees: 15 } }, price: null, endsAt: null });
+
+    await expect(service.updateSubscriptionStatus(platformUser, 'org-1', 'ACTIVE')).rejects.toThrow('A valid INR monthly or yearly plan price is required');
+    expect(prisma.tenantSubscription.update).not.toHaveBeenCalled();
+    expect(prisma.auditLog.create).not.toHaveBeenCalled();
+  });
+
+  it('rechecks seat and employee limits on status-only activation', async () => {
+    prisma.user.findUnique.mockResolvedValue({ id: 'platform-user', isActive: true, platformRole: { scope: 'PLATFORM', permissions: [{ permission: { key: 'platform.tenants.manage' } }] } });
+    prisma.tenantSubscription.findUnique.mockResolvedValue({ id: 'sub-1', status: 'SUSPENDED', plan: { name: 'Professional', entitlements: { maxUsers: 15, maxEmployees: 15 } }, price: { amountMinor: 50000, currency: 'INR', billingInterval: 'MONTHLY' }, endsAt: null });
+    jest.spyOn((service as any).planEntitlementService, 'countBillableUsers').mockResolvedValue(16);
+
+    await expect(service.updateSubscriptionStatus(platformUser, 'org-1', 'ACTIVE')).rejects.toThrow('has 16 registered users and the plan allows 15');
+    expect(prisma.tenantSubscription.update).not.toHaveBeenCalled();
+  });
+
+  it('blocks status-only reactivation after the stored renewal date', async () => {
+    prisma.user.findUnique.mockResolvedValue({ id: 'platform-user', isActive: true, platformRole: { scope: 'PLATFORM', permissions: [{ permission: { key: 'platform.tenants.manage' } }] } });
+    prisma.tenantSubscription.findUnique.mockResolvedValue({ id: 'sub-1', status: 'PAST_DUE', plan: { name: 'Professional', entitlements: { maxUsers: 15, maxEmployees: 15 } }, price: { amountMinor: 50000, currency: 'INR', billingInterval: 'MONTHLY' }, endsAt: new Date(Date.now() - 1000) });
+
+    await expect(service.updateSubscriptionStatus(platformUser, 'org-1', 'ACTIVE')).rejects.toThrow('Complete a verified renewal before activating it');
+    expect(prisma.tenantSubscription.update).not.toHaveBeenCalled();
   });
 
   it('creates a platform invitation and returns a token in non-production', async () => {

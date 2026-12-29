@@ -1,4 +1,4 @@
-import { validateEnv } from './env.validation';
+import { EnvValidationError, validateEnv } from './env.validation';
 
 const productionEnv = {
   NODE_ENV: 'production',
@@ -14,6 +14,38 @@ const productionEnv = {
 };
 
 describe('production environment security configuration', () => {
+  it('requires a valid PostgreSQL DATABASE_URL and bounds startup retry settings', () => {
+    expect(() => validateEnv({ NODE_ENV: 'test', JWT_SECRET: productionEnv.JWT_SECRET })).toThrow('DATABASE_URL:');
+    expect(() => validateEnv({ NODE_ENV: 'test', JWT_SECRET: productionEnv.JWT_SECRET, DATABASE_URL: 'https://db.example.invalid/app' })).toThrow('must be a valid PostgreSQL connection URL');
+    expect(validateEnv({ NODE_ENV: 'test', JWT_SECRET: productionEnv.JWT_SECRET, DATABASE_URL: productionEnv.DATABASE_URL })).toMatchObject({
+      DATABASE_CONNECT_MAX_ATTEMPTS: 5,
+      DATABASE_CONNECT_RETRY_BASE_MS: 1000,
+      ATTENDANCE_STALE_PUNCH_AUTO_CLOSE_ENABLED: 'false',
+    });
+    expect(validateEnv({ NODE_ENV: 'test', JWT_SECRET: productionEnv.JWT_SECRET, DATABASE_URL: productionEnv.DATABASE_URL, ATTENDANCE_STALE_PUNCH_AUTO_CLOSE_ENABLED: 'true' }).ATTENDANCE_STALE_PUNCH_AUTO_CLOSE_ENABLED).toBe('true');
+    expect(() => validateEnv({ NODE_ENV: 'test', JWT_SECRET: productionEnv.JWT_SECRET, DATABASE_URL: productionEnv.DATABASE_URL, ATTENDANCE_STALE_PUNCH_AUTO_CLOSE_ENABLED: 'yes' })).toThrow('ATTENDANCE_STALE_PUNCH_AUTO_CLOSE_ENABLED');
+    expect(() => validateEnv({ NODE_ENV: 'test', JWT_SECRET: productionEnv.JWT_SECRET, DATABASE_URL: productionEnv.DATABASE_URL, DATABASE_CONNECT_MAX_ATTEMPTS: '11' })).toThrow('DATABASE_CONNECT_MAX_ATTEMPTS');
+  });
+
+  it('reports invalid variable names without echoing configured values', () => {
+    const secretValue = 'do-not-log-this-value';
+    try {
+      validateEnv({
+        ...productionEnv,
+        PAYMENT_PROVIDER_MODE: secretValue,
+      });
+      throw new Error('Expected environment validation to fail');
+    } catch (error) {
+      expect(error).toBeInstanceOf(EnvValidationError);
+      expect((error as EnvValidationError).issues).toContainEqual({
+        variable: 'PAYMENT_PROVIDER_MODE',
+        message: 'must be a valid value for PAYMENT_PROVIDER_MODE',
+      });
+      expect((error as Error).message).toContain('PAYMENT_PROVIDER_MODE');
+      expect((error as Error).message).not.toContain(secretValue);
+    }
+  });
+
   it('requires secure Cloudinary configuration in production but keeps missing development setup optional', () => {
     const development = { NODE_ENV: 'development', DATABASE_URL: productionEnv.DATABASE_URL, JWT_SECRET: productionEnv.JWT_SECRET, STORAGE_PROVIDER: 'cloudinary' };
     expect(() => validateEnv(development)).not.toThrow();
@@ -55,6 +87,10 @@ describe('production environment security configuration', () => {
     expect(() => validateEnv({ ...productionEnv, PAYMENT_PROVIDER_MODE: 'sandbox' })).toThrow('sandbox mode is not allowed');
   });
 
+  it('rejects loopback API binding in production', () => {
+    expect(() => validateEnv({ ...productionEnv, API_HOST: '127.0.0.1' })).toThrow('API_HOST: must be 0.0.0.0 in production so Render can reach the API');
+  });
+
   it('requires live PayU in production and test PayU in staging', () => {
     const livePayu = { ...productionEnv, PAYMENT_PROVIDER_MODE: 'payu', PAYU_ENV: 'test', PAYU_MERCHANT_KEY: 'key', PAYU_MERCHANT_SALT: 'salt', PAYU_SUCCESS_URL: 'https://api.example.invalid/return', PAYU_FAILURE_URL: 'https://api.example.invalid/return', PUBLIC_APP_URL: 'https://app.example.invalid' };
     expect(() => validateEnv(livePayu)).toThrow('PAYU_ENV: must be explicitly set to production for live PayU');
@@ -63,11 +99,10 @@ describe('production environment security configuration', () => {
     expect(() => validateEnv({ ...livePayu, DEPLOYMENT_ENV: 'staging' })).not.toThrow();
   });
 
-  it('requires a complete email provider configuration in production', () => {
-    expect(() => validateEnv({ ...productionEnv, EMAIL_PROVIDER_URL: undefined })).toThrow('Configure a complete SMTP connection or EMAIL_PROVIDER_URL and EMAIL_PROVIDER_API_KEY in production');
-    expect(() => validateEnv({ ...productionEnv, EMAIL_PROVIDER_API_KEY: undefined })).toThrow('Configure a complete SMTP connection or EMAIL_PROVIDER_URL and EMAIL_PROVIDER_API_KEY in production');
+  it('allows tenant Google App Password configuration without global SMTP credentials in production', () => {
+    const { EMAIL_PROVIDER_URL: _url, EMAIL_PROVIDER_API_KEY: _key, ...tenantEmailEnv } = productionEnv;
+    expect(() => validateEnv(tenantEmailEnv)).not.toThrow();
   });
-
   it('rejects a production PayU environment outside production', () => {
     expect(() => validateEnv({
       NODE_ENV: 'development',
@@ -137,6 +172,14 @@ describe('production environment security configuration', () => {
 
   it('requires a shared encryption key for file data in production', () => {
     expect(() => validateEnv({ ...productionEnv, FILE_STORAGE_ENCRYPTION_KEY: '' })).toThrow('FILE_STORAGE_ENCRYPTION_KEY');
+  });
+
+  it('requires the shared encryption key in production when Cloudinary is selected', () => {
+    expect(() => validateEnv({
+      ...productionEnv,
+      STORAGE_PROVIDER: 'cloudinary',
+      FILE_STORAGE_ENCRYPTION_KEY: '',
+    })).toThrow('FILE_STORAGE_ENCRYPTION_KEY: is required in production for encrypted application data');
   });
 
   it('fails fast in development when PostgreSQL file storage has no encryption key', () => {

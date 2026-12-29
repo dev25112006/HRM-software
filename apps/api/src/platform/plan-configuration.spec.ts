@@ -34,6 +34,13 @@ describe('plan entitlement configuration', () => {
     expect(() => validatePlanEntitlements({ detailedPayslips: 'yes' })).toThrow('INVALID_PLAN_ENTITLEMENT:detailedPayslips:expected_boolean');
   });
 
+  it('validates explicit billing rules and tax mode configuration', () => {
+    expect(validatePlanEntitlements({ minimumBillableEmployees: 4, includedEmployees: 2, discountBasisPoints: 1250, creditMinor: 500, taxRateBasisPoints: 1800, taxMode: 'INCLUSIVE' })).toEqual({ minimumBillableEmployees: 4, includedEmployees: 2, discountBasisPoints: 1250, creditMinor: 500, taxRateBasisPoints: 1800, taxMode: 'INCLUSIVE' });
+    for (const invalid of [{ discountBasisPoints: 10001 }, { taxRateBasisPoints: -1 }, { minimumBillableEmployees: 1.5 }, { taxMode: 'UNKNOWN' }]) {
+      expect(() => validatePlanEntitlements(invalid)).toThrow(BadRequestException);
+    }
+  });
+
   it('requires a monthly price, user cap, per-user fee, and module before plan activation', () => {
     const valid = { maxUsers: 10, perUserMonthlyFeeMinor: 4500, modules: ['employees'] };
     expect(() => assertSellablePlan({ ...valid, modules: [] }, 1)).toThrow('CONFIGURE_SUPPORTED_MODULE_ENTITLEMENTS_BEFORE_ACTIVATING_A_PLAN');

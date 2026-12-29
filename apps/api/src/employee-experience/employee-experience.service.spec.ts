@@ -19,6 +19,15 @@ describe('EmployeeExperienceService authorization and tenant scope', () => {
     expect(prisma.$queryRaw).not.toHaveBeenCalled();
   });
 
+  it('returns at most one inventory row per asset when assignment history has duplicate active rows', async () => {
+    const manager = { ...employee, role: 'org_admin', permissions: ['assets.manage'] };
+    await expect(service.manageAssets(manager)).resolves.toEqual([]);
+    const query = prisma.$queryRaw.mock.calls[0][0] as Prisma.Sql;
+    expect(query.sql).toContain('LEFT JOIN LATERAL');
+    expect(query.sql).toContain('ORDER BY assignment."assignedAt" DESC, assignment."id" DESC LIMIT 1');
+    expect(query.sql).toContain('a."organizationId"');
+  });
+
   it('scopes employee assets and requests to the authenticated profile and organization', async () => {
     prisma.$queryRaw
       .mockResolvedValueOnce([{ id: 'profile-a' }])
@@ -73,6 +82,27 @@ describe('EmployeeExperienceService authorization and tenant scope', () => {
     expect(assetQuery.sql).toContain('"status" = \'AVAILABLE\'');
     expect(historyQuery.values).toEqual(expect.arrayContaining(['org-a', 'asset-a', 'profile-a', 'user-a']));
     expect(historyQuery.sql).toContain('"HrAssetAssignment"');
+    const audit = prisma.$executeRaw.mock.calls.map(([query]) => query as Prisma.Sql).find((query) => query.sql.includes('"AuditLog"'));
+    expect(audit?.values).toEqual(expect.arrayContaining(['org-a', 'user-a', 'asset.bulk_assign', 'HrAssetAssignment']));
+  });
+
+  it('audits asset creation with authenticated actor and tenant while excluding the serial number', async () => {
+    const manager = { ...employee, role: 'org_admin', permissions: ['assets.manage'] };
+    prisma.$queryRaw.mockResolvedValueOnce([{ id: 'asset-a', category: 'IT', condition: 'GOOD', status: 'AVAILABLE' }]);
+    await expect(service.createAsset(manager, { name: 'Laptop', category: 'IT', tagNumber: 'TAG-1', serialNumber: 'SERIAL-PRIVATE' } as any)).resolves.toMatchObject({ id: 'asset-a' });
+    const audit = prisma.$executeRaw.mock.calls[0][0] as Prisma.Sql;
+    expect(audit.sql).toContain('"AuditLog"');
+    expect(audit.values).toEqual(expect.arrayContaining(['org-a', 'user-a', 'asset.create', 'HrAsset']));
+    expect(JSON.stringify(audit.values)).not.toContain('SERIAL-PRIVATE');
+    expect(prisma.$transaction).toHaveBeenCalledTimes(1);
+  });
+
+  it('rolls asset creation and its audit insert through the same transaction boundary', async () => {
+    const manager = { ...employee, role: 'org_admin', permissions: ['assets.manage'] };
+    prisma.$queryRaw.mockResolvedValueOnce([{ id: 'asset-a', category: 'IT', condition: 'GOOD', status: 'AVAILABLE' }]);
+    prisma.$executeRaw.mockRejectedValueOnce(new Error('audit insert failed'));
+    await expect(service.createAsset(manager, { name: 'Laptop', category: 'IT', tagNumber: 'TAG-1' } as any)).rejects.toThrow('audit insert failed');
+    expect(prisma.$transaction).toHaveBeenCalledTimes(1);
   });
 
   it('imports assets from CSV and assigns only employees in the authenticated organization', async () => {
@@ -88,7 +118,7 @@ describe('EmployeeExperienceService authorization and tenant scope', () => {
     const employeeQuery = prisma.$queryRaw.mock.calls[1][0] as Prisma.Sql;
     expect(employeeQuery.values).toEqual(expect.arrayContaining(['org-a', 'E001']));
     expect(employeeQuery.sql).toContain('upper("employeeId")');
-    expect(prisma.$executeRaw).toHaveBeenCalledTimes(2);
+    expect(prisma.$executeRaw).toHaveBeenCalledTimes(3);
   });
 
   it('scopes employee training to its active profile and authenticated organization', async () => {
@@ -100,6 +130,14 @@ describe('EmployeeExperienceService authorization and tenant scope', () => {
     expect(trainingQuery.values).toEqual(expect.arrayContaining(['org-a', 'profile-a']));
     expect(trainingQuery.sql).toContain('"organizationId"');
     expect(trainingQuery.sql).toContain('"employeeProfileId"');
+  });
+
+  it('records employee training start with authenticated actor and tenant in the same transaction', async () => {
+    prisma.$queryRaw.mockResolvedValueOnce([{ id: 'profile-a' }]).mockResolvedValueOnce([{ id: 'enrollment-a', status: 'ENROLLED', startedAt: new Date('2026-12-22T08:00:00Z') }]);
+    await expect(service.startTraining(employee, 'enrollment-a')).resolves.toMatchObject({ id: 'enrollment-a', status: 'ENROLLED' });
+    const audit = prisma.$executeRaw.mock.calls.map(([query]) => query as Prisma.Sql).find((query) => query.sql.includes('"AuditLog"'));
+    expect(audit?.values).toEqual(expect.arrayContaining(['org-a', 'user-a', 'training.enrollment.start', 'TrainingEnrollment', 'enrollment-a']));
+    expect(prisma.$transaction).toHaveBeenCalledTimes(1);
   });
 
   it('accepts only provider URLs for training embeds', async () => {
@@ -114,6 +152,22 @@ describe('EmployeeExperienceService authorization and tenant scope', () => {
     const validationQuery = prisma.$queryRaw.mock.calls[1][0] as Prisma.Sql;
     expect(validationQuery.values).toEqual(expect.arrayContaining(['foreign-department', 'org-a']));
     expect(validationQuery.sql).toContain('"organizationId"');
+  });
+
+  it.each(['org_admin', 'hr_manager'])('%s can create a ticket for their own profile with a tenant department', async (role) => {
+    const manager = { ...employee, role, permissions: ['helpdesk.manage'] };
+    const notifications = { createForRecipients: jest.fn().mockResolvedValue(undefined) };
+    service = new EmployeeExperienceService(prisma as unknown as PrismaService, {} as DocumentStorage, notifications as never);
+    prisma.$queryRaw.mockResolvedValueOnce([{ id: 'profile-manager' }]).mockResolvedValueOnce([{ id: 'dept-a' }]).mockResolvedValueOnce([{ id: 'ticket-a', subject: 'Need support' }]).mockResolvedValueOnce([{ userId: 'other-manager' }]);
+    await expect(service.createTicket(manager, { category: 'HR', departmentId: 'dept-a', subject: 'Need support', description: 'Please help with my request.' } as any)).resolves.toMatchObject({ id: 'ticket-a' });
+    const insert = prisma.$queryRaw.mock.calls[2][0] as Prisma.Sql;
+    expect(insert.values).toEqual(expect.arrayContaining(['org-a', 'profile-manager', 'dept-a']));
+    const audit = prisma.$executeRaw.mock.calls.map(([query]) => query as Prisma.Sql).find((query) => query.sql.includes('"AuditLog"'));
+    expect(audit?.values).toEqual(expect.arrayContaining(['org-a', 'user-a', 'helpdesk.ticket.create', 'SupportTicket']));
+    expect(audit?.values[5]).toBe(insert.values[0]);
+    expect(JSON.stringify(audit?.values)).not.toContain('Need support');
+    expect(JSON.stringify(audit?.values)).not.toContain('Please help with my request.');
+    expect(notifications.createForRecipients).toHaveBeenCalledWith([expect.objectContaining({ organizationId: 'org-a', recipientUserId: 'other-manager', eventType: 'HELPDESK_TICKET_CREATED', eventKey: expect.stringMatching(/^helpdesk:.+:created$/) })]);
   });
 
   it('returns not found when the authenticated employee has no active tenant profile', async () => {
@@ -153,6 +207,6 @@ describe('EmployeeExperienceService authorization and tenant scope', () => {
       .resolves.toMatchObject({ id: 'comment-a' });
     const insertQuery = prisma.$queryRaw.mock.calls[1][0] as Prisma.Sql;
     expect(insertQuery.values).toContain(false);
-    expect(prisma.$executeRaw).toHaveBeenCalledTimes(1);
+    expect(prisma.$executeRaw).toHaveBeenCalledTimes(2);
   });
 });

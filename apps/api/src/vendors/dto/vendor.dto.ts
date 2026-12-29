@@ -63,6 +63,7 @@ export class CreateVendorPurchaseDto {
   @IsString() @MinLength(1) @MaxLength(240) description!: string;
   @IsOptional() @IsString() @MaxLength(1000) subdescription?: string;
   @Type(() => Number) @IsNumber({ maxDecimalPlaces: 2 }) @Min(0) totalPrice!: number;
-  @IsIn(['Paid', 'Unpaid', 'Due']) paymentStatus!: string;
+  @IsIn(['Paid', 'Partially Paid', 'Unpaid', 'Due']) paymentStatus!: string;
+  @IsOptional() @Type(() => Number) @IsNumber({ maxDecimalPlaces: 2 }) @Min(0) amountPaid?: number;
   @IsOptional() @IsDateString() dueDate?: string;
 }

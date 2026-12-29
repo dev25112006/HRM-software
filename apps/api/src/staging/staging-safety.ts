@@ -3,7 +3,7 @@ import { readFileSync, statSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
 import { isIP } from 'node:net';
 
-export const STAGING_DATABASE_NAME = 'peoplepilot_staging';
+export const STAGING_DATABASE_NAME = 'postgres';
 export const PLATFORM_BOOTSTRAP_MARKER = 'staging.platform-admin-bootstrap.v1';
 
 export class StagingSafetyError extends Error {}
@@ -43,7 +43,19 @@ export function assertStagingTarget(env: NodeJS.ProcessEnv): URL {
     throw new StagingSafetyError('DATABASE_URL host does not match the pinned staging DNS hostname.');
   }
   if (/(^|[-.])prod(uction)?($|[-.])/i.test(target.hostname)) throw new StagingSafetyError('Staging commands reject production-like database hosts.');
-  if (!target.username || !target.password) throw new StagingSafetyError('DATABASE_URL must contain the unique staging database credentials.');
+  let actualUser: string;
+  let decodedPassword: string;
+  try {
+    actualUser = decodeURIComponent(target.username);
+    decodedPassword = decodeURIComponent(target.password);
+  } catch {
+    throw new StagingSafetyError('DATABASE_URL contains invalidly encoded database credentials.');
+  }
+  if (!actualUser || !decodedPassword) throw new StagingSafetyError('DATABASE_URL must contain the unique staging database credentials.');
+  const expectedUser = env.STAGING_DATABASE_USER ?? '';
+  if (!expectedUser || actualUser !== expectedUser) {
+    throw new StagingSafetyError('DATABASE_URL username does not match the pinned staging database user.');
+  }
   const portSetting = env.STAGING_DATABASE_PORT ?? '';
   const expectedPort = Number(portSetting);
   const actualPort = Number(target.port);

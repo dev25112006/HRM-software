@@ -26,6 +26,10 @@ export class ProjectsController {
     return this.service.stats(request.user!);
   }
 
+  @Get('stats/summary') statsSummary(@Req() request: AuthenticatedRequest) {
+    return this.service.statsSummary(request.user!);
+  }
+
   @Post('tasks') createTask(@Req() request: AuthenticatedRequest, @Body() dto: TaskInput) {
     return this.service.createTask(request.user!, dto);
   }

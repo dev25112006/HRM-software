@@ -1,3 +1,5 @@
+BEGIN;
+
 CREATE TYPE "EmailNotificationStatus" AS ENUM ('PENDING', 'PROCESSING', 'RETRYING', 'SENT', 'FAILED', 'CANCELLED');
 
 CREATE TABLE "EmailNotification" (
@@ -40,3 +42,5 @@ CREATE INDEX "EmailNotification_organizationId_category_status_createdAt_idx" ON
 CREATE INDEX "EmailNotification_status_nextAttemptAt_createdAt_idx" ON "EmailNotification"("status", "nextAttemptAt", "createdAt");
 CREATE INDEX "EmailNotification_recipient_createdAt_idx" ON "EmailNotification"("recipient", "createdAt");
 CREATE INDEX "EmailDeliveryAttempt_emailNotificationId_attemptedAt_idx" ON "EmailDeliveryAttempt"("emailNotificationId", "attemptedAt");
+
+COMMIT;

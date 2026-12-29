@@ -174,16 +174,34 @@ export class EngagementService implements OnModuleInit, OnModuleDestroy {
       ...(query.type ? { type: query.type } : {}),
       AND: [...filters, ...(visibility ? [visibility] : [])],
     };
-    const [data, total, birthdays] = await Promise.all([
+    const publishedWhere: Prisma.EngagementPostWhereInput = {
+      organizationId,
+      deletedAt: null,
+      status: EngagementContentStatus.PUBLISHED,
+      AND: [
+        { OR: [{ publishAt: null }, { publishAt: { lte: now } }] },
+        { OR: [{ expiresAt: null }, { expiresAt: { gt: now } }] },
+        ...(visibility ? [visibility] : []),
+      ],
+    };
+    const [data, total, birthdays, publishedUpdates, drafts, scheduledUpdates, archivedUpdates] = await Promise.all([
       this.prisma.engagementPost.findMany({ where, orderBy: [{ publishAt: 'desc' }, { createdAt: 'desc' }], skip: (query.page - 1) * query.limit, take: query.limit, include: { createdBy: { select: { firstName: true, lastName: true } }, updatedBy: { select: { firstName: true, lastName: true } }, ...audienceRelations } }),
       this.prisma.engagementPost.count({ where }),
       this.listBirthdays(organizationId, undefined, user),
+      this.prisma.engagementPost.count({ where: publishedWhere }),
+      manager ? this.prisma.engagementPost.count({ where: { organizationId, deletedAt: null, status: EngagementContentStatus.DRAFT } }) : 0,
+      manager ? this.prisma.engagementPost.count({ where: { organizationId, deletedAt: null, status: EngagementContentStatus.PUBLISHED, publishAt: { gt: now }, OR: [{ expiresAt: null }, { expiresAt: { gt: now } }] } }) : 0,
+      manager ? this.prisma.engagementPost.count({ where: { organizationId, status: EngagementContentStatus.ARCHIVED } }) : 0,
     ]);
-    return { data: data.map((post) => this.serializePost(post, manager)), birthdays, meta: { page: query.page, pageSize: query.limit, total, totalPages: Math.ceil(total / query.limit) } };
+    return { data: data.map((post) => this.serializePost(post, manager)), birthdays, stats: { published: publishedUpdates, drafts, scheduled: scheduledUpdates, archived: archivedUpdates }, meta: { page: query.page, pageSize: query.limit, total, totalPages: Math.ceil(total / query.limit) } };
   }
 
   async listBirthdays(organizationId: string, month?: number, user?: JwtPayload) {
-    if (user && !user.permissions?.some((permission) => ['employees.view', 'employees.view.team', 'employees.view.all'].includes(permission))) return [];
+    if (month !== undefined && (!Number.isInteger(month) || month < 1 || month > 12)) throw new BadRequestException('Month must be a number from 1 to 12');
+    if (user) {
+      if (this.organizationId(user) !== organizationId) throw new ForbiddenException('Birthday visibility is limited to the active organization');
+      if (user.role !== 'org_admin' && !user.permissions?.some((permission) => ['engagement.view', 'engagement.manage'].includes(permission))) throw new ForbiddenException('Engagement permission is required');
+    }
     const today = new Date();
     const organization = await this.prisma.organization.findFirst({ where: { id: organizationId, deletedAt: null }, select: { settings: true } });
     const settings = organization?.settings && typeof organization.settings === 'object' && !Array.isArray(organization.settings) ? organization.settings as Record<string, unknown> : {};

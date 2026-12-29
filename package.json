@@ -6,7 +6,7 @@
   "scripts": {
     "predev": "pnpm --filter @hrm/shared build",
     "dev": "pnpm --parallel --filter @hrm/web --filter @hrm/api dev",
-    "build": "pnpm --filter @hrm/shared build && pnpm --parallel --filter @hrm/api --filter @hrm/web build",
+    "build": "pnpm --filter @hrm/api build && pnpm --filter @hrm/web build",
     "lint": "pnpm -r lint",
     "test": "pnpm -r test",
     "typecheck": "pnpm -r typecheck",
