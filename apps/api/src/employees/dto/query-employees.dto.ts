@@ -1,19 +1,34 @@
-import { IsOptional, IsString, IsInt, Min, Max, IsEnum } from 'class-validator';
-import { Type } from 'class-transformer';
+import { IsOptional, IsString, IsInt, Min, Max, IsEnum, IsUUID, MaxLength, IsIn, IsBoolean } from 'class-validator';
+import { Transform, Type } from 'class-transformer';
 import { EmploymentStatus } from '@prisma/client';
 
 export class QueryEmployeesDto {
   @IsOptional()
+  @Transform(({ value }) => value === 'true' ? true : value === 'false' ? false : value)
+  @IsBoolean()
+  archived?: boolean = false;
+
+  @IsOptional()
   @IsString()
+  @MaxLength(100)
   search?: string;
 
   @IsOptional()
-  @IsString()
+  @IsUUID()
   departmentId?: string;
 
   @IsOptional()
-  @IsString()
+  @Transform(({ value }) => value === 'true' ? true : value === 'false' ? false : value)
+  @IsBoolean()
+  unassignedDepartment?: boolean;
+
+  @IsOptional()
+  @IsUUID()
   branchId?: string;
+
+  @IsOptional()
+  @IsUUID()
+  designationId?: string;
 
   @IsOptional()
   @IsEnum(EmploymentStatus)
@@ -31,4 +46,12 @@ export class QueryEmployeesDto {
   @Min(1)
   @Max(100)
   pageSize?: number = 20;
+
+  @IsOptional()
+  @IsIn(['name', 'employeeId', 'email', 'department', 'designation', 'branch', 'hireDate', 'status'])
+  sortBy?: 'name' | 'employeeId' | 'email' | 'department' | 'designation' | 'branch' | 'hireDate' | 'status';
+
+  @IsOptional()
+  @IsIn(['asc', 'desc'])
+  sortDir?: 'asc' | 'desc' = 'asc';
 }

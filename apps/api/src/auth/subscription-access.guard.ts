@@ -3,6 +3,15 @@ import { PrismaService } from '../prisma/prisma.service';
 import { getSubscriptionLifecycle } from './subscription-lifecycle';
 import { PLAN_MODULES } from '../platform/plan-configuration';
 
+const RESTRICTED_MODULES = new Set([
+  'payroll', 'recruitment', 'training-development', 'asset-management', 'vendors', 'projects',
+  'policy-compliance', 'advanced-analytics', 'ai-reporting',
+]);
+const PLAN_ONE_INCLUDED_MODULES = new Set([
+  'dashboard', 'employees', 'attendance', 'leave', 'onboarding-offboarding',
+  'employee-engagement', 'documents', 'employee-helpdesk', 'reports',
+]);
+
 @Injectable()
 export class SubscriptionAccessGuard implements CanActivate {
   constructor(private readonly prisma: PrismaService) {}
@@ -13,6 +22,18 @@ export class SubscriptionAccessGuard implements CanActivate {
     if (!organizationId) return true;
 
     const path = String(request.path ?? '');
+    const module = PLAN_MODULES.find(({ routes }) => routes.some((prefix) => path === prefix || path.startsWith(`${prefix}/`)));
+    const coreAttendanceRoutes = new Set([
+      '/attendance/check-in',
+      '/attendance/check-out',
+      '/attendance/me',
+      '/attendance/my/history',
+      '/attendance/requirements',
+      '/attendance/break/start',
+      '/attendance/break/resume',
+    ]);
+    const coreAttendanceRoute = coreAttendanceRoutes.has(path);
+    const enterpriseOnly = module?.key === 'policy-compliance';
     const billingRoutes = [
       '/subscriptions/current', '/subscriptions/plans', '/subscriptions/history', '/subscriptions/payments', '/subscriptions/checkout',
       '/api/v1/subscriptions/checkout',
@@ -21,18 +42,43 @@ export class SubscriptionAccessGuard implements CanActivate {
 
     const subscription = await this.prisma.tenantSubscription.findUnique({
       where: { organizationId },
-      include: { plan: { select: { entitlements: true } } },
+      include: { plan: { select: { key: true, entitlements: true } } },
     });
-    // Keep legacy tenants without subscription rows accessible while they transition.
-    if (!subscription) return true;
+    // Keep legacy tenants without subscription rows accessible for existing
+    // modules. Enterprise-only modules always require a concrete entitlement.
+    if (!subscription) {
+      if (enterpriseOnly) throw new ForbiddenException({ code: 'PLAN_FEATURE_UNAVAILABLE', feature: module?.key, message: `${module?.key} requires an Enterprise subscription.` });
+      return true;
+    }
 
     const lifecycle = getSubscriptionLifecycle(subscription);
     if (lifecycle.accessRestricted) {
       throw new ForbiddenException({ code: 'SUBSCRIPTION_RESTRICTED', status: lifecycle.effectiveStatus, renewalRequired: lifecycle.renewalRequired, intentionallyPaused: lifecycle.intentionallyPaused, message: 'This organization subscription does not currently allow workspace access.' });
     }
 
-    const module = PLAN_MODULES.find(({ routes }) => routes.some((prefix) => path === prefix || path.startsWith(`${prefix}/`)));
-    const featureGroups: string[][] = module ? [[module.key, ...module.aliases]] : [];
+    const planKey = subscription.plan?.key?.toLowerCase();
+    const planOne = planKey ? ['professional', 'essential'].includes(planKey) : false;
+    if (module?.key === 'policy-compliance' && planKey !== 'enterprise') {
+      throw new ForbiddenException({ code: 'PLAN_FEATURE_UNAVAILABLE', feature: module.key, message: 'Company Policies & Compliance requires an Enterprise subscription.' });
+    }
+
+    const reportFeatureByPath: Record<string, string> = {
+      '/reports/payroll': 'payroll', '/reports/recruitment': 'recruitment',
+      '/reports/projects': 'projects', '/reports/assets': 'asset-management',
+      '/reports/vendors': 'vendors', '/reports/training': 'training-development',
+      '/reports/overview': 'advanced-analytics',
+    };
+    const requestedRestrictedFeature = module?.key && RESTRICTED_MODULES.has(module.key)
+      ? module.key
+      : reportFeatureByPath[path];
+    if (requestedRestrictedFeature && planOne) {
+      const message = `${requestedRestrictedFeature} is not included in the Professional plan.`;
+      throw new ForbiddenException({ code: 'PLAN_FEATURE_UNAVAILABLE', feature: requestedRestrictedFeature, message });
+    }
+
+    const planOneIncluded = planOne && ((module && PLAN_ONE_INCLUDED_MODULES.has(module.key)) ||
+      ['/reports/workforce', '/reports/attendance', '/reports/leave', '/reports/documents'].includes(path));
+    const featureGroups: string[][] = module && !coreAttendanceRoute && !planOneIncluded ? [[module.key, ...module.aliases]] : [];
     const featureFlagByModule: Record<string, string> = {
       'ai-reporting': 'aiChatbot',
       'asset-management': 'assetManagement',
@@ -44,11 +90,18 @@ export class SubscriptionAccessGuard implements CanActivate {
       if (path === '/reports/overview') featureGroups.push(['advanced-analytics']);
       if (path === '/reports/documents') featureGroups.push(['documents']);
       if (path === '/reports/vendors') featureGroups.push(['vendors']);
+      const reportFeature: Record<string, string[]> = {
+        projects: ['projects'], assets: ['asset-management'], helpdesk: ['employee-helpdesk'],
+        training: ['training-development'], onboarding: ['onboarding-offboarding'],
+      };
+      const reportRoute = path.startsWith('/reports/') ? path.slice('/reports/'.length) : '';
+      if (reportFeature[reportRoute]) featureGroups.push(reportFeature[reportRoute]!);
       if (path === '/reports/export') {
         const section = String(request.query?.section ?? '');
         if (section === 'overview' || section === 'workforce') featureGroups.push(['advanced-analytics']);
         if (section === 'documents') featureGroups.push(['documents']);
         if (section === 'vendors') featureGroups.push(['vendors']);
+        if (reportFeature[section]) featureGroups.push(reportFeature[section]!);
       }
     }
     if (featureGroups.length) {

@@ -1,4 +1,5 @@
 import { BadRequestException } from '@nestjs/common';
+import { calculateSubscriptionPrice, getBillableEmployeeQuantity, MIN_BILLABLE_EMPLOYEES, type SubscriptionPricingResult, type SubscriptionTaxMode } from '@hrm/shared';
 
 export function getConfiguredUserLimit(entitlements: unknown): number | null {
   if (!entitlements || typeof entitlements !== 'object' || Array.isArray(entitlements)) return null;
@@ -21,27 +22,45 @@ export function getPerUserMonthlyFeeMinor(entitlements: unknown): number {
   return typeof fee === 'number' && Number.isSafeInteger(fee) && fee >= 0 ? fee : 0;
 }
 
-export function calculateMonthlyTotalMinor(flatMonthlyFeeMinor: number, perUserMonthlyFeeMinor: number, billableUsers: number): number {
-  if (![flatMonthlyFeeMinor, perUserMonthlyFeeMinor, billableUsers].every(Number.isSafeInteger) || flatMonthlyFeeMinor < 0 || perUserMonthlyFeeMinor < 0 || billableUsers < 0) {
+export function getPricingRules(entitlements: unknown) {
+  const values = entitlements && typeof entitlements === 'object' && !Array.isArray(entitlements) ? entitlements as Record<string, unknown> : {};
+  const safeInteger = (key: string, fallback: number) => typeof values[key] === 'number' && Number.isSafeInteger(values[key]) && (values[key] as number) >= 0 ? values[key] as number : fallback;
+  const taxMode: SubscriptionTaxMode = values.taxMode === 'INCLUSIVE' ? 'INCLUSIVE' : 'EXCLUSIVE';
+  return {
+    minimumBillableEmployees: safeInteger('minimumBillableEmployees', MIN_BILLABLE_EMPLOYEES),
+    includedEmployees: safeInteger('includedEmployees', 0),
+    discountBasisPoints: typeof values.discountBasisPoints === 'number' && Number.isSafeInteger(values.discountBasisPoints) ? values.discountBasisPoints : null,
+    creditMinor: safeInteger('creditMinor', 0),
+    taxRateBasisPoints: typeof values.taxRateBasisPoints === 'number' && Number.isSafeInteger(values.taxRateBasisPoints) ? values.taxRateBasisPoints : null,
+    taxMode,
+  };
+}
+
+export function calculateMonthlyTotalMinor(flatMonthlyFeeMinor: number, perEmployeeMonthlyFeeMinor: number, activeEmployees: number, rules = getPricingRules(null)): number {
+  if (![flatMonthlyFeeMinor, perEmployeeMonthlyFeeMinor, activeEmployees].every(Number.isSafeInteger) || flatMonthlyFeeMinor < 0 || perEmployeeMonthlyFeeMinor < 0 || activeEmployees < 0) {
     throw new BadRequestException('INVALID_SUBSCRIPTION_BILLING_INPUT');
   }
-  const total = BigInt(flatMonthlyFeeMinor) + BigInt(perUserMonthlyFeeMinor) * BigInt(billableUsers);
-  if (total > BigInt(Number.MAX_SAFE_INTEGER)) throw new BadRequestException('SUBSCRIPTION_AMOUNT_EXCEEDS_SAFE_INTEGER');
-  return Number(total);
+  try { return calculateSubscriptionPrice({ planPriceMinor: flatMonthlyFeeMinor, perEmployeeMonthlyFeeMinor, activeEmployees, interval: 'MONTHLY', ...rules }).totalMinor; }
+  catch (error) { throw new BadRequestException(error instanceof Error ? error.message : 'INVALID_SUBSCRIPTION_BILLING_INPUT'); }
 }
 
 export function calculateBillingTotalMinor(
   planPriceMinor: number,
-  perUserMonthlyFeeMinor: number,
-  billableUsers: number,
+  perEmployeeMonthlyFeeMinor: number,
+  activeEmployees: number,
   interval: 'MONTHLY' | 'YEARLY',
+  rules = getPricingRules(null),
 ): number {
-  if (![planPriceMinor, perUserMonthlyFeeMinor, billableUsers].every(Number.isSafeInteger) || planPriceMinor < 0 || perUserMonthlyFeeMinor < 0 || billableUsers < 0) {
+  if (![planPriceMinor, perEmployeeMonthlyFeeMinor, activeEmployees].every(Number.isSafeInteger) || planPriceMinor < 0 || perEmployeeMonthlyFeeMinor < 0 || activeEmployees < 0) {
     throw new BadRequestException('INVALID_SUBSCRIPTION_BILLING_INPUT');
   }
-  const months = interval === 'MONTHLY' ? 1 : interval === 'YEARLY' ? 12 : 0;
-  if (months === 0) throw new BadRequestException('SUBSCRIPTION_REQUIRES_MONTHLY_OR_YEARLY_PRICE');
-  const total = BigInt(planPriceMinor) + BigInt(perUserMonthlyFeeMinor) * BigInt(billableUsers) * BigInt(months);
-  if (total > BigInt(Number.MAX_SAFE_INTEGER)) throw new BadRequestException('SUBSCRIPTION_AMOUNT_EXCEEDS_SAFE_INTEGER');
-  return Number(total);
+  try { return calculateSubscriptionPrice({ planPriceMinor, perEmployeeMonthlyFeeMinor, activeEmployees, interval, ...rules }).totalMinor; }
+  catch (error) { throw new BadRequestException(error instanceof Error ? error.message : 'INVALID_SUBSCRIPTION_BILLING_INPUT'); }
 }
+
+export function calculateBillingBreakdownMinor(planPriceMinor: number, perEmployeeMonthlyFeeMinor: number, activeEmployees: number, interval: 'MONTHLY' | 'YEARLY', rules = getPricingRules(null)): SubscriptionPricingResult {
+  try { return calculateSubscriptionPrice({ planPriceMinor, perEmployeeMonthlyFeeMinor, activeEmployees, interval, ...rules }); }
+  catch (error) { throw new BadRequestException(error instanceof Error ? error.message : 'INVALID_SUBSCRIPTION_BILLING_INPUT'); }
+}
+
+export { getBillableEmployeeQuantity };

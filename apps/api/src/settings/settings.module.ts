@@ -5,8 +5,10 @@ import { OrganizationIdGuard } from '../auth/org-id.guard';
 import { RolesGuard } from '../auth/roles.guard';
 import { PermissionsGuard } from '../auth/permissions.guard';
 import { SelfOnlyGuard } from '../auth/self-only.guard';
+import { DocumentsModule } from '../documents/documents.module';
+import { PlatformGuard } from '../platform/platform.guard';
 
-@Module({
+@Module({ imports: [DocumentsModule],
   controllers: [SettingsController],
   providers: [
     SettingsService,
@@ -14,6 +16,7 @@ import { SelfOnlyGuard } from '../auth/self-only.guard';
     RolesGuard,
     PermissionsGuard,
     SelfOnlyGuard,
+    PlatformGuard,
   ],
   exports: [SettingsService],
 })

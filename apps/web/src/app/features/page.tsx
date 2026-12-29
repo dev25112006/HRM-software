@@ -4,6 +4,7 @@ import { useEffect, useState } from 'react';
 import Link from 'next/link';
 import * as P from '@/lib/platform';
 import { BrandLogo } from '@/components/branding/BrandLogo';
+import { FooterNotice } from '@/components/layout/FooterNotice';
 
 export default function FeaturesPage() {
   const [plans, setPlans] = useState<P.PlatformPlan[]>([]);
@@ -72,7 +73,7 @@ export default function FeaturesPage() {
 
       <footer className="border-t border-slate-200 bg-white py-8">
         <div className="mx-auto max-w-7xl px-6 text-sm text-slate-500">
-          <p>People Pilot - Cloud-hosted human resource management.</p>
+          <FooterNotice />
           <div className="mt-3 flex gap-4">
             <Link href="/features" className="hover:text-amber-400">Features</Link>
             <Link href="/pricing" className="hover:text-amber-400">Pricing</Link>

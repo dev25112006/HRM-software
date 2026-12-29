@@ -125,3 +125,9 @@ test-results/
 
 # Local development credentials
 .dev-account-2
+
+# Supabase staging CA certificate
+/apps/api/certs/
+
+# Local release checkouts (nested git repositories)
+/.codex-release/

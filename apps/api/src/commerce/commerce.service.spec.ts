@@ -2,26 +2,73 @@ import { UnauthorizedException, BadRequestException, ConflictException, Forbidde
 import { CommerceOrderStatus, OutboxStatus, Prisma } from '@prisma/client';
 import { createHash, createHmac } from 'node:crypto';
 import { CommerceService } from './commerce.service';
+import { payuResponseHash } from './payu-hash';
 
 describe('CommerceService payment webhook', () => {
   const secret = 'test-webhook-secret-value-at-least-thirty-two';
   let prisma: any;
   let service: CommerceService;
+  let email: any;
   const originalSecret = process.env.PAYMENT_WEBHOOK_SECRET;
   const originalOrderSecret = process.env.ORDER_ACCESS_SECRET;
   const originalProviderMode = process.env.PAYMENT_PROVIDER_MODE;
+  const originalPlan2Sales = process.env.PLAN_2_SALES_ENABLED;
+
+  it('rejects Plan 2 orders and stale payment sessions while owner clearance gate is closed', async () => {
+    delete process.env.PLAN_2_SALES_ENABLED;
+    await expect(service.createOrder({ productSlug: 'hrm', planKey: 'enterprise', interval: 'YEARLY', currency: 'INR', organizationName: 'Test org', organizationSlug: 'test-org', ownerName: 'Test owner', ownerEmail: 'owner@example.test' }, 'idempotency-key-1')).rejects.toThrow('PLAN_2_SALES_PENDING_OWNER_CLEARANCE');
+    const accessToken = 'a'.repeat(40);
+    prisma.commerceOrder.findUnique.mockResolvedValue({ id: 'order-1', accessTokenHash: createHash('sha256').update(accessToken).digest('hex'), status: CommerceOrderStatus.PENDING_PAYMENT, planSnapshot: { planKey: 'enterprise' } });
+    await expect(service.createPaymentSession('order-1', accessToken)).rejects.toThrow('PLAN_2_SALES_PENDING_OWNER_CLEARANCE');
+  });
+
+  it('serves approved tax-inclusive regional pricing and marks Plan 2 unavailable by default', () => {
+    delete process.env.PLAN_2_SALES_ENABLED;
+    const catalog = service.approvedPricing();
+    expect(catalog.minimumEmployees).toBe(10);
+    expect(catalog.taxInclusive).toBe(true);
+    const essential = catalog.plans.find((plan) => plan.key === 'essential')!;
+    expect(essential.pricing.find((price) => price.region === 'IN' && price.cycle === 'YEARLY')).toMatchObject({ currency: 'INR', monthlyMinor: 19_900, amountForMinimumEmployeesMinor: 2_388_000, tax: { taxableMinor: 2_023_729, taxMinor: 364_271 } });
+    expect(essential.pricing.find((price) => price.region === 'SA' && price.cycle === 'YEARLY')).toMatchObject({ currency: 'SAR', monthlyMinor: 3_800 });
+    expect(essential.pricing.find((price) => price.region === 'AE' && price.cycle === 'YEARLY')).toMatchObject({ currency: 'AED', monthlyMinor: 3_700 });
+    expect(essential.pricing.find((price) => price.region === 'ROW' && price.cycle === 'YEARLY')).toMatchObject({ currency: 'USD', monthlyMinor: 1_000 });
+    expect(catalog.plans.find((plan) => plan.key === 'complete-ai')).toMatchObject({ purchaseAvailable: false });
+  });
+
+  it('creates an India approved checkout using server prices and a ten employee minimum', async () => {
+    prisma.commerceOrder.findUnique.mockResolvedValue(null);
+    prisma.subscriptionPlan.findFirst.mockResolvedValue({ id: 'plan-1', key: 'professional', name: 'Professional', entitlements: {}, product: { id: 'product-1', slug: 'hrm' }, prices: [{ id: 'price-year', billingInterval: 'YEARLY' }] });
+    prisma.user.findUnique.mockResolvedValue(null);
+    prisma.commerceCustomer.upsert.mockResolvedValue({ id: 'customer-1' });
+    const tx = { commerceOrder: { create: jest.fn(async ({ data }: any) => ({ ...data, status: 'PENDING_PAYMENT' })) }, commerceOrderItem: { create: jest.fn() } };
+    prisma.$transaction.mockImplementation((fn: (value: unknown) => unknown) => fn(tx));
+    const result = await service.createApprovedOrder({ plan: 'essential', billingCountry: 'IN', billingCycle: 'YEARLY', employeeCount: 3, organizationName: 'Acme', organizationSlug: 'acme', ownerName: 'Owner', ownerEmail: 'owner@example.test' }, 'approved-order-01');
+    expect(result).toMatchObject({ amountMinor: 2_388_000, currency: 'INR', employeeCount: 3, billableEmployees: 10 });
+    expect(tx.commerceOrder.create.mock.calls[0][0].data).toMatchObject({ amountMinor: 2_388_000, currency: 'INR', planSnapshot: { approvedPricing: true, billingCountry: 'IN', employeeCount: 3, billableEmployees: 10, termMonths: 12, monthlyPerEmployeeMinor: 19_900, taxSnapshot: { taxableMinor: 2_023_729, taxMinor: 364_271 } } });
+    expect(tx.commerceOrderItem.create.mock.calls[0][0].data).toMatchObject({ quantity: 10, totalAmountMinor: 2_388_000, currency: 'INR' });
+  });
+
+  it('rejects unsupported country checkout and keeps the Plan 2 gate closed server-side', async () => {
+    delete process.env.PLAN_2_SALES_ENABLED;
+    const base = { billingCountry: 'IN', billingCycle: 'YEARLY' as const, employeeCount: 10, organizationName: 'Acme', organizationSlug: 'acme', ownerName: 'Owner', ownerEmail: 'owner@example.test' };
+    await expect(service.createApprovedOrder({ ...base, plan: 'complete-ai' }, 'approved-order-02')).rejects.toThrow('PLAN_2_SALES_PENDING_OWNER_CLEARANCE');
+    await expect(service.createApprovedOrder({ ...base, plan: 'essential', billingCountry: 'SA' }, 'approved-order-03')).rejects.toThrow('PAYU_CHECKOUT_SUPPORTS_CONFIRMED_INDIA_BILLING_ONLY');
+  });
 
   beforeEach(() => {
+    process.env.PLAN_2_SALES_ENABLED = 'true';
     process.env.PAYMENT_WEBHOOK_SECRET = secret;
     process.env.ORDER_ACCESS_SECRET = secret;
     prisma = { commercePayment: { findUnique: jest.fn() }, commerceOrder: { findUnique: jest.fn() }, commerceOutbox: { findUnique: jest.fn(), update: jest.fn() }, subscriptionPlan: { findFirst: jest.fn() }, user: { findUnique: jest.fn() }, commerceCustomer: { upsert: jest.fn() }, $transaction: jest.fn(), $queryRaw: jest.fn().mockResolvedValue([]) };
-    service = new CommerceService(prisma, {} as never);
+    email = { enqueue: jest.fn().mockResolvedValue({ id: 'email-1', status: 'PENDING' }) };
+    service = new CommerceService(prisma, {} as never, email);
   });
 
   afterAll(() => {
     if (originalSecret === undefined) delete process.env.PAYMENT_WEBHOOK_SECRET; else process.env.PAYMENT_WEBHOOK_SECRET = originalSecret;
     if (originalOrderSecret === undefined) delete process.env.ORDER_ACCESS_SECRET; else process.env.ORDER_ACCESS_SECRET = originalOrderSecret;
     if (originalProviderMode === undefined) delete process.env.PAYMENT_PROVIDER_MODE; else process.env.PAYMENT_PROVIDER_MODE = originalProviderMode;
+    if (originalPlan2Sales === undefined) delete process.env.PLAN_2_SALES_ENABLED; else process.env.PLAN_2_SALES_ENABLED = originalPlan2Sales;
   });
 
   function signed(event: Record<string, unknown>, at = Math.floor(Date.now() / 1000)) {
@@ -33,10 +80,68 @@ describe('CommerceService payment webhook', () => {
 
   const event = { eventId: 'evt-1', paymentId: 'sandbox-pay-1', orderId: 'order-1', status: 'SUCCEEDED', amountMinor: 12500, currency: 'INR' };
 
+  it.each([
+    ['failure', 'FAILED', CommerceOrderStatus.PAYMENT_FAILED],
+    ['cancelled', 'CANCELLED', CommerceOrderStatus.CANCELLED],
+  ] as const)('does not increase user capacity after a PayU %s result', async (callbackStatus, verifiedStatus, orderStatus) => {
+    const envKeys = ['PAYU_ENV', 'PAYU_MERCHANT_KEY', 'PAYU_MERCHANT_SALT', 'PAYU_SUCCESS_URL', 'PAYU_FAILURE_URL'];
+    const previous = Object.fromEntries(envKeys.map((key) => [key, process.env[key]]));
+    Object.assign(process.env, {
+      PAYU_ENV: 'test',
+      PAYU_MERCHANT_KEY: 'merchant-test',
+      PAYU_MERCHANT_SALT: 'merchant-salt',
+      PAYU_SUCCESS_URL: 'https://app.example.test/return',
+      PAYU_FAILURE_URL: 'https://app.example.test/failure',
+    });
+    const payment = {
+      id: 'payment-1', orderId: 'order-1', provider: 'payu', providerPaymentId: 'transaction-1',
+      amountMinor: 4_900, currency: 'INR',
+      order: { id: 'order-1', organizationId: 'org-1', organizationName: 'Acme', amountMinor: 4_900, currency: 'INR', planSnapshot: { purpose: 'ADDITIONAL_USER_CAPACITY' } },
+    };
+    const tx = {
+      paymentWebhookEvent: {
+        create: jest.fn().mockResolvedValue({ id: 'webhook-event-1' }),
+        update: jest.fn().mockResolvedValue({}),
+      },
+      commercePayment: {
+        findUnique: jest.fn().mockResolvedValue({ status: 'PENDING' }),
+        update: jest.fn().mockResolvedValue({}),
+      },
+      commerceOrder: { update: jest.fn().mockResolvedValue({}) },
+    };
+    prisma.commercePayment.findUnique.mockResolvedValue(payment);
+    prisma.$transaction.mockImplementation((callback: (value: unknown) => unknown) => callback(tx));
+    jest.spyOn(service as any, 'verifyPayuTransaction').mockResolvedValue({ status: verifiedStatus, providerReference: 'provider-ref' });
+    const applyCapacity = jest.spyOn(service as any, 'applyVerifiedAdditionalUserOrder');
+    const fields: Record<string, unknown> = {
+      key: 'merchant-test',
+      txnid: 'transaction-1',
+      amount: '49.00',
+      productinfo: 'People Pilot Acme',
+      firstname: 'HR',
+      email: 'hr@example.test',
+      udf1: 'order-1',
+      udf2: '', udf3: '', udf4: '', udf5: '',
+      status: callbackStatus,
+      mihpayid: 'provider-ref',
+    };
+    fields.hash = payuResponseHash(fields, 'merchant-salt');
+    try {
+      await expect(service.processPayuNotification(fields)).resolves.toMatchObject({ status: verifiedStatus });
+      expect(applyCapacity).not.toHaveBeenCalled();
+      expect(tx.commerceOrder.update).toHaveBeenCalledWith({
+        where: { id: 'order-1' },
+        data: { status: orderStatus },
+      });
+    } finally {
+      envKeys.forEach((key) => previous[key] === undefined ? delete process.env[key] : process.env[key] = previous[key]);
+    }
+  });
+
   describe('subscription checkout authorization', () => {
     const input = { planKey: 'professional', priceId: 'price-1', interval: 'MONTHLY' as const, action: 'SUBSCRIBE' as const };
 
-    it.each(['hr_manager', 'employee'])(
+    it.each(['employee'])(
       'rejects %s even if the token contains the billing permission',
       async (role) => {
         await expect(service.createSubscriptionCheckoutSession(
@@ -48,6 +153,16 @@ describe('CommerceService payment webhook', () => {
         expect(prisma.$transaction).not.toHaveBeenCalled();
       },
     );
+
+    it('allows an HR manager with persisted billing permission to reach billing configuration checks', async () => {
+      process.env.PAYMENT_PROVIDER_MODE = 'sandbox';
+      await expect(service.createSubscriptionCheckoutSession(
+        { sub: 'hr-user', email: 'hr@example.test', orgId: 'org-1', role: 'hr_manager', permissions: ['subscriptions.billing.manage'] },
+        input,
+        'hr-billing-key-1',
+      )).rejects.toThrow('PAYU_SUBSCRIPTION_BILLING_NOT_CONFIGURED');
+      expect(prisma.organization).toBeUndefined();
+    });
 
     it('rejects an organization admin without the billing permission', async () => {
       await expect(service.createSubscriptionCheckoutSession(
@@ -153,76 +268,38 @@ describe('CommerceService payment webhook', () => {
     expect(prisma.commercePayment.findUnique).not.toHaveBeenCalled();
   });
 
-  it('tracks a welcome email accepted by the configured provider without returning credentials', async () => {
-    const oldUrl = process.env.EMAIL_PROVIDER_URL;
-    const oldKey = process.env.EMAIL_PROVIDER_API_KEY;
-    process.env.EMAIL_PROVIDER_URL = 'https://mail.test/send';
-    process.env.EMAIL_PROVIDER_API_KEY = 'test-key';
+  it('queues a provisioning welcome through the central email outbox without claiming delivery', async () => {
     prisma.commerceOrder.findUnique.mockResolvedValue({ id: 'order-1', status: CommerceOrderStatus.COMPLETED, payments: [{ status: 'SUCCEEDED', verifiedAt: new Date() }] });
-    prisma.commerceEmailAttempt = { create: jest.fn() };
     prisma.auditLog = { create: jest.fn() };
-    const fetch = jest.spyOn(globalThis, 'fetch').mockResolvedValue({ ok: true } as Response);
+    const result = await service.sendProvisioningWelcomeEmail({ orderId: 'order-1', organizationId: 'org-1', adminUserId: 'admin-1', actorId: 'platform-1', organizationName: 'Acme', loginEmail: 'admin@acme.test' });
+    expect(result).toEqual({ status: 'QUEUED', queued: true, sent: false });
+    expect(email.enqueue).toHaveBeenCalledWith(prisma, expect.objectContaining({ recipient: 'admin@acme.test', category: 'COMMERCE', templateKey: 'transactional_notice', idempotencyKey: 'commerce:order-1:MANUAL_WELCOME:admin-1' }));
+    expect(JSON.stringify(email.enqueue.mock.calls)).not.toMatch(/temporary password|password\s*[:<]/i);
+    expect(JSON.stringify(prisma.auditLog.create.mock.calls)).not.toMatch(/password|credential/i);
+  });
+
+  it('reports a failed queue without claiming that email was sent', async () => {
+    prisma.commerceOrder.findUnique.mockResolvedValue({ id: 'order-1', status: CommerceOrderStatus.COMPLETED, payments: [{ status: 'SUCCEEDED', verifiedAt: new Date() }] });
+    prisma.auditLog = { create: jest.fn() };
+    email.enqueue.mockRejectedValue(new Error('safe mock failure'));
+    const result = await service.sendProvisioningWelcomeEmail({ orderId: 'order-1', organizationId: 'org-1', adminUserId: 'admin-1', actorId: 'platform-1', organizationName: 'Acme', loginEmail: 'admin@acme.test' });
+    expect(result).toEqual({ status: 'FAILED', queued: false, sent: false });
+  });
+
+  it('queues manual invitations with token-scoped idempotency and never exposes the activation token in status', async () => {
+    const previousUrl = process.env.PUBLIC_APP_URL;
+    process.env.PUBLIC_APP_URL = 'https://app.example.test';
+    prisma.auditLog = { create: jest.fn() };
     try {
-      const result = await service.sendProvisioningWelcomeEmail({ orderId: 'order-1', organizationId: 'org-1', adminUserId: 'admin-1', actorId: 'platform-1', organizationName: 'Acme', loginEmail: 'admin@acme.test', temporaryPassword: 'secret-temporary-value' });
-      expect(result).toEqual({ status: 'SENT', sent: true });
-      expect(fetch).toHaveBeenCalledWith('https://mail.test/send', expect.objectContaining({ method: 'POST' }));
-      expect(JSON.stringify(result)).not.toContain('secret-temporary-value');
-      expect(JSON.stringify(prisma.auditLog.create.mock.calls)).not.toContain('secret-temporary-value');
-      expect(JSON.stringify(prisma.commerceEmailAttempt.create.mock.calls)).not.toContain('secret-temporary-value');
+      const result = await service.sendManualWorkspaceInvitation({ organizationName: 'Acme', organizationId: 'org-1', invitationId: 'inv-1', recipient: 'admin@acme.test', token: 'one-time-secret-token', actorId: 'platform-1' });
+      expect(result).toEqual({ status: 'PENDING', queued: true, sent: false });
+      expect(email.enqueue).toHaveBeenCalledWith(prisma, expect.objectContaining({ templateKey: 'transactional_notice', retryFailed: true, relatedEntityType: 'OrganizationInvitation', relatedEntityId: 'inv-1' }));
+      expect(JSON.stringify(result)).not.toContain('one-time-secret-token');
     } finally {
-      fetch.mockRestore();
-      if (oldUrl === undefined) delete process.env.EMAIL_PROVIDER_URL; else process.env.EMAIL_PROVIDER_URL = oldUrl;
-      if (oldKey === undefined) delete process.env.EMAIL_PROVIDER_API_KEY; else process.env.EMAIL_PROVIDER_API_KEY = oldKey;
+      if (previousUrl === undefined) delete process.env.PUBLIC_APP_URL; else process.env.PUBLIC_APP_URL = previousUrl;
     }
   });
 
-  it('records a failed welcome email while retaining account provisioning', async () => {
-    const oldUrl = process.env.EMAIL_PROVIDER_URL;
-    const oldKey = process.env.EMAIL_PROVIDER_API_KEY;
-    process.env.EMAIL_PROVIDER_URL = 'https://mail.test/send';
-    process.env.EMAIL_PROVIDER_API_KEY = 'test-key';
-    prisma.commerceOrder.findUnique.mockResolvedValue({ id: 'order-1', status: CommerceOrderStatus.COMPLETED, payments: [{ status: 'SUCCEEDED', verifiedAt: new Date() }] });
-    prisma.commerceEmailAttempt = { create: jest.fn() };
-    prisma.auditLog = { create: jest.fn() };
-    const fetch = jest.spyOn(globalThis, 'fetch').mockResolvedValue({ ok: false } as Response);
-    try {
-      const result = await service.sendProvisioningWelcomeEmail({ orderId: 'order-1', organizationId: 'org-1', adminUserId: 'admin-1', actorId: 'platform-1', organizationName: 'Acme', loginEmail: 'admin@acme.test', temporaryPassword: 'secret-temporary-value' });
-      expect(result).toEqual({ status: 'FAILED', sent: false });
-      expect(prisma.commerceEmailAttempt.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ kind: 'MANUAL_WELCOME', status: 'FAILED', lastError: 'EMAIL_DELIVERY_FAILED' }) }));
-      expect(JSON.stringify(prisma.auditLog.create.mock.calls)).not.toContain('secret-temporary-value');
-    } finally {
-      fetch.mockRestore();
-      if (oldUrl === undefined) delete process.env.EMAIL_PROVIDER_URL; else process.env.EMAIL_PROVIDER_URL = oldUrl;
-      if (oldKey === undefined) delete process.env.EMAIL_PROVIDER_API_KEY; else process.env.EMAIL_PROVIDER_API_KEY = oldKey;
-    }
-  });
-
-  it('does not send a production welcome email with a localhost fallback URL', async () => {
-    const oldUrl = process.env.EMAIL_PROVIDER_URL;
-    const oldKey = process.env.EMAIL_PROVIDER_API_KEY;
-    const oldAppUrl = process.env.PUBLIC_APP_URL;
-    const oldNodeEnv = process.env.NODE_ENV;
-    process.env.NODE_ENV = 'production';
-    process.env.EMAIL_PROVIDER_URL = 'https://mail.test/send';
-    process.env.EMAIL_PROVIDER_API_KEY = 'test-key';
-    delete process.env.PUBLIC_APP_URL;
-    prisma.commerceOrder.findUnique.mockResolvedValue({ id: 'order-1', status: CommerceOrderStatus.COMPLETED, payments: [{ status: 'SUCCEEDED', verifiedAt: new Date() }] });
-    prisma.commerceEmailAttempt = { create: jest.fn() };
-    prisma.auditLog = { create: jest.fn() };
-    const fetch = jest.spyOn(globalThis, 'fetch');
-    try {
-      const result = await service.sendProvisioningWelcomeEmail({ orderId: 'order-1', organizationId: 'org-1', adminUserId: 'admin-1', actorId: 'platform-1', organizationName: 'Acme', loginEmail: 'admin@acme.test', temporaryPassword: 'secret-temporary-value' });
-      expect(result).toEqual({ status: 'FAILED', sent: false });
-      expect(fetch).not.toHaveBeenCalled();
-      expect(prisma.commerceEmailAttempt.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ status: 'FAILED', lastError: 'PUBLIC_APP_URL_NOT_CONFIGURED' }) }));
-    } finally {
-      fetch.mockRestore();
-      if (oldUrl === undefined) delete process.env.EMAIL_PROVIDER_URL; else process.env.EMAIL_PROVIDER_URL = oldUrl;
-      if (oldKey === undefined) delete process.env.EMAIL_PROVIDER_API_KEY; else process.env.EMAIL_PROVIDER_API_KEY = oldKey;
-      if (oldAppUrl === undefined) delete process.env.PUBLIC_APP_URL; else process.env.PUBLIC_APP_URL = oldAppUrl;
-      if (oldNodeEnv === undefined) delete process.env.NODE_ENV; else process.env.NODE_ENV = oldNodeEnv;
-    }
-  });
 
   it('rejects stale signed events', async () => {
     const request = signed(event, Math.floor(Date.now() / 1000) - 301);
@@ -240,6 +317,18 @@ describe('CommerceService payment webhook', () => {
     expect(prisma.$transaction).not.toHaveBeenCalled();
   });
 
+  it('rechecks the Plan 2 purchase gate before accepting a signed success webhook', async () => {
+    delete process.env.PLAN_2_SALES_ENABLED;
+    prisma.commercePayment.findUnique.mockResolvedValue({
+      id: 'payment-1', provider: 'sandbox', providerPaymentId: event.paymentId,
+      orderId: event.orderId, amountMinor: event.amountMinor, currency: event.currency,
+      order: { id: event.orderId, amountMinor: event.amountMinor, currency: event.currency, planSnapshot: { planKey: 'enterprise' } },
+    });
+    const request = signed(event);
+    await expect(service.processWebhook('sandbox', request.body, request.timestamp, request.signature)).rejects.toThrow('PLAN_2_SALES_PENDING_OWNER_CLEARANCE');
+    expect(prisma.$transaction).not.toHaveBeenCalled();
+  });
+
   it('persists a verified success and outbox event transactionally', async () => {
     prisma.commercePayment.findUnique.mockResolvedValue({
       id: 'payment-1', provider: 'sandbox', providerPaymentId: event.paymentId,
@@ -251,12 +340,14 @@ describe('CommerceService payment webhook', () => {
       commercePayment: { update: jest.fn() },
       commerceOrder: { update: jest.fn() },
       commerceOutbox: { createMany: jest.fn() },
+      commerceInvoice: { upsert: jest.fn() },
     };
     prisma.$transaction.mockImplementation((fn: (value: unknown) => unknown) => fn(tx));
     const request = signed(event);
     await expect(service.processWebhook('sandbox', request.body, request.timestamp, request.signature)).resolves.toEqual({ accepted: true, duplicate: false });
     expect(tx.commerceOrder.update).toHaveBeenCalledWith({ where: { id: event.orderId }, data: { status: 'PAID' } });
     expect(tx.commerceOutbox.createMany).toHaveBeenCalledWith({ data: [{ orderId: event.orderId, eventType: 'PAID_ORDER_PROVISIONING' }], skipDuplicates: true });
+    expect(tx.commerceInvoice.upsert).toHaveBeenCalledWith(expect.objectContaining({ where: { orderId: event.orderId }, create: expect.objectContaining({ amountMinor: 12500, currency: 'INR', invoiceNumber: expect.stringMatching(/^PP-\d{4}-/) }) }));
   });
 
   it('records a failed payment without enqueueing tenant provisioning', async () => {
@@ -495,28 +586,17 @@ describe('CommerceService payment webhook', () => {
     await service.onModuleDestroy();
   });
 
-  it('calculates a new order from persisted price and snapshots that price', async () => {
-    prisma.commerceOrder.findUnique.mockResolvedValue(null);
-    prisma.subscriptionPlan.findFirst.mockResolvedValue({ id: 'plan-1', key: 'professional', name: 'Professional', entitlements: { maxUsers: 15, maxEmployees: 15, perUserMonthlyFeeMinor: 4900 }, product: { id: 'product-1', slug: 'hrm' }, prices: [{ id: 'price-1', amountMinor: 269900, currency: 'INR', billingInterval: 'MONTHLY' }] });
-    prisma.user.findUnique.mockResolvedValue(null);
-    prisma.commerceCustomer.upsert.mockResolvedValue({ id: 'customer-1' });
-    const tx = {
-      commerceOrder: { create: jest.fn(async ({ data }: any) => ({ ...data, status: 'PENDING_PAYMENT' })) },
-      commerceOrderItem: { create: jest.fn() },
-    };
-    prisma.$transaction.mockImplementation((fn: (value: unknown) => unknown) => fn(tx));
-    const result = await service.createOrder({ productSlug: 'hrm', planKey: 'professional', interval: 'MONTHLY', currency: 'INR', organizationName: 'Acme', organizationSlug: 'acme', ownerName: 'Owner', ownerEmail: 'owner@example.com' }, 'checkout-key-0001');
-    expect(result.amountMinor).toBe(274800);
-    expect(tx.commerceOrder.create.mock.calls[0][0].data.planSnapshot).toMatchObject({ amountMinor: 274800, flatPriceMinor: 269900, perUserMonthlyFeeMinor: 4900, billableUsers: 1, currency: 'INR', entitlements: { maxUsers: 15, maxEmployees: 15, perUserMonthlyFeeMinor: 4900 } });
-    expect(tx.commerceOrderItem.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ unitAmountMinor: 274800, totalAmountMinor: 274800 }) }));
+  it('rejects legacy monthly catalogue checkout so purchases use the approved schedule', async () => {
+    await expect(service.createOrder({ productSlug: 'hrm', planKey: 'professional', interval: 'MONTHLY', currency: 'INR', organizationName: 'Acme', organizationSlug: 'acme', ownerName: 'Owner', ownerEmail: 'owner@example.com' }, 'checkout-key-0001')).rejects.toThrow('APPROVED_BILLING_CYCLE_REQUIRED');
+    expect(prisma.subscriptionPlan.findFirst).not.toHaveBeenCalled();
   });
 
   it.each([
-    ['professional', 'MONTHLY', 269900, 4900, 15, 15, 343400],
-    ['enterprise', 'MONTHLY', 599900, 5900, 60, 60, 953900],
-    ['professional', 'YEARLY', 2966600, 4900, 15, 15, 3848600],
-    ['enterprise', 'YEARLY', 6599900, 5900, 60, 60, 10847900],
-  ])('uses backend registered-user count for %s %s subscription checkout', async (planKey, interval, flat, perUser, limit, users, expected) => {
+    ['professional', 'MONTHLY', 269900, 4900, 15, 15, 3, 318900],
+    ['enterprise', 'MONTHLY', 899900, 5900, 60, 60, 60, 1253900],
+    ['professional', 'YEARLY', 2966600, 4900, 15, 15, 3, 3554600],
+    ['enterprise', 'YEARLY', 9898900, 5900, 60, 60, 60, 14146900],
+  ])('uses active employee quantity with the minimum floor for %s %s checkout', async (planKey, interval, flat, perUser, limit, users, activeEmployees, expected) => {
     const envKeys = ['PAYMENT_PROVIDER_MODE', 'PAYU_ENV', 'PAYU_MERCHANT_KEY', 'PAYU_MERCHANT_SALT', 'PAYU_SUCCESS_URL', 'PAYU_FAILURE_URL'];
     const previous = Object.fromEntries(envKeys.map((key) => [key, process.env[key]]));
     Object.assign(process.env, { PAYMENT_PROVIDER_MODE: 'payu', PAYU_ENV: 'test', PAYU_MERCHANT_KEY: 'merchant-test', PAYU_MERCHANT_SALT: 'merchant-salt', PAYU_SUCCESS_URL: 'https://app.example.test/return', PAYU_FAILURE_URL: 'https://app.example.test/failure' });
@@ -524,6 +604,7 @@ describe('CommerceService payment webhook', () => {
       prisma.organization = { findFirst: jest.fn().mockResolvedValue({ id: 'org-1', name: 'Acme', slug: 'acme', status: 'ACTIVE' }) };
       prisma.tenantSubscription = { findUnique: jest.fn().mockResolvedValue(null) };
       prisma.organizationMembership = { count: jest.fn().mockResolvedValue(users) };
+      prisma.employeeProfile = { count: jest.fn().mockResolvedValue(activeEmployees) };
       prisma.planPrice = { findFirst: jest.fn().mockResolvedValue({ id: 'price-1', planId: 'plan-1', amountMinor: flat, currency: 'INR', billingInterval: interval }) };
       prisma.subscriptionPlan.findFirst.mockResolvedValue({ id: 'plan-1', key: planKey, name: planKey, tierRank: planKey === 'professional' ? 1 : 2, entitlements: { maxUsers: limit, maxEmployees: planKey === 'professional' ? 15 : 60, perUserMonthlyFeeMinor: perUser }, product: { id: 'product-1', slug: 'hrm' } });
       prisma.user.findUnique.mockResolvedValue({ firstName: 'A', lastName: 'Admin', email: 'admin@example.test' });
@@ -538,7 +619,7 @@ describe('CommerceService payment webhook', () => {
       );
       expect(prisma.organizationMembership.count).toHaveBeenCalledWith({ where: { organizationId: 'org-1', user: { deletedAt: null, platformRoleId: null } } });
       expect(tx.commerceOrder.create.mock.calls[0][0].data.amountMinor).toBe(expected);
-      expect(tx.commerceOrder.create.mock.calls[0][0].data.planSnapshot).toMatchObject({ amountMinor: expected, billableUsers: users, perUserMonthlyFeeMinor: perUser, billingInterval: interval, catalogAmountMinor: flat });
+      expect(tx.commerceOrder.create.mock.calls[0][0].data.planSnapshot).toMatchObject({ amountMinor: expected, billableUsers: users, activeEmployeeCount: activeEmployees, billableEmployees: Math.max(10, activeEmployees), pricingFormulaVersion: 3, perUserMonthlyFeeMinor: perUser, billingInterval: interval, catalogAmountMinor: flat, pricingBreakdown: { subtotalMinor: expected, discountMinor: 0, creditMinor: 0, totalMinor: expected } });
       expect(result.action).toBe('SUBSCRIBE');
     } finally {
       envKeys.forEach((key) => previous[key] === undefined ? delete process.env[key] : process.env[key] = previous[key]);
@@ -563,6 +644,141 @@ describe('CommerceService payment webhook', () => {
     await expect(service.createPaymentSession('order-sub-1', accessToken)).rejects.toThrow('PAYU_REQUIRED_FOR_SUBSCRIPTION_PAYMENT');
   });
 
+  it.each([
+    ['MONTHLY', 9_800, 4_900],
+    ['YEARLY', 117_600, 58_800],
+  ] as const)('creates a PayU add-on order using current-plan %s pricing for multiple users', async (interval, expectedTotal, expectedUnit) => {
+    const envKeys = ['PAYMENT_PROVIDER_MODE', 'PAYU_ENV', 'PAYU_MERCHANT_KEY', 'PAYU_MERCHANT_SALT', 'PAYU_SUCCESS_URL', 'PAYU_FAILURE_URL', 'ORDER_ACCESS_SECRET'];
+    const previous = Object.fromEntries(envKeys.map((key) => [key, process.env[key]]));
+    Object.assign(process.env, {
+      PAYMENT_PROVIDER_MODE: 'payu',
+      PAYU_ENV: 'test',
+      PAYU_MERCHANT_KEY: 'merchant-test',
+      PAYU_MERCHANT_SALT: 'merchant-salt',
+      PAYU_SUCCESS_URL: 'https://app.example.test/return',
+      PAYU_FAILURE_URL: 'https://app.example.test/failure',
+      ORDER_ACCESS_SECRET: secret,
+    });
+    try {
+      const current = {
+        id: 'sub-1',
+        organizationId: 'org-1',
+        planId: 'plan-1',
+        priceId: 'price-1',
+        status: 'ACTIVE',
+        startsAt: new Date(Date.now() - 10_000),
+        endsAt: new Date(Date.now() + 86_400_000),
+        updatedAt: new Date(),
+        entitlements: { maxUsers: 15, perUserMonthlyFeeMinor: 4_900 },
+        plan: {
+          id: 'plan-1', key: 'professional', name: 'Professional', productId: 'product-1',
+          isActive: true, product: { isActive: true }, entitlements: { maxUsers: 15, perUserMonthlyFeeMinor: 4_900 },
+        },
+        price: { id: 'price-1', currency: 'INR', billingInterval: interval },
+      };
+      prisma.organization = { findFirst: jest.fn().mockResolvedValue({ id: 'org-1', name: 'Acme', slug: 'acme', status: 'ACTIVE' }) };
+      prisma.user.findUnique.mockResolvedValue({ firstName: 'HR', lastName: 'Admin', email: 'hr@example.test' });
+      prisma.tenantSubscription = { findUnique: jest.fn().mockResolvedValue(current) };
+      prisma.commerceOrder.findUnique.mockResolvedValue(null);
+      prisma.commerceCustomer = { upsert: jest.fn().mockResolvedValue({ id: 'customer-1' }) };
+      const tx = {
+        commerceOrder: { create: jest.fn(async ({ data }: any) => ({ ...data, status: CommerceOrderStatus.PENDING_PAYMENT })) },
+        commerceOrderItem: { create: jest.fn() },
+      };
+      prisma.$transaction.mockImplementation((fn: (value: unknown) => unknown) => fn(tx));
+      jest.spyOn(service, 'createPaymentSession').mockResolvedValue({ provider: 'payu', paymentId: 'pay-1' } as any);
+
+      const result = await service.createAdditionalUserCheckoutSession(
+        { sub: 'hr-admin', email: 'hr@example.test', orgId: 'org-1', role: 'hr_manager', permissions: ['subscriptions.billing.manage'] },
+        2,
+        'addon-seat-request-01',
+      );
+      expect(result.quantity).toBe(2);
+      expect(tx.commerceOrder.create.mock.calls[0][0].data.amountMinor).toBe(expectedTotal);
+      expect(tx.commerceOrder.create.mock.calls[0][0].data.planSnapshot).toMatchObject({
+        purpose: 'ADDITIONAL_USER_CAPACITY', quantity: 2, perUserMonthlyFeeMinor: 4_900,
+        unitAmountMinor: expectedUnit, amountMinor: expectedTotal, billingInterval: interval,
+      });
+      expect(tx.commerceOrderItem.create).toHaveBeenCalledWith(expect.objectContaining({
+        data: expect.objectContaining({ quantity: 2, unitAmountMinor: expectedUnit, totalAmountMinor: expectedTotal }),
+      }));
+    } finally {
+      envKeys.forEach((key) => previous[key] === undefined ? delete process.env[key] : process.env[key] = previous[key]);
+    }
+  });
+
+  it.each([
+    [{ sub: 'employee-1', email: 'employee@example.test', orgId: 'org-1', role: 'employee', permissions: ['subscriptions.billing.manage'] }],
+    [{ sub: 'hr-1', email: 'hr@example.test', orgId: 'org-1', role: 'hr_manager', permissions: [] }],
+    [{ sub: 'admin-1', email: 'admin@example.test', orgId: null, role: 'org_admin', permissions: ['subscriptions.billing.manage'] }],
+  ])('rejects add-on checkout without a tenant billing role, permission, and organization scope', async (user) => {
+    await expect(service.createAdditionalUserCheckoutSession(user, 1, 'addon-seat-request-01')).rejects.toBeInstanceOf(ForbiddenException);
+    expect(prisma.organization).toBeUndefined();
+  });
+
+  it('updates purchased capacity and emits audit history only through verified add-on application', async () => {
+    const current = {
+      id: 'sub-1', organizationId: 'org-1', planId: 'plan-1', priceId: 'price-1', status: 'ACTIVE',
+      startsAt: new Date(Date.now() - 10_000), endsAt: new Date(Date.now() + 86_400_000), updatedAt: new Date(),
+      entitlements: { maxUsers: 15, perUserMonthlyFeeMinor: 4_900 },
+      plan: { id: 'plan-1', key: 'professional', isActive: true, product: { isActive: true }, entitlements: { maxUsers: 15, perUserMonthlyFeeMinor: 4_900 } },
+      price: { id: 'price-1', currency: 'INR', billingInterval: 'MONTHLY' },
+    };
+    const tx = {
+      $queryRaw: jest.fn().mockResolvedValue([{ id: 'sub-1' }]),
+      tenantSubscription: { findUnique: jest.fn().mockResolvedValue(current), updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
+      tenantSubscriptionEvent: { create: jest.fn().mockResolvedValue({}) },
+      auditLog: { create: jest.fn().mockResolvedValue({}) },
+    };
+    const snapshot = {
+      purpose: 'ADDITIONAL_USER_CAPACITY', organizationId: 'org-1', subscriptionId: 'sub-1',
+      planId: 'plan-1', priceId: 'price-1', quantity: 2, perUserMonthlyFeeMinor: 4_900,
+      unitAmountMinor: 4_900, amountMinor: 9_800, currency: 'INR', billingInterval: 'MONTHLY',
+      initiatedByUserId: 'admin-1',
+    };
+    const order: any = {
+      id: 'order-1', organizationId: 'org-1', planId: 'plan-1', priceId: 'price-1',
+      amountMinor: 9_800, currency: 'INR', planSnapshot: snapshot,
+    };
+
+    await expect((service as any).applyVerifiedAdditionalUserOrder(tx, order)).resolves.toEqual({ maxUsers: 17 });
+    expect(tx.tenantSubscription.updateMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({ id: 'sub-1', planId: 'plan-1', priceId: 'price-1' }),
+      data: { entitlements: { maxUsers: 17, additionalUserCapacity: 2, perUserMonthlyFeeMinor: 4_900 } },
+    }));
+    expect(tx.tenantSubscriptionEvent.create).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ action: 'subscription.addon_users.payment_verified' }),
+    }));
+    expect(tx.auditLog.create).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ action: 'subscription.addon_users.payment_verified' }),
+    }));
+  });
+
+  it('does not apply additional capacity if the subscription changed before payment confirmation', async () => {
+    const tx = {
+      $queryRaw: jest.fn().mockResolvedValue([]),
+      tenantSubscription: {
+        findUnique: jest.fn().mockResolvedValue(null),
+        updateMany: jest.fn(),
+      },
+      tenantSubscriptionEvent: { create: jest.fn() },
+      auditLog: { create: jest.fn() },
+    };
+    const order: any = {
+      id: 'order-1', organizationId: 'org-1', planId: 'plan-1', priceId: 'price-1',
+      amountMinor: 4_900, currency: 'INR',
+      planSnapshot: {
+        purpose: 'ADDITIONAL_USER_CAPACITY', organizationId: 'org-1', subscriptionId: 'sub-1',
+        planId: 'plan-1', priceId: 'price-1', quantity: 1, perUserMonthlyFeeMinor: 4_900,
+        unitAmountMinor: 4_900, amountMinor: 4_900, currency: 'INR', billingInterval: 'MONTHLY',
+        initiatedByUserId: 'admin-1',
+      },
+    };
+    await expect((service as any).applyVerifiedAdditionalUserOrder(tx, order)).rejects.toThrow('ADDITIONAL_USER_SUBSCRIPTION_CHANGED');
+    expect(tx.tenantSubscription.updateMany).not.toHaveBeenCalled();
+    expect(tx.tenantSubscriptionEvent.create).not.toHaveBeenCalled();
+  });
+
   function renewalFixture(users: number) {
     const endsAt = new Date(Date.now() + 86_400_000);
     const current = { id: 'sub-1', organizationId: 'org-1', planId: 'enterprise-id', priceId: 'enterprise-price', status: 'ACTIVE', startsAt: new Date(Date.now() - 30 * 86_400_000), endsAt, plan: { id: 'enterprise-id', tierRank: 2 }, price: { currency: 'INR', billingInterval: 'MONTHLY' } };
@@ -571,6 +787,7 @@ describe('CommerceService payment webhook', () => {
       planPrice: { findUnique: jest.fn().mockResolvedValue({ id: 'professional-price', planId: 'professional-id', amountMinor: 12000, currency: 'INR', billingInterval: 'MONTHLY' }) },
       subscriptionPlan: { findUnique: jest.fn().mockResolvedValue({ id: 'professional-id', tierRank: 1, entitlements: { maxUsers: 20, perUserMonthlyFeeMinor: 100 } }) },
       tenantSubscription: { findUnique: jest.fn().mockResolvedValue(current), update: jest.fn(async ({ data }: any) => ({ ...current, ...data })) },
+      employeeProfile: { count: jest.fn().mockResolvedValue(10) },
       tenantSubscriptionEvent: { findFirst: jest.fn().mockResolvedValue(event), create: jest.fn() },
       organizationMembership: { count: jest.fn().mockImplementation((args: any) => Promise.resolve(args.where.role ? 0 : users)) },
       auditLog: { create: jest.fn() },

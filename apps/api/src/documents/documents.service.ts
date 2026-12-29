@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { JwtPayload } from '../auth/crypto';
 import { UploadedFile } from '../common/uploaded-file';
 import { PrismaService } from '../prisma/prisma.service';
-import { DocumentStorage, StoredDocument } from './document-storage';
+import { DocumentStorage } from './document-storage';
 import { CreateDocumentTypeDto, DocumentCategory, EmployeeDocumentQueryDto, ReviewDocumentDto, UpdateDocumentTypeDto, UpsertDocumentRequirementDto, UploadDocumentDto } from './documents.dto';
 
 type Db = PrismaService | Prisma.TransactionClient;
@@ -178,7 +178,7 @@ export class DocumentsService {
     return {
       employee: { id: employee.id, employeeId: employee.employeeId, firstName: employee.firstName, lastName: employee.lastName, email: employee.email, department: employee.departmentName, designation: employee.designationName },
       completion: this.completion(types, versions),
-      uploadMaxFileSizeBytes: this.storage.maxFileSizeBytes(),
+      uploadMaxFileSizeBytes: this.storage.maxFileSizeBytes('employee-documents'),
       documents,
     };
   }
@@ -266,7 +266,7 @@ export class DocumentsService {
     return {
       ...profile,
       planKey: subscription?.plan.key ?? null,
-      uploadMaxFileSizeBytes: this.storage.maxFileSizeBytes(),
+      uploadMaxFileSizeBytes: this.storage.maxFileSizeBytes('employee-documents'),
       usage: { documentCount: Number(current.documentCount), employeeStorageBytes: Number(current.storageBytes), organizationStorageBytes: Number(tenantUsage[0]?.storageBytes ?? 0n), maxDocumentsPerEmployee: documentLimit, maxStorageMb: storageLimit },
     };
   }
@@ -315,7 +315,7 @@ export class DocumentsService {
     const planValues = subscription?.plan.entitlements && typeof subscription.plan.entitlements === 'object' && !Array.isArray(subscription.plan.entitlements) ? subscription.plan.entitlements as Record<string, unknown> : {};
     const maxDocumentsPerEmployee = professional ? 2 : typeof snapshot.maxDocumentsPerEmployee === 'number' ? snapshot.maxDocumentsPerEmployee : typeof planValues.maxDocumentsPerEmployee === 'number' ? planValues.maxDocumentsPerEmployee : null;
     const maxStorageMb = typeof snapshot.maxStorageMb === 'number' ? snapshot.maxStorageMb : typeof planValues.maxStorageMb === 'number' ? planValues.maxStorageMb : null;
-    const stored = await this.storage.save(file);
+    const stored = await this.storage.save(file, { organizationId: access.organizationId, ownerId: employee.id, category: 'employee-documents' });
     try {
       return await this.prisma.$transaction(async (tx) => {
         // Serialize uploads per tenant so concurrent writes cannot race past
@@ -384,7 +384,7 @@ export class DocumentsService {
 
   async file(user: JwtPayload, versionId: string): Promise<{ data: Buffer; mimeType: string; filename: string }> {
     const access = await this.authorizeSelfOrManager(user);
-    const rows = await this.query<{ storageKey: string; mimeType: string; filename: string; employeeProfileId: string; isSensitive: boolean; documentId: string; key: string }>(this.prisma, Prisma.sql`SELECT v."storageKey", v."mimeType", dt."key", dt."name" || CASE WHEN LOWER(v."originalFilename") ~ '\\.(pdf|jpe?g|png)$' THEN substring(v."originalFilename" FROM '(\\.[^.]*)$') ELSE '' END AS "filename", d."employeeProfileId", dt."isSensitive", d."id" AS "documentId" FROM "DocumentVersion" v JOIN "EmployeeDocument" d ON d."id" = v."employeeDocumentId" AND d."organizationId" = v."organizationId" JOIN "DocumentType" dt ON dt."id" = d."documentTypeId" AND dt."organizationId" = d."organizationId" WHERE v."id" = ${versionId} AND v."organizationId" = ${access.organizationId}`);
+    const rows = await this.query<{ storageKey: string; mimeType: string; filename: string; employeeProfileId: string; isSensitive: boolean; documentId: string; key: string }>(this.prisma, Prisma.sql`SELECT v."storageKey", v."mimeType", dt."key", dt."name" || CASE WHEN LOWER(v."originalFilename") ~ '\\.(pdf|docx?|jpe?g|png|webp|mp4)$' THEN substring(v."originalFilename" FROM '(\\.[^.]*)$') ELSE '' END AS "filename", d."employeeProfileId", dt."isSensitive", d."id" AS "documentId" FROM "DocumentVersion" v JOIN "EmployeeDocument" d ON d."id" = v."employeeDocumentId" AND d."organizationId" = v."organizationId" JOIN "DocumentType" dt ON dt."id" = d."documentTypeId" AND dt."organizationId" = d."organizationId" WHERE v."id" = ${versionId} AND v."organizationId" = ${access.organizationId}`);
     const row = rows[0];
     if (!row) throw new NotFoundException('Document version not found');
     if (await this.isProfessionalPlan(access.organizationId) && !PROFESSIONAL_DOCUMENT_KEYS.has(row.key)) throw new NotFoundException('Document version not found');

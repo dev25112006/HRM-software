@@ -1,5 +1,5 @@
 import { Gender } from '@prisma/client';
-import { IsDateString, IsEnum, IsOptional, IsString, IsUrl, MaxLength, Matches } from 'class-validator';
+import { IsDateString, IsEnum, IsOptional, IsString, MaxLength, Matches } from 'class-validator';
 
 export class UpdateOwnProfileDto {
   @IsOptional() @IsString() @MaxLength(100) @Matches(/\S/) firstName?: string;
@@ -8,5 +8,4 @@ export class UpdateOwnProfileDto {
   @IsOptional() @IsDateString() dateOfBirth?: string | null;
   @IsOptional() @IsEnum(Gender) gender?: Gender | null;
   @IsOptional() @IsString() @MaxLength(80) nationality?: string | null;
-  @IsOptional() @IsString() @IsUrl({ protocols: ['http', 'https'], require_protocol: true }) @MaxLength(500) profilePhoto?: string | null;
 }

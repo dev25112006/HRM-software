@@ -62,6 +62,8 @@ export async function fetchPlatformSubscriptions(params: Record<string, string |
   return request<Paginated<PlatformSubscriptionOverviewRow>>(`/platform/subscriptions?${search.toString()}`);
 }
 export async function fetchPlatformOrganization(id: string) { return request<PlatformOrganization>(`/platform/organizations/${id}`); }
+export async function createManualWorkspace(payload: Record<string, unknown>) { return request<{ organization: Pick<PlatformOrganization, 'id' | 'name' | 'slug' | 'status'>; subscription: { status: string; planId: string; priceId?: string | null; trialEndsAt?: string | null }; invitation: { email: string; expiresAt: string }; emailDelivery: { status: string; sent: boolean } }>('/platform/organizations/manual', { method: 'POST', body: JSON.stringify(payload) }); }
+export async function resendManualAdminInvitation(id: string) { return request<{ invitation: { email: string; expiresAt: string }; emailDelivery: { status: string; sent: boolean } }>(`/platform/organizations/${encodeURIComponent(id)}/admin-invitation/resend`, { method: 'POST' }); }
 export async function fetchPlatformOrganizationLeaveTypes(id: string) { return request<PlatformOrganizationLeaveTypes>(`/platform/organizations/${id}/leave-types`); }
 export async function updateOrganizationStatus(id: string, status: string) { return request<PlatformOrganization>(`/platform/organizations/${id}/status`, { method: 'PATCH', body: JSON.stringify({ status }) }); }
 export async function fetchPaidProvisioning() { return request<PaidProvisioning[]>('/platform/provisioning/pending'); }

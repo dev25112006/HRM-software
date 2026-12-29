@@ -25,7 +25,8 @@ export default function DocumentsWorkspace() {
   }, []);
 
   useEffect(() => {
-    const requestedSection = new URLSearchParams(window.location.search).get('section');
+    const params = new URLSearchParams(window.location.search);
+    const requestedSection = params.get('documentSection') ?? params.get('section');
     if (requestedSection === 'requirements' || requestedSection === 'reports' || requestedSection === 'employees') setSection(requestedSection);
   }, []);
 

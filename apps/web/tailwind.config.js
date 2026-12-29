@@ -21,6 +21,7 @@ module.exports = {
           foreground: 'var(--primary-foreground)',
         },
         accent: 'var(--accent)',
+        info: 'var(--info)',
         success: 'var(--success)',
         warning: 'var(--warning)',
         danger: 'var(--danger)',

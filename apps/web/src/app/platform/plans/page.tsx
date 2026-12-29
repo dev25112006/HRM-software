@@ -1,13 +1,20 @@
-'use client';
+﻿'use client';
 
 import { useCallback, useEffect, useState } from 'react';
 import * as P from '@/lib/platform';
 import { apiFetch } from '@/lib/http';
+import { formatCurrency } from '@/lib/currency';
 
 type EntitlementDraft = {
   employeeLimit: string;
   userLimit: string;
   perUserMonthlyFee: string;
+  minimumBillableEmployees: string;
+  includedEmployees: string;
+  discountBasisPoints: string;
+  creditMinor: string;
+  taxRateBasisPoints: string;
+  taxMode: 'INCLUSIVE' | 'EXCLUSIVE';
   storageLimit: string;
   documentLimit: string;
   attendanceLocationRequired: boolean | null;
@@ -22,7 +29,7 @@ const FEATURE_ENTITLEMENTS = [
   ['aiChatbot', 'AI chatbot'], ['assetManagement', 'Asset management'], ['employeeHelpdesk', 'Employee helpdesk'],
   ['trainingDevelopment', 'Training and development'], ['advancedAnalytics', 'Advanced analytics'],
 ] as const;
-const blankEntitlements: EntitlementDraft = { employeeLimit: '', userLimit: '', perUserMonthlyFee: '', storageLimit: '', documentLimit: '', attendanceLocationRequired: null, features: {}, modules: [] };
+const blankEntitlements: EntitlementDraft = { employeeLimit: '', userLimit: '', perUserMonthlyFee: '', minimumBillableEmployees: '', includedEmployees: '', discountBasisPoints: '', creditMinor: '', taxRateBasisPoints: '', taxMode: 'EXCLUSIVE', storageLimit: '', documentLimit: '', attendanceLocationRequired: null, features: {}, modules: [] };
 const blank: PlanEdit = { name: '', description: '', tierRank: '0', entitlements: blankEntitlements, isActive: false };
 
 function asPlanEdit(plan: P.PlatformPlan): PlanEdit {
@@ -36,6 +43,12 @@ function asPlanEdit(plan: P.PlatformPlan): PlanEdit {
       employeeLimit: values.maxEmployees == null ? String(values.employeeLimit ?? values.maxUsers ?? '') : String(values.maxEmployees),
       userLimit: values.maxUsers == null ? '' : String(values.maxUsers),
       perUserMonthlyFee: values.perUserMonthlyFeeMinor == null ? '' : String(values.perUserMonthlyFeeMinor),
+      minimumBillableEmployees: values.minimumBillableEmployees == null ? '' : String(values.minimumBillableEmployees),
+      includedEmployees: values.includedEmployees == null ? '' : String(values.includedEmployees),
+      discountBasisPoints: values.discountBasisPoints == null ? '' : String(values.discountBasisPoints),
+      creditMinor: values.creditMinor == null ? '' : String(values.creditMinor),
+      taxRateBasisPoints: values.taxRateBasisPoints == null ? '' : String(values.taxRateBasisPoints),
+      taxMode: values.taxMode === 'INCLUSIVE' ? 'INCLUSIVE' : 'EXCLUSIVE',
       storageLimit: values.maxStorageMb == null ? '' : String(values.maxStorageMb),
       documentLimit: values.maxDocumentsPerEmployee == null ? '' : String(values.maxDocumentsPerEmployee),
       attendanceLocationRequired: typeof values.attendanceLocationRequired === 'boolean' ? values.attendanceLocationRequired : null,
@@ -55,6 +68,20 @@ function buildEntitlements(draft: EntitlementDraft) {
     if (!Number.isSafeInteger(fee) || fee < 0) throw new Error('Per-user monthly price must be a non-negative whole number of paise.');
     entitlements.perUserMonthlyFeeMinor = fee;
   }
+  const pricingFields = [
+    ['minimumBillableEmployees', draft.minimumBillableEmployees, 0, 'Minimum billable employees'],
+    ['includedEmployees', draft.includedEmployees, 0, 'Included employees'],
+    ['discountBasisPoints', draft.discountBasisPoints, 10000, 'Discount (basis points)'],
+    ['creditMinor', draft.creditMinor, Number.MAX_SAFE_INTEGER, 'Credit (currency minor units)'],
+    ['taxRateBasisPoints', draft.taxRateBasisPoints, 1000000, 'Tax rate (basis points)'],
+  ] as const;
+  for (const [key, raw, maximum, label] of pricingFields) {
+    if (!raw) continue;
+    const value = Number(raw);
+    if (!Number.isSafeInteger(value) || value < 0 || value > maximum) throw new Error(`${label} must be a non-negative whole number${maximum === Number.MAX_SAFE_INTEGER ? '' : ` no greater than ${maximum}`}.`);
+    entitlements[key] = value;
+  }
+  if (draft.taxRateBasisPoints !== '') entitlements.taxMode = draft.taxMode;
   if (draft.storageLimit !== '') {
     const storage = Number(draft.storageLimit);
     if (!Number.isSafeInteger(storage) || storage < 0) throw new Error('Storage limit must be a non-negative whole number in MB.');
@@ -183,6 +210,9 @@ export default function PlatformPlansPage() {
       <header><h1 className="text-2xl font-semibold tracking-tight text-slate-900">Subscription plans</h1><p className="mt-1 text-sm text-slate-600">Set each plan’s employee and storage limits, supported modules, and versioned prices.</p></header>
       {error && <div role="alert" className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700">{error}</div>}
       {message && <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-sm text-emerald-700">{message}</div>}
+      <aside className="rounded-xl border border-blue-200 bg-blue-50 px-4 py-3 text-sm text-blue-900">
+        <strong>Onboarding &amp; Offboarding entitlement:</strong> this module is provided by the Employee management module and is available to organizations only while their Enterprise subscription is active. Review the Enterprise plan’s active status and included modules below; employee records remain protected by lifecycle permissions.
+      </aside>
 
       <form onSubmit={create} className="grid gap-3 rounded-xl border border-slate-200 bg-white p-5 shadow-card sm:grid-cols-4">
         <select aria-label="Plan" value={key} onChange={(event) => setKey(event.target.value)} className="rounded-lg border px-3 py-2 text-sm" required><option value="">Choose approved plan</option><option value="professional">Professional</option><option value="enterprise">Enterprise</option></select>
@@ -214,6 +244,12 @@ export default function PlatformPlansPage() {
                   <label className="text-xs text-slate-600">Maximum registered users<input type="number" min="1" step="1" value={edit.entitlements.userLimit} onChange={(event) => updateEntitlements(plan.id, { userLimit: event.target.value })} className="mt-1 w-full rounded border px-3 py-2 text-sm" /></label>
                   <label className="flex items-center gap-2 text-xs text-slate-600"><input type="checkbox" checked={edit.entitlements.attendanceLocationRequired === true} onChange={(event) => updateEntitlements(plan.id, { attendanceLocationRequired: event.target.checked })} />Require location for attendance</label>
                   <label className="text-xs text-slate-600">Per-user monthly fee (paise)<input type="number" min="0" step="1" value={edit.entitlements.perUserMonthlyFee} onChange={(event) => updateEntitlements(plan.id, { perUserMonthlyFee: event.target.value })} className="mt-1 w-full rounded border px-3 py-2 text-sm" /></label>
+                  <label className="text-xs text-slate-600">Minimum billable employees (blank uses existing default)<input type="number" min="0" step="1" value={edit.entitlements.minimumBillableEmployees} onChange={(event) => updateEntitlements(plan.id, { minimumBillableEmployees: event.target.value })} className="mt-1 w-full rounded border px-3 py-2 text-sm" /></label>
+                  <label className="text-xs text-slate-600">Employees included in plan<input type="number" min="0" step="1" value={edit.entitlements.includedEmployees} onChange={(event) => updateEntitlements(plan.id, { includedEmployees: event.target.value })} className="mt-1 w-full rounded border px-3 py-2 text-sm" /></label>
+                  <label className="text-xs text-slate-600">Discount (basis points)<input type="number" min="0" max="10000" step="1" value={edit.entitlements.discountBasisPoints} onChange={(event) => updateEntitlements(plan.id, { discountBasisPoints: event.target.value })} className="mt-1 w-full rounded border px-3 py-2 text-sm" /></label>
+                  <label className="text-xs text-slate-600">Credit (currency minor units)<input type="number" min="0" step="1" value={edit.entitlements.creditMinor} onChange={(event) => updateEntitlements(plan.id, { creditMinor: event.target.value })} className="mt-1 w-full rounded border px-3 py-2 text-sm" /></label>
+                  <label className="text-xs text-slate-600">Tax rate (basis points, blank means unconfigured)<input type="number" min="0" max="1000000" step="1" value={edit.entitlements.taxRateBasisPoints} onChange={(event) => updateEntitlements(plan.id, { taxRateBasisPoints: event.target.value })} className="mt-1 w-full rounded border px-3 py-2 text-sm" /></label>
+                  <label className="text-xs text-slate-600">Tax mode<select value={edit.entitlements.taxMode} onChange={(event) => updateEntitlements(plan.id, { taxMode: event.target.value as 'INCLUSIVE' | 'EXCLUSIVE' })} className="mt-1 w-full rounded border px-3 py-2 text-sm"><option value="EXCLUSIVE">Added to price</option><option value="INCLUSIVE">Included in price</option></select></label>
                   <label className="text-xs text-slate-600">Storage limit (MB, blank means unset)<input type="number" min="0" step="1" value={edit.entitlements.storageLimit} onChange={(event) => updateEntitlements(plan.id, { storageLimit: event.target.value })} className="mt-1 w-full rounded border px-3 py-2 text-sm" /></label>
                   <label className="text-xs text-slate-600">Document limit per employee (blank means unset)<input type="number" min="0" step="1" value={edit.entitlements.documentLimit} onChange={(event) => updateEntitlements(plan.id, { documentLimit: event.target.value })} className="mt-1 w-full rounded border px-3 py-2 text-sm" /></label>
                 </div>
@@ -222,7 +258,7 @@ export default function PlatformPlansPage() {
               </fieldset>
 
               <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={edit.isActive} onChange={(event) => updateEdit(plan.id, { isActive: event.target.checked })} /> Active (requires an INR monthly flat fee and configured modules)</label>
-              <div className="flex flex-wrap items-center justify-between gap-3"><div className="flex flex-wrap gap-2">{(plan.prices ?? []).map((price) => <span key={price.id} className="rounded-md bg-slate-100 px-2 py-1 text-xs">{price.currency} {(price.amountMinor / 100).toFixed(2)} / {price.billingInterval.toLowerCase()} · v{price.version}</span>)}{!plan.prices?.length && <span className="text-xs text-slate-500">No prices configured</span>}</div><button type="button" onClick={() => void save(plan)} className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white">Save plan</button></div>
+              <div className="flex flex-wrap items-center justify-between gap-3"><div className="flex flex-wrap gap-2">{(plan.prices ?? []).map((price) => <span key={price.id} className="rounded-md bg-slate-100 px-2 py-1 text-xs">{formatCurrency(price.amountMinor / 100, price.currency)} / {price.billingInterval.toLowerCase()} · v{price.version}</span>)}{!plan.prices?.length && <span className="text-xs text-slate-500">No prices configured</span>}</div><button type="button" onClick={() => void save(plan)} className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white">Save plan</button></div>
               <div className="flex flex-wrap items-end gap-2 border-t pt-3"><label className="text-xs text-slate-600">Billing interval<select value={draft.interval} onChange={(event) => setPriceDraft({ ...priceDraft, [plan.id]: { ...draft, interval: event.target.value as 'MONTHLY' | 'YEARLY' } })} className="mt-1 block rounded border px-3 py-2 text-sm"><option value="MONTHLY">Monthly</option><option value="YEARLY">Yearly</option></select></label><label className="text-xs text-slate-600">Price (paise per billing cycle)<input type="number" min="1" value={draft.amount} onChange={(event) => setPriceDraft({ ...priceDraft, [plan.id]: { ...draft, amount: event.target.value } })} placeholder={draft.interval === 'MONTHLY' ? 'e.g. 269900' : 'e.g. 2966600'} className="mt-1 block rounded border px-3 py-2 text-sm" /></label><button type="button" onClick={() => void addPrice(plan)} className="rounded-lg border border-slate-300 px-4 py-2 text-sm font-medium">Add {draft.interval.toLowerCase()} price version</button></div>
             </article>
           );

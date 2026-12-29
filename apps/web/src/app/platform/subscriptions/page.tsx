@@ -1,7 +1,10 @@
 'use client';
 
+import { formatCurrency } from '@/lib/currency';
+
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import * as P from '@/lib/platform';
+import { localDateInputValue } from '@/lib/date-input';
 
 const pageSize = 25;
 const statusOptions = [
@@ -12,7 +15,7 @@ const statusOptions = [
 const filterStatusOptions = [...statusOptions, { value: 'EXPIRED', label: 'Expired' }];
 
 function money(amountMinor: number, currency: string) {
-  try { return new Intl.NumberFormat(undefined, { style: 'currency', currency }).format(amountMinor / 100); }
+  try { return formatCurrency(amountMinor / 100, currency); }
   catch { return `${currency} ${(amountMinor / 100).toFixed(2)}`; }
 }
 
@@ -40,7 +43,7 @@ export default function PlatformSubscriptionsPage() {
   const [planKey, setPlanKey] = useState('');
   const [priceId, setPriceId] = useState('');
   const [assignmentStatus, setAssignmentStatus] = useState<'TRIAL' | 'ACTIVE'>('TRIAL');
-  const [trialEndsAt, setTrialEndsAt] = useState('');
+  const [trialEndsAt, setTrialEndsAt] = useState(localDateInputValue());
   const [reviewOpen, setReviewOpen] = useState(false);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -202,7 +205,7 @@ export default function PlatformSubscriptionsPage() {
           </select>
         </label>
         {assignmentStatus === 'TRIAL' && <label className="grid gap-1.5 text-sm font-medium text-slate-700">Trial end date (optional)
-          <input type="date" value={trialEndsAt} onChange={(event) => setTrialEndsAt(event.target.value)} min={new Date().toISOString().slice(0, 10)} className="rounded-lg border border-slate-200 px-3 py-2.5" />
+          <input type="date" value={trialEndsAt} onChange={(event) => setTrialEndsAt(event.target.value)} min={localDateInputValue()} className="rounded-lg border border-slate-200 px-3 py-2.5" />
         </label>}
         {selectedPlan && <div className="rounded-lg bg-slate-50 p-4 text-sm text-slate-700 lg:col-span-2">
           <p className="font-semibold text-slate-900">{selectedPlan.name}</p>
@@ -231,7 +234,7 @@ export default function PlatformSubscriptionsPage() {
               {rows.map(({ organization, subscription }) => {
                 const expiry = subscription?.status === 'TRIAL' ? subscription.trialEndsAt : subscription?.endsAt;
                 return <tr key={organization.id} className="hover:bg-slate-50/60">
-                  <td className="px-4 py-3 font-medium text-slate-900">{organization.name}</td><td className="px-4 py-3">{subscription?.plan?.name ?? 'No subscription'}{subscription?.scheduledChange && <small className="block text-blue-700">Scheduled: {subscription.scheduledChange.targetPlanName} on {new Date(subscription.scheduledChange.effectiveAt).toLocaleDateString()}</small>}</td><td className="px-4 py-3">{subscription?.price?.billingInterval?.replace('_', ' ') ?? '—'}</td><td className="px-4 py-3">{subscription?.usage?.flatMonthlyFeeMinor == null ? '—' : money(subscription.usage.flatMonthlyFeeMinor, subscription.price?.currency ?? 'INR')}</td><td className="px-4 py-3">{subscription?.usage ? `${subscription.usage.registeredUsers} / ${subscription.usage.seatLimit ?? '∞'} users · ${subscription.usage.employeeCount} / ${subscription.usage.employeeLimit ?? '∞'} employees` : '—'}{subscription?.usage && <small className="block text-slate-500">{money(subscription.usage.perUserMonthlyFeeMinor, 'INR')} per registered user / month</small>}</td><td className="px-4 py-3">{subscription?.usage?.billingTotalMinor == null ? '—' : `${money(subscription.usage.billingTotalMinor, 'INR')} / ${subscription.usage.billingInterval?.toLowerCase() ?? 'cycle'}`}</td>
+                  <td className="px-4 py-3 font-medium text-slate-900">{organization.name}</td><td className="px-4 py-3">{subscription?.plan?.name ?? 'No subscription'}{subscription?.scheduledChange && <small className="block text-blue-700">Scheduled: {subscription.scheduledChange.targetPlanName} on {new Date(subscription.scheduledChange.effectiveAt).toLocaleDateString()}</small>}</td><td className="px-4 py-3">{subscription?.price?.billingInterval?.replace('_', ' ') ?? '—'}</td><td className="px-4 py-3">{subscription?.price ? money(subscription.price.amountMinor, subscription.price.currency) : '—'}</td><td className="px-4 py-3">{subscription?.usage ? `${subscription.usage.registeredUsers} / ${subscription.usage.seatLimit ?? '∞'} users · ${subscription.usage.employeeCount} / ${subscription.usage.employeeLimit ?? '∞'} employees` : '—'}{subscription?.usage && <small className="block text-slate-500">{money(subscription.usage.perUserMonthlyFeeMinor, 'INR')} per registered user / month</small>}</td><td className="px-4 py-3">{subscription?.usage?.billingTotalMinor == null ? '—' : `${money(subscription.usage.billingTotalMinor, 'INR')} / ${subscription.usage.billingInterval?.toLowerCase() ?? 'cycle'}`}</td>
                   <td className="px-4 py-3"><span className="rounded-full bg-slate-100 px-2 py-1 text-xs font-medium">{currentStatus(subscription)}</span></td><td className="px-4 py-3">{expiry ? new Date(expiry).toLocaleDateString() : '—'}</td>
                   <td className="px-4 py-3">{subscription && <select aria-label={`Change ${organization.name} subscription status`} value={subscription.status} onChange={(event) => void changeStatus(organization.id, event.target.value)} className="rounded border border-slate-200 px-2 py-1 text-xs">{statusOptions.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}</select>}</td>
                 </tr>;

@@ -24,6 +24,9 @@ import { RejectLeaveDto } from './dto/reject-leave.dto';
 import { CancelLeaveDto } from './dto/cancel-leave.dto';
 import { CreateLeaveApplicationDto } from './dto/create-leave-application.dto';
 import { QueryLeaveApplicationsDto } from './dto/query-leave-applications.dto';
+import { DepartmentLeavePolicyDto } from './dto/department-leave-policy.dto';
+import { CreateLeavePolicyDto } from './dto/create-leave-policy.dto';
+import { ReconcileLeaveBalanceDto } from './dto/reconcile-leave-balance.dto';
 
 @Controller('leave')
 export class LeaveController {
@@ -64,6 +67,18 @@ export class LeaveController {
     return this.service.updateLeaveType(req.user as JwtPayload, id, dto);
   }
 
+  @Get('types/:id/policy')
+  @Permissions('leave.view')
+  getEffectivePolicy(@Req() req: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string, @Query('onDate') onDate?: string) {
+    return this.service.getEffectivePolicy(req.user as JwtPayload, id, onDate);
+  }
+
+  @Post('types/:id/policies')
+  @Permissions('leave.manage.types')
+  createPolicyVersion(@Req() req: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string, @Body() dto: CreateLeavePolicyDto) {
+    return this.service.createPolicyVersion(req.user as JwtPayload, id, dto);
+  }
+
   @Patch('types/:id/delete')
   @Permissions('leave.manage.types')
   deleteLeaveType(@Req() req: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string) {
@@ -78,6 +93,12 @@ export class LeaveController {
     return this.service.listBalances(req.user as JwtPayload, query);
   }
 
+  @Get('balances/mine')
+  @Permissions('leave.request')
+  myBalances(@Req() req: AuthenticatedRequest) {
+    return this.service.getMyBalances(req.user as JwtPayload);
+  }
+
   @Get('balances/:employeeId')
   employeeBalances(@Req() req: AuthenticatedRequest, @Param('employeeId', ParseUUIDPipe) employeeId: string) {
     this.requireAnyPermission(req, 'leave.view', 'leave.manage.balances');
@@ -90,12 +111,48 @@ export class LeaveController {
     return this.service.adjustBalance(req.user as JwtPayload, dto);
   }
 
+  @Get('balances/reconciliation/:balanceId')
+  @Permissions('leave.manage.balances')
+  reviewBalanceReconciliation(@Req() req: AuthenticatedRequest, @Param('balanceId', ParseUUIDPipe) balanceId: string) {
+    return this.service.reviewBalanceReconciliation(req.user as JwtPayload, balanceId);
+  }
+
+  @Post('balances/reconciliation')
+  @Permissions('leave.manage.balances')
+  reconcileBalance(@Req() req: AuthenticatedRequest, @Body() dto: ReconcileLeaveBalanceDto) {
+    return this.service.reconcileBalance(req.user as JwtPayload, dto);
+  }
+
+  @Post('balances/reconciliation/preview')
+  @Permissions('leave.manage.balances')
+  previewBalanceReconciliation(@Req() req: AuthenticatedRequest, @Body() dto: ReconcileLeaveBalanceDto) {
+    return this.service.previewBalanceReconciliation(req.user as JwtPayload, dto);
+  }
+
+  @Get('department-policies')
+  @Permissions('leave.manage.balances')
+  listDepartmentPolicies(@Req() req: AuthenticatedRequest, @Query('year') year?: string) {
+    return this.service.listDepartmentPolicies(req.user as JwtPayload, year ? Number(year) : new Date().getFullYear());
+  }
+
+  @Post('department-policies')
+  @Permissions('leave.manage.balances')
+  setDepartmentPolicy(@Req() req: AuthenticatedRequest, @Body() dto: DepartmentLeavePolicyDto) {
+    return this.service.setDepartmentPolicy(req.user as JwtPayload, dto);
+  }
+
   // ---- Leave applications ----
 
   @Get('applications')
   listApplications(@Req() req: AuthenticatedRequest, @Query() query: QueryLeaveApplicationsDto) {
     this.requireAnyPermission(req, 'leave.view', 'leave.approve');
     return this.service.listApplications(req.user as JwtPayload, query);
+  }
+
+  @Get('applications/mine')
+  listMyApplications(@Req() req: AuthenticatedRequest, @Query() query: QueryLeaveApplicationsDto) {
+    if (!req.user || !['employee', 'org_admin', 'hr_manager'].includes(req.user.role ?? '') || !req.user.permissions?.includes('leave.request')) throw new ForbiddenException('Personal leave application access requires the leave request permission');
+    return this.service.listMyApplications(req.user as JwtPayload, query);
   }
 
   @Get('applications/:id')
@@ -105,9 +162,10 @@ export class LeaveController {
   }
 
   @Post('applications')
-  @Permissions('leave.request')
   createApplication(@Req() req: AuthenticatedRequest, @Body() dto: CreateLeaveApplicationDto) {
-    return this.service.createApplication(req.user as JwtPayload, dto);
+    const user = req.user as JwtPayload;
+    if (!user.role || !['employee', 'org_admin', 'hr_manager'].includes(user.role) || !user.permissions?.includes('leave.request')) throw new ForbiddenException('Personal leave application requires the leave request permission');
+    return this.service.createApplication(user, dto);
   }
   // ---- Leave approvals ----
 

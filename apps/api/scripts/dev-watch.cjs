@@ -1,8 +1,8 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { spawn, spawnSync } = require('node:child_process');
-const { randomUUID } = require('node:crypto');
 const ts = require('typescript');
+const { createWatchLock } = require('./watch-lock.cjs');
 
 const apiRoot = path.resolve(__dirname, '..');
 const configPath = path.join(apiRoot, 'tsconfig.dev.json');
@@ -28,76 +28,13 @@ if (path.resolve(parsed.options.outDir ?? '') !== expectedOutputDir) {
   throw new Error('The API watch compiler output must be apps/api/dist-dev');
 }
 
-const lockPath = path.join(apiRoot, '.dist-dev.watch.lock');
-const lockToken = randomUUID();
-
-function isProcessAlive(pid) {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    if (error && error.code === 'ESRCH') return false;
-    return true;
-  }
-}
-
-function acquireWatchLock() {
-  for (let attempt = 0; attempt < 3; attempt += 1) {
-    try {
-      const descriptor = fs.openSync(lockPath, 'wx');
-      fs.writeFileSync(descriptor, JSON.stringify({ pid: process.pid, token: lockToken }));
-      fs.closeSync(descriptor);
-      return;
-    } catch (error) {
-      if (!error || error.code !== 'EEXIST') throw error;
-    }
-
-    let existing;
-    try {
-      existing = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
-    } catch {
-      throw new Error(`An API watch lock exists at ${lockPath} but cannot be validated; refusing to clear dist-dev.`);
-    }
-    if (!Number.isSafeInteger(existing.pid) || existing.pid < 1 || typeof existing.token !== 'string') {
-      throw new Error(`An invalid API watch lock exists at ${lockPath}; refusing to clear dist-dev.`);
-    }
-    if (isProcessAlive(existing.pid)) {
-      throw new Error(`API watch already owns dist-dev (PID ${existing.pid}); refusing to start a second watcher.`);
-    }
-
-    const staleLockPath = `${lockPath}.stale-${lockToken}`;
-    try {
-      fs.renameSync(lockPath, staleLockPath);
-    } catch (error) {
-      if (error && error.code === 'ENOENT') continue;
-      throw error;
-    }
-    try {
-      const stale = JSON.parse(fs.readFileSync(staleLockPath, 'utf8'));
-      if (stale.pid === existing.pid && stale.token === existing.token) {
-        fs.unlinkSync(staleLockPath);
-      } else if (!fs.existsSync(lockPath)) {
-        fs.renameSync(staleLockPath, lockPath);
-      }
-    } catch (error) {
-      if (fs.existsSync(staleLockPath) && !fs.existsSync(lockPath)) fs.renameSync(staleLockPath, lockPath);
-      if (!error || error.code !== 'ENOENT') throw error;
-    }
-  }
-  throw new Error('Could not acquire the API watch lock after retrying.');
-}
-
-function releaseWatchLock() {
-  try {
-    const existing = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
-    if (existing.pid === process.pid && existing.token === lockToken) fs.unlinkSync(lockPath);
-  } catch {
-    // The lock may already have been recovered after an abnormal shutdown.
-  }
-}
-
-acquireWatchLock();
-process.once('exit', releaseWatchLock);
+const watchLock = createWatchLock({
+  lockPath: path.join(apiRoot, '.dist-dev.watch.lock'),
+  apiRoot,
+  scriptPath: __filename,
+});
+watchLock.acquire();
+process.once('exit', watchLock.release);
 
 // Reuse a verified client when the schema and installed Prisma versions are
 // unchanged. This avoids replacing the native DLL on every watcher restart.
@@ -136,13 +73,13 @@ const maxRestartDelayMs = 30_000;
 const intentionalStops = new WeakSet();
 
 function stopApp(child) {
-  if (child.exitCode !== null || child.signalCode !== null || child.killed) return Promise.resolve();
+  if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
   return new Promise((resolve) => {
     const timeout = setTimeout(() => {
       if (child.exitCode === null && child.signalCode === null) child.kill();
     }, 5000);
     timeout.unref();
-    child.once('exit', () => {
+    child.once('close', () => {
       clearTimeout(timeout);
       resolve();
     });
@@ -184,7 +121,7 @@ async function restartApp() {
     child.on('error', (error) => {
       process.stderr.write(`API process could not start: ${error.message}\n`);
     });
-    child.on('exit', (code, signal) => {
+    child.on('close', (code, signal) => {
       if (runningApp === child) runningApp = undefined;
       const intentionallyStopped = intentionalStops.has(child);
       intentionalStops.delete(child);

@@ -1,248 +1,678 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Download, RefreshCw, Calendar, BarChart, Upload, X } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { usePathname, useRouter } from 'next/navigation';
+import { ArrowLeft, ArrowRight, Banknote, BarChart, Briefcase, Calendar, CheckCircle2, Clock3, Download, Filter, GraduationCap, Layers, LifeBuoy, Package, RefreshCw, Search, Users, Building2 } from 'lucide-react';
 import { apiFetch } from '@/lib/http';
-import { PageHeader } from '@/components/ui/PageHeader';
+import { formatCurrency } from '@/lib/currency';
+import { resolveReportSection } from './report-navigation';
+import { formatReportValue } from './report-format.mjs';
+import { runReportDownload } from './report-download.mjs';
+import { ReportVisualizations } from './ReportVisualizations';
+import ReportTable from './ReportTable';
+import { REPORT_CATEGORIES, REPORT_CATEGORY_COLORS, reportCategory, reportDefinition, type ReportCategory, type ReportDataSection, type ReportDefinition } from './report-catalogue';
 
 type Row = Record<string, unknown>;
-type ReportPayload = Record<string, unknown>;
+type ReportPayload = Record<string, unknown> & { sections?: Record<string, Row>; generatedAt?: string };
 type Role = 'platform_admin' | 'org_admin' | 'hr_manager' | 'employee';
-type ImportRow = { row: number; email?: string; status: 'valid' | 'created' | 'duplicate' | 'failed'; reason?: string };
-type ImportSummary = { total: number; valid: number; created: number; duplicate: number; failed: number; preview: boolean; results: ImportRow[] };
-const LABELS: Record<string, string> = { overview: 'Overview', personal: 'My Reports', workforce: 'Workforce', attendance: 'Attendance', leave: 'Leave', payroll: 'Payroll', recruitment: 'Recruitment', documents: 'Documents', vendors: 'Vendors', platform: 'Platform' };
-const STATUS_FILTERS: Record<string, string[]> = { workforce: ['ACTIVE', 'LEAVE_WITHOUT_PAY', 'TERMINATED', 'RESIGNED', 'RETIRED'], attendance: ['PRESENT', 'LATE', 'ABSENT', 'ON_LEAVE', 'HALF_DAY', 'EARLY_LEAVE'], leave: ['PENDING', 'APPROVED', 'REJECTED', 'CANCELLED'], payroll: ['DRAFT', 'CALCULATED', 'REVIEWED', 'APPROVED', 'FINALIZED'], documents: ['SUBMITTED', 'UNDER_REVIEW', 'APPROVED', 'REJECTED', 'RESUBMISSION_REQUIRED'], vendors: ['ACTIVE', 'PENDING', 'ON_HOLD', 'INACTIVE'] };
-const PATHS: Record<string, string> = { overview: '/reports/overview', personal: '/reports/personal', workforce: '/reports/workforce', attendance: '/reports/attendance', leave: '/reports/leave', payroll: '/reports/payroll', recruitment: '/reports/recruitment', documents: '/reports/documents', vendors: '/reports/vendors', platform: '/reports/platform' };
-const text = (v: unknown): string => v == null ? '—' : typeof v === 'object' ? JSON.stringify(v) : String(v);
-const arrayRows = (v: unknown): Row[] => Array.isArray(v) ? v.filter((r): r is Row => typeof r === 'object' && r !== null && !Array.isArray(r)) : [];
-const number = (v: unknown): number => typeof v === 'number' ? v : typeof v === 'string' && v.trim() ? Number(v) || 0 : 0;
 
-export default function ReportsDashboard() {
+const API_PATHS: Record<string, string> = {
+  personal: '/reports/personal', platform: '/reports/platform',
+  workforce: '/reports/workforce', attendance: '/reports/attendance', leave: '/reports/leave', payroll: '/reports/payroll',
+  recruitment: '/reports/recruitment', onboarding: '/reports/onboarding', offboarding: '/reports/offboarding', engagement: '/reports/engagement',
+  projects: '/reports/projects', assets: '/reports/assets', helpdesk: '/reports/helpdesk', training: '/reports/training',
+};
+
+const CATEGORY_ICONS = {
+  workforce: Users, attendance: Clock3, leave: Calendar, payroll: Banknote, department: Building2,
+  lifecycle: CheckCircle2, recruitment: Briefcase, offboarding: ArrowLeft, performance: BarChart,
+  training: GraduationCap, assets: Package, helpdesk: LifeBuoy, engagement: Users, projects: Layers,
+} satisfies Record<ReportCategory['icon'], typeof Users>;
+
+const STATUS_FILTERS: Partial<Record<ReportDataSection, string[]>> = {
+  workforce: ['ACTIVE', 'LEAVE_WITHOUT_PAY', 'TERMINATED', 'RESIGNED', 'RETIRED'],
+  attendance: ['PRESENT', 'LATE', 'ABSENT', 'ON_LEAVE', 'HALF_DAY', 'EARLY_LEAVE', 'INCOMPLETE'],
+  leave: ['PENDING', 'APPROVED', 'REJECTED', 'CANCELLED'],
+  payroll: ['DRAFT', 'CALCULATED', 'REVIEWED', 'APPROVED', 'FINALIZED'],
+  recruitment: ['OPEN', 'CLOSED', 'CANCELLED', 'HIRED'],
+  onboarding: ['PENDING_APPROVAL', 'IN_PROGRESS', 'COMPLETED', 'CANCELLED'],
+  offboarding: ['PENDING_APPROVAL', 'IN_PROGRESS', 'COMPLETED', 'CANCELLED'],
+  engagement: ['DRAFT', 'PUBLISHED', 'ARCHIVED'],
+  projects: ['TODO', 'IN_PROGRESS', 'IN_REVIEW', 'BLOCKED', 'COMPLETED'],
+  assets: ['AVAILABLE', 'ASSIGNED', 'UNDER_MAINTENANCE', 'RETIRED'],
+  helpdesk: ['OPEN', 'PENDING', 'RESOLVED', 'CLOSED'],
+  training: ['ASSIGNED', 'IN_PROGRESS', 'COMPLETED'],
+};
+
+const arrayRows = (value: unknown): Row[] => Array.isArray(value) ? value.filter((row): row is Row => Boolean(row) && typeof row === 'object' && !Array.isArray(row)) : [];
+const number = (value: unknown): number => typeof value === 'number' ? value : typeof value === 'string' && value.trim() ? Number(value) || 0 : 0;
+const valueText = (value: unknown, field = '', timeZone = 'UTC') => formatReportValue(value, field, timeZone);
+const money = (row: Row, key: string) => typeof row.currency === 'string' && row[key] !== undefined ? formatCurrency(row[key] as string | number, row.currency) : valueText(row[key]);
+
+function utcDateInput(date: Date): string {
+  return `${date.getUTCFullYear()}-${String(date.getUTCMonth() + 1).padStart(2, '0')}-${String(date.getUTCDate()).padStart(2, '0')}`;
+}
+
+function organizationToday(timeZone: string): Date {
+  try {
+    const parts = new Intl.DateTimeFormat('en-CA', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(new Date());
+    const year = parts.find((part) => part.type === 'year')?.value ?? '2026';
+    const month = parts.find((part) => part.type === 'month')?.value ?? '01';
+    const day = parts.find((part) => part.type === 'day')?.value ?? '01';
+    return new Date(`${year}-${month}-${day}T00:00:00.000Z`);
+  } catch {
+    const now = new Date();
+    return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+  }
+}
+
+function dateRangeForFilters(year: number, month: string, week: string, customFrom: string, customTo: string, timeZone: string) {
+  const start = new Date(Date.UTC(year, month ? Number(month) - 1 : 0, 1));
+  let end = month ? new Date(Date.UTC(year, Number(month), 0)) : new Date(Date.UTC(year, 11, 31));
+  let from = start;
+  if (week) {
+    const first = month ? new Date(Date.UTC(year, Number(month) - 1, 1)) : new Date(Date.UTC(year, 0, 4));
+    const mondayOffset = (first.getUTCDay() + 6) % 7;
+    const weekStart = new Date(first.getTime() - mondayOffset * 86400000 + (Number(week) - 1) * 7 * 86400000);
+    const weekEnd = new Date(weekStart.getTime() + 6 * 86400000);
+    if (weekStart > from) from = weekStart;
+    if (weekEnd < end) end = weekEnd;
+  }
+  if (customFrom) from = new Date(`${customFrom}T00:00:00.000Z`);
+  if (customTo) end = new Date(`${customTo}T00:00:00.000Z`);
+  if (year === organizationToday(timeZone).getUTCFullYear() && end > organizationToday(timeZone)) end = organizationToday(timeZone);
+  return { from: utcDateInput(from), to: utcDateInput(end), valid: Number.isFinite(from.getTime()) && Number.isFinite(end.getTime()) && from <= end };
+}
+
+function permittedReport(report: ReportDefinition, role: Role | null, permissions: string[], planModules: string[] | null): boolean {
+  const permission = role === 'org_admin' || permissions.includes(report.permission);
+  const aliases: Record<string, string[]> = { 'employee-helpdesk': ['helpdesk'], 'employee-engagement': ['engagement'], 'asset-management': ['assets'] };
+  const hasModule = planModules === null || planModules.includes(report.module) || (aliases[report.module] ?? []).some((alias) => planModules.includes(alias));
+  return permission && hasModule;
+}
+
+function categoryReportList(category: ReportCategory, role: Role | null, permissions: string[], planModules: string[] | null) {
+  return category.reportIds.map((id) => reportDefinition(id)).filter((report): report is ReportDefinition => Boolean(report) && permittedReport(report!, role, permissions, planModules));
+}
+
+function rowsForReport(report: ReportDefinition, data: Row): Row[] {
+  const value = data[report.dataKey];
+  if (report.id === 'leave.balance' && value && typeof value === 'object' && !Array.isArray(value)) {
+    const summary = value as Row;
+    const rows: Row[] = [{
+      leaveType: 'All Leave Types',
+      availableDays: summary.availableDays,
+      usedDays: summary.usedDays,
+      pendingDays: summary.pendingDays,
+      invalidBalances: summary.invalidBalances,
+    }];
+    for (const balance of arrayRows(summary.byLeaveType)) rows.push({
+      leaveType: balance.type,
+      availableDays: balance.availableDays,
+      usedDays: balance.usedDays,
+      pendingDays: balance.pendingDays,
+      invalidBalances: undefined,
+    });
+    return rows;
+  }
+  let rows = Array.isArray(value)
+    ? arrayRows(value)
+    : value && typeof value === 'object'
+      ? Object.entries(value as Row).map(([metric, amount]) => ({ metric, value: amount }))
+      : value === undefined ? [] : [{ metric: report.title, value }];
+  if (report.id === 'attendance.late') rows = rows.filter((row) => row.status === 'LATE');
+  if (report.id === 'attendance.early') rows = rows.filter((row) => row.status === 'EARLY_LEAVE');
+  if (report.id === 'attendance.absence') rows = rows.filter((row) => row.status === 'ABSENT');
+  if (report.id === 'leave.pending') rows = rows.filter((row) => row.status === 'PENDING');
+  if (report.id === 'helpdesk.pending') rows = rows.filter((row) => row.status === 'PENDING');
+  if (report.id === 'projects.overdue') rows = rows.filter((row) => row.status !== 'COMPLETED' && row.dueDate && new Date(String(row.dueDate)).getTime() < Date.now());
+  return rows;
+}
+
+function reportTotal(report: ReportDefinition, data: Row, rows: Row[]): number {
+  const keys: Partial<Record<ReportDataSection, string>> = {
+    workforce: report.dataKey === 'rows' ? 'total' : undefined,
+    attendance: report.dataKey === 'history' ? 'totalRecords' : undefined,
+    assets: report.dataKey === 'rows' ? 'total' : undefined,
+    projects: report.dataKey === 'rows' ? 'tasks' : undefined,
+    helpdesk: report.dataKey === 'rows' ? 'total' : undefined,
+    training: report.dataKey === 'rows' ? 'totalEnrollments' : undefined,
+    onboarding: report.dataKey === 'rows' ? 'total' : undefined,
+    offboarding: report.dataKey === 'rows' ? 'total' : undefined,
+  };
+  const key = keys[report.section];
+  return key && typeof data[key] === 'number' ? data[key] as number : rows.length;
+}
+
+function selectedReportMetrics(report: ReportDefinition, data: Row): Array<[string, string]> {
+  const statusRows = arrayRows(data.byStatus);
+  const statusCount = (status: string) => number(statusRows.find((row) => String(row.status) === status)?.count);
+  switch (report.section) {
+    case 'workforce': return [
+      ['Employees in scope', valueText(data.total)],
+      ['Active employees', valueText(data.active)],
+      ['New joiners', valueText(data.joiners)],
+    ];
+    case 'attendance': return [
+      ['Attendance records', valueText(data.totalRecords)],
+      ['Present', valueText(data.present)],
+      ['Late arrivals', valueText(data.late)],
+      ['Attendance rate', data.attendancePercent === undefined ? 'Unavailable' : `${valueText(data.attendancePercent)}%`],
+    ];
+    case 'leave': return [
+      ['Leave requests', valueText(data.total)],
+      ['Pending requests', valueText(statusCount('PENDING'))],
+      ['Employees on leave today', valueText(data.onLeaveToday)],
+    ];
+    case 'payroll': {
+      const totals = data.totals as Row | undefined;
+      const byCurrency = arrayRows(totals?.byCurrency);
+      return [
+        ['Finalized payroll records', valueText(totals?.processedRecords)],
+        ...byCurrency.slice(0, 2).map((row) => [`Gross pay (${String(row.currency ?? 'currency')})`, money(row, 'grossEarnings')] as [string, string]),
+      ];
+    }
+    case 'recruitment': return [
+      ['Applications', valueText(data.applicants)],
+      ['Open positions', valueText(data.openPositions)],
+      ['Interviews', valueText(data.interviews)],
+    ];
+    case 'onboarding': return [
+      ['Onboarding cases', valueText(data.total)],
+      ['Completed cases', valueText(data.completed)],
+      ['Completion rate', data.completionRate === undefined ? 'Unavailable' : `${valueText(data.completionRate)}%`],
+    ];
+    case 'offboarding': return [
+      ['Exit cases', valueText(data.total)],
+      ['Pending clearance tasks', valueText(data.pendingTasks)],
+      ['Recorded separations', valueText(arrayRows(data.separationsByMonth).reduce((sum, row) => sum + number(row.count), 0))],
+    ];
+    case 'assets': return [
+      ['Assets', valueText(data.total)],
+      ['Active assignments', valueText(arrayRows(data.assignmentsByStatus).filter((row) => row.status === 'ASSIGNED').reduce((sum, row) => sum + number(row.count), 0))],
+      ['Assignments in period', valueText(arrayRows(data.assignmentsByStatus).reduce((sum, row) => sum + number(row.count), 0))],
+    ];
+    case 'helpdesk': return [
+      ['Tickets', valueText(data.total)],
+      ['Open tickets', valueText(statusCount('OPEN') + statusCount('PENDING'))],
+      ['Average resolution', data.averageResolutionHours == null ? 'Unavailable' : `${valueText(data.averageResolutionHours)} hours`],
+    ];
+    case 'training': return [
+      ['Enrollments', valueText(data.totalEnrollments)],
+      ['Completed', valueText(data.completed)],
+      ['Completion rate', data.completionRate === undefined ? 'Unavailable' : `${valueText(data.completionRate)}%`],
+    ];
+    case 'engagement': return [
+      ['Communications', valueText(data.total)],
+      ['Published', valueText(statusCount('PUBLISHED'))],
+      ['Draft', valueText(statusCount('DRAFT'))],
+    ];
+    case 'projects': return [
+      ['Tasks', valueText(data.tasks)],
+      ['Completed tasks', valueText(data.completedTasks)],
+      ['Overdue tasks', valueText(data.overdueTasks)],
+    ];
+    default: return [];
+  }
+}
+
+export default function ReportsDashboard({ initialSection = 'overview' }: { initialSection?: string }) {
+  const router = useRouter();
+  const pathname = usePathname();
+  const routeSection = pathname?.startsWith('/reports/') ? pathname.slice('/reports/'.length).split('/')[0] || initialSection : initialSection;
+  const requestId = useRef(0);
+  const activeRequestController = useRef<AbortController | null>(null);
+  const activeDataRequestKey = useRef('');
+  const loadedDataRequestKey = useRef('');
+  const payloadRef = useRef<ReportPayload | null>(null);
+  const downloadInProgress = useRef(false);
+  const organizationRangeInitialized = useRef(false);
   const [role, setRole] = useState<Role | null>(null);
+  const [sessionLoaded, setSessionLoaded] = useState(false);
+  const [sessionRetryNonce, setSessionRetryNonce] = useState(0);
+  const [permissions, setPermissions] = useState<string[]>([]);
   const [planModules, setPlanModules] = useState<string[] | null>(null);
-  const [active, setActive] = useState('overview');
+  const [active, setActive] = useState(initialSection);
   const [payload, setPayload] = useState<ReportPayload | null>(null);
-  const [sections, setSections] = useState<string[]>([]);
-  const [from, setFrom] = useState(() => new Date(new Date().getFullYear(), new Date().getMonth(), 1).toISOString().slice(0, 10));
-  const [to, setTo] = useState(() => new Date().toISOString().slice(0, 10));
-  const [organizationId, setOrganizationId] = useState('');
-  const [organizationStatus, setOrganizationStatus] = useState('');
-  const [planId, setPlanId] = useState('');
-  const [reportStatus, setReportStatus] = useState('');
+  const [selectedReport, setSelectedReport] = useState('');
+  const [reportSearch, setReportSearch] = useState('');
+  const [tablePage, setTablePage] = useState(1);
+  const [selectedYear, setSelectedYear] = useState(() => new Date().getFullYear());
+  const [selectedMonth, setSelectedMonth] = useState(() => String(new Date().getMonth() + 1));
+  const [selectedWeek, setSelectedWeek] = useState('');
+  const [customFrom, setCustomFrom] = useState('');
+  const [customTo, setCustomTo] = useState('');
   const [departmentId, setDepartmentId] = useState('');
   const [designationId, setDesignationId] = useState('');
-  const [filterOptions, setFilterOptions] = useState<{ departments: Row[]; designations: Row[] }>({ departments: [], designations: [] });
+  const [reportStatus, setReportStatus] = useState('');
+  const [reportPriority, setReportPriority] = useState('');
+  const [filterOptions, setFilterOptions] = useState<{ departments: Row[]; designations: Row[]; years: number[]; timeZone: string }>({ departments: [], designations: [], years: [], timeZone: 'UTC' });
+  const [filtersOpen, setFiltersOpen] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
-  const [permissions, setPermissions] = useState<string[]>([]);
+  const [downloading, setDownloading] = useState(false);
+  const [downloadNotice, setDownloadNotice] = useState('');
+  const [generationDurationMs, setGenerationDurationMs] = useState<number | null>(null);
   const [exportFormat, setExportFormat] = useState<'csv' | 'xlsx' | 'pdf'>('csv');
-  const [importOpen, setImportOpen] = useState(false);
-  const [importFile, setImportFile] = useState<File | null>(null);
-  const [importSummary, setImportSummary] = useState<ImportSummary | null>(null);
-  const [importBusy, setImportBusy] = useState(false);
-  const [importError, setImportError] = useState('');
+  const [generatedAt, setGeneratedAt] = useState<Record<string, string>>({});
 
-  const query = useMemo(() => {
-    const params = new URLSearchParams({ from, to });
-    if (organizationId) params.set('organizationId', organizationId);
-    if (organizationStatus) params.set('status', organizationStatus);
-    if (planId) params.set('planId', planId);
+  useEffect(() => {
+    if (routeSection === active) return;
+    setActive(routeSection);
+    setSelectedReport('');
+    setTablePage(1);
+  }, [active, routeSection]);
+
+  const dateRange = useMemo(() => dateRangeForFilters(selectedYear, selectedMonth, selectedWeek, customFrom, customTo, filterOptions.timeZone), [selectedYear, selectedMonth, selectedWeek, customFrom, customTo, filterOptions.timeZone]);
+  const queryDraft = useMemo(() => {
+    const params = new URLSearchParams({ from: dateRange.from, to: dateRange.to, page: String(tablePage), limit: '25' });
     if (departmentId) params.set('departmentId', departmentId);
     if (designationId) params.set('designationId', designationId);
-    if (reportStatus && (STATUS_FILTERS[active] ?? []).includes(reportStatus)) params.set('status', reportStatus);
-    return `?${params.toString()}`;
-  }, [active, departmentId, designationId, from, organizationId, organizationStatus, planId, reportStatus, to]);
-  const load = useCallback(async (nextRole?: Role, section?: string) => {
-    setLoading(true); setError('');
-    try {
-      let activeRole = nextRole ?? role;
-      let activeModules = planModules;
-      if (!activeRole) {
-        const meRes = await apiFetch('/auth/me');
-        if (!meRes.ok) throw new Error('Unable to load your account permissions.');
-        const me = await meRes.json() as { role?: Role; planModules?: string[] | null; permissions?: string[] };
-        activeRole = me.role ?? null;
-        activeModules = Array.isArray(me.planModules) ? me.planModules : null;
-        setPlanModules(activeModules);
-        setPermissions(Array.isArray(me.permissions) ? me.permissions : []);
-        if (!activeRole || !['platform_admin', 'org_admin', 'hr_manager', 'employee'].includes(activeRole)) throw new Error('Your account does not have access to Reports.');
-        setRole(activeRole);
-      }
-      let desired = section ?? (role ? active : activeRole === 'platform_admin' ? 'platform' : activeRole === 'employee' ? 'personal' : 'overview');
-      if (desired === 'overview' && activeModules !== null && !activeModules.includes('advanced-analytics')) desired = 'attendance';
-      const res = await apiFetch(`${PATHS[desired]}${query}`);
-      if (!res.ok) {
-        const body = await res.json().catch(() => null) as { message?: string } | null;
-        throw new Error(body?.message ?? `Reports request failed (${res.status}).`);
-      }
-      const data = await res.json() as ReportPayload;
-      setPayload(data);
-      if (desired === 'overview') {
-        setSections(['overview', ...Object.keys((data.sections as ReportPayload | undefined) ?? {})]);
-        const workforce = (data.sections as ReportPayload | undefined)?.workforce as Row | undefined;
-        setFilterOptions({ departments: arrayRows(workforce?.byDepartment).filter((row) => row.departmentId), designations: arrayRows(workforce?.byDesignation).filter((row) => row.designationId) });
-      }
-      else if (activeModules !== null && !activeModules.includes('advanced-analytics')) setSections(['attendance', 'leave', 'payroll', 'recruitment']);
-      else if (desired === 'personal' || desired === 'platform') setSections([desired]);
-      setActive(desired);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to load report data.');
-    } finally { setLoading(false); }
-  }, [query, role, active, planModules]);
+    if (reportStatus) params.set('status', reportStatus);
+    if (reportPriority) params.set('priority', reportPriority);
+    return params.toString();
+  }, [dateRange.from, dateRange.to, tablePage, departmentId, designationId, reportStatus, reportPriority]);
 
-  useEffect(() => { void load(); }, [load]);
+  useEffect(() => {
+    let current = true;
+    void (async () => {
+      try {
+        const response = await apiFetch('/auth/me');
+        if (!response.ok) throw new Error('Unable to load your account permissions.');
+        const me = await response.json() as { role?: Role; planModules?: string[] | null; permissions?: string[] };
+        if (!current) return;
+        setRole(me.role ?? null);
+        setPermissions(Array.isArray(me.permissions) ? me.permissions : []);
+        setPlanModules(Array.isArray(me.planModules) ? me.planModules : null);
+        setSessionLoaded(true);
+        if (!me.role) {
+          setError('Your account does not have access to Reports.');
+          setLoading(false);
+        }
+      } catch (cause) {
+        if (!current) return;
+        setError(cause instanceof Error ? cause.message : 'Unable to load your account permissions.');
+        setSessionLoaded(true);
+        setLoading(false);
+      }
+    })();
+    return () => { current = false; };
+  }, [sessionRetryNonce]);
+
+  useEffect(() => {
+    if (!sessionLoaded || !role || role === 'employee' || role === 'platform_admin' || active === 'overview') return;
+    const controller = new AbortController();
+    const params = new URLSearchParams();
+    if (departmentId) params.set('departmentId', departmentId);
+    apiFetch(`/reports/filter-options${params.size ? `?${params.toString()}` : ''}`, { signal: controller.signal }).then(async (response) => {
+      if (!response.ok) return;
+      const result = await response.json() as { departments?: Row[]; designations?: Row[]; years?: number[]; timeZone?: string };
+      const timeZone = result.timeZone ?? 'UTC';
+      setFilterOptions({ departments: arrayRows(result.departments), designations: arrayRows(result.designations), years: Array.isArray(result.years) ? result.years : [], timeZone });
+      if (!organizationRangeInitialized.current) {
+        const today = organizationToday(timeZone);
+        setSelectedYear(today.getUTCFullYear());
+        setSelectedMonth(String(today.getUTCMonth() + 1));
+        organizationRangeInitialized.current = true;
+      }
+    }).catch((cause) => { if (cause?.name !== 'AbortError') setFilterOptions((current) => ({ ...current, designations: [] })); });
+    return () => controller.abort();
+  }, [active, departmentId, role, sessionLoaded]);
+
+  const load = useCallback(async (force = false) => {
+    if (!sessionLoaded || !role) return;
+    if (!['platform_admin', 'org_admin', 'hr_manager', 'employee'].includes(role)) {
+      setError('Your account does not have access to Reports.');
+      setLoading(false);
+      return;
+    }
+    const desired = resolveReportSection({ requested: routeSection !== 'overview' ? routeSection : undefined, initialSection, role, activeSection: active });
+    if (desired === 'overview') {
+      requestId.current += 1;
+      activeRequestController.current?.abort();
+      activeRequestController.current = null;
+      activeDataRequestKey.current = '';
+      const nextPayload: ReportPayload = { sections: {}, generatedAt: new Date().toISOString() };
+      payloadRef.current = nextPayload;
+      loadedDataRequestKey.current = 'overview';
+      setPayload(nextPayload);
+      setActive(desired);
+      setError('');
+      setLoading(false);
+      return;
+    }
+
+    const category = desired === 'personal' || desired === 'platform' ? undefined : reportCategory(desired);
+    if (desired !== 'personal' && desired !== 'platform' && !category) {
+      setError('This report category does not exist.');
+      setLoading(false);
+      return;
+    }
+    const available = category ? categoryReportList(category, role, permissions, planModules) : [];
+    const selected = available.find((report) => report.id === selectedReport);
+    const sections = category ? [...new Set(selected ? [selected.section] : available.map((report) => report.section))] : [];
+    const accessKey = `${role}:${[...permissions].sort().join(',')}:${planModules ? [...planModules].sort().join(',') : '*'}`;
+    const dataRequestKey = `${desired}|${queryDraft}|${accessKey}`;
+    if (category && !selected) {
+      requestId.current += 1;
+      activeRequestController.current?.abort();
+      activeRequestController.current = null;
+      activeDataRequestKey.current = '';
+      const categoryPayload: ReportPayload = { sections: {}, generatedAt: new Date().toISOString() };
+      payloadRef.current = categoryPayload;
+      loadedDataRequestKey.current = dataRequestKey;
+      setPayload(categoryPayload);
+      setActive(desired);
+      setError('');
+      setLoading(false);
+      return;
+    }
+    const previousPayload = payloadRef.current;
+    const hasCachedData = loadedDataRequestKey.current === dataRequestKey
+      && (category ? sections.every((section) => previousPayload?.sections?.[section] !== undefined) : previousPayload !== null);
+    if (!force && hasCachedData) {
+      setActive(desired);
+      setError('');
+      setLoading(false);
+      return;
+    }
+    if (!force && activeDataRequestKey.current === dataRequestKey) return;
+
+    const currentRequest = ++requestId.current;
+    activeRequestController.current?.abort();
+    const controller = new AbortController();
+    activeRequestController.current = controller;
+    activeDataRequestKey.current = dataRequestKey;
+    setLoading(true);
+    setError('');
+    const requestStartedAt = performance.now();
+    try {
+      let nextPayload: ReportPayload;
+      if (desired === 'platform' || desired === 'personal') {
+        const response = await apiFetch(`${API_PATHS[desired]}?${queryDraft}`, { signal: controller.signal });
+        if (!response.ok) {
+          const body = await response.json().catch(() => null) as { message?: string | string[] } | null;
+          throw new Error(Array.isArray(body?.message) ? body.message.join(', ') : body?.message ?? `Reports request failed (${response.status}).`);
+        }
+        nextPayload = await response.json() as ReportPayload;
+      } else {
+        const sectionResults = await Promise.all(sections.map(async (section) => {
+          const params = new URLSearchParams(queryDraft);
+          params.delete('status');
+          params.delete('priority');
+          if (selected?.section === section) {
+            if (reportStatus && (STATUS_FILTERS[section] ?? []).includes(reportStatus)) params.set('status', reportStatus);
+            if (section === 'helpdesk' && reportPriority) params.set('priority', reportPriority);
+            if (section !== 'helpdesk') params.delete('priority');
+          } else {
+            params.set('page', '1');
+          }
+          const response = await apiFetch(`${API_PATHS[section]}?${params.toString()}`, { signal: controller.signal });
+          if (!response.ok) {
+            const body = await response.json().catch(() => null) as { message?: string | string[] } | null;
+            throw new Error(Array.isArray(body?.message) ? body.message.join(', ') : body?.message ?? `${category!.title} report request failed (${response.status}).`);
+          }
+          return [section, await response.json() as Row] as const;
+        }));
+        const canMerge = loadedDataRequestKey.current === dataRequestKey;
+        nextPayload = {
+          sections: { ...(canMerge ? payloadRef.current?.sections ?? {} : {}), ...Object.fromEntries(sectionResults) },
+          generatedAt: new Date().toISOString(),
+        };
+      }
+      if (currentRequest !== requestId.current) return;
+      payloadRef.current = nextPayload;
+      loadedDataRequestKey.current = dataRequestKey;
+      setGenerationDurationMs(Math.max(0, Math.round(performance.now() - requestStartedAt)));
+      setPayload(nextPayload);
+      setActive(desired);
+    } catch (cause) {
+      if (currentRequest === requestId.current && (cause as { name?: string })?.name !== 'AbortError') {
+        setError(cause instanceof Error ? cause.message : 'Unable to load report data.');
+      }
+    } finally {
+      if (activeDataRequestKey.current === dataRequestKey) activeDataRequestKey.current = '';
+      if (activeRequestController.current === controller) activeRequestController.current = null;
+      if (currentRequest === requestId.current) setLoading(false);
+    }
+  }, [active, initialSection, permissions, planModules, queryDraft, reportPriority, reportStatus, role, routeSection, selectedReport, sessionLoaded]);
+
+  useEffect(() => {
+    if (filtersOpen || !sessionLoaded) return;
+    void load();
+  }, [filtersOpen, load, sessionLoaded]);
+
+  const currentCategory = reportCategory(active);
+  const availableCategories = REPORT_CATEGORIES.filter((category) => {
+    if (category.id === 'performance') return role === 'org_admin' || permissions.includes('reports.view');
+    return categoryReportList(category, role, permissions, planModules).length > 0;
+  });
+  const availableReports = currentCategory ? categoryReportList(currentCategory, role, permissions, planModules) : [];
+  const selectedDefinition = availableReports.find((report) => report.id === selectedReport);
+  const sectionData = useMemo(() => payload?.sections ?? {}, [payload?.sections]);
+  const selectedData = selectedDefinition ? sectionData[selectedDefinition.section] ?? {} : {};
+  const selectedRows = selectedDefinition ? rowsForReport(selectedDefinition, selectedData) : [];
+  const totalRows = selectedDefinition ? reportTotal(selectedDefinition, selectedData, selectedRows) : selectedRows.length;
+  const totalPages = Math.max(1, Math.ceil(totalRows / 25));
+  const visibleReports = availableReports.filter((report) => `${report.title} ${report.description} ${currentCategory?.title ?? ''}`.toLowerCase().includes(reportSearch.trim().toLowerCase()));
+  const visibleCategories = availableCategories.filter((category) => `${category.title} ${category.description}`.toLowerCase().includes(reportSearch.trim().toLowerCase()));
+  const reportMetrics = selectedDefinition ? selectedReportMetrics(selectedDefinition, selectedData) : [];
+  const monthCount = selectedMonth ? new Date(Date.UTC(selectedYear, Number(selectedMonth), 0)).getUTCDate() : 31;
+  const firstWeekOffset = selectedMonth ? (new Date(Date.UTC(selectedYear, Number(selectedMonth) - 1, 1)).getUTCDay() + 6) % 7 : 0;
+  const weekCount = Math.max(1, Math.ceil((monthCount + firstWeekOffset) / 7));
+  const filterDefinition = selectedDefinition;
+  const statusOptions = filterDefinition && (filterDefinition.section !== 'payroll' || filterDefinition.exportId === 'period-status') ? STATUS_FILTERS[filterDefinition.section] ?? [] : [];
+  const activeFilterCount = Number(Boolean(selectedMonth || selectedYear)) + Number(Boolean(departmentId)) + Number(Boolean(designationId)) + Number(Boolean(reportStatus)) + Number(Boolean(reportPriority)) + Number(Boolean(customFrom || customTo));
 
   const selectSection = (section: string) => {
-    void load(role ?? undefined, section);
+    requestId.current += 1;
+    activeRequestController.current?.abort();
+    activeRequestController.current = null;
+    activeDataRequestKey.current = '';
+    setLoading(true);
+    setError('');
+    setGenerationDurationMs(null);
+    setSelectedReport('');
+    setReportSearch('');
+    setReportStatus('');
+    setReportPriority('');
+    setTablePage(1);
+    setFiltersOpen(false);
+    setActive(section);
+    router.push(section === 'overview' ? '/reports' : `/reports/${section}`);
+  };
+
+  const selectReport = (report: ReportDefinition) => {
+    requestId.current += 1;
+    activeRequestController.current?.abort();
+    activeRequestController.current = null;
+    activeDataRequestKey.current = '';
+    setLoading(true);
+    setError('');
+    setDownloadNotice('');
+    setGenerationDurationMs(null);
+    setFiltersOpen(false);
+    setSelectedReport(report.id);
+    setTablePage(1);
+    const defaultStatus = report.id === 'attendance.late' ? 'LATE'
+      : report.id === 'attendance.early' ? 'EARLY_LEAVE'
+        : report.id === 'attendance.absence' ? 'ABSENT'
+          : report.id === 'leave.pending' ? 'PENDING'
+            : report.id === 'helpdesk.pending' ? 'PENDING'
+              : report.id === 'projects.overdue' ? '' : '';
+    setReportStatus(defaultStatus);
+    setReportPriority('');
+  };
+
+  const resetFilters = () => {
+    const today = organizationToday(filterOptions.timeZone);
+    setSelectedYear(today.getUTCFullYear());
+    setSelectedMonth(String(today.getUTCMonth() + 1));
+    setSelectedWeek('');
+    setCustomFrom('');
+    setCustomTo('');
+    setDepartmentId('');
+    setDesignationId('');
+    setReportStatus('');
+    setReportPriority('');
+    setTablePage(1);
+    setFiltersOpen(false);
   };
 
   const exportReport = async () => {
-    const section = role === 'employee' ? 'personal' : role === 'platform_admin' ? 'platform' : active;
-    try {
-      const res = await apiFetch(`/reports/export?section=${encodeURIComponent(section)}&format=${exportFormat}&${query.slice(1)}`);
-      if (!res.ok) {
-        const body = await res.json().catch(() => null) as { message?: string | string[]; error?: string } | null;
+    if (downloadInProgress.current) return;
+    if (!selectedDefinition || !selectedRows.length) {
+      setError('Generate a report with matching records before downloading.');
+      return;
+    }
+    downloadInProgress.current = true;
+    const report = selectedDefinition;
+    const format = exportFormat;
+    const startedAt = performance.now();
+    let objectUrl: string | null = null;
+    let downloadTriggered = false;
+    await runReportDownload({
+      onStart: () => {
+        setDownloading(true);
+        setDownloadNotice('');
+        setError('');
+      },
+      fetchFile: async () => {
+      const params = new URLSearchParams(queryDraft);
+      params.set('section', report.section);
+      params.set('reportId', report.exportId);
+      params.set('format', format);
+      const response = await apiFetch(`/reports/export?${params.toString()}`);
+      if (!response.ok) {
+        const body = await response.json().catch(() => null) as { message?: string | string[]; error?: string } | null;
         const message = body?.message ?? body?.error;
-        throw new Error(Array.isArray(message) ? message.join(', ') : message ?? `Report export failed (${res.status}).`);
+        throw new Error(Array.isArray(message) ? message.join(', ') : message ?? `Report export failed (${response.status}).`);
       }
-      const blob = await res.blob(); const url = URL.createObjectURL(blob); const link = document.createElement('a'); link.href = url; link.download = `${section}-report-${to.slice(0, 7)}.${exportFormat}`; link.click(); URL.revokeObjectURL(url);
-    } catch (err) { setError(err instanceof Error ? err.message : 'Export failed.'); }
+      const blob = await response.blob();
+      const responseType = response.headers.get('content-type')?.toLowerCase() ?? '';
+      const expectedType = format === 'pdf' ? 'application/pdf' : format === 'xlsx' ? 'spreadsheetml.sheet' : 'text/csv';
+      if (!responseType.includes(expectedType)) throw new Error(`The server returned an unexpected ${format.toUpperCase()} export.`);
+      const serverFileName = response.headers.get('content-disposition')?.match(/filename="([^"]+)"/i)?.[1];
+      return { blob, filename: serverFileName || `${report.id.replaceAll('.', '-')}-${dateRange.to}.${format}` };
+      },
+      triggerDownload: ({ blob, filename }) => {
+      objectUrl = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = objectUrl;
+      link.download = filename;
+      document.body.appendChild(link);
+      try {
+        link.click();
+        downloadTriggered = true;
+      } finally {
+        link.remove();
+      }
+      },
+      onSuccess: () => {
+      setGeneratedAt((current) => ({ ...current, [report.id]: new Date().toISOString() }));
+      setDownloadNotice(`Report downloaded successfully in ${Math.max(0, Math.round(performance.now() - startedAt))} ms.`);
+      },
+      onError: (cause) => setError(cause instanceof Error ? cause.message : 'Export failed.'),
+      onFinish: () => {
+      if (objectUrl) {
+        if (downloadTriggered) window.setTimeout(() => URL.revokeObjectURL(objectUrl!), 1000);
+        else URL.revokeObjectURL(objectUrl);
+      }
+      downloadInProgress.current = false;
+      setDownloading(false);
+      },
+    });
   };
 
-  const downloadTemplate = async (format: 'csv' | 'xlsx') => {
-    setImportBusy(true); setImportError('');
-    try {
-      const response = await apiFetch(`/reports/import/employees/template?format=${format}`);
-      if (!response.ok) throw new Error(await response.text().catch(() => '') || `Template download failed (${response.status}).`);
-      const url = URL.createObjectURL(await response.blob()); const anchor = document.createElement('a'); anchor.href = url; anchor.download = `employee-import-template.${format}`; anchor.click(); URL.revokeObjectURL(url);
-    } catch (cause) { setImportError(cause instanceof Error ? cause.message : 'Template download failed.'); }
-    finally { setImportBusy(false); }
+  const retryReportLoad = () => {
+    if (role) {
+      void load(true);
+      return;
+    }
+    setError('');
+    setLoading(true);
+    setSessionLoaded(false);
+    setSessionRetryNonce((current) => current + 1);
   };
 
-  const sendImportFile = async (endpoint: 'preview' | 'execute') => {
-    if (!importFile) { setImportError('Choose a CSV or XLSX file first.'); return; }
-    const form = new FormData(); form.append('file', importFile);
-    setImportBusy(true); setImportError('');
-    try {
-      const response = await apiFetch(`/reports/import/employees/${endpoint}`, { method: 'POST', body: form });
-      const body = await response.json().catch(() => null) as ImportSummary | { message?: string | string[] } | null;
-      if (!response.ok) { const message = body && 'message' in body ? body.message : undefined; throw new Error(Array.isArray(message) ? message.join(', ') : message ?? `Import request failed (${response.status}).`); }
-      setImportSummary(body as ImportSummary);
-    } catch (cause) { setImportError(cause instanceof Error ? cause.message : 'Import request failed.'); }
-    finally { setImportBusy(false); }
-  };
-
-  const downloadImportErrors = () => {
-    const failed = importSummary?.results.filter((row) => row.status === 'failed' || row.status === 'duplicate') ?? [];
-    const escape = (value: unknown) => { const valueText = String(value ?? ''); const safe = /^\s*[=+\-@]/.test(valueText) ? `'${valueText}` : valueText; return `"${safe.replace(/"/g, '""')}"`; };
-    const csv = [['Row', 'Work email', 'Status', 'Reason'], ...failed.map((row) => [String(row.row), row.email ?? '', row.status, row.reason ?? ''])].map((row) => row.map(escape).join(',')).join('\r\n');
-    const url = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8' })); const anchor = document.createElement('a'); anchor.href = url; anchor.download = 'employee-import-errors.csv'; anchor.click(); URL.revokeObjectURL(url);
-  };
-
-  const title = role === 'employee' ? 'Your personal attendance, leave, documents and permitted payroll summaries.' : role === 'platform_admin' ? 'Platform-wide organization and subscription analytics.' : 'Organization analytics filtered by your role permissions.';
-  const kpis = useMemo(() => {
-    if (!payload) return [] as Array<[string, unknown]>;
-    const totals = payload.totals && typeof payload.totals === 'object' ? payload.totals as Row : {};
-    const attendance = payload.attendance && typeof payload.attendance === 'object' ? payload.attendance as Row : {};
-    if (role === 'employee') return [['Attendance days', attendance.total], ['Attendance rate', `${attendance.percent ?? 0}%`], ['Leave requests', arrayRows((payload.leave as Row | undefined)?.byStatus).reduce((n, r) => n + number(r.count), 0)], ['Document completion', (payload.documents as Row | undefined)?.hasRequirements ? `${(payload.documents as Row | undefined)?.percent ?? 0}%` : 'Setup needed']] as Array<[string, unknown]>;
-    if (role === 'platform_admin') return [['Organizations', totals.organizations], ['Registered users', totals.registeredUsers], ['Employees', totals.employees], ['Subscription plans', arrayRows(payload.subscriptionsByPlan).length]] as Array<[string, unknown]>;
-    const sectionsData = payload.sections && typeof payload.sections === 'object' ? payload.sections as Row : {};
-    const selected = (active === 'overview' ? {} : payload) as Row;
-    const wf = (active === 'overview' ? sectionsData.workforce : selected) as Row | undefined ?? {};
-    const att = (active === 'overview' ? sectionsData.attendance : selected) as Row | undefined ?? {};
-    const le = (active === 'overview' ? sectionsData.leave : selected) as Row | undefined ?? {};
-    if (active === 'attendance') return [['Records', att.totalRecords], ['Present', att.present], ['Absent', att.absent], ['Attendance rate', `${att.attendancePercent ?? 0}%`]] as Array<[string, unknown]>;
-    if (active === 'leave') return [['Requests', le.total], ['Approved', arrayRows(le.byStatus).find((r) => r.status === 'APPROVED')?.count ?? 0], ['Pending', arrayRows(le.byStatus).find((r) => r.status === 'PENDING')?.count ?? 0], ['Available leave days', (le.balanceSummary as Row | undefined)?.availableDays]] as Array<[string, unknown]>;
-    if (active === 'workforce') return [['Employees', wf.total], ['Active', wf.active], ['New joiners', wf.joiners], ['Exits', wf.exits]] as Array<[string, unknown]>;
-    if (active === 'payroll') return [['Processed records', (selected.totals as Row | undefined)?.processedRecords], ['Gross earnings', (selected.totals as Row | undefined)?.grossEarnings], ['Deductions', (selected.totals as Row | undefined)?.deductions], ['Net pay', (selected.totals as Row | undefined)?.netPay]] as Array<[string, unknown]>;
-    if (active === 'recruitment') return [['Open positions', selected.openJobs], ['Closed positions', selected.closedJobs], ['Applicants', selected.applicants], ['Interviews', selected.interviews]] as Array<[string, unknown]>;
-    if (active === 'documents') { const completion = selected.completion as Row | undefined; return [['Required documents', completion?.required], ['Approved', completion?.approved], ['Pending', completion?.pending], ['Completion', completion?.hasRequirements ? `${completion.percent ?? 0}%` : 'Setup needed']] as Array<[string, unknown]>; }
-    if (active === 'vendors') return [['Total vendors', selected.total], ['Active', arrayRows(selected.byStatus).find((r) => r.status === 'ACTIVE')?.count ?? 0], ['Pending', arrayRows(selected.byStatus).find((r) => r.status === 'PENDING')?.count ?? 0], ['Categories', arrayRows(selected.byCategory).length]] as Array<[string, unknown]>;
-    return [['Employees', wf.total], ['Active employees', wf.active], ['Attendance rate', `${att.attendancePercent ?? 0}%`], ['Leave requests', le.total]] as Array<[string, unknown]>;
-  }, [active, payload, role]);
-
-  const chartRows = useMemo(() => {
-    if (!payload) return [] as Row[];
-    const candidates = ['employeeDistribution', 'organizationGrowth', 'organizationsByStatus', 'byDepartment', 'byDesignation', 'byEmploymentType', 'joinersByMonth', 'byStatus', 'trend', 'byType', 'applicationsByStage', 'byCategory', 'currentVersionsByStatus'];
-    for (const key of candidates) { const rows = arrayRows(payload[key]); if (rows.length) return rows.slice(0, 14); }
-    const sectionsData = payload.sections && typeof payload.sections === 'object' ? payload.sections as Row : {};
-    for (const section of Object.values(sectionsData)) if (section && typeof section === 'object') for (const key of candidates) { const rows = arrayRows((section as Row)[key]); if (rows.length) return rows.slice(0, 14); }
-    for (const value of Object.values(payload)) if (value && typeof value === 'object' && !Array.isArray(value)) for (const key of candidates) { const rows = arrayRows((value as Row)[key]); if (rows.length) return rows.slice(0, 14); }
-    return [];
-  }, [payload]);
-  const chartMaximum = Math.max(1, ...chartRows.map((row) => number(row.count)));
-  const temporalRows = useMemo(() => {
-    if (!payload) return [] as Row[];
-    const keys = ['trend', 'organizationGrowth', 'joinersByMonth', 'byMonth'];
-    for (const key of keys) { const rows = arrayRows(payload[key]); if (rows.length > 1) return rows.slice(-30); }
-    for (const value of Object.values(payload)) if (value && typeof value === 'object' && !Array.isArray(value)) for (const key of keys) { const rows = arrayRows((value as Row)[key]); if (rows.length > 1) return rows.slice(-30); }
-    return [];
-  }, [payload]);
-  const temporalPoints = temporalRows.map((row, index) => {
-    const value = number(row.count);
-    const max = Math.max(1, ...temporalRows.map((entry) => number(entry.count)));
-    const x = temporalRows.length === 1 ? 50 : (index / (temporalRows.length - 1)) * 100;
-    return `${x},${92 - (value / max) * 82}`;
-  }).join(' ');
-  const detailArrays = useMemo(() => payload ? Object.entries(payload).flatMap(([key, value]) => {
-    if (arrayRows(value).length) return [[key, arrayRows(value)] as const];
-    if (value && typeof value === 'object' && !Array.isArray(value)) return Object.entries(value as Row).flatMap(([childKey, child]) => arrayRows(child).length ? [[`${key}.${childKey}`, arrayRows(child)] as const] : []);
-    return [];
-  }) : [], [payload]);
+  const canExport = Boolean(selectedDefinition && selectedRows.length && role !== 'employee');
+  const showDateFilters = active !== 'overview' && active !== 'personal' && active !== 'platform';
 
   return <div className="space-y-6">
-    <PageHeader title="Reports" description={title} />
-    <div className="flex flex-wrap items-end justify-between gap-3 rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
-      <div className="flex flex-wrap items-end gap-3">
-        <label className="grid gap-1 text-xs font-medium text-slate-600"><span>From</span><input type="date" value={from} max={to} onChange={(e) => setFrom(e.target.value)} className="rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900" /></label>
-        <label className="grid gap-1 text-xs font-medium text-slate-600"><span>To</span><input type="date" value={to} min={from} max={new Date().toISOString().slice(0, 10)} onChange={(e) => setTo(e.target.value)} className="rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900" /></label>
-        {role === 'platform_admin' && <>
-          <label className="grid gap-1 text-xs font-medium text-slate-600"><span>Organization</span><select value={organizationId} onChange={(e) => setOrganizationId(e.target.value)} className="min-w-40 rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900"><option value="">All organizations</option>{arrayRows(payload?.organizationsForFilter).map((row) => <option key={text(row.id)} value={text(row.id)}>{text(row.name)}</option>)}</select></label>
-          <label className="grid gap-1 text-xs font-medium text-slate-600"><span>Organization status</span><select value={organizationStatus} onChange={(e) => setOrganizationStatus(e.target.value)} className="rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900"><option value="">All statuses</option><option value="ACTIVE">Active</option><option value="SUSPENDED">Suspended</option><option value="CLOSED">Closed</option></select></label>
-          <label className="grid gap-1 text-xs font-medium text-slate-600"><span>Subscription plan</span><select value={planId} onChange={(e) => setPlanId(e.target.value)} className="rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900"><option value="">All plans</option>{arrayRows(payload?.subscriptionsByPlan).map((row) => <option key={text(row.planId)} value={text(row.planId)}>{text(row.plan)}</option>)}</select></label>
-        </>}
-        {role !== 'platform_admin' && role !== 'employee' && <>
-          <label className="grid gap-1 text-xs font-medium text-slate-600"><span>Department</span><select value={departmentId} onChange={(e) => setDepartmentId(e.target.value)} className="min-w-36 rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900"><option value="">All departments</option>{filterOptions.departments.map((row) => <option key={text(row.departmentId)} value={text(row.departmentId)}>{text(row.name)}</option>)}</select></label>
-          <label className="grid gap-1 text-xs font-medium text-slate-600"><span>Designation</span><select value={designationId} onChange={(e) => setDesignationId(e.target.value)} className="min-w-36 rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900"><option value="">All designations</option>{filterOptions.designations.map((row) => <option key={text(row.designationId)} value={text(row.designationId)}>{text(row.name)}</option>)}</select></label>
-        </>}
-        {role !== 'platform_admin' && role !== 'employee' && STATUS_FILTERS[active]?.length ? <label className="grid gap-1 text-xs font-medium text-slate-600"><span>Status</span><select value={reportStatus} onChange={(e) => setReportStatus(e.target.value)} className="rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900"><option value="">All statuses</option>{STATUS_FILTERS[active].map((status) => <option key={status} value={status}>{status.replaceAll('_', ' ')}</option>)}</select></label> : null}
-        <button onClick={() => void load(role ?? undefined, active)} className="inline-flex items-center gap-2 rounded-lg border border-slate-300 px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50" disabled={loading}><RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />Refresh</button>
+    {active === 'overview' ? <header className="flex flex-col gap-4 rounded-2xl border border-border bg-card p-5 shadow-sm lg:flex-row lg:items-end lg:justify-between">
+      <div className="min-w-0"><p className="text-xs font-semibold uppercase tracking-[0.16em] text-primary">People Pilot HRM</p><h1 className="mt-1 text-2xl font-semibold tracking-tight text-foreground">Reports &amp; Analytics</h1><p className="mt-1 text-sm text-muted-foreground">Explore current workforce and business data within your organization access.</p></div>
+      <div className="flex w-full flex-col gap-2 sm:flex-row lg:w-auto"><label className="relative min-w-0 flex-1 sm:min-w-72"><Search aria-hidden="true" className="absolute left-3 top-2.5 h-4 w-4 text-muted-foreground"/><input aria-label="Search reports and categories" value={reportSearch} onChange={(event) => setReportSearch(event.target.value)} placeholder="Search reports or categories" className="h-10 w-full rounded-lg border border-input bg-background pl-9 pr-3 text-sm"/></label><button type="button" disabled={loading} onClick={() => void load(true)} className="inline-flex h-10 items-center justify-center gap-2 rounded-lg border border-input px-3 text-sm font-medium hover:bg-muted disabled:opacity-50"><RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`}/>Refresh</button></div>
+    </header> : <header className="space-y-4 rounded-2xl border border-border bg-card p-5 shadow-sm">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <button type="button" onClick={() => selectSection('overview')} className="inline-flex h-10 items-center gap-2 rounded-lg border border-border px-3 text-sm font-medium text-foreground hover:bg-muted"><ArrowLeft className="h-4 w-4"/>Reports</button>
+          {selectedDefinition && role !== 'employee' && role !== 'platform_admin' && <><select aria-label="Export format" value={exportFormat} onChange={(event) => setExportFormat(event.target.value as 'csv' | 'xlsx' | 'pdf')} className="h-10 rounded-lg border border-input bg-background px-3 text-sm"><option value="csv">CSV</option><option value="xlsx">Excel</option><option value="pdf">PDF</option></select><button type="button" disabled={!canExport || loading || downloading} aria-busy={downloading} onClick={() => void exportReport()} className="inline-flex h-10 items-center gap-2 rounded-lg bg-primary px-4 text-sm font-semibold text-primary-foreground shadow-sm hover:brightness-95 disabled:opacity-50"><Download className={`h-4 w-4 ${downloading ? 'animate-pulse' : ''}`}/>{downloading ? 'Downloading…' : 'Download'}</button></>}
+        </div>
+        <div className="flex items-center gap-2"><button type="button" disabled={loading} onClick={() => void load(true)} className="inline-flex h-10 items-center gap-2 rounded-lg border border-input px-3 text-sm font-medium hover:bg-muted disabled:opacity-50"><RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`}/>Refresh</button>{showDateFilters && <button type="button" aria-expanded={filtersOpen} aria-controls="report-filters" onClick={() => setFiltersOpen((open) => !open)} className="inline-flex h-10 items-center gap-2 rounded-lg border border-input px-3 text-sm font-medium hover:bg-muted"><Filter className="h-4 w-4"/>Filters{activeFilterCount > 0 && <span className="rounded-full bg-primary px-2 py-0.5 text-xs text-primary-foreground">{activeFilterCount}</span>}</button>}</div>
       </div>
-      <div className="flex items-center gap-2">
-        {role !== 'employee' && permissions.includes('employees.create') && <button type="button" onClick={() => { setImportOpen(true); setImportError(''); setImportSummary(null); }} className="inline-flex items-center gap-2 rounded-lg border border-slate-300 px-3 py-2 text-sm font-medium text-slate-700"><Upload className="h-4 w-4" />Import employees</button>}
-        <select aria-label="Export format" value={exportFormat} onChange={(event) => setExportFormat(event.target.value as 'csv' | 'xlsx' | 'pdf')} className="rounded-lg border border-slate-300 bg-white px-2 py-2 text-sm text-slate-700">
-          <option value="csv">CSV</option><option value="xlsx">Excel</option><option value="pdf">PDF</option>
-        </select>
-        <button onClick={() => void exportReport()} className="inline-flex items-center gap-2 rounded-lg bg-amber-600 px-4 py-2 text-sm font-semibold text-white hover:bg-amber-700"><Download className="h-4 w-4" />Export</button>
-      </div>
-    </div>
+      <div><p className="text-xs font-semibold uppercase tracking-wide text-primary">Reports / {currentCategory?.title ?? (active === 'personal' ? 'My Reports' : 'Platform')}</p><h1 className="mt-1 text-xl font-semibold text-foreground">{selectedDefinition?.title ?? currentCategory?.title ?? (active === 'personal' ? 'My Reports' : 'Platform Reports')}</h1><p className="mt-1 text-sm text-muted-foreground">{selectedDefinition?.description ?? currentCategory?.description ?? 'Report data returned for your authorized scope.'}{showDateFilters ? ` · ${dateRange.from} to ${dateRange.to}` : ''}{selectedDefinition && generationDurationMs !== null ? ` · Request completed in ${generationDurationMs} ms` : ''}</p></div>
+    </header>}
 
-    {sections.length > 1 && <div className="flex gap-2 overflow-x-auto border-b border-slate-200 pb-1">{sections.map((section) => <button key={section} onClick={() => selectSection(section)} className={`whitespace-nowrap rounded-t-lg px-4 py-2 text-sm font-medium ${active === section ? 'border-b-2 border-amber-600 text-amber-700' : 'text-slate-600 hover:bg-slate-50'}`}>{LABELS[section] ?? section}</button>)}</div>}
-    {importOpen && <div role="dialog" aria-modal="true" aria-labelledby="employee-import-title" className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-slate-950/40 p-4">
-      <section className="max-h-[90vh] w-full max-w-3xl space-y-4 overflow-y-auto rounded-xl bg-white p-5 shadow-xl">
-        <header className="flex items-center justify-between"><h2 id="employee-import-title" className="text-lg font-semibold text-slate-900">Import employees</h2><button type="button" aria-label="Close import dialog" onClick={() => { if (!importBusy) setImportOpen(false); }} disabled={importBusy} className="rounded p-2 text-slate-500 hover:bg-slate-100"><X className="h-5 w-5" /></button></header>
-        <p className="text-sm text-slate-600">Download a template, fill in employee details, preview validation, then confirm. Imports are limited to 1,000 rows and 5 MB. Required columns: firstName, lastName, workEmail, hireDate (YYYY-MM-DD), and employmentType (FULL_TIME, PART_TIME, CONTRACT, INTERN, or SEASONAL).</p>
-        <div className="flex flex-wrap gap-2"><button type="button" disabled={importBusy} onClick={() => void downloadTemplate('csv')} className="rounded border px-3 py-2 text-sm">CSV template</button><button type="button" disabled={importBusy} onClick={() => void downloadTemplate('xlsx')} className="rounded border px-3 py-2 text-sm">Excel template</button></div>
-        <input type="file" accept=".csv,.xlsx,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" disabled={importBusy} onChange={(event) => { setImportFile(event.target.files?.[0] ?? null); setImportSummary(null); setImportError(''); }} className="block w-full rounded border p-2 text-sm" />
-        {importFile && <p className="text-sm text-slate-600">Selected: {importFile.name}</p>}
-        {importBusy && <div role="status" className="h-2 animate-pulse rounded bg-amber-200"><div className="h-2 w-2/3 rounded bg-amber-600" /></div>}
-        {importError && <p role="alert" className="rounded bg-rose-50 p-3 text-sm text-rose-700">{importError}</p>}
-        {importSummary && <div className="space-y-3">
-          <p role="status" className="text-sm font-medium text-slate-800">{importSummary.preview ? `Preview: ${importSummary.valid} valid, ${importSummary.duplicate} duplicate, ${importSummary.failed} invalid.` : `Import finished: ${importSummary.created} created, ${importSummary.duplicate} skipped as duplicates, ${importSummary.failed} failed.`}</p>
-          <div className="max-h-64 overflow-auto rounded border"><table className="min-w-full text-left text-sm"><thead className="sticky top-0 bg-slate-100"><tr><th className="p-2">Row</th><th className="p-2">Work email</th><th className="p-2">Result</th><th className="p-2">Details</th></tr></thead><tbody>{importSummary.results.map((row) => <tr key={row.row} className="border-t"><td className="p-2">{row.row}</td><td className="p-2">{row.email ?? '?'}</td><td className="p-2">{row.status}</td><td className="p-2">{row.reason ?? ''}</td></tr>)}</tbody></table></div>
-          {(importSummary.failed > 0 || importSummary.duplicate > 0) && <button type="button" onClick={downloadImportErrors} className="rounded border px-3 py-2 text-sm">Download failed/duplicate rows</button>}
-        </div>}
-        <footer className="flex flex-wrap justify-end gap-2 border-t pt-3"><button type="button" disabled={importBusy} onClick={() => { setImportOpen(false); setImportFile(null); setImportSummary(null); }} className="rounded border px-3 py-2 text-sm">Close</button><button type="button" disabled={importBusy || !importFile} onClick={() => void sendImportFile('preview')} className="rounded border px-3 py-2 text-sm">Preview</button>{importSummary?.preview && importSummary.valid > 0 && <button type="button" disabled={importBusy} onClick={() => void sendImportFile('execute')} className="rounded bg-amber-600 px-3 py-2 text-sm font-medium text-white">Confirm import</button>}</footer>
+    {showDateFilters && filtersOpen && <section id="report-filters" aria-label="Report filters" className="rounded-2xl border border-border bg-card p-4 shadow-sm">
+      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+        <label className="grid gap-1 text-xs font-medium text-muted-foreground"><span>Year</span><select value={selectedYear} onChange={(event) => { setSelectedYear(Number(event.target.value)); setSelectedWeek(''); setTablePage(1); }} className="h-10 rounded-lg border border-input bg-background px-3 text-sm text-foreground"><option value={selectedYear}>{selectedYear}</option>{filterOptions.years.filter((year) => year !== selectedYear).map((year) => <option key={year} value={year}>{year}</option>)}</select></label>
+        <label className="grid gap-1 text-xs font-medium text-muted-foreground"><span>Month</span><select value={selectedMonth} onChange={(event) => { setSelectedMonth(event.target.value); setSelectedWeek(''); setTablePage(1); }} className="h-10 rounded-lg border border-input bg-background px-3 text-sm text-foreground"><option value="">All months</option>{Array.from({ length: 12 }, (_, index) => <option key={index + 1} value={index + 1}>{new Date(Date.UTC(2020, index, 1)).toLocaleString(undefined, { month: 'long', timeZone: 'UTC' })}</option>)}</select></label>
+        <label className="grid gap-1 text-xs font-medium text-muted-foreground"><span>Week (Monday to Sunday)</span><select value={selectedWeek} onChange={(event) => { setSelectedWeek(event.target.value); setTablePage(1); }} className="h-10 rounded-lg border border-input bg-background px-3 text-sm text-foreground"><option value="">All weeks</option>{Array.from({ length: weekCount }, (_, index) => <option key={index + 1} value={index + 1}>Week {String(index + 1).padStart(2, '0')}</option>)}</select></label>
+        <div className="grid gap-1 text-xs font-medium text-muted-foreground sm:col-span-2"><span>Custom date range</span><div className="grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-2"><input aria-label="Custom range start date" type="date" value={customFrom} max={customTo || undefined} onChange={(event) => { setCustomFrom(event.target.value); setTablePage(1); }} className="h-10 min-w-0 rounded-lg border border-input bg-background px-2 text-sm text-foreground"/><span aria-hidden="true">to</span><input aria-label="Custom range end date" type="date" value={customTo} min={customFrom || undefined} onChange={(event) => { setCustomTo(event.target.value); setTablePage(1); }} className="h-10 min-w-0 rounded-lg border border-input bg-background px-2 text-sm text-foreground"/></div></div>
+        {currentCategory?.dataSections.some((section) => ['workforce', 'attendance', 'leave', 'payroll', 'recruitment', 'onboarding', 'offboarding', 'training', 'helpdesk'].includes(section)) && <>
+          <label className="grid gap-1 text-xs font-medium text-muted-foreground"><span>Department</span><select value={departmentId} onChange={(event) => { setDepartmentId(event.target.value); setDesignationId(''); setTablePage(1); }} className="h-10 rounded-lg border border-input bg-background px-3 text-sm text-foreground"><option value="">All departments</option>{filterOptions.departments.map((row) => <option key={String(row.id)} value={String(row.id)}>{String(row.name ?? '')}</option>)}</select></label>
+          <label className="grid gap-1 text-xs font-medium text-muted-foreground"><span>Designation</span><select value={designationId} onChange={(event) => { setDesignationId(event.target.value); setTablePage(1); }} className="h-10 rounded-lg border border-input bg-background px-3 text-sm text-foreground"><option value="">All designations</option>{filterOptions.designations.map((row) => <option key={String(row.id)} value={String(row.id)}>{String(row.name ?? '')}</option>)}</select></label>
+        </>}
+        {statusOptions.length > 0 && <label className="grid gap-1 text-xs font-medium text-muted-foreground"><span>Report status</span><select value={reportStatus} onChange={(event) => { setReportStatus(event.target.value); setTablePage(1); }} className="h-10 rounded-lg border border-input bg-background px-3 text-sm text-foreground"><option value="">All statuses</option>{statusOptions.map((status) => <option key={status} value={status}>{status.replaceAll('_', ' ')}</option>)}</select></label>}
+        {selectedDefinition?.section === 'helpdesk' && <label className="grid gap-1 text-xs font-medium text-muted-foreground"><span>Ticket priority</span><select value={reportPriority} onChange={(event) => { setReportPriority(event.target.value); setTablePage(1); }} className="h-10 rounded-lg border border-input bg-background px-3 text-sm text-foreground"><option value="">All priorities</option>{['LOW', 'MEDIUM', 'HIGH', 'URGENT', 'CRITICAL'].map((priority) => <option key={priority} value={priority}>{priority}</option>)}</select></label>}
+      </div>
+      {!dateRange.valid && <p role="alert" className="mt-3 text-sm text-destructive">Adjust the selected range so its start is on or before its end.</p>}
+      <div className="mt-4 flex flex-wrap justify-end gap-2 border-t border-border pt-3"><button type="button" onClick={resetFilters} className="h-9 rounded-lg border border-input px-3 text-sm hover:bg-muted">Reset filters</button><button type="button" disabled={!dateRange.valid || loading} onClick={() => { setTablePage(1); setFiltersOpen(false); }} className="h-9 rounded-lg bg-primary px-4 text-sm font-semibold text-primary-foreground disabled:opacity-50">Apply filters</button></div>
+    </section>}
+
+    {error && <div role="alert" className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-800">{error}<button type="button" onClick={retryReportLoad} className="font-semibold underline">Retry</button></div>}
+    {downloadNotice && <div role="status" aria-live="polite" className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm font-medium text-emerald-900 dark:border-emerald-900 dark:bg-emerald-950/40 dark:text-emerald-100">{downloadNotice}</div>}
+
+    {loading && active !== 'overview' && <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4" aria-label="Loading report data">{[1, 2, 3, 4].map((item) => <div key={item} className="h-28 animate-pulse rounded-2xl bg-muted" />)}</div>}
+
+    {!loading && payload && active === 'overview' && role !== 'employee' && role !== 'platform_admin' && <>
+      {visibleCategories.length ? <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">{visibleCategories.map((category) => { const Icon = CATEGORY_ICONS[category.icon]; const reports = categoryReportList(category, role, permissions, planModules); const tone = REPORT_CATEGORY_COLORS[category.id as keyof typeof REPORT_CATEGORY_COLORS]; return <button key={category.id} type="button" aria-label={`Open ${category.title}, ${reports.length} reports`} onClick={() => selectSection(category.id)} className={`group rounded-2xl border p-5 text-left shadow-sm transition duration-200 hover:-translate-y-0.5 hover:shadow-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-2 ${tone.card}`}><div className="flex items-start justify-between gap-3"><span className={`inline-flex h-11 w-11 items-center justify-center rounded-xl shadow-sm ${tone.icon}`}><Icon aria-hidden="true" className="h-5 w-5"/></span><span className={`rounded-full px-2.5 py-1 text-xs font-semibold ${tone.badge}`}>{reports.length} reports</span></div><h3 className="mt-4 font-semibold text-foreground">{category.title}</h3><p className="mt-1 min-h-10 text-sm text-foreground/75">{category.description}</p><span aria-hidden="true" className="mt-4 inline-flex h-8 w-8 items-center justify-center rounded-full bg-white/60 text-foreground shadow-sm transition-transform group-hover:translate-x-1 dark:bg-black/20"><ArrowRight className="h-4 w-4"/></span></button>; })}</div> : <div className="rounded-2xl border border-dashed border-border p-10 text-center text-sm text-muted-foreground">No report categories match your search or current access.</div>}
+    </>}
+
+    {!loading && payload && (active === 'personal' || active === 'platform') && <>
+      {active === 'personal' && payload.attendance && typeof payload.attendance === 'object' && <section className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4" aria-label="My attendance summary">{Object.entries(payload.attendance as Row).filter(([key, value]) => key !== 'history' && typeof value !== 'object').map(([key, value]) => <article key={key} className="rounded-2xl border border-border bg-card p-4 shadow-sm"><p className="text-xs text-muted-foreground">{key === 'percent' ? 'Attendance rate' : key.replace(/([A-Z])/g, ' $1').replace(/^./, (letter) => letter.toUpperCase())}</p><p className="mt-2 text-xl font-semibold text-foreground">{key === 'percent' ? `${value}%` : valueText(value, key, filterOptions.timeZone)}</p></article>)}</section>}
+      {active === 'platform' && <section className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">{Object.entries((payload.totals as Row | undefined) ?? {}).filter(([, value]) => typeof value !== 'object').slice(0, 8).map(([key, value]) => <article key={key} className="rounded-2xl border border-border bg-card p-4 shadow-sm"><p className="text-xs text-muted-foreground">{key.replace(/([A-Z])/g, ' $1')}</p><p className="mt-2 text-xl font-semibold text-foreground">{valueText(value, key, filterOptions.timeZone)}</p></article>)}</section>}
+      {Object.entries(payload).filter(([, value]) => Array.isArray(value) && arrayRows(value).length).map(([key, value]) => <ReportTable key={key} title={key.replace(/([A-Z])/g, ' $1')} rows={arrayRows(value)} loading={loading} timeZone={filterOptions.timeZone} page={tablePage} totalPages={Math.max(1, Math.ceil(arrayRows(value).length / 25))} totalRows={arrayRows(value).length} onPageChange={setTablePage}/>)}
+      {active === 'personal' && payload.attendance && typeof payload.attendance === 'object' && <ReportTable title="Attendance history" rows={arrayRows((payload.attendance as Row).history)} loading={loading} timeZone={filterOptions.timeZone} page={tablePage} totalPages={Math.max(1, Math.ceil(arrayRows((payload.attendance as Row).history).length / 25))} totalRows={arrayRows((payload.attendance as Row).history).length} onPageChange={setTablePage}/>}
+      {active === 'personal' && payload.leave && typeof payload.leave === 'object' && <>
+        <ReportTable title="My leave requests" rows={arrayRows((payload.leave as Row).requests)} loading={loading} timeZone={filterOptions.timeZone} page={tablePage} totalPages={Math.max(1, Math.ceil(arrayRows((payload.leave as Row).requests).length / 25))} totalRows={arrayRows((payload.leave as Row).requests).length} onPageChange={setTablePage}/>
+        <ReportTable title="My leave balances" rows={arrayRows((payload.leave as Row).balances)} loading={loading} timeZone={filterOptions.timeZone} page={tablePage} totalPages={Math.max(1, Math.ceil(arrayRows((payload.leave as Row).balances).length / 25))} totalRows={arrayRows((payload.leave as Row).balances).length} onPageChange={setTablePage}/>
+      </>}
+      {active === 'personal' && payload.documents && typeof payload.documents === 'object' && <ReportTable title="My required documents" rows={arrayRows((payload.documents as Row).statuses)} loading={loading} timeZone={filterOptions.timeZone} page={tablePage} totalPages={Math.max(1, Math.ceil(arrayRows((payload.documents as Row).statuses).length / 25))} totalRows={arrayRows((payload.documents as Row).statuses).length} onPageChange={setTablePage}/>}
+      {active === 'personal' && Array.isArray(payload.payroll) && <ReportTable title="My finalized payroll" rows={arrayRows(payload.payroll)} loading={loading} timeZone={filterOptions.timeZone} page={tablePage} totalPages={Math.max(1, Math.ceil(arrayRows(payload.payroll).length / 25))} totalRows={arrayRows(payload.payroll).length} onPageChange={setTablePage}/>}
+    </>}
+
+    {!loading && payload && currentCategory && role !== 'employee' && role !== 'platform_admin' && <>
+      <section className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4" aria-label={`${currentCategory.title} summary`}>{[
+        ['Available reports', availableReports.length],
+        ['Selected period', `${dateRange.from} – ${dateRange.to}`],
+        ['Data sources', currentCategory.dataSections.length],
+        ['Organization time zone', filterOptions.timeZone],
+      ].map(([label, value]) => <article key={String(label)} className="rounded-2xl border border-border bg-card p-4 shadow-sm"><p className="text-xs text-muted-foreground">{label}</p><p className="mt-2 text-lg font-semibold text-foreground">{value}</p></article>)}</section>
+
+      {selectedDefinition && reportMetrics.length > 0 && <section className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4" aria-label={`${selectedDefinition.title} key metrics`}>{reportMetrics.map(([label, value]) => <article key={label} className="rounded-2xl border border-primary/15 bg-primary/[0.035] p-4 shadow-sm"><p className="text-xs font-medium text-muted-foreground">{label}</p><p className="mt-2 text-xl font-semibold tabular-nums text-foreground">{value}</p></article>)}</section>}
+
+      {!selectedDefinition && currentCategory.dataSections.map((section) => sectionData[section] ? <ReportVisualizations key={section} section={section} data={sectionData[section]!}/> : null)}
+
+      <section className="space-y-4 rounded-2xl border border-border bg-card p-5 shadow-sm"><div className="flex flex-wrap items-end justify-between gap-3"><div><p className="text-xs font-semibold uppercase tracking-wide text-primary">{currentCategory.title}</p><h2 className="mt-1 text-lg font-semibold text-foreground">Report library</h2><p className="mt-1 text-sm text-muted-foreground">Each report uses the selected period and its supported organization filters.</p></div><span className="text-sm text-muted-foreground">{visibleReports.length} available</span></div>
+        {visibleReports.length ? <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">{visibleReports.map((report) => <article key={report.id} className={`flex min-h-52 flex-col rounded-xl border p-4 transition ${selectedReport === report.id ? 'border-primary bg-primary/5 ring-1 ring-primary/30' : 'border-border bg-background hover:border-primary/40'}`}><div className="flex items-start justify-between gap-3"><span className="inline-flex h-9 w-9 items-center justify-center rounded-lg bg-muted text-primary"><BarChart aria-hidden="true" className="h-4 w-4"/></span><span className="rounded-full bg-muted px-2 py-1 text-[11px] font-medium text-muted-foreground">CSV · Excel · PDF</span></div><h3 className="mt-3 font-semibold text-foreground">{report.title}</h3><p className="mt-1 flex-1 text-sm text-muted-foreground">{report.description}</p>{generatedAt[report.id] && <p className="mt-2 text-xs text-muted-foreground">Last downloaded {valueText(generatedAt[report.id], 'createdAt', filterOptions.timeZone)}</p>}<button type="button" disabled={loading} aria-busy={selectedReport === report.id && loading} onClick={() => selectReport(report)} className="mt-4 self-start rounded-lg bg-primary px-3 py-2 text-sm font-semibold text-primary-foreground hover:brightness-95 disabled:cursor-wait disabled:opacity-60">{selectedReport === report.id ? loading ? 'Generating…' : 'View report' : 'Generate report'}</button></article>)}</div> : <div className="rounded-xl border border-dashed border-border p-8 text-center text-sm text-muted-foreground">No supported report matches your search.</div>}
+        {(currentCategory.unavailableReports ?? []).length > 0 && <div className="rounded-xl border border-dashed border-border bg-muted/30 p-4"><h3 className="text-sm font-semibold text-foreground">Reports unavailable in this application</h3><p className="mt-1 text-sm text-muted-foreground">These records are not stored by the current HRM modules, so the reports are not counted as functional.</p><ul className="mt-3 grid gap-1 text-sm text-muted-foreground sm:grid-cols-2">{currentCategory.unavailableReports!.map((name) => <li key={name}>· {name}</li>)}</ul></div>}
       </section>
-    </div>}
-    {error && <div role="alert" className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-rose-200 bg-rose-50 p-4 text-sm text-rose-800">{error}<button onClick={() => void load(role ?? undefined, active)} className="font-semibold underline">Retry</button></div>}
-    {loading && <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">{[1,2,3,4].map((i) => <div key={i} className="h-28 animate-pulse rounded-xl bg-slate-200" />)}</div>}
-    {!loading && payload && <>
-      <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">{kpis.map(([label, value]) => <div key={label} className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm"><p className="text-sm text-slate-500">{label}</p><p className="mt-2 text-2xl font-semibold text-slate-900">{text(value)}</p></div>)}</div>
-      {chartRows.length > 0 && <section className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm"><div className="mb-4 flex items-center gap-2"><BarChart className="h-5 w-5 text-amber-600"/><h2 className="font-semibold text-slate-900">Report distribution</h2></div><div className="space-y-3">{chartRows.map((row, index) => { const label = text(row.name ?? row.month ?? row.date ?? row.status ?? row.type ?? row.category ?? `Item ${index + 1}`); const value = number(row.count); return <div key={`${label}-${index}`} className="grid grid-cols-[minmax(6rem,12rem)_1fr_3rem] items-center gap-3 text-sm"><span className="truncate text-slate-600">{label}</span><div className="h-2 overflow-hidden rounded-full bg-slate-100"><div className="h-full rounded-full bg-amber-500" style={{ width: `${Math.max(value ? 3 : 0, (value / chartMaximum) * 100)}%` }} /></div><span className="text-right font-medium text-slate-800">{value}</span></div>; })}</div></section>}
-      {temporalRows.length > 1 && <section className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm"><h2 className="mb-4 font-semibold text-slate-900">Trend over time</h2><svg role="img" aria-label="Report trend over time" viewBox="0 0 100 100" preserveAspectRatio="none" className="h-48 w-full overflow-visible"><polyline points={temporalPoints} fill="none" stroke="#D97706" strokeWidth="1.5" vectorEffect="non-scaling-stroke"/><line x1="0" y1="94" x2="100" y2="94" stroke="#cbd5e1" strokeWidth="0.5" vectorEffect="non-scaling-stroke"/></svg><div className="flex justify-between text-xs text-slate-500"><span>{text(temporalRows[0]?.date ?? temporalRows[0]?.month)}</span><span>{text(temporalRows[temporalRows.length - 1]?.date ?? temporalRows[temporalRows.length - 1]?.month)}</span></div></section>}
-      {(active === 'overview' ? [] : detailArrays).map(([key, rows]) => { const displayRows = rows.slice(0, 100); const columns = [...new Set(displayRows.flatMap((row) => Object.keys(row)))].slice(0, 8); return <section key={key} className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm"><div className="border-b border-slate-100 px-5 py-4"><h2 className="font-semibold capitalize text-slate-900">{LABELS[key] ?? key.replace(/([A-Z])/g, ' $1')}</h2></div>{displayRows.length ? <div className="overflow-x-auto"><table className="min-w-full text-left text-sm"><thead className="bg-slate-50 text-xs uppercase text-slate-500"><tr>{columns.map((column) => <th key={column} className="px-5 py-3">{column.replace(/([A-Z])/g, ' $1')}</th>)}</tr></thead><tbody className="divide-y divide-slate-100">{displayRows.map((row, i) => <tr key={i}>{columns.map((column) => <td key={column} className="max-w-xs truncate px-5 py-3 text-slate-700">{text(row[column])}</td>)}</tr>)}</tbody></table></div> : <p className="px-5 py-8 text-center text-sm text-slate-500">No records in this date range.</p>}</section>; })}
-      {detailArrays.length === 0 && chartRows.length === 0 && <div className="rounded-xl border border-dashed border-slate-300 bg-white px-6 py-12 text-center text-slate-500"><Calendar className="mx-auto mb-3 h-8 w-8 text-slate-400"/><p className="font-medium">No report data for this period</p><p className="mt-1 text-sm">Try another date range or check back when this module has records.</p></div>}
+
+        {selectedDefinition && <>
+        {selectedRows.length > 0 && <ReportVisualizations section={selectedDefinition.section} data={selectedData} reportTitle={selectedDefinition.title} reportRows={selectedRows}/>}
+        {selectedRows.length > 0 ? <ReportTable title={selectedDefinition.title} rows={selectedRows} loading={loading} timeZone={filterOptions.timeZone} page={tablePage} totalPages={totalPages} totalRows={totalRows} onPageChange={(page) => setTablePage(page)}/> : <div className="rounded-2xl border border-dashed border-border bg-muted/30 px-6 py-12 text-center"><Calendar className="mx-auto mb-3 h-8 w-8 text-muted-foreground"/><p className="font-medium text-foreground">No records match this report and period</p><p className="mt-1 text-sm text-muted-foreground">Reset or change the filters and generate the report again.</p></div>}
+      </>}
     </>}
   </div>;
 }

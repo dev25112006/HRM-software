@@ -27,7 +27,7 @@ jobs:
     env:
       CI: "true"
       DATABASE_URL: postgresql://hrm_ci:hrm_ci@127.0.0.1:5432/hrm_ci?schema=public
-      NEXT_PUBLIC_API_BASE_URL: https://api.invalid
+      API_INTERNAL_URL: http://127.0.0.1:4000
       NEXT_PUBLIC_URL: https://app.invalid
 
     steps:
@@ -35,6 +35,10 @@ jobs:
         uses: actions/checkout@v6
         with:
           persist-credentials: false
+
+      # setup-node needs pnpm on the PATH to locate the store it caches.
+      - name: Make pnpm available for dependency caching
+        run: corepack enable pnpm
 
       - name: Set up Node.js
         uses: actions/setup-node@v7

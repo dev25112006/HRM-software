@@ -23,7 +23,7 @@ describe('plan entitlement configuration', () => {
   });
 
   it('rejects non-integer and negative employee or storage limits', () => {
-    for (const entitlements of [{ maxEmployees: 25.5 }, { maxEmployees: -1 }, { maxStorageMb: '2500' }]) {
+    for (const entitlements of [{ maxEmployees: 25.5 }, { maxEmployees: -1 }, { maxStorageMb: '2500' }, { maxDepartments: 5.5 }, { maxDepartments: -1 }]) {
       expect(() => validatePlanEntitlements(entitlements)).toThrow(BadRequestException);
     }
   });
@@ -32,6 +32,13 @@ describe('plan entitlement configuration', () => {
     expect(validatePlanEntitlements({ maxDocumentsPerEmployee: 2, attendanceImageCapture: true, advancedDocuments: true, modules: ['asset-management', 'employee-helpdesk', 'training-development'] })).toEqual({ maxDocumentsPerEmployee: 2, attendanceImageCapture: true, advancedDocuments: true, modules: ['asset-management', 'employee-helpdesk', 'training-development'] });
     expect(() => validatePlanEntitlements({ maxDocumentsPerEmployee: 2.5 })).toThrow(BadRequestException);
     expect(() => validatePlanEntitlements({ detailedPayslips: 'yes' })).toThrow('INVALID_PLAN_ENTITLEMENT:detailedPayslips:expected_boolean');
+  });
+
+  it('validates explicit billing rules and tax mode configuration', () => {
+    expect(validatePlanEntitlements({ minimumBillableEmployees: 4, includedEmployees: 2, discountBasisPoints: 1250, creditMinor: 500, taxRateBasisPoints: 1800, taxMode: 'INCLUSIVE' })).toEqual({ minimumBillableEmployees: 4, includedEmployees: 2, discountBasisPoints: 1250, creditMinor: 500, taxRateBasisPoints: 1800, taxMode: 'INCLUSIVE' });
+    for (const invalid of [{ discountBasisPoints: 10001 }, { taxRateBasisPoints: -1 }, { minimumBillableEmployees: 1.5 }, { taxMode: 'UNKNOWN' }]) {
+      expect(() => validatePlanEntitlements(invalid)).toThrow(BadRequestException);
+    }
   });
 
   it('requires a monthly price, user cap, per-user fee, and module before plan activation', () => {
@@ -45,5 +52,6 @@ describe('plan entitlement configuration', () => {
   it('serves UI module choices from the enforced plan module catalog', () => {
     expect(planModuleOptions().map(({ key }) => key)).toContain('employees');
     expect(planModuleOptions().map(({ key }) => key)).toContain('leave-basic');
+    expect(planModuleOptions().map(({ key }) => key)).toContain('projects');
   });
 });

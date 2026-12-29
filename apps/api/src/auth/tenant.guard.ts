@@ -17,6 +17,7 @@ export class TenantGuard implements CanActivate {
     const path: string = request?.path ?? '';
     if (path.startsWith('/platform')) return true;
     const user = request?.user as { orgId?: string | null; role?: string | null } | undefined;
+    if (path === '/global-search/platform' && user?.role === 'platform_admin' && user.orgId === null) return true;
     // Commerce's platform administration endpoints live under /api/v1/admin
     // rather than /platform. Let platform identities reach their endpoint
     // PlatformGuard, which verifies the persisted platform role and grants.

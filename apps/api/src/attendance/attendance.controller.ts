@@ -8,6 +8,7 @@ import {
   Param,
   Query,
   ParseUUIDPipe,
+  ParseEnumPipe,
   Req,
   ForbiddenException,
   UnauthorizedException,
@@ -25,13 +26,18 @@ import { JwtPayload } from '../auth/crypto';
 import { Permissions } from '../auth/decorators/permissions.decorator';
 
 import { AttendanceService } from './attendance.service';
+import { AttendanceRegularisationStatus, OvertimeRequestStatus } from '@prisma/client';
 import { CheckInDto } from './dto/check-in.dto';
 import { CheckOutDto } from './dto/check-out.dto';
 import { UpdateAttendanceDto } from './dto/update-attendance.dto';
+import { ManualAttendanceDto } from './dto/manual-attendance.dto';
 import { QueryAttendanceDto } from './dto/query-attendance.dto';
 import { CreateShiftDto } from './dto/create-shift.dto';
 import { UpdateShiftDto } from './dto/update-shift.dto';
 import { AssignShiftDto } from './dto/assign-shift.dto';
+import { AdminAttendanceRosterDto, AdminAttendancePunchDto, BulkAdminAttendanceDto } from './dto/admin-attendance.dto';
+import { CreateAttendanceRegularisationDto, ReviewAttendanceRegularisationDto } from './dto/attendance-regularisation.dto';
+import { CreateOvertimeRequestDto, ReviewOvertimeRequestDto } from './dto/overtime.dto';
 
 @Controller('attendance')
 export class AttendanceController {
@@ -86,6 +92,39 @@ export class AttendanceController {
     return this.service.requirements(user);
   }
 
+  @Get('me')
+  @Permissions('attendance.checkin')
+  myStatus(@Req() req: AuthenticatedRequest) {
+    return this.service.myStatus(this.getUser(req));
+  }
+
+  @Get('my/history')
+  @Permissions('attendance.checkin')
+  myHistory(
+    @Req() req: AuthenticatedRequest,
+    @Query() query: QueryAttendanceDto,
+  ) {
+    return this.service.myHistory(this.getUser(req), query);
+  }
+
+  @Get('my/summary')
+  @Permissions('attendance.checkin')
+  mySummaryRange(@Req() req: AuthenticatedRequest, @Query() query: QueryAttendanceDto) {
+    return this.service.mySummaryRange(this.getUser(req), query.dateFrom ?? '', query.dateTo ?? '');
+  }
+
+  @Post('break/start')
+  @Permissions('attendance.checkin')
+  startBreak(@Req() req: AuthenticatedRequest) {
+    return this.service.startBreak(this.getUser(req));
+  }
+
+  @Post('break/resume')
+  @Permissions('attendance.checkin')
+  resumeWork(@Req() req: AuthenticatedRequest) {
+    return this.service.resumeWork(this.getUser(req));
+  }
+
   @Get('shifts')
   @Permissions('attendance.view')
   listShifts(@Req() req: AuthenticatedRequest) {
@@ -132,6 +171,78 @@ export class AttendanceController {
     return this.service.assignShift(user, dto);
   }
 
+  @Get('shift-assignments')
+  @Permissions('attendance.view')
+  listShiftAssignments(@Req() req: AuthenticatedRequest) {
+    const user = this.getUser(req);
+    this.requireAnyPermission(user, 'attendance.view', 'attendance.manage');
+    return this.service.listShiftAssignments(user);
+  }
+
+  @Get('admin/roster')
+  @Permissions('attendance.manage')
+  adminRoster(@Req() req: AuthenticatedRequest, @Query() query: AdminAttendanceRosterDto) {
+    const user = this.getUser(req);
+    this.requireAnyPermission(user, 'attendance.manage');
+    return this.service.adminRoster(user, query);
+  }
+
+  @Get('admin/reconciliation')
+  @Permissions('attendance.manage')
+  reconciliationReport(@Req() req: AuthenticatedRequest, @Query() query: QueryAttendanceDto) {
+    const user = this.getUser(req);
+    this.requireAnyPermission(user, 'attendance.manage');
+    return this.service.reconciliationReport(user, query.dateFrom, query.dateTo);
+  }
+
+  @Post('admin/manual')
+  @Permissions('attendance.manage')
+  manualManage(@Req() req: AuthenticatedRequest, @Body() dto: ManualAttendanceDto) {
+    const user = this.getUser(req);
+    this.requireAnyPermission(user, 'attendance.manage');
+    return this.service.manualManage(user, dto);
+  }
+
+  @Get('admin/:id/history')
+  @Permissions('attendance.manage')
+  manualAuditHistory(@Req() req: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string) {
+    const user = this.getUser(req);
+    this.requireAnyPermission(user, 'attendance.manage');
+    return this.service.manualAuditHistory(user, id);
+  }
+
+  @Post('admin/punch-in')
+  @Permissions('attendance.manage')
+  adminPunchIn(@Req() req: AuthenticatedRequest, @Body() dto: AdminAttendancePunchDto) {
+    const user = this.getUser(req);
+    this.requireAnyPermission(user, 'attendance.manage');
+    return this.service.adminPunch(user, dto.employeeId, 'PUNCH_IN', dto.reason);
+  }
+
+  @Post('admin/punch-out')
+  @Permissions('attendance.manage')
+  adminPunchOut(@Req() req: AuthenticatedRequest, @Body() dto: AdminAttendancePunchDto) {
+    const user = this.getUser(req);
+    this.requireAnyPermission(user, 'attendance.manage');
+    return this.service.adminPunch(user, dto.employeeId, 'PUNCH_OUT', dto.reason);
+  }
+
+  @Post('admin/bulk-punch-in')
+  @Permissions('attendance.manage')
+  bulkAdminPunchIn(@Req() req: AuthenticatedRequest, @Body() dto: BulkAdminAttendanceDto) {
+    const user = this.getUser(req);
+    this.requireAnyPermission(user, 'attendance.manage');
+    return this.service.bulkAdminPunch(user, dto, 'PUNCH_IN');
+  }
+
+  @Post('admin/bulk-punch-out')
+  @Permissions('attendance.manage')
+  bulkAdminPunchOut(@Req() req: AuthenticatedRequest, @Body() dto: BulkAdminAttendanceDto) {
+    const user = this.getUser(req);
+    this.requireAnyPermission(user, 'attendance.manage');
+    return this.service.bulkAdminPunch(user, dto, 'PUNCH_OUT');
+  }
+
   @Get('employees/:employeeId')
   @Permissions('attendance.view')
   employeeHistory(
@@ -144,6 +255,56 @@ export class AttendanceController {
 
     return this.service.employeeHistory(user, employeeId, query);
   }
+
+  @Post('regularisation')
+  @Permissions('attendance.checkin')
+  createRegularisationRequest(@Req() req: AuthenticatedRequest, @Body() dto: CreateAttendanceRegularisationDto) {
+    return this.service.createRegularisationRequest(this.getUser(req), dto);
+  }
+
+  @Get('regularisation/me')
+  @Permissions('attendance.checkin')
+  myRegularisationRequests(@Req() req: AuthenticatedRequest) {
+    return this.service.myRegularisationRequests(this.getUser(req));
+  }
+
+  @Get('regularisation')
+  @Permissions('attendance.manage')
+  regularisationRequests(@Req() req: AuthenticatedRequest, @Query('status', new ParseEnumPipe(AttendanceRegularisationStatus, { optional: true })) status?: AttendanceRegularisationStatus) {
+    return this.service.regularisationRequests(this.getUser(req), status);
+  }
+
+  @Post('regularisation/:id/approve')
+  @Permissions('attendance.manage')
+  approveRegularisation(@Req() req: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string, @Body() dto: ReviewAttendanceRegularisationDto) {
+    return this.service.reviewRegularisationRequest(this.getUser(req), id, 'APPROVED', dto.note);
+  }
+
+  @Post('regularisation/:id/reject')
+  @Permissions('attendance.manage')
+  rejectRegularisation(@Req() req: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string, @Body() dto: ReviewAttendanceRegularisationDto) {
+    return this.service.reviewRegularisationRequest(this.getUser(req), id, 'REJECTED', dto.note);
+  }
+
+  @Post('overtime')
+  @Permissions('attendance.checkin')
+  createOvertimeRequest(@Req() req: AuthenticatedRequest, @Body() dto: CreateOvertimeRequestDto) { return this.service.createOvertimeRequest(this.getUser(req), dto); }
+
+  @Get('overtime/me')
+  @Permissions('attendance.checkin')
+  myOvertimeRequests(@Req() req: AuthenticatedRequest) { return this.service.myOvertimeRequests(this.getUser(req)); }
+
+  @Get('overtime')
+  @Permissions('attendance.manage')
+  overtimeRequests(@Req() req: AuthenticatedRequest, @Query('status', new ParseEnumPipe(OvertimeRequestStatus, { optional: true })) status?: OvertimeRequestStatus) { return this.service.overtimeRequests(this.getUser(req), status); }
+
+  @Post('overtime/:id/approve')
+  @Permissions('attendance.manage')
+  approveOvertimeRequest(@Req() req: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string, @Body() dto: ReviewOvertimeRequestDto) { return this.service.reviewOvertimeRequest(this.getUser(req), id, 'APPROVED', dto.note); }
+
+  @Post('overtime/:id/reject')
+  @Permissions('attendance.manage')
+  rejectOvertimeRequest(@Req() req: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string, @Body() dto: ReviewOvertimeRequestDto) { return this.service.reviewOvertimeRequest(this.getUser(req), id, 'REJECTED', dto.note); }
 
   @Get(':id')
   @Permissions('attendance.view')

@@ -1,0 +1,17 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: hrm-perf-postgres-local
+    environment:
+      POSTGRES_DB: hrm_perf_benchmark
+      POSTGRES_USER: hrm_perf
+      POSTGRES_PASSWORD: local-only-perf-password
+    ports:
+      - "127.0.0.1:55438:5432"
+    tmpfs:
+      - /var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U hrm_perf -d hrm_perf_benchmark"]
+      interval: 2s
+      timeout: 2s
+      retries: 30

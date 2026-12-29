@@ -120,11 +120,16 @@ export class AuthController {
     else existing.count += 1;
   }
 
+  private consumeRateLimit(key: string) {
+    this.rateLimit(key);
+    this.recordFailedAttempt(key);
+  }
+
   private clearFailedAttempts(key: string) {
     this.attempts.delete(key);
   }
 
-  private setCookies(res: Response, accessToken: string, refreshToken: string, rememberMe = true) {
+  private setCookies(res: Response, accessToken: string, refreshToken: string, rememberMe = false) {
     // Production startup requires an explicit policy. Lax is appropriate for
     // the documented same-site app/API custom-domain topology; cross-site
     // cookies require None + Secure and may still be blocked by browser policy.
@@ -181,14 +186,21 @@ export class AuthController {
         userAgent: req.headers['user-agent'],
         previousAccessTokens: this.cookieValues(req, 'access_token'),
         previousRefreshTokens: this.cookieValues(req, 'refresh_token'),
+        rememberMe: dto.rememberMe ?? false,
       });
     } catch (error) {
-      if (error instanceof UnauthorizedException) this.recordFailedAttempt(key);
+      if (error instanceof UnauthorizedException) {
+        this.recordFailedAttempt(key);
+        await this.auth.recordFailedLoginAttempt({ ipAddress: ip, userAgent: req.headers['user-agent'] });
+      }
       throw error;
     }
     this.clearFailedAttempts(key);
+    if ('challengeToken' in result) {
+      return { mfaRequired: true, challengeToken: result.challengeToken };
+    }
     this.clearAuthCookies(res, req);
-    this.setCookies(res, result.accessToken, result.refreshToken, dto.rememberMe ?? true);
+    this.setCookies(res, result.accessToken, result.refreshToken, dto.rememberMe ?? false);
     return {
       user: result.user,
       organization: result.organization,
@@ -219,14 +231,14 @@ export class AuthController {
 
   @Post('password/forgot')
   async requestPasswordReset(@Body() dto: PasswordResetRequestDto, @Req() req: Request) {
-    this.rateLimit(`password-reset-request:${this.clientIp(req)}`);
+    this.consumeRateLimit(`password-reset-request:${this.clientIp(req)}`);
     await this.auth.requestPasswordReset(dto.email, { ipAddress: req.ip, userAgent: req.headers['user-agent'] });
     return { accepted: true, message: 'If an active account exists and email delivery is configured, a secure reset link will be sent shortly.' };
   }
 
   @Post('password/reset')
   async resetPassword(@Body() dto: PasswordResetDto, @Req() req: Request, @Res({ passthrough: true }) res: Response) {
-    this.rateLimit(`password-reset-complete:${this.clientIp(req)}`);
+    this.consumeRateLimit(`password-reset-complete:${this.clientIp(req)}`);
     const result = await this.auth.resetPassword(dto.token, dto.password, dto.confirmPassword, { ipAddress: req.ip, userAgent: req.headers['user-agent'] });
     this.clearAuthCookies(res, req);
     return result;
@@ -244,7 +256,7 @@ export class AuthController {
 
   @Post('activate')
   async activateOrganizationInvite(@Body() dto: ActivateOrganizationInviteDto, @Req() req: Request) {
-    this.rateLimit(`activate:${this.clientIp(req)}`);
+    this.consumeRateLimit(`activate:${this.clientIp(req)}`);
     return this.auth.activateOrganizationInvite(dto.token, dto.password);
   }
 

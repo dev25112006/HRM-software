@@ -44,4 +44,25 @@ describe('LeaveController', () => {
 
     expect(guard.canActivate(context)).toBe(true);
   });
+
+  it('allows Admin, HR, and employees with leave.request to use personal leave workflows', () => {
+    const controller = new LeaveController({ createApplication: jest.fn(), listMyApplications: jest.fn() } as any);
+    const admin = { user: { role: 'org_admin', permissions: ['leave.view', 'leave.request'] } } as any;
+    expect(() => controller.createApplication(admin, {} as any)).not.toThrow();
+    expect(() => controller.listMyApplications(admin, {} as any)).not.toThrow();
+    const hr = { user: { role: 'hr_manager', permissions: ['leave.view', 'leave.request'] } } as any;
+    expect(() => controller.createApplication(hr, {} as any)).not.toThrow();
+    const employee = { user: { role: 'employee', permissions: ['leave.view', 'leave.request'] } } as any;
+    expect(() => controller.createApplication(employee, {} as any)).not.toThrow();
+    expect(() => controller.listMyApplications(employee, {} as any)).not.toThrow();
+    expect(() => controller.createApplication({ user: { role: 'employee', permissions: ['leave.view'] } } as any, {} as any)).toThrow('leave request permission');
+  });
+
+  it('scopes personal balance reads behind leave.request', () => {
+    const service = { getMyBalances: jest.fn() };
+    const controller = new LeaveController(service as any);
+    expect(Reflect.getMetadata(PERMISSIONS_KEY, LeaveController.prototype.myBalances)).toEqual(['leave.request']);
+    controller.myBalances({ user: { sub: 'u-1', permissions: ['leave.request'] } } as any);
+    expect(service.getMyBalances).toHaveBeenCalledWith({ sub: 'u-1', permissions: ['leave.request'] });
+  });
 });

@@ -11,13 +11,15 @@ import {
   Headers,
   ForbiddenException,
 } from '@nestjs/common';
-import { IsIn, IsString, IsUUID, MinLength } from 'class-validator';
+import { IsIn, IsInt, IsString, IsUUID, Max, Min, MinLength } from 'class-validator';
 import { AuthenticatedRequest } from '../auth/auth.types';
 import { Roles } from '../auth/roles.decorator';
 import { Permissions } from '../auth/permissions.decorator';
 import { SubscriptionsService } from './subscriptions.service';
 import { RolesGuard } from '../auth/roles.guard';
 import { CommerceService } from '../commerce/commerce.service';
+import { PlatformGuard } from './platform.guard';
+import { PlatformPermissions } from './platform.decorator';
 
 class SubscriptionCheckoutDto {
   @IsString() planKey!: string;
@@ -25,10 +27,13 @@ class SubscriptionCheckoutDto {
   @IsIn(['MONTHLY', 'YEARLY']) interval!: 'MONTHLY' | 'YEARLY';
   @IsIn(['SUBSCRIBE', 'RENEW', 'UPGRADE', 'SWITCH_CYCLE']) action!: 'SUBSCRIBE' | 'RENEW' | 'UPGRADE' | 'SWITCH_CYCLE';
 }
+class AdditionalUserCheckoutDto {
+  @IsInt() @Min(1) @Max(2_147_483_647) quantity!: number;
+}
 class ScheduleDowngradeDto { @IsString() @MinLength(2) planKey!: string; }
 
 @Controller('subscriptions')
-@UseGuards(RolesGuard)
+@UseGuards(RolesGuard, PlatformGuard)
 @Roles('platform_admin')
 export class SubscriptionsController {
   constructor(private readonly subscriptionsService: SubscriptionsService, private readonly commerce: CommerceService) {}
@@ -63,15 +68,23 @@ export class SubscriptionsController {
   }
 
   @Post('checkout')
-  @Roles('org_admin')
+  @Roles('org_admin', 'hr_manager')
   @Permissions('subscriptions.billing.manage')
   async checkout(@Req() req: AuthenticatedRequest, @Headers('idempotency-key') idempotencyKey: string | undefined, @Body() dto: SubscriptionCheckoutDto) {
     if (!req.user?.orgId) throw new ForbiddenException();
     return this.commerce.createSubscriptionCheckoutSession(req.user, dto, idempotencyKey);
   }
 
+  @Post('add-on-users/checkout')
+  @Roles('org_admin', 'hr_manager')
+  @Permissions('subscriptions.billing.manage')
+  async addOnUsersCheckout(@Req() req: AuthenticatedRequest, @Headers('idempotency-key') idempotencyKey: string | undefined, @Body() dto: AdditionalUserCheckoutDto) {
+    if (!req.user?.orgId) throw new ForbiddenException();
+    return this.commerce.createAdditionalUserCheckoutSession(req.user, dto.quantity, idempotencyKey);
+  }
+
   @Post('downgrade')
-  @Roles('org_admin')
+  @Roles('org_admin', 'hr_manager')
   @Permissions('subscriptions.billing.manage')
   async scheduleDowngrade(@Req() req: AuthenticatedRequest, @Body() dto: ScheduleDowngradeDto) {
     if (!req.user?.orgId) throw new ForbiddenException();
@@ -79,7 +92,7 @@ export class SubscriptionsController {
   }
 
   @Post('downgrade/cancel')
-  @Roles('org_admin')
+  @Roles('org_admin', 'hr_manager')
   @Permissions('subscriptions.billing.manage')
   async cancelDowngrade(@Req() req: AuthenticatedRequest) {
     if (!req.user?.orgId) throw new ForbiddenException();
@@ -87,16 +100,19 @@ export class SubscriptionsController {
   }
 
   @Get(':orgId')
+  @PlatformPermissions('platform.tenants.view')
   async get(@Param('orgId', ParseUUIDPipe) orgId: string) {
     return this.subscriptionsService.findOne(orgId);
   }
 
   @Get()
+  @PlatformPermissions('platform.tenants.view')
   async list(@Query() params: { status?: string; page?: number; limit?: number }) {
     return this.subscriptionsService.list(params);
   }
 
   @Post(':orgId/status')
+  @PlatformPermissions('platform.tenants.manage')
   async updateStatus(
     @Param('orgId', ParseUUIDPipe) orgId: string,
     @Body() body: { status: string },

@@ -1,4 +1,5 @@
 import { BrandLogo } from '@/components/branding/BrandLogo';
+import { FooterNotice } from '@/components/layout/FooterNotice';
 
 export function Footer() {
   return (
@@ -106,7 +107,7 @@ export function Footer() {
 
         {/* Bottom Bar */}
         <div className="pt-6 border-t border-border flex flex-col lg:flex-row justify-between align-center gap-4 text-xs text-muted-foreground">
-          <span>© 2026 People Pilot. All rights reserved.</span>
+          <FooterNotice />
           <div className="flex gap-4">
             <a href="#terms" className="hover:text-amber-300 transition-colors">
               Terms of Service

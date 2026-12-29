@@ -7,6 +7,7 @@ module.exports = {
   coverageDirectory: '../coverage',
   testEnvironment: 'node',
   moduleNameMapper: {
+    '^\\./subscription-pricing\\.js$': '<rootDir>/../../../packages/shared/src/subscription-pricing.ts',
     '^@hrm/shared$': '<rootDir>/../../../packages/shared/src/index.ts',
   },
 };

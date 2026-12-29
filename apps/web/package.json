@@ -4,12 +4,17 @@
   "private": true,
   "scripts": {
     "dev": "next dev --turbopack -H 127.0.0.1 -p 3000",
-    "build": "next build",
+    "dev:demo-accounts": "node scripts/start-demo-web.mjs accounts",
+    "dev:demo-subscriptions": "node scripts/start-demo-web.mjs subscriptions",
+    "build": "pnpm --filter @hrm/shared build && next build",
     "build:turbo": "next build --turbopack",
     "start": "next start -p 3000",
-    "lint": "ESLINT_USE_FLAT_CONFIG=false eslint src --cache --cache-location .cache/eslint/web",
+    "perf:smoke": "node scripts/performance-smoke.mjs",
+    "perf:bundle": "node scripts/bundle-size-report.mjs",
+    "test:e2e": "playwright test --config=playwright.config.cjs",
+    "lint": "node scripts/lint.mjs",
     "typecheck": "tsc --noEmit",
-    "test": "echo \"no tests yet\" && exit 0"
+    "test": "node --experimental-strip-types src/lib/attendance-proof.test.mjs && node --experimental-strip-types src/lib/login-request.test.mjs && node --experimental-strip-types src/lib/http.test.mjs && node --experimental-strip-types src/lib/http-response.test.mjs && node --experimental-strip-types src/lib/payroll-preview-state.test.mjs && node --experimental-strip-types src/lib/payroll-statutory-configuration.test.mjs && node --experimental-strip-types src/lib/payroll-resource-load.test.mjs && node --experimental-strip-types src/lib/currency.test.mjs && node src/components/reports/report-format.test.mjs && node --experimental-strip-types src/components/reports/report-catalogue.test.mjs && node --experimental-strip-types src/components/reports/report-download.test.mjs && node --experimental-strip-types src/components/reports/report-plan-sections.test.mjs && node --experimental-strip-types src/lib/project-priorities.test.mjs && node --experimental-strip-types src/lib/route-access.test.mjs && node --experimental-strip-types src/lib/platform-route-access.test.mjs && node --experimental-strip-types src/lib/employee-search-state.test.mjs && node --experimental-strip-types src/lib/action-busy-state.test.mjs && node --experimental-strip-types src/lib/session-cache.test.mjs && node --experimental-strip-types src/lib/csv.test.mjs && node --experimental-strip-types src/lib/dialog-viewport.test.mjs && node --experimental-strip-types src/lib/dashboard-attendance.test.mjs && node --experimental-strip-types src/lib/dashboard-widget-request.test.mjs && node src/lib/navigation-routes.test.mjs && node src/lib/navigation-state.test.mjs && node --experimental-strip-types src/lib/plan-usage.test.mjs && node --experimental-strip-types src/lib/recruitment-access.test.mjs && node --experimental-strip-types src/lib/timezones.test.mjs && node --experimental-strip-types src/lib/department-options.test.mjs && node --experimental-strip-types src/lib/setup-navigation.test.mjs && node src/lib/source-encoding.test.mjs"
   },
   "dependencies": {
     "@hrm/shared": "workspace:*",
@@ -20,6 +25,7 @@
     "socket.io-client": "^4"
   },
   "devDependencies": {
+    "@playwright/test": "^1.66.1",
     "@types/node": "^22.0.0",
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",

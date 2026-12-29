@@ -1,6 +1,6 @@
 import { IsOptional, IsUUID, IsEnum, IsString, IsNumber, IsDateString, Min, Max, registerDecorator, ValidationOptions } from 'class-validator';
 import { Type } from 'class-transformer';
-import { AttendanceSource } from '@prisma/client';
+import { AttendanceSource, AttendanceWorkLocation } from '@prisma/client';
 
 function IsCalendarDate(validationOptions?: ValidationOptions) {
   return (object: object, propertyName: string) => {
@@ -30,13 +30,18 @@ function IsCalendarDate(validationOptions?: ValidationOptions) {
 
 
 export class CheckInDto {
+  @IsOptional() @IsEnum(AttendanceWorkLocation)
+  workLocation?: AttendanceWorkLocation;
+
   @IsOptional() @Type(() => Number) @IsNumber() @Min(-90) @Max(90)
   latitude?: number;
 
   @IsOptional() @Type(() => Number) @IsNumber() @Min(-180) @Max(180)
   longitude?: number;
 
-  @IsOptional() @Type(() => Number) @IsNumber() @Min(0) @Max(100000)
+  // Browser GeolocationCoordinates.accuracy is a radius in meters and can
+  // legitimately exceed 100m. Company policy may apply a configured limit.
+  @IsOptional() @Type(() => Number) @IsNumber() @Min(0)
   accuracy?: number;
 
   @IsOptional() @IsDateString()
