@@ -244,16 +244,14 @@ systemctl enable -q hrm-api hrm-web
 
 log "Configuring nginx for $HRM_DOMAIN"
 if [[ ! -e "$site" ]]; then
-  cat > /etc/nginx/conf.d/hrm-upgrade.conf <<'NGINX'
-map $http_upgrade $hrm_connection_upgrade {
-    default upgrade;
-    ''      close;
-}
-NGINX
   # nginx refuses to start with an IPv6 listener on a server without IPv6.
   ipv6_filter=""
   [[ -e /proc/net/if_inet6 ]] || ipv6_filter='/listen \[::\]/d'
   sed -e "s/@DOMAIN@/$HRM_DOMAIN/g" -e "s/@API_PORT@/$HRM_API_PORT/g" -e "s/@WEB_PORT@/$HRM_WEB_PORT/g" -e "$ipv6_filter" > "$site" <<'NGINX'
+map $http_upgrade $hrm_connection_upgrade {
+    default upgrade;
+    ''      close;
+}
 server {
     listen 80;
     listen [::]:80;
@@ -282,11 +280,14 @@ server {
     }
 }
 NGINX
-  ln -sfn "$site" /etc/nginx/sites-enabled/hrm
 else
   echo "Keeping existing $site"
 fi
+# Some control panels load only *.conf from sites-enabled, so use that name.
+rm -f /etc/nginx/sites-enabled/hrm
+ln -sfn "$site" /etc/nginx/sites-enabled/hrm.conf
 nginx -t
+nginx -T 2>/dev/null | grep -F "server_name $HRM_DOMAIN;" >/dev/null || die "nginx does not load /etc/nginx/sites-enabled. Include that folder in /etc/nginx/nginx.conf, then run this script again."
 systemctl reload-or-restart nginx
 if command -v ufw >/dev/null && ufw status | grep -q '^Status: active'; then
   ufw allow 'Nginx Full'
@@ -308,7 +309,7 @@ systemctl enable -q --now hrm-backup.timer
 if [[ "$HRM_SKIP_TLS" != 1 ]]; then
   log "Requesting the HTTPS certificate"
   certbot --nginx --non-interactive --agree-tos --redirect -m "$HRM_CERT_EMAIL" -d "$HRM_DOMAIN" \
-    || die "The app is running, but the certificate failed. Point the DNS A record of $HRM_DOMAIN to this server, then run this script again."
+    || die "The app is running, but the certificate failed. Read the message above: usually the DNS A record of $HRM_DOMAIN does not point to this server yet. Then run this script again."
 fi
 
 cat <<DONE
