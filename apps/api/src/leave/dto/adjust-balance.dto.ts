@@ -1,4 +1,4 @@
-import { IsUUID, IsNumber, Min, Max, IsString, IsOptional, IsEnum } from 'class-validator';
+import { IsUUID, IsNumber, Min, Max, IsString, IsOptional, IsEnum, MaxLength } from 'class-validator';
 import { LeaveTransactionType } from '@prisma/client';
 
 export class AdjustBalanceDto {
@@ -19,4 +19,9 @@ export class AdjustBalanceDto {
   @IsOptional()
   @IsEnum(LeaveTransactionType)
   transactionType?: LeaveTransactionType = LeaveTransactionType.ADJUSTMENT;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(120)
+  sourceReference?: string;
 }

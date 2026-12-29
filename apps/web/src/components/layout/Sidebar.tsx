@@ -9,7 +9,9 @@ import { BrandMark } from '@/components/branding/BrandLogo';
 import { useLocale } from '@/components/providers/LocaleProvider';
 import { useTheme } from '@/app/theme-provider';
 import { apiFetch } from '@/lib/http';
-import { ClipboardCheck, Clock3, GraduationCap, LifeBuoy, Laptop, Megaphone, Briefcase } from 'lucide-react';
+import { isActiveNavigationPath } from '@/lib/navigation-state';
+import { canOpenApplicationRoute } from '@/lib/route-access';
+import { ClipboardCheck, Building2, GraduationCap, LifeBuoy, Laptop, Briefcase } from 'lucide-react';
 import {
   IconDashboard,
   IconEmployees,
@@ -36,15 +38,13 @@ export const mainNav: NavItem[] = [
   { href: '/dashboard', label: 'Dashboard', icon: IconDashboard, module: 'dashboard' },
   { href: '/employees', label: 'Employees', icon: IconEmployees, permission: 'employees.view', module: 'employees' },
   { href: '/lifecycle', label: 'Onboarding & Offboarding', icon: ClipboardCheck, permission: 'lifecycle.view' },
-  { href: '/engagement', label: 'Engagement & Culture', icon: Megaphone },
   { href: '/attendance', label: 'Attendance', icon: IconAttendance, permission: 'attendance.view', module: 'attendance' },
-  { href: '/attendance/shifts', label: 'Shift Management', icon: Clock3, permission: 'attendance.manage', module: 'attendance' },
   { href: '/leave', label: 'Leave', icon: IconLeave, permission: 'leave.view', module: 'leave' },
   { href: '/payroll', label: 'Payroll', icon: IconPayroll, permission: 'payroll.view', module: 'payroll' },
   { href: '/recruitment', label: 'Recruitment', icon: IconRecruitment, permission: 'recruitment.view.dashboard', module: 'recruitment' },
   { href: '/vendors', label: 'Vendors', icon: IconVendors, permission: 'vendors.view', module: 'vendors' },
   { href: '/projects', label: 'Projects & Tasks', icon: Briefcase, permission: 'projects.view', module: 'projects' },
-  { href: '/policies', label: 'Policies & Compliance', icon: ClipboardCheck, permission: 'policies.manage', module: 'policy-compliance' },
+  { href: '/company', label: 'Company Hub', icon: Building2, permission: 'company.hub' },
   { href: '/reports', label: 'Reports', icon: IconReports, permission: 'reports.view', module: 'reports' },
   { href: '/assets', label: 'Asset Management', icon: Laptop, permission: 'assets.manage', module: 'asset-management' },
   { href: '/helpdesk', label: 'Employee Helpdesk', icon: LifeBuoy, permission: 'helpdesk.manage', module: 'employee-helpdesk' },
@@ -58,14 +58,12 @@ export const settingsNav: NavItem[] = [
 export const employeePrimaryNav: NavItem[] = [
   { href: '/employee/dashboard', label: 'Dashboard', icon: IconDashboard, module: 'dashboard' },
   { href: '/projects', label: 'Projects & Tasks', icon: Briefcase, permission: 'projects.view', module: 'projects' },
-  { href: '/policies', label: 'My Policies', icon: ClipboardCheck, permission: 'policies.employee.view', module: 'policy-compliance' },
+  { href: '/company', label: 'Company Hub', icon: Building2, permission: 'company.hub' },
   { href: '/employee/profile', label: 'My Profile', icon: IconEmployees, module: 'employees' },
   { href: '/lifecycle', label: 'Onboarding & Offboarding', icon: ClipboardCheck, module: 'onboarding-offboarding' },
-  { href: '/engagement', label: 'Engagement & Culture', icon: Megaphone, module: 'employee-engagement' },
   { href: '/attendance', label: 'Attendance', icon: IconAttendance, module: 'attendance' },
   { href: '/leave', label: 'Leave', icon: IconLeave, module: 'leave' },
   { href: '/payroll', label: 'Payslips', icon: IconPayroll, module: 'payroll' },
-  { href: '/documents', label: 'Documents', icon: IconEmployees, module: 'documents' },
   { href: '/reports', label: 'My Reports', icon: IconReports, module: 'reports' },
   { href: '/assets', label: 'Asset Management', icon: Laptop, module: 'asset-management' },
   { href: '/helpdesk', label: 'Helpdesk', icon: LifeBuoy, module: 'employee-helpdesk' },
@@ -73,7 +71,7 @@ export const employeePrimaryNav: NavItem[] = [
 ];
 
 function navLabel(label: string, t: (key: string) => string) {
-  const key: Record<string, string> = { Dashboard: 'dashboard', Employees: 'employees', Attendance: 'attendance', Leave: 'leave', Payroll: 'payroll', Payslips: 'payroll', Settings: 'settings', Reports: 'reports', Recruitment: 'recruitment', Documents: 'documents', 'Onboarding & Offboarding': 'onboarding', 'Training & Development': 'training', 'Engagement & Culture': 'engagement', 'Shift Management': 'shifts', 'Asset Management': 'assets', 'Employee Helpdesk': 'helpdesk', Vendors: 'vendors' };
+  const key: Record<string, string> = { Dashboard: 'dashboard', Employees: 'employees', Attendance: 'attendance', Leave: 'leave', Payroll: 'payroll', Payslips: 'payroll', Settings: 'settings', Reports: 'reports', Recruitment: 'recruitment', Documents: 'documents', 'Company Hub': 'companyHub', 'Onboarding & Offboarding': 'onboarding', 'Training & Development': 'training', 'Asset Management': 'assets', 'Employee Helpdesk': 'helpdesk', Vendors: 'vendors' };
   return key[label] ? t(key[label]!) : label;
 }
 
@@ -83,6 +81,7 @@ export function Sidebar({
   collapsed = false,
   onToggleCollapse,
   user,
+  loading = false,
   lifecycleEnabled = false,
   engagementEnabled = false,
   onLogout,
@@ -92,6 +91,7 @@ export function Sidebar({
   collapsed?: boolean;
   onToggleCollapse?: () => void;
   user?: AuthUser | null;
+  loading?: boolean;
   lifecycleEnabled?: boolean;
   engagementEnabled?: boolean;
   onLogout?: () => void;
@@ -99,50 +99,54 @@ export function Sidebar({
   const pathname = usePathname() || '/';
   const { t } = useLocale();
   const { sidebarSize } = useTheme();
-  const [modulePreferences, setModulePreferences] = useState<Record<string, boolean> | null>(null);
+  const [modulePreferenceState, setModulePreferenceState] = useState<{ scope: string; loaded: boolean; value: Record<string, boolean> | null } | null>(null);
   const preferenceUserId = user?.id;
   const preferenceUserRole = user?.role;
+  const preferenceScope = `${user?.organization?.id ?? ''}:${preferenceUserId ?? ''}`;
   useEffect(() => {
-    if (!preferenceUserId || !['org_admin', 'hr_manager'].includes(preferenceUserRole ?? '')) { setModulePreferences(null); return; }
+    if (!preferenceUserId || !['org_admin', 'hr_manager'].includes(preferenceUserRole ?? '')) { setModulePreferenceState({ scope: preferenceScope, loaded: true, value: null }); return; }
     let active = true;
-    void apiFetch('/settings/organization').then((response) => response.ok ? response.json() : null).then((settings: { modulePreferences?: Record<string, boolean> } | null) => { if (active) setModulePreferences(settings?.modulePreferences ?? null); }).catch(() => { if (active) setModulePreferences(null); });
+    setModulePreferenceState({ scope: preferenceScope, loaded: false, value: null });
+    void apiFetch('/settings/organization').then((response) => response.ok ? response.json() : null).then((settings: { modulePreferences?: Record<string, boolean> } | null) => { if (active) setModulePreferenceState({ scope: preferenceScope, loaded: true, value: settings?.modulePreferences ?? null }); }).catch(() => { if (active) setModulePreferenceState({ scope: preferenceScope, loaded: true, value: null }); });
     return () => { active = false; };
-  }, [preferenceUserId, preferenceUserRole]);
+  }, [preferenceScope, preferenceUserId, preferenceUserRole]);
   useEffect(() => {
-    const update = (event: Event) => setModulePreferences((event as CustomEvent<Record<string, boolean>>).detail);
+    const update = (event: Event) => setModulePreferenceState({ scope: preferenceScope, loaded: true, value: (event as CustomEvent<Record<string, boolean>>).detail });
     window.addEventListener('organization-module-preferences-updated', update);
     return () => window.removeEventListener('organization-module-preferences-updated', update);
-  }, []);
+  }, [preferenceScope]);
 
-  const isActive = (href: string) => {
-    if (href === '/documents') return pathname === href;
-    if (href === '/') return pathname === '/';
-    return pathname.startsWith(href);
-  };
+  const isActive = (href: string, links: readonly NavItem[]) =>
+    isActiveNavigationPath(pathname, href, links.map((item) => item.href));
 
   const aliases: Record<string, string[]> = { 'onboarding-offboarding': ['onboarding-offboarding', 'employee-lifecycle', 'lifecycle'], 'employee-engagement': ['employee-engagement', 'engagement'] };
   const entitled = (module: string) => user?.planModules != null && (aliases[module] ?? [module]).some((key) => user.planModules?.includes(key));
   const hasNavigationPermission = (item: NavItem) => !item.permission
     || user?.permissions.includes(item.permission)
     || (item.href === '/projects' && user?.permissions.includes('projects.manage'))
-    || (item.href === '/policies' && user?.permissions.some((permission) => ['policies.manage', 'policies.view', 'policies.employee.view', 'policies.acknowledge'].includes(permission)))
+    || (item.href === '/company' && user?.permissions.some((permission) => ['policies.manage', 'policies.view', 'policies.employee.view', 'policies.acknowledge', 'documents.view', 'documents.self', 'documents.upload', 'platform.documents.view', 'engagement.view', 'engagement.manage'].includes(permission)))
     || (item.href === '/lifecycle' && user?.permissions.some((permission) => ['lifecycle.view', 'lifecycle.self', 'lifecycle.approve.manager', 'lifecycle.approve.hr', 'lifecycle.offboarding.initiate', 'lifecycle.manage', 'lifecycle.tasks.manage', 'lifecycle.templates.manage'].includes(permission)))
-    || (item.href === '/reports' && user?.role === 'platform_admin' && user.permissions.includes('platform.tenants.view'));
+    || (item.href === '/reports' && user?.role === 'platform_admin' && user.permissions.includes('platform.tenants.view'))
+    || (item.href === '/company' && user?.role === 'org_admin');
+  const visibleSettingsNavigation = settingsNav.filter((item) => (!item.module || entitled(item.module)) && hasNavigationPermission(item) && canOpenApplicationRoute(item.href, user?.role, user?.permissions ?? []));
   const roleNavigation = user?.role === 'employee'
     ? employeePrimaryNav.filter((item) => hasNavigationPermission(item) && (item.href !== '/lifecycle' || (lifecycleEnabled && user.permissions.includes('lifecycle.self'))) && (item.href !== '/engagement' || engagementEnabled) && (!item.module || entitled(item.module)))
       : [...mainNav.filter((item) => (item.href !== '/lifecycle' || lifecycleEnabled) && (item.href !== '/engagement' || engagementEnabled) && hasNavigationPermission(item) && (!item.module || item.href === '/policies' || entitled(item.module))),
       ...(user && ['org_admin', 'hr_manager'].includes(user.role ?? '') && user.permissions.includes('subscriptions.view')
         ? [{ href: '/subscription', label: 'Subscription', icon: IconSettings } as NavItem]
         : []),
-      ...(entitled('documents') && (user?.role === 'org_admin' || user?.permissions.includes('documents.view') || user?.permissions.includes('documents.self'))
-        ? [{ href: '/documents', label: 'Documents', icon: IconEmployees } as NavItem]
-        : [])];
+      ];
+  const modulePreferences = modulePreferenceState?.scope === preferenceScope ? modulePreferenceState.value : null;
+  // User role, permissions, and subscription modules are already resolved by
+  // AppShell. Tenant preferences only hide optional links, so they must not
+  // block the first role-correct navigation render.
+  const navigationLoading = loading;
   const preferenceAllowed = (item: NavItem) => {
     if (!modulePreferences) return true;
     const routePreference: Record<string, string[]> = { '/employees': ['employees'], '/projects': ['projects'], '/reports': ['reports'], '/recruitment': ['leads', 'pipeline'], '/engagement': ['activities'], '/payroll': ['accounting'] };
     return (routePreference[item.href] ?? []).every((key) => modulePreferences[key] !== false);
   };
-  const navigation = roleNavigation.filter(preferenceAllowed);
+  const navigation = navigationLoading ? [] : roleNavigation.filter(preferenceAllowed);
 
   return (
     <>
@@ -181,10 +185,10 @@ export function Sidebar({
           </button>
         </div>
 
-        <nav className={`sidebar-scroll flex min-h-0 flex-1 flex-col overflow-x-hidden overflow-y-auto overscroll-contain py-2 ${collapsed ? 'px-3 md:px-2' : 'px-3'}`}>
+        <nav aria-label={navigationLoading ? 'Loading your permitted modules' : 'Primary navigation'} aria-busy={navigationLoading} className={`sidebar-scroll flex min-h-0 flex-1 flex-col overflow-x-hidden overflow-y-auto overscroll-contain py-2 ${collapsed ? 'px-3 md:px-2' : 'px-3'}`}>
           <ul className="space-y-1">
-            {navigation.map((item) => {
-              const active = isActive(item.href);
+            {navigationLoading ? Array.from({ length: 7 }, (_, index) => <li key={`navigation-skeleton-${index}`} aria-hidden="true" className={`flex h-10 items-center rounded-lg ${collapsed ? 'px-3' : 'gap-3 px-3'}`}><span className="h-5 w-5 shrink-0 animate-pulse motion-reduce:animate-none rounded bg-white/10" />{!collapsed && <span className="h-3 w-24 animate-pulse motion-reduce:animate-none rounded bg-white/10" />}</li>) : navigation.map((item) => {
+              const active = isActive(item.href, navigation);
               const Icon = item.icon;
               return (
                 <li key={item.href}>
@@ -211,13 +215,13 @@ export function Sidebar({
             })}
           </ul>
 
-          <div className={`${collapsed ? 'mt-3 md:mt-3' : 'mt-6'} border-t border-white/10 pt-4`}>
+          {!navigationLoading && <div className={`${collapsed ? 'mt-3 md:mt-3' : 'mt-6'} border-t border-white/10 pt-4`}>
             <p className={`px-3 pb-2 text-[11px] font-semibold uppercase tracking-wider text-slate-500 ${collapsed ? 'md:hidden' : ''}`}>
               {t('company')}
             </p>
             <ul className="space-y-1">
-              {settingsNav.filter((item) => !item.module || entitled(item.module)).map((item) => {
-                const active = isActive(item.href);
+              {visibleSettingsNavigation.map((item) => {
+                const active = isActive(item.href, visibleSettingsNavigation);
                 const Icon = item.icon;
                 return (
                   <li key={item.href}>
@@ -240,7 +244,7 @@ export function Sidebar({
                 );
               })}
             </ul>
-          </div>
+          </div>}
 
           <div className="mt-auto border-t border-white/10 pt-4">
             <div className={`flex items-center gap-3 rounded-lg py-2 ${collapsed ? 'px-3 md:justify-center md:px-0' : 'px-3'}`}>
@@ -260,7 +264,7 @@ export function Sidebar({
                   </span>
                   <div className={`min-w-0 flex-1 ${collapsed ? 'md:hidden' : ''}`}>
                         <p className="truncate text-sm font-medium text-white">{displayName ?? 'Not signed in'}</p>
-                        <p className="truncate text-xs text-slate-400">{user?.role ?? 'Guest'}</p>
+                        <p className="truncate text-xs text-slate-400">{loading ? ' ' : user?.role ?? 'Guest'}</p>
                   </div>
                   </>
                 );

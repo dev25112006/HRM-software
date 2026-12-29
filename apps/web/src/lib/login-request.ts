@@ -1,4 +1,5 @@
 export const LOGIN_PASSWORD_MAX_LENGTH = 1024;
+export const REMEMBER_ME_DEFAULT = false;
 
 export type LoginRequestPayload = {
   email: string;
@@ -16,7 +17,7 @@ export class LoginRequestValidationError extends Error {
 export function createLoginRequestPayload(
   email: string,
   password: string,
-  rememberMe = true,
+  rememberMe = REMEMBER_ME_DEFAULT,
 ): LoginRequestPayload {
   if (typeof password !== 'string') {
     throw new LoginRequestValidationError('Password must be provided as text.');

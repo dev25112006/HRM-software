@@ -1,5 +1,5 @@
 import { BadRequestException } from '@nestjs/common';
-import { PlanEntitlementService } from './plan-entitlement.service';
+import { billableEmployeeMembershipWhere, PlanEntitlementService } from './plan-entitlement.service';
 
 describe('PlanEntitlementService', () => {
   const configured = {
@@ -39,6 +39,22 @@ describe('PlanEntitlementService', () => {
         ] }),
       }),
     }));
+  });
+
+  it('uses one tenant-scoped seat-count predicate for active employees and pending employee memberships', () => {
+    expect(billableEmployeeMembershipWhere('org-a')).toEqual({
+      organizationId: 'org-a',
+      role: { key: 'employee' },
+      user: {
+        deletedAt: null,
+        platformRoleId: null,
+        OR: [
+          { employeeProfiles: { none: { organizationId: 'org-a' } } },
+          { employeeProfiles: { some: { organizationId: 'org-a', deletedAt: null, employmentStatus: { notIn: ['TERMINATED', 'RESIGNED', 'RETIRED', 'INACTIVE'] } } } },
+        ],
+      },
+    });
+    expect(billableEmployeeMembershipWhere('org-a')).not.toEqual(billableEmployeeMembershipWhere('org-b'));
   });
 
   it('enforces the registered-user seat limit from the subscription snapshot', async () => {

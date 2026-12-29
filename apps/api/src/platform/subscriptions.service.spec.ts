@@ -12,7 +12,9 @@ describe('SubscriptionsService scheduled downgrades', () => {
     events = [];
     const tx = {
       tenantSubscription: { findUnique: jest.fn(async () => current) },
+      organization: { findUnique: jest.fn(async () => ({ settings: { billing: { employeeCountAtPurchase: 8, billableEmployeesAtPurchase: 10 } } })) },
       organizationMembership: { count: jest.fn().mockResolvedValue(10) },
+      employeeProfile: { count: jest.fn().mockResolvedValue(10) },
       commerceOrder: { create: jest.fn() },
       commercePayment: { create: jest.fn() },
       subscriptionPlan: { findFirst: jest.fn(async () => ({ id: 'starter-id', key: 'starter', name: 'Starter', tierRank: 0, entitlements: { maxUsers: 20 }, prices: [{ id: 'starter-price', amountMinor: 12000 }] })) },
@@ -63,5 +65,51 @@ describe('SubscriptionsService scheduled downgrades', () => {
     expect(result.subscription).toBeNull();
     expect(result.usage).toMatchObject({ billableUsers: 7, userLimit: null, availableSeats: null, flatMonthlyFeeMinor: null, monthlyTotalMinor: null });
     expect(result.daysRemaining).toBeNull();
+  });
+
+  it('reports actual employee quantity against the signup estimate and requires confirmation for increases', async () => {
+    prisma.organizationMembership.count.mockImplementation(async ({ where }: any) => where.role?.key === 'employee' ? 14 : 16);
+    prisma.employeeProfile.count.mockResolvedValue(14);
+    const result = await service.findCurrent('org-1');
+    expect(result.quantityReconciliation).toEqual({
+      estimatedEmployeesAtSignup: 8,
+      actualEmployees: 14,
+      minimumBillableEmployees: 10,
+      purchasedBillableEmployees: 10,
+      currentBillableEmployees: 14,
+      additionalEmployeesRequiringConfirmation: 4,
+      removalEffectiveAt: endsAt,
+      changeRequiresAdministratorConfirmation: true,
+      chargeOnReconciliation: false,
+    });
+  });
+
+  it('uses the ten employee floor and does not invent purchase history when billing data is absent', async () => {
+    prisma.tenantSubscription.findUnique.mockResolvedValue(null);
+    prisma.organization.findUnique.mockResolvedValue({ settings: {} });
+    prisma.organizationMembership.count.mockResolvedValue(3);
+    prisma.employeeProfile.count.mockResolvedValue(3);
+    const result = await service.findCurrent('org-1');
+    expect(result.quantityReconciliation).toMatchObject({ estimatedEmployeesAtSignup: null, actualEmployees: 3, currentBillableEmployees: 10, purchasedBillableEmployees: null, changeRequiresAdministratorConfirmation: false });
+  });
+
+  it('calculates subscription totals from active employees with the ten employee floor, not registered users', async () => {
+    prisma.organizationMembership.count.mockResolvedValue(4);
+    prisma.employeeProfile.count.mockResolvedValue(3);
+    current.price.amountMinor = 599900;
+    current.entitlements = { maxUsers: 100, maxEmployees: 100, perUserMonthlyFeeMinor: 5900 };
+    current.plan.entitlements = current.entitlements;
+    const result = await service.findCurrent('org-1');
+    expect(result.usage).toMatchObject({ billableUsers: 4, employeeCount: 3, monthlyTotalMinor: 658900, billingTotalMinor: 658900 });
+    expect(result.quantityReconciliation).toMatchObject({ actualEmployees: 3, minimumBillableEmployees: 10, currentBillableEmployees: 10 });
+  });
+
+  it('uses saved tenant pricing rules for minimums, inclusions, discounts, credits and tax', async () => {
+    prisma.employeeProfile.count.mockResolvedValue(3);
+    current.price.amountMinor = 1000;
+    current.entitlements = { minimumBillableEmployees: 5, includedEmployees: 2, perUserMonthlyFeeMinor: 100, discountBasisPoints: 1000, creditMinor: 20, taxRateBasisPoints: 1000, taxMode: 'EXCLUSIVE' };
+    const result = await service.findCurrent('org-1');
+    expect(result.usage).toMatchObject({ monthlyTotalMinor: 1265, billingTotalMinor: 1265 });
+    expect(result.quantityReconciliation).toMatchObject({ minimumBillableEmployees: 5, currentBillableEmployees: 5 });
   });
 });

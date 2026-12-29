@@ -128,3 +128,7 @@ test-results/
 
 # Supabase staging CA certificate
 /apps/api/certs/
+
+# Local-only live QA artifacts
+/.qa-live/
+/.qa-live-*.png

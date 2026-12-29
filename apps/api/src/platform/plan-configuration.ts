@@ -8,6 +8,7 @@ export const ENTERPRISE_YEARLY_PRICE_MINOR = 9_898_900;
 const SUPPORTED_ENTITLEMENT_KEYS = new Set([
   'maxUsers', 'maxEmployees', 'employeeLimit', 'maxDepartments', 'maxStorageMb', 'maxDocumentsPerEmployee',
   'perUserMonthlyFeeMinor', 'modules', 'attendanceLocationRequired', 'attendanceImageCapture',
+  'minimumBillableEmployees', 'includedEmployees', 'discountBasisPoints', 'creditMinor', 'taxRateBasisPoints', 'taxMode',
   'advancedLeaveManagement', 'advancedDocuments', 'detailedPayslips', 'aiChatbot',
   'assetManagement', 'employeeHelpdesk', 'trainingDevelopment', 'advancedAnalytics',
 ]);
@@ -58,6 +59,19 @@ export function validatePlanEntitlements(value: unknown): Prisma.InputJsonValue 
     if (limit !== undefined && limit !== null && (typeof limit !== 'number' || !Number.isSafeInteger(limit) || limit < 0)) {
       throw new BadRequestException(`INVALID_PLAN_ENTITLEMENT:${key}:expected_non_negative_safe_integer`);
     }
+  }
+  for (const key of ['minimumBillableEmployees', 'includedEmployees', 'creditMinor', 'taxRateBasisPoints']) {
+    const amount = entitlements[key];
+    if (amount !== undefined && amount !== null && (typeof amount !== 'number' || !Number.isSafeInteger(amount) || amount < 0 || (key === 'taxRateBasisPoints' && amount > 1_000_000))) {
+      throw new BadRequestException(`INVALID_PLAN_ENTITLEMENT:${key}:expected_non_negative_safe_integer`);
+    }
+  }
+  if (entitlements.discountBasisPoints !== undefined && entitlements.discountBasisPoints !== null &&
+    (typeof entitlements.discountBasisPoints !== 'number' || !Number.isSafeInteger(entitlements.discountBasisPoints) || entitlements.discountBasisPoints < 0 || entitlements.discountBasisPoints > 10_000)) {
+    throw new BadRequestException('INVALID_PLAN_ENTITLEMENT:discountBasisPoints:expected_integer_between_0_and_10000');
+  }
+  if (entitlements.taxMode !== undefined && entitlements.taxMode !== 'INCLUSIVE' && entitlements.taxMode !== 'EXCLUSIVE') {
+    throw new BadRequestException('INVALID_PLAN_ENTITLEMENT:taxMode:expected_INCLUSIVE_or_EXCLUSIVE');
   }
   if (entitlements.modules !== undefined) {
     if (!Array.isArray(entitlements.modules) || !entitlements.modules.every((item) => typeof item === 'string' && item.trim().length > 0)) {

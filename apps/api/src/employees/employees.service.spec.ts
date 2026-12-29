@@ -1,11 +1,12 @@
 import { Test, TestingModule } from '@nestjs/testing';
-import { BadRequestException, ConflictException } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException } from '@nestjs/common';
 import { Logger } from '@nestjs/common';
 import { EmployeesService } from './employees.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { PlanEntitlementService } from '../services/plan-entitlement.service';
 import { CommerceService } from '../commerce/commerce.service';
 import { EmailService } from '../email/email.service';
+import { verifyPassword } from '../auth/crypto';
 
 describe('EmployeesService', () => {
   let service: EmployeesService;
@@ -74,14 +75,19 @@ describe('EmployeesService', () => {
         findFirst: jest.fn(),
         create: jest.fn(),
         update: jest.fn(),
+        updateMany: jest.fn(),
+        delete: jest.fn().mockResolvedValue({}),
       },
       employeeProfile: {
         findFirst: jest.fn(),
         findMany: jest.fn().mockResolvedValue([]),
         create: jest.fn(),
         update: jest.fn(),
+        updateMany: jest.fn(),
         count: jest.fn(),
+        delete: jest.fn().mockResolvedValue({}),
       },
+      employeeSalaryAssignment: { findMany: jest.fn().mockResolvedValue([]) },
       employeeProfileDetails: {
         create: jest.fn().mockImplementation(({ data }: any) => Promise.resolve({ id: 'details-1', ...data })),
         findUnique: jest.fn().mockResolvedValue(null),
@@ -90,11 +96,12 @@ describe('EmployeesService', () => {
       employeeProfileOption: { create: jest.fn(), findMany: jest.fn() },
       role: { findFirst: jest.fn().mockResolvedValue({ id: 'role-employee' }) },
       organizationInvitation: { create: jest.fn().mockResolvedValue({ id: 'invite-1', expiresAt: new Date('2024-02-01T00:00:00Z') }) },
-      organizationMembership: { count: jest.fn().mockResolvedValue(1), create: jest.fn().mockResolvedValue({}), findUnique: jest.fn().mockResolvedValue(null) },
+      organizationMembership: { count: jest.fn().mockResolvedValue(1), create: jest.fn().mockResolvedValue({}), findUnique: jest.fn().mockResolvedValue(null), findMany: jest.fn().mockResolvedValue([]), deleteMany: jest.fn().mockResolvedValue({ count: 1 }) },
+      payrollRecord: { count: jest.fn().mockResolvedValue(0) },
       organization: { findUnique: jest.fn().mockResolvedValue({ name: 'Acme Workspace' }), findFirst: jest.fn().mockResolvedValue({ settings: {} }) },
       employmentRecord: { create: jest.fn(), findFirst: jest.fn(), update: jest.fn() },
-      branch: { findFirst: jest.fn() },
-      department: { findFirst: jest.fn() },
+      branch: { findFirst: jest.fn(), findMany: jest.fn().mockResolvedValue([]), update: jest.fn() },
+      department: { findFirst: jest.fn(), findMany: jest.fn().mockResolvedValue([]), count: jest.fn().mockResolvedValue(0) },
       designation: { findFirst: jest.fn() },
       auditLog: { create: jest.fn().mockResolvedValue({}) },
     };
@@ -115,6 +122,7 @@ describe('EmployeesService', () => {
     prisma.employmentRecord.findFirst.mockResolvedValue(null);
     prisma.employmentRecord.update.mockResolvedValue({});
     prisma.employeeProfile.update.mockResolvedValue({ id: 'emp-1', employeeId: 'EMP-0001' });
+    prisma.branch.update.mockImplementation(({ data }: any) => Promise.resolve({ id: 'branch-1', name: data.name ?? 'Head Office', ...data }));
 
     const module: TestingModule = await Test.createTestingModule({
       providers: [
@@ -131,7 +139,108 @@ describe('EmployeesService', () => {
     diagnosticError = jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
   });
 
+  it('updates location address and contact fields only after tenant-scoped lookup', async () => {
+    prisma.branch.findFirst.mockResolvedValueOnce({ id: 'branch-1' }).mockResolvedValueOnce(null);
+    await expect(service.updateBranch(user, 'branch-1', { address: '  10 Market Road ', city: ' Pune ', country: 'India', email: ' LOCATION@EXAMPLE.TEST ' } as any)).resolves.toMatchObject({ id: 'branch-1', address: '10 Market Road', city: 'Pune', country: 'India', email: 'location@example.test' });
+    expect(prisma.branch.findFirst).toHaveBeenNthCalledWith(1, { where: { id: 'branch-1', organizationId: 'org-1', deletedAt: null }, select: { id: true, latitude: true, longitude: true, allowedRadiusMeters: true } });
+    expect(prisma.branch.update).toHaveBeenCalledWith(expect.objectContaining({ where: { id: 'branch-1' }, data: expect.objectContaining({ address: '10 Market Road', email: 'location@example.test' }) }));
+    expect(prisma.auditLog.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ action: 'employee.branch.update', organizationId: 'org-1' }) }));
+  });
+
+  it('rejects a location update before changing an ID outside the organization', async () => {
+    prisma.branch.findFirst.mockResolvedValueOnce(null);
+    await expect(service.updateBranch(user, 'branch-foreign', { name: 'Other office' } as any)).rejects.toThrow('Location not found in this organization');
+    expect(prisma.branch.update).not.toHaveBeenCalled();
+  });
+
+  it('rejects incomplete geofence configuration for a branch', async () => {
+    prisma.branch.findFirst.mockResolvedValueOnce({ id: 'branch-1', latitude: null, longitude: null, allowedRadiusMeters: null });
+    await expect(service.updateBranch(user, 'branch-1', { latitude: 12.9716 } as any)).rejects.toThrow('requires latitude, longitude, and an allowed radius together');
+    expect(prisma.branch.update).not.toHaveBeenCalled();
+  });
+
+  it('lists detailed location records only for the authenticated organization management route', async () => {
+    await expect(service.listBranchDetails(user)).resolves.toEqual([]);
+    expect(prisma.branch.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: { organizationId: 'org-1', deletedAt: null }, select: expect.objectContaining({ address: true, email: true, latitude: true, longitude: true, allowedRadiusMeters: true }) }));
+  });
+
+  it('builds a tenant-scoped, read-only data-quality report without returning contact details', async () => {
+    prisma.employeeProfile.findMany.mockResolvedValueOnce([{
+      id: 'profile-1', employeeId: 'EMP-0001', hireDate: new Date('2024-01-01T00:00:00.000Z'), employmentStatus: 'ACTIVE', deletedAt: null,
+      departmentId: 'department-1', department: { id: 'department-1', organizationId: 'org-1' }, managerId: null, profileDetails: { exitDate: null },
+      user: { email: 'employee@example.test', phone: '+91 99999 88888' },
+    }]);
+    prisma.employeeSalaryAssignment.findMany.mockResolvedValueOnce([]);
+
+    const report = await service.getDataQualityReport(user);
+
+    expect(prisma.employeeProfile.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: { organizationId: 'org-1' } }));
+    expect(prisma.employeeSalaryAssignment.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: { organizationId: 'org-1' } }));
+    expect(report).toMatchObject({ dryRun: true, tenantId: 'org-1', employeeCount: 1, issueCount: 0, issues: [] });
+    expect(JSON.stringify(report)).not.toContain('employee@example.test');
+    expect(JSON.stringify(report)).not.toContain('+91 99999 88888');
+    expect(prisma.employeeProfile.create).not.toHaveBeenCalled();
+    expect(prisma.employeeProfile.update).not.toHaveBeenCalled();
+  });
+
   afterEach(() => jest.restoreAllMocks());
+
+  describe('permanent employee deletion', () => {
+    const eligibleEmployee = { id: 'delete-employee', userId: 'delete-user', user: { avatarUrl: null }, documents: [{ versions: [{ storageKey: 'private-file.enc' }] }] };
+
+    beforeEach(() => {
+      prisma.employeeProfile.findFirst.mockResolvedValue(eligibleEmployee);
+      prisma.organizationMembership.findUnique.mockResolvedValue({ isActive: true, role: { key: 'employee' } });
+      prisma.employeeProfile.count.mockResolvedValue(0);
+      prisma.organizationMembership.count.mockResolvedValue(0);
+      prisma.payrollRecord.count.mockResolvedValue(0);
+    });
+
+    it('deletes eligible tenant profile and login in the same transaction', async () => {
+      await expect(service.deletePermanently({ ...user, role: 'org_admin' }, eligibleEmployee.id)).resolves.toEqual({ deleted: true, fileCleanupPending: 1 });
+      expect(prisma.employeeProfile.findFirst).toHaveBeenCalledWith(expect.objectContaining({ where: { id: eligibleEmployee.id, organizationId: 'org-1' } }));
+      expect(prisma.employeeProfile.delete).toHaveBeenCalledWith({ where: { id: eligibleEmployee.id } });
+      expect(prisma.organizationMembership.deleteMany).toHaveBeenCalledWith({ where: { userId: 'delete-user', organizationId: 'org-1' } });
+      expect(prisma.user.delete).toHaveBeenCalledWith({ where: { id: 'delete-user' } });
+      expect(prisma.auditLog.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ action: 'employee.permanently_delete', entityId: eligibleEmployee.id, newValues: { deleted: true } }) }));
+    });
+
+    it('rejects a caller without employees.delete', async () => {
+      await expect(service.deletePermanently({ ...user, role: 'hr_manager' }, eligibleEmployee.id)).rejects.toThrow('employees.delete');
+      expect(prisma.employeeProfile.delete).not.toHaveBeenCalled();
+    });
+
+    it('rejects an id outside this organization', async () => {
+      prisma.employeeProfile.findFirst.mockResolvedValueOnce(null);
+      await expect(service.deletePermanently({ ...user, role: 'org_admin' }, 'foreign-employee')).rejects.toThrow('not found in this organization');
+      expect(prisma.employeeProfile.delete).not.toHaveBeenCalled();
+    });
+
+    it('prevents self-deletion', async () => {
+      prisma.employeeProfile.findFirst.mockResolvedValueOnce({ ...eligibleEmployee, userId: user.sub });
+      await expect(service.deletePermanently({ ...user, role: 'org_admin' }, eligibleEmployee.id)).rejects.toThrow('cannot permanently delete your own');
+    });
+
+    it('blocks deletion when payroll retention applies', async () => {
+      prisma.payrollRecord.count.mockResolvedValueOnce(2);
+      await expect(service.deletePermanently({ ...user, role: 'org_admin' }, eligibleEmployee.id)).rejects.toThrow('financial and statutory retention');
+      expect(prisma.employeeProfile.delete).not.toHaveBeenCalled();
+    });
+
+    it('protects the last active organization administrator', async () => {
+      prisma.organizationMembership.findUnique.mockResolvedValueOnce({ isActive: true, role: { key: 'org_admin' } });
+      prisma.organizationMembership.count.mockResolvedValueOnce(0);
+      await expect(service.deletePermanently({ ...user, role: 'org_admin' }, eligibleEmployee.id)).rejects.toThrow('last active organization administrator');
+      expect(prisma.employeeProfile.delete).not.toHaveBeenCalled();
+    });
+
+    it('does not continue account deletion when profile deletion fails in the transaction', async () => {
+      prisma.employeeProfile.delete.mockRejectedValueOnce(new Error('database failure'));
+      await expect(service.deletePermanently({ ...user, role: 'org_admin' }, eligibleEmployee.id)).rejects.toThrow('database failure');
+      expect(prisma.user.delete).not.toHaveBeenCalled();
+      expect(prisma.auditLog.create).not.toHaveBeenCalled();
+    });
+  });
 
   it('creates an employee and initial employment record', async () => {
     const result = await service.create(user, createDto, '123e4567-e89b-42d3-a456-426614174000');
@@ -202,6 +311,40 @@ describe('EmployeesService', () => {
     const activationUrl = email.enqueue.mock.calls[0]![1].data.activationUrl as string;
     const rawActivationToken = new URL(activationUrl).hash.slice('#token='.length);
     expect(JSON.stringify(diagnosticLog.mock.calls)).not.toContain(decodeURIComponent(rawActivationToken));
+  });
+
+  it('requires a department when the organization has active departments', async () => {
+    prisma.department.count.mockResolvedValue(1);
+    await expect(service.create(user, { ...createDto, departmentId: undefined })).rejects.toThrow(
+      'Select a department before creating or saving this employee',
+    );
+    expect(prisma.employeeProfile.create).not.toHaveBeenCalled();
+  });
+
+  it('returns only active tenant departments to Admin and HR and denies the Employee department directory', async () => {
+    prisma.department.findMany.mockResolvedValue([{ id: 'active-dept', name: 'Operations' }]);
+    const rows = await service.listDepartments({ ...user, role: 'hr_manager', permissions: ['employees.view'] });
+    expect(rows).toEqual([{ id: 'active-dept', name: 'Operations' }]);
+    expect(prisma.department.findMany).toHaveBeenCalledWith({ where: { organizationId: 'org-1', deletedAt: null, isActive: true }, orderBy: { name: 'asc' }, select: { id: true, name: true } });
+    await expect(service.listDepartments({ ...user, role: 'employee', permissions: ['employees.view'] })).rejects.toBeInstanceOf(ForbiddenException);
+  });
+
+  it('allows an employee without a department when none are configured', async () => {
+    prisma.department.count.mockResolvedValue(0);
+    await expect(service.create(user, { ...createDto, departmentId: undefined })).resolves.toBeDefined();
+  });
+
+  it('lists unassigned employees within the authenticated organization', async () => {
+    prisma.employeeProfile.findMany.mockResolvedValueOnce([]);
+    prisma.employeeProfile.count.mockResolvedValueOnce(0);
+    prisma.$transaction.mockImplementationOnce((operations: Promise<unknown>[]) => Promise.all(operations));
+    await service.findAll(user, { unassignedDepartment: true } as any);
+    expect(prisma.employeeProfile.findMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({ organizationId: 'org-1', departmentId: null }),
+    }));
+    expect(prisma.employeeProfile.count).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({ organizationId: 'org-1', departmentId: null }),
+    }));
   });
 
   it('logs the failing phase and completed timings, then rethrows the original error for transaction rollback', async () => {
@@ -383,7 +526,7 @@ describe('EmployeesService', () => {
     const csv = `firstName,lastName,workEmail,hireDate,employmentType,departmentId\nAsha,Shah,asha@example.com,2026-01-01,FULL_TIME,${departmentId}\n`;
     const result = await service.importCsv(user, { buffer: Buffer.from(csv), size: Buffer.byteLength(csv), mimetype: 'text/csv', originalname: 'staff.csv' });
     expect(result.failed).toBe(1);
-    expect(prisma.department.findFirst).toHaveBeenCalledWith({ where: { id: departmentId, organizationId: 'org-1', deletedAt: null }, select: { id: true, name: true } });
+    expect(prisma.department.findFirst).toHaveBeenCalledWith({ where: { id: departmentId, organizationId: 'org-1', deletedAt: null }, select: { id: true, name: true, isActive: true } });
     expect(prisma.employeeProfile.create).not.toHaveBeenCalled();
   });
 
@@ -397,6 +540,22 @@ describe('EmployeesService', () => {
 
     await expect(service.create(user, createDto)).rejects.toThrow('db fail');
     expect(prisma.auditLog.create).not.toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ action: 'employee.create' }) }));
+  });
+
+  it('creates a secure active login account and skips invitation when the admin provisions a password', async () => {
+    const password = 'a-unique-secure-password-123';
+    await service.create(user, { ...createDto, initialPassword: password, confirmPassword: password });
+    const data = prisma.user.create.mock.calls[0][0].data;
+    expect(data).toMatchObject({ isActive: true, emailVerified: true, email: 'john@example.com' });
+    expect(data.passwordHash).not.toBe(password);
+    expect(verifyPassword(password, data.passwordHash)).toBe(true);
+    expect(prisma.organizationInvitation.create).not.toHaveBeenCalled();
+  });
+
+  it('rejects mismatched admin-provisioned passwords before writing records', async () => {
+    await expect(service.create(user, { ...createDto, initialPassword: 'a-secure-password-123', confirmPassword: 'a-different-password-456' })).rejects.toThrow('PASSWORDS_DO_NOT_MATCH');
+    expect(prisma.user.create).not.toHaveBeenCalled();
+    expect(prisma.employeeProfile.create).not.toHaveBeenCalled();
   });
 
   it('rejects a pending existing account rather than creating a duplicate login', async () => {
@@ -610,6 +769,24 @@ describe('EmployeesService', () => {
         }),
       }),
     );
+  });
+
+  it('allows assigning a tenant-owned department with a custom name and records the change', async () => {
+    prisma.employeeProfile.findFirst.mockResolvedValue(existingProfile);
+    prisma.department.findFirst.mockResolvedValue({ id: 'dept-custom', name: 'Platform Operations', isActive: true });
+
+    await service.update(user, 'emp-1', { departmentId: 'dept-custom' } as any);
+
+    expect(prisma.employeeProfile.update).toHaveBeenCalledWith(expect.objectContaining({ where: { id: 'emp-1' }, data: expect.objectContaining({ departmentId: 'dept-custom' }) }));
+    expect(prisma.employmentRecord.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ departmentId: 'dept-custom' }) }));
+  });
+
+  it('rejects assigning a new employee to an archived department', async () => {
+    prisma.employeeProfile.findFirst.mockResolvedValue(existingProfile);
+    prisma.department.findFirst.mockResolvedValue({ id: 'dept-archived', name: 'Old Department', isActive: false });
+
+    await expect(service.update(user, 'emp-1', { departmentId: 'dept-archived' } as any)).rejects.toThrow('Archived departments cannot receive new employee assignments');
+    expect(prisma.employeeProfile.update).not.toHaveBeenCalled();
   });
 
   it('does not record employment history for an unchanged update', async () => {
@@ -868,6 +1045,81 @@ describe('EmployeesService', () => {
     await service.updateStatus(user, 'emp-1', { status: 'ACTIVE' } as any);
 
     expect(prisma.employmentRecord.create).not.toHaveBeenCalled();
+  });
+
+  it('deactivates employment with a reason and writes an audit event without touching membership', async () => {
+    prisma.employeeProfile.findFirst.mockResolvedValue(existingProfile);
+    prisma.employeeProfile.update.mockResolvedValue({ ...existingProfile, employmentStatus: 'INACTIVE' });
+
+    await service.updateStatus(user, 'emp-1', { status: 'INACTIVE', reason: 'Role ended' } as any);
+
+    expect(prisma.employeeProfile.update).toHaveBeenCalledWith(expect.objectContaining({ data: { employmentStatus: 'INACTIVE' } }));
+    expect(prisma.employmentRecord.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ reason: 'Role ended' }) }));
+    expect(prisma.auditLog.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ action: 'employee.deactivate', organizationId: 'org-1' }) }));
+    expect(prisma.organizationMembership.update).toBeUndefined();
+  });
+
+  it('supports reactivation through the existing API transition and audits it', async () => {
+    prisma.employeeProfile.findFirst.mockResolvedValue({ ...existingProfile, employmentStatus: 'INACTIVE' });
+    prisma.employeeProfile.update.mockResolvedValue({ ...existingProfile, employmentStatus: 'ACTIVE' });
+
+    await service.updateStatus(user, 'emp-1', { status: 'ACTIVE' } as any);
+
+    expect(prisma.employeeProfile.update).toHaveBeenCalledWith(expect.objectContaining({ data: { employmentStatus: 'ACTIVE' } }));
+    expect(prisma.auditLog.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ action: 'employee.status.change', oldValues: { employmentStatus: 'INACTIVE' }, newValues: expect.objectContaining({ employmentStatus: 'ACTIVE' }) }) }));
+  });
+
+  it('archives an inactive employee softly and records the actor and reason', async () => {
+    prisma.employeeProfile.findFirst.mockResolvedValue({ ...existingProfile, employmentStatus: 'INACTIVE' });
+    prisma.employeeProfile.updateMany.mockResolvedValue({ count: 1 });
+
+    const result = await service.archive(user, 'emp-1', 'Retention cleanup');
+
+    expect(result).toMatchObject({ changed: true, archived: true });
+    expect(prisma.employeeProfile.updateMany).toHaveBeenCalledWith(expect.objectContaining({ where: { id: 'emp-1', organizationId: 'org-1', deletedAt: null }, data: { deletedAt: expect.any(Date) } }));
+    expect(prisma.auditLog.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ userId: 'user-1', action: 'employee.archive', newValues: expect.objectContaining({ reason: 'Retention cleanup' }) }) }));
+  });
+
+  it('blocks archive while organization sign-in is active', async () => {
+    prisma.employeeProfile.findFirst.mockResolvedValue({ ...existingProfile, employmentStatus: 'INACTIVE' });
+    prisma.organizationMembership.findMany.mockResolvedValue([{ id: 'membership-1' }]);
+
+    await expect(service.archive(user, 'emp-1', 'Retention cleanup')).rejects.toThrow('Disable this employee');
+    expect(prisma.employeeProfile.updateMany).not.toHaveBeenCalled();
+  });
+
+  it('returns an idempotent result for repeated archive requests', async () => {
+    const archivedAt = new Date('2024-01-02T00:00:00Z');
+    prisma.employeeProfile.findFirst.mockResolvedValue({ ...existingProfile, employmentStatus: 'INACTIVE', deletedAt: archivedAt });
+
+    await expect(service.archive(user, 'emp-1', 'Retention cleanup')).resolves.toMatchObject({ changed: false, archived: true, deletedAt: archivedAt });
+    expect(prisma.employeeProfile.updateMany).not.toHaveBeenCalled();
+    expect(prisma.auditLog.create).not.toHaveBeenCalled();
+  });
+
+  it('restores an archived employee without changing employment or sign-in state', async () => {
+    const archivedAt = new Date('2024-01-02T00:00:00Z');
+    prisma.employeeProfile.findFirst.mockResolvedValue({ ...existingProfile, employmentStatus: 'INACTIVE', deletedAt: archivedAt });
+    prisma.employeeProfile.updateMany.mockResolvedValue({ count: 1 });
+
+    await expect(service.restore(user, 'emp-1')).resolves.toMatchObject({ changed: true, archived: false, employmentStatus: 'INACTIVE' });
+
+    expect(prisma.employeeProfile.updateMany).toHaveBeenCalledWith({ where: { id: 'emp-1', organizationId: 'org-1', deletedAt: archivedAt }, data: { deletedAt: null } });
+    expect(prisma.auditLog.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ action: 'employee.restore', newValues: expect.objectContaining({ accountAccessReactivated: false }) }) }));
+  });
+
+  it('treats restoring a visible employee as an idempotent no-op', async () => {
+    prisma.employeeProfile.findFirst.mockResolvedValue(existingProfile);
+
+    await expect(service.restore(user, 'emp-1')).resolves.toMatchObject({ changed: false, archived: false, employmentStatus: 'ACTIVE' });
+    expect(prisma.employeeProfile.updateMany).not.toHaveBeenCalled();
+  });
+
+  it('scopes archive and restore lookups to the authenticated organization', async () => {
+    prisma.employeeProfile.findFirst.mockResolvedValue(null);
+
+    await expect(service.archive(user, 'foreign-employee', 'Retention cleanup')).rejects.toThrow('Employee not found');
+    expect(prisma.employeeProfile.findFirst).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({ id: 'foreign-employee', organizationId: 'org-1' }) }));
   });
 
   it('throws when employee is not found', async () => {

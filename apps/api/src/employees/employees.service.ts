@@ -16,7 +16,7 @@ import { UpdateEmployeeDto } from "./dto/update-employee.dto";
 import { UpdateStatusDto } from "./dto/update-status.dto";
 import { UpdateOwnProfileDto } from "./dto/update-own-profile.dto";
 import { QueryEmployeesDto } from "./dto/query-employees.dto";
-import { JwtPayload } from "../auth/crypto";
+import { JwtPayload, hashPassword } from "../auth/crypto";
 import { plainToInstance } from "class-transformer";
 import { validate } from "class-validator";
 import { parseEmployeeFile } from "./csv-import";
@@ -28,11 +28,13 @@ import {
   EmployeeProfileDetailsDto,
   CreateBranchDto,
   CreateDesignationDto,
+  UpdateBranchDto,
 } from "./dto/employee-profile-details.dto";
 import { CreateEmployeeProfileOptionDto } from "./dto/employee-profile-option.dto";
 import { CommerceService } from "../commerce/commerce.service";
 import { EmailService } from "../email/email.service";
-import { standardDepartmentLabel } from "./department-standards";
+import { buildEmployeeDataQualityReport } from "./employee-data-quality";
+import { employeeDateValidationIssue, normalizeEmployeeEmail } from "./employee-validation";
 
 type EmployeeProfileDetailsData = Omit<
   Prisma.EmployeeProfileDetailsUncheckedCreateInput,
@@ -467,6 +469,7 @@ export class EmployeesService {
         }
       }
       try {
+        await this.requireDepartmentWhenConfigured(this.prisma, orgId, dto.departmentId);
         await this.validateRelations(this.prisma, orgId, {
           branchId: dto.branchId,
           departmentId: dto.departmentId,
@@ -581,6 +584,21 @@ export class EmployeesService {
     );
   }
 
+  private async requireDepartmentWhenConfigured(
+    client: PrismaService | Prisma.TransactionClient,
+    organizationId: string,
+    departmentId?: string | null,
+  ): Promise<void> {
+    const configuredDepartments = await client.department.count({
+      where: { organizationId, deletedAt: null, isActive: true },
+    });
+    if (configuredDepartments > 0 && !departmentId) {
+      throw new BadRequestException(
+        "Select a department before creating or saving this employee. This organization has departments configured.",
+      );
+    }
+  }
+
   private async validateRelations(
     client: PrismaService | Prisma.TransactionClient,
     orgId: string,
@@ -610,28 +628,20 @@ export class EmployeesService {
           organizationId: orgId,
           deletedAt: null,
         },
-        select: { id: true, name: true },
+        select: { id: true, name: true, isActive: true },
       });
       if (!dept)
         throw new BadRequestException("Department not found in organization");
-      department = dept;
-      if (!standardDepartmentLabel(dept.name)) {
-        const current = currentEmployeeId
-          ? await client.employeeProfile.findFirst({
-              where: {
-                id: currentEmployeeId,
-                organizationId: orgId,
-                deletedAt: null,
-              },
-              select: { departmentId: true },
-            })
-          : null;
-        if (current?.departmentId !== data.departmentId) {
-          throw new BadRequestException(
-            "Choose one of the supported organization department options",
-          );
-        }
+      if (dept.isActive === false && currentEmployeeId) {
+        const current = await client.employeeProfile.findFirst({
+          where: { id: currentEmployeeId, organizationId: orgId, deletedAt: null },
+          select: { departmentId: true },
+        });
+        if (current?.departmentId !== data.departmentId) throw new BadRequestException('Archived departments cannot receive new employee assignments');
+      } else if (dept.isActive === false) {
+        throw new BadRequestException('Archived departments cannot receive new employee assignments');
       }
+      department = dept;
     }
     if (data.designationId) {
       const des = await client.designation.findFirst({
@@ -671,15 +681,20 @@ export class EmployeesService {
     tx: Prisma.TransactionClient,
     orgId: string,
     employeeId: string,
+    includeArchived = false,
   ) {
-    const employees = await tx.$queryRaw<{ id: string }[]>`
-      SELECT "id"
-      FROM "EmployeeProfile"
-      WHERE "id" = ${employeeId}
-        AND "organizationId" = ${orgId}
-        AND "deletedAt" IS NULL
-      FOR UPDATE
-    `;
+    const employees = includeArchived
+      ? await tx.$queryRaw<{ id: string }[]>`
+          SELECT "id" FROM "EmployeeProfile"
+          WHERE "id" = ${employeeId} AND "organizationId" = ${orgId}
+          FOR UPDATE
+        `
+      : await tx.$queryRaw<{ id: string }[]>`
+          SELECT "id" FROM "EmployeeProfile"
+          WHERE "id" = ${employeeId} AND "organizationId" = ${orgId}
+            AND "deletedAt" IS NULL
+          FOR UPDATE
+        `;
     if (employees.length === 0)
       throw new NotFoundException("Employee not found");
   }
@@ -711,19 +726,24 @@ export class EmployeesService {
 
   async findAll(user: JwtPayload, query: QueryEmployeesDto) {
     const orgId = this.getOrgId(user);
+    if (query.archived && !user.permissions?.includes("employees.deactivate")) {
+      throw new ForbiddenException("You do not have permission to view archived employee records");
+    }
     const page = query.page ?? 1;
     const pageSize = query.pageSize ?? 20;
     const skip = (page - 1) * pageSize;
 
     const where: Prisma.EmployeeProfileWhereInput = {
       organizationId: orgId,
-      deletedAt: null,
+      deletedAt: query.archived ? { not: null } : null,
       ...this.getScopeWhere(await this.getEmployeeAccessScope(user, orgId)),
     };
 
     if (query.status) where.employmentStatus = query.status;
     if (query.departmentId) where.departmentId = query.departmentId;
+    else if (query.unassignedDepartment) where.departmentId = null;
     if (query.branchId) where.branchId = query.branchId;
+    if (query.designationId) where.designationId = query.designationId;
 
     if (query.search) {
       const s = query.search.trim();
@@ -733,16 +753,45 @@ export class EmployeesService {
         { user: { lastName: { contains: s, mode: "insensitive" } } },
         { user: { email: { contains: s, mode: "insensitive" } } },
         { department: { name: { contains: s, mode: "insensitive" } } },
+        { designation: { name: { contains: s, mode: "insensitive" } } },
+        { branch: { name: { contains: s, mode: "insensitive" } } },
       ];
     }
+
+    const direction = query.sortDir ?? "asc";
+    const orderBy: Prisma.EmployeeProfileOrderByWithRelationInput[] = (() => {
+      switch (query.sortBy) {
+        case "name": return [{ user: { firstName: direction } }, { user: { lastName: direction } }, { id: "asc" }];
+        case "employeeId": return [{ employeeId: direction }, { id: "asc" }];
+        case "email": return [{ user: { email: direction } }, { id: "asc" }];
+        case "department": return [{ department: { name: direction } }, { id: "asc" }];
+        case "designation": return [{ designation: { name: direction } }, { id: "asc" }];
+        case "branch": return [{ branch: { name: direction } }, { id: "asc" }];
+        case "hireDate": return [{ hireDate: direction }, { id: "asc" }];
+        case "status": return [{ employmentStatus: direction }, { id: "asc" }];
+        default: return [{ createdAt: "desc" }, { id: "asc" }];
+      }
+    })();
 
     const [items, total] = await this.prisma.$transaction([
       this.prisma.employeeProfile.findMany({
         where,
         skip,
         take: pageSize,
-        orderBy: { createdAt: "desc" },
-        include: {
+        orderBy,
+        select: {
+          id: true,
+          employeeId: true,
+          userId: true,
+          branchId: true,
+          departmentId: true,
+          designationId: true,
+          hireDate: true,
+          employmentType: true,
+          employmentStatus: true,
+          managerId: true,
+          createdAt: true,
+          updatedAt: true,
           user: {
             select: {
               id: true,
@@ -1047,9 +1096,48 @@ export class EmployeesService {
     return { total, active, onLeave, newJoiners };
   }
 
+  async getDataQualityReport(user: JwtPayload) {
+    const organizationId = this.getOrgId(user);
+    return this.prisma.$transaction(async (tx) => {
+      const [profiles, assignments] = await Promise.all([
+        tx.employeeProfile.findMany({
+          where: { organizationId },
+          select: {
+            id: true,
+            employeeId: true,
+            hireDate: true,
+            employmentStatus: true,
+            deletedAt: true,
+            departmentId: true,
+            department: { select: { id: true, organizationId: true } },
+            managerId: true,
+            profileDetails: { select: { exitDate: true } },
+            user: { select: { email: true, phone: true } },
+          },
+        }),
+        tx.employeeSalaryAssignment.findMany({
+          where: { organizationId },
+          select: {
+            id: true,
+            organizationId: true,
+            employeeProfileId: true,
+            effectiveFrom: true,
+            effectiveTo: true,
+            salaryStructureId: true,
+            salaryStructure: { select: { id: true, organizationId: true } },
+          },
+        }),
+      ]);
+      return buildEmployeeDataQualityReport(organizationId, profiles, assignments);
+    });
+  }
+
   async create(user: JwtPayload, dto: CreateEmployeeDto, requestId?: string) {
+    if (Boolean(dto.initialPassword) !== Boolean(dto.confirmPassword) || (dto.initialPassword && dto.initialPassword !== dto.confirmPassword)) throw new BadRequestException('PASSWORDS_DO_NOT_MATCH');
     const orgId = this.getOrgId(user);
-    const email = dto.workEmail.trim().toLowerCase();
+    const email = normalizeEmployeeEmail(dto.workEmail);
+    const dateIssue = employeeDateValidationIssue({ hireDate: dto.hireDate, dateOfBirth: dto.dateOfBirth, exitDate: dto.profileDetails?.exitDate, contractStartDate: dto.profileDetails?.contractStartDate, contractEndDate: dto.profileDetails?.contractEndDate });
+    if (dateIssue) throw new BadRequestException({ code: dateIssue, message: 'Employee dates must be valid and chronologically consistent.' });
     const transactionInvocationStartedAt = performance.now();
     const diagnostics: EmployeeCreateDiagnostics = {
       currentPhase: "transaction_acquisition",
@@ -1290,13 +1378,15 @@ export class EmployeesService {
 
             const validatedRelations = await runPhase(
               "organization_relation_validation",
-              () =>
-                this.validateRelations(tx, orgId, {
+              async () => {
+                await this.requireDepartmentWhenConfigured(tx, orgId, dto.departmentId);
+                return this.validateRelations(tx, orgId, {
                   branchId: dto.branchId,
                   departmentId: dto.departmentId,
                   designationId: dto.designationId,
                   managerId: dto.managerId,
-                }),
+                });
+              },
             );
 
             const employeeId = await runPhase(
@@ -1367,8 +1457,9 @@ export class EmployeesService {
                             firstName: dto.firstName,
                             lastName: dto.lastName,
                             phone: dto.phone,
-                            isActive: false,
-                            emailVerified: false,
+                            isActive: Boolean(dto.initialPassword),
+                            emailVerified: Boolean(dto.initialPassword),
+                            passwordHash: dto.initialPassword ? hashPassword(dto.initialPassword) : null,
                           },
                           select: {
                             id: true,
@@ -1395,7 +1486,7 @@ export class EmployeesService {
                       }),
                     );
                   else recordProvisioningReuse("existing_membership_reuse");
-                  const activationToken = existingUser ? null : randomToken();
+                  const activationToken = existingUser || dto.initialPassword ? null : randomToken();
                   const createdInvitation = activationToken
                     ? await runProvisioningOperation(
                         "invitation_creation",
@@ -1697,9 +1788,24 @@ export class EmployeesService {
           deletedAt: null,
           ...(scope.userId ? { userId: scope.userId } : {}),
         },
-        include: { user: true },
+        include: { user: true, profileDetails: true },
       });
       if (!existing) throw new NotFoundException("Employee not found");
+
+      const dateIssue = employeeDateValidationIssue({
+        hireDate: dto.hireDate ?? existing.hireDate,
+        dateOfBirth: dto.dateOfBirth === undefined ? existing.dateOfBirth : dto.dateOfBirth,
+        exitDate: dto.profileDetails?.exitDate === undefined ? existing.profileDetails?.exitDate : dto.profileDetails.exitDate,
+        contractStartDate: dto.profileDetails?.contractStartDate === undefined ? existing.profileDetails?.contractStartDate : dto.profileDetails.contractStartDate,
+        contractEndDate: dto.profileDetails?.contractEndDate === undefined ? existing.profileDetails?.contractEndDate : dto.profileDetails.contractEndDate,
+      });
+      if (dateIssue) throw new BadRequestException({ code: dateIssue, message: 'Employee dates must be valid and chronologically consistent.' });
+
+      if (dto.departmentId !== undefined) {
+        await this.requireDepartmentWhenConfigured(tx, orgId, dto.departmentId);
+      } else if (!existing.departmentId) {
+        await this.requireDepartmentWhenConfigured(tx, orgId, existing.departmentId);
+      }
 
       await this.validateRelations(
         tx,
@@ -1714,8 +1820,9 @@ export class EmployeesService {
       );
 
       if (dto.workEmail !== undefined) {
+        const normalizedEmail = normalizeEmployeeEmail(dto.workEmail);
         const existingUser = await tx.user.findFirst({
-          where: { email: dto.workEmail, NOT: { id: existing.userId } },
+          where: { email: { equals: normalizedEmail, mode: 'insensitive' }, NOT: { id: existing.userId } },
         });
         if (existingUser) throw new BadRequestException("Email already in use");
       }
@@ -1758,7 +1865,7 @@ export class EmployeesService {
       if (dto.firstName !== undefined) userData.firstName = dto.firstName;
       if (dto.lastName !== undefined) userData.lastName = dto.lastName;
       if (dto.workEmail !== undefined)
-        userData.email = dto.workEmail.trim().toLowerCase();
+        userData.email = normalizeEmployeeEmail(dto.workEmail);
       if (dto.phone !== undefined) userData.phone = dto.phone;
 
       if (Object.keys(userData).length > 0) {
@@ -1920,6 +2027,9 @@ export class EmployeesService {
       if (!existing) throw new NotFoundException("Employee not found");
 
       const statusChanged = dto.status !== existing.employmentStatus;
+      if (statusChanged && dto.status === "INACTIVE" && (dto.reason?.trim().length ?? 0) < 3) {
+        throw new BadRequestException("A reason of at least 3 characters is required to deactivate an employee");
+      }
       let previousRecord: { id: string; effectiveFrom: Date } | null = null;
       let effectiveFrom: Date | undefined;
       if (statusChanged) {
@@ -1982,7 +2092,18 @@ export class EmployeesService {
             employmentType: existing.employmentType,
             employmentStatus: dto.status,
             changedById: user.sub,
-            reason: "Status change",
+            reason: dto.reason?.trim() || "Status change",
+          },
+        });
+        await tx.auditLog.create({
+          data: {
+            userId: user.sub,
+            organizationId: orgId,
+            action: dto.status === "INACTIVE" ? "employee.deactivate" : "employee.status.change",
+            entityType: "EmployeeProfile",
+            entityId: id,
+            oldValues: { employmentStatus: existing.employmentStatus } as Prisma.InputJsonValue,
+            newValues: { employmentStatus: dto.status, reason: dto.reason?.trim() || null } as Prisma.InputJsonValue,
           },
         });
       }
@@ -1991,10 +2112,184 @@ export class EmployeesService {
     });
   }
 
+  async archive(user: JwtPayload, id: string, reason: string) {
+    const organizationId = this.getOrgId(user);
+    const scope = await this.assertEmployeeInScope(user, organizationId, id);
+    const cleanReason = reason?.normalize("NFKC").trim();
+    if (!cleanReason || cleanReason.length < 3 || cleanReason.length > 500) {
+      throw new BadRequestException("An archive reason between 3 and 500 characters is required");
+    }
+    return this.prisma.$transaction(async (tx) => {
+      await this.lockEmployeeForHistoryChange(tx, organizationId, id, true);
+      const employee = await tx.employeeProfile.findFirst({
+        where: { id, organizationId, ...(scope.userId ? { userId: scope.userId } : {}) },
+        select: { id: true, userId: true, employeeId: true, employmentStatus: true, deletedAt: true },
+      });
+      if (!employee) throw new NotFoundException("Employee not found");
+      if (employee.deletedAt) return { changed: false, archived: true, deletedAt: employee.deletedAt };
+      if (!["INACTIVE", "TERMINATED", "RESIGNED", "RETIRED"].includes(employee.employmentStatus)) {
+        throw new ConflictException("Deactivate or end the employee's employment before archiving the record");
+      }
+      const memberships = await tx.organizationMembership.findMany({
+        where: { organizationId, userId: employee.userId, isActive: true },
+        select: { id: true },
+      });
+      if (memberships.length > 0) throw new ConflictException("Disable this employee's organization sign-in access before archiving the record");
+
+      const deletedAt = new Date();
+      const result = await tx.employeeProfile.updateMany({
+        where: { id, organizationId, deletedAt: null },
+        data: { deletedAt },
+      });
+      if (result.count !== 1) throw new ConflictException("Employee record changed concurrently. Refresh and retry.");
+      await tx.auditLog.create({
+        data: {
+          userId: user.sub,
+          organizationId,
+          action: "employee.archive",
+          entityType: "EmployeeProfile",
+          entityId: id,
+          oldValues: { employeeId: employee.employeeId, employmentStatus: employee.employmentStatus } as Prisma.InputJsonValue,
+          newValues: { deletedAt: deletedAt.toISOString(), reason: cleanReason } as Prisma.InputJsonValue,
+        },
+      });
+      return { changed: true, archived: true, deletedAt };
+    });
+  }
+
+  async restore(user: JwtPayload, id: string) {
+    const organizationId = this.getOrgId(user);
+    const scope = await this.assertEmployeeInScope(user, organizationId, id);
+    return this.prisma.$transaction(async (tx) => {
+      await this.lockEmployeeForHistoryChange(tx, organizationId, id, true);
+      const employee = await tx.employeeProfile.findFirst({
+        where: { id, organizationId, ...(scope.userId ? { userId: scope.userId } : {}) },
+        select: { id: true, userId: true, employeeId: true, employmentStatus: true, deletedAt: true },
+      });
+      if (!employee) throw new NotFoundException("Employee not found");
+      if (!employee.deletedAt) return { changed: false, archived: false, employmentStatus: employee.employmentStatus };
+      const result = await tx.employeeProfile.updateMany({
+        where: { id, organizationId, deletedAt: employee.deletedAt },
+        data: { deletedAt: null },
+      });
+      if (result.count !== 1) throw new ConflictException("Employee archive changed concurrently. Refresh and retry.");
+      await tx.auditLog.create({
+        data: {
+          userId: user.sub,
+          organizationId,
+          action: "employee.restore",
+          entityType: "EmployeeProfile",
+          entityId: id,
+          oldValues: { deletedAt: employee.deletedAt.toISOString() } as Prisma.InputJsonValue,
+          newValues: { employmentStatus: employee.employmentStatus, accountAccessReactivated: false } as Prisma.InputJsonValue,
+        },
+      });
+      return { changed: true, archived: false, employmentStatus: employee.employmentStatus };
+    });
+  }
+
+  async deletePermanently(user: JwtPayload, id: string): Promise<{ deleted: true; fileCleanupPending: number }> {
+    const organizationId = this.getOrgId(user);
+    if (user.role !== "org_admin" && !user.permissions?.includes("employees.delete")) {
+      throw new ForbiddenException("Permanent employee deletion requires employees.delete permission");
+    }
+
+    const storageKeys: string[] = [];
+    try {
+      await this.prisma.$transaction(async (tx) => {
+      // Serialize employee deletion with other organization lifecycle operations.
+      await tx.$queryRaw`SELECT "id" FROM "Organization" WHERE "id" = ${organizationId} FOR UPDATE`;
+      const employee = await tx.employeeProfile.findFirst({
+        where: { id, organizationId },
+        select: {
+          id: true,
+          userId: true,
+          user: { select: { avatarUrl: true } },
+          documents: { select: { versions: { select: { storageKey: true } } } },
+        },
+      });
+      if (!employee) throw new NotFoundException("Employee not found in this organization");
+      if (employee.userId === user.sub) throw new ConflictException("You cannot permanently delete your own employee account");
+
+      const userMembership = await tx.organizationMembership.findUnique({
+        where: { userId_organizationId: { userId: employee.userId, organizationId } },
+        select: { isActive: true, role: { select: { key: true } } },
+      });
+      if (userMembership?.isActive && userMembership.role?.key === "org_admin") {
+        const otherActiveAdmins = await tx.organizationMembership.count({
+          where: { organizationId, isActive: true, userId: { not: employee.userId }, role: { key: "org_admin" } },
+        });
+        if (otherActiveAdmins === 0) throw new ConflictException("The last active organization administrator cannot be deleted");
+      }
+
+      const payrollCount = await tx.payrollRecord.count({ where: { organizationId, employeeProfileId: id } });
+      if (payrollCount > 0) {
+        throw new ConflictException("This employee has payroll records subject to financial and statutory retention. Archive the employee instead; retained payroll data must remain linked to its profile.");
+      }
+
+      const [otherProfiles, otherMemberships] = await Promise.all([
+        tx.employeeProfile.count({ where: { userId: employee.userId, id: { not: id } } }),
+        tx.organizationMembership.count({ where: { userId: employee.userId, organizationId: { not: organizationId } } }),
+      ]);
+      if (otherProfiles || otherMemberships) {
+        throw new ConflictException("This login is shared with another employee profile or organization and cannot be deleted safely");
+      }
+
+      storageKeys.push(...employee.documents.flatMap((document) => document.versions.map((version) => version.storageKey)));
+      if (employee.user.avatarUrl?.startsWith("profile-photo:")) storageKeys.push(employee.user.avatarUrl.split(":").at(-1)!);
+
+      // Profile cascades remove its organization-scoped HR records. Restrict relations
+      // (including statutory data and records owned by other employees) abort atomically.
+      await tx.employeeProfile.delete({ where: { id } });
+      await tx.organizationMembership.deleteMany({ where: { userId: employee.userId, organizationId } });
+      await tx.user.delete({ where: { id: employee.userId } });
+      await tx.auditLog.create({
+        data: {
+          organizationId,
+          userId: user.sub,
+          action: "employee.permanently_delete",
+          entityType: "EmployeeProfile",
+          entityId: id,
+          newValues: { deleted: true },
+        },
+      });
+      }, { maxWait: 10_000, timeout: 30_000 });
+    } catch (error) {
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2003") {
+        throw new ConflictException("This employee has HRM records that cannot be safely removed. Archive the employee while retained or dependent records remain.");
+      }
+      throw error;
+    }
+
+    let fileCleanupPending = 0;
+    if (this.documentStorage) {
+      for (const storageKey of storageKeys) {
+        let lastError: unknown;
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+          try {
+            await this.documentStorage.remove(storageKey);
+            lastError = undefined;
+            break;
+          } catch (error) {
+            lastError = error;
+          }
+        }
+        if (lastError) {
+          fileCleanupPending += 1;
+          this.logger.error("Employee deletion file cleanup remains pending in stored file metadata", lastError instanceof Error ? lastError.stack : undefined);
+        }
+      }
+    } else {
+      fileCleanupPending = storageKeys.length;
+    }
+    return { deleted: true, fileCleanupPending };
+  }
+
   async listDepartments(user: JwtPayload) {
+    if (user.role === 'employee') throw new ForbiddenException('Employee accounts cannot access the department directory');
     const orgId = this.getOrgId(user);
     return this.prisma.department.findMany({
-      where: { organizationId: orgId, deletedAt: null },
+      where: { organizationId: orgId, deletedAt: null, isActive: true },
       orderBy: { name: "asc" },
       select: { id: true, name: true },
     });
@@ -2061,6 +2356,11 @@ export class EmployeesService {
     });
   }
 
+  async listBranchDetails(user: JwtPayload) {
+    const organizationId = this.getOrgId(user);
+    return this.prisma.branch.findMany({ where: { organizationId, deletedAt: null }, orderBy: { name: 'asc' }, select: { id: true, name: true, address: true, city: true, country: true, phone: true, email: true, isActive: true, latitude: true, longitude: true, allowedRadiusMeters: true } });
+  }
+
   async listDesignations(user: JwtPayload) {
     const orgId = this.getOrgId(user);
     return this.prisma.designation.findMany({
@@ -2073,6 +2373,9 @@ export class EmployeesService {
   async createBranch(user: JwtPayload, dto: CreateBranchDto) {
     const organizationId = this.getOrgId(user);
     const name = dto.name.normalize("NFKC").trim().replace(/\s+/g, " ");
+    const geofenceValues = [dto.latitude, dto.longitude, dto.allowedRadiusMeters];
+    if (geofenceValues.some((value) => value !== undefined && value !== null) && geofenceValues.some((value) => value === undefined || value === null))
+      throw new BadRequestException('Attendance geofence requires latitude, longitude, and an allowed radius together.');
     return this.prisma.$transaction(async (tx) => {
       await tx.$queryRaw`SELECT "id" FROM "Organization" WHERE "id" = ${organizationId} FOR UPDATE`;
       const existing = await tx.branch.findFirst({
@@ -2089,10 +2392,16 @@ export class EmployeesService {
         data: {
           organizationId,
           name,
+          address: dto.address?.trim() || null,
+          latitude: dto.latitude ?? null,
+          longitude: dto.longitude ?? null,
+          allowedRadiusMeters: dto.allowedRadiusMeters ?? null,
           city: dto.city?.trim() || null,
           country: dto.country?.trim() || null,
+          phone: dto.phone?.trim() || null,
+          email: dto.email?.trim().toLowerCase() || null,
         },
-        select: { id: true, name: true, city: true, country: true },
+        select: { id: true, name: true, address: true, city: true, country: true, phone: true, email: true, latitude: true, longitude: true, allowedRadiusMeters: true },
       });
       await tx.auditLog.create({
         data: {
@@ -2106,6 +2415,34 @@ export class EmployeesService {
       });
       return branch;
     });
+  }
+
+  async updateBranch(user: JwtPayload, id: string, dto: UpdateBranchDto) {
+    const organizationId = this.getOrgId(user);
+    const current = await this.prisma.branch.findFirst({ where: { id, organizationId, deletedAt: null }, select: { id: true, latitude: true, longitude: true, allowedRadiusMeters: true } });
+    if (!current) throw new NotFoundException('Location not found in this organization');
+    const geofenceValues = [dto.latitude === undefined ? current.latitude : dto.latitude, dto.longitude === undefined ? current.longitude : dto.longitude, dto.allowedRadiusMeters === undefined ? current.allowedRadiusMeters : dto.allowedRadiusMeters];
+    if (geofenceValues.some((value) => value !== null && value !== undefined) && geofenceValues.some((value) => value === null || value === undefined))
+      throw new BadRequestException('Attendance geofence requires latitude, longitude, and an allowed radius together.');
+    const name = dto.name?.normalize('NFKC').trim().replace(/\s+/g, ' ');
+    if (name) {
+      const duplicate = await this.prisma.branch.findFirst({ where: { organizationId, deletedAt: null, id: { not: id }, name: { equals: name, mode: 'insensitive' } }, select: { id: true } });
+      if (duplicate) throw new ConflictException('A location with this name already exists');
+    }
+    const updated = await this.prisma.branch.update({ where: { id }, data: {
+      name: name || undefined,
+      address: dto.address === undefined ? undefined : dto.address?.trim() || null,
+      latitude: dto.latitude,
+      longitude: dto.longitude,
+      allowedRadiusMeters: dto.allowedRadiusMeters,
+      city: dto.city === undefined ? undefined : dto.city?.trim() || null,
+      country: dto.country === undefined ? undefined : dto.country?.trim() || null,
+      phone: dto.phone === undefined ? undefined : dto.phone?.trim() || null,
+      email: dto.email === undefined ? undefined : dto.email?.trim().toLowerCase() || null,
+      isActive: dto.isActive,
+    }, select: { id: true, name: true, address: true, city: true, country: true, phone: true, email: true, isActive: true, latitude: true, longitude: true, allowedRadiusMeters: true } });
+    await this.prisma.auditLog.create({ data: { userId: user.sub, organizationId, action: 'employee.branch.update', entityType: 'Branch', entityId: id, newValues: { changedFields: Object.keys(dto).sort() } } });
+    return updated;
   }
 
   async createDesignation(user: JwtPayload, dto: CreateDesignationDto) {

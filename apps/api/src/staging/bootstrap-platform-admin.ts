@@ -53,7 +53,7 @@ export async function bootstrapPlatformAdmin(prisma: PrismaClient, env: NodeJS.P
     } });
     await tx.auditLog.create({ data: { userId: user.id, action: 'staging.platform_admin.bootstrap', entityType: 'User', entityId: user.id, newValues: { email, role: 'platform_admin', permissions: PLATFORM_ADMIN_PERMISSIONS.map(({ key }) => key) } } });
     await tx.platformSetting.create({ data: { key: PLATFORM_BOOTSTRAP_MARKER, value: { completed: true, userId: user.id, completedAt: new Date().toISOString() }, updatedBy: user.id } });
-  }, { isolationLevel: 'Serializable' });
+  }, { isolationLevel: 'Serializable', maxWait: 10000, timeout: 30000 });
 
   delete env.STAGING_ADMIN_PASSWORD;
   delete env.STAGING_ADMIN_BOOTSTRAP_SECRET;

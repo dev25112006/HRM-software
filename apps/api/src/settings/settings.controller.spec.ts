@@ -16,3 +16,28 @@ describe('personal profile photo route', () => {
     expect(service.uploadOwnProfilePhoto).toHaveBeenCalledWith('signed-in-user', 'org-a', file);
   });
 });
+
+describe('department archive route', () => {
+  it('is tenant scoped and requires employee update permission', async () => {
+    const handler = SettingsController.prototype.archiveDepartment;
+    expect(Reflect.getMetadata(PATH_METADATA, handler)).toBe('departments/:id/archive');
+    expect(Reflect.getMetadata(METHOD_METADATA, handler)).toBe(RequestMethod.PATCH);
+    expect(Reflect.getMetadata('permissions', handler)).toContain('employees.update');
+
+    const service = { deleteDepartment: jest.fn().mockResolvedValue({ id: 'dept-a', archived: true, changed: true }) };
+    const controller = new SettingsController(service as never);
+    await expect(controller.archiveDepartment({ user: { sub: 'admin-a', orgId: 'org-a' } } as never, 'dept-a')).resolves.toEqual({ id: 'dept-a', archived: true, changed: true });
+    expect(service.deleteDepartment).toHaveBeenCalledWith('org-a', 'admin-a', 'dept-a');
+  });
+
+  it('makes archive cleanup a tenant-scoped dry-run preview with HR/Admin update authorization', async () => {
+    const handler = SettingsController.prototype.previewDepartmentArchive;
+    expect(Reflect.getMetadata(PATH_METADATA, handler)).toBe('departments/:id/archive-preview');
+    expect(Reflect.getMetadata(METHOD_METADATA, handler)).toBe(RequestMethod.GET);
+    expect(Reflect.getMetadata('permissions', handler)).toContain('employees.update');
+    const service = { previewDepartmentArchive: jest.fn().mockResolvedValue({ dryRun: true, action: 'ARCHIVE_ONLY', deletesRecords: false }) };
+    const controller = new SettingsController(service as never);
+    await expect(controller.previewDepartmentArchive({ user: { sub: 'hr-a', orgId: 'org-a' } } as never, 'explicit-department-id')).resolves.toMatchObject({ dryRun: true, action: 'ARCHIVE_ONLY', deletesRecords: false });
+    expect(service.previewDepartmentArchive).toHaveBeenCalledWith('org-a', 'hr-a', 'explicit-department-id');
+  });
+});

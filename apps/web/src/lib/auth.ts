@@ -1,5 +1,6 @@
-import { API_BASE_URL, apiFetch, clearAuthSession, invalidateAuthRequests, runAuthMutation } from '@/lib/http';
-import { createLoginRequestPayload, LoginRequestValidationError } from '@/lib/login-request';
+import { API_BASE_URL, apiFetch, clearAuthSession, invalidateAuthRequests, runAuthMutation, setApiCacheScope } from '@/lib/http';
+import { createLoginRequestPayload, LoginRequestValidationError, REMEMBER_ME_DEFAULT } from '@/lib/login-request';
+import { readFreshSessionCache, SESSION_CACHE_TTL_MS } from './session-cache';
 
 export type OrganizationRef = { id: string; name: string; slug: string };
 export type AuthUser = {
@@ -56,20 +57,28 @@ export class AuthError extends Error {
 
 // Keep session discovery fast while moving between protected client routes.
 // The API still revalidates session, membership, and permissions on every call.
-const ME_CACHE_TTL_MS = 15_000;
 let cachedMe: { user: AuthUser; expiresAt: number } | null = null;
 let meRequest: Promise<AuthUser> | null = null;
 let meCacheGeneration = 0;
 
 function cacheAuthUser(user: AuthUser, generation = meCacheGeneration): AuthUser {
-  if (generation === meCacheGeneration) cachedMe = { user, expiresAt: Date.now() + ME_CACHE_TTL_MS };
+  if (generation === meCacheGeneration) {
+    cachedMe = { user, expiresAt: Date.now() + SESSION_CACHE_TTL_MS };
+    setApiCacheScope(`${user.id}:${user.organization?.id ?? 'platform'}:${user.role ?? 'none'}:${[...user.permissions].sort().join(',')}`);
+  }
   return user;
+}
+
+/** Returns the short-lived, generation-bound session result for warm route changes. */
+export function getCachedAuthUser(): AuthUser | null {
+  return readFreshSessionCache(cachedMe);
 }
 
 function clearMeCache() {
   meCacheGeneration += 1;
   cachedMe = null;
   meRequest = null;
+  setApiCacheScope(null);
   invalidateAuthRequests();
   return meCacheGeneration;
 }
@@ -110,7 +119,9 @@ function mapMe(body: unknown): AuthUser {
   };
 }
 
-export async function login(email: string, password: string, rememberMe = true): Promise<AuthUser> {
+export type MfaLoginChallenge = { mfaRequired: true; challengeToken: string };
+
+export async function login(email: string, password: string, rememberMe = REMEMBER_ME_DEFAULT): Promise<AuthUser | MfaLoginChallenge> {
   let payload: ReturnType<typeof createLoginRequestPayload>;
   try {
     payload = createLoginRequestPayload(email, password, rememberMe);
@@ -124,16 +135,9 @@ export async function login(email: string, password: string, rememberMe = true):
   const generation = clearMeCache();
   return runAuthMutation(async () => {
     if (generation !== meCacheGeneration) throw new AuthError('Sign-in was superseded by another authentication operation.');
-
-    // Keep the legacy pre-login cleanup, but make it part of the same ordered
-    // cookie mutation as login so its response cannot clear the new session.
-    try {
-      await fetch(`${API_BASE_URL}/auth/logout`, { method: 'POST', credentials: 'include' });
-    } catch {
-      // Session cleanup is best-effort; the login request still proceeds.
-    }
-    if (generation !== meCacheGeneration) throw new AuthError('Sign-in was superseded by another authentication operation.');
-
+    // Login itself revokes any prior cookie sessions after credentials and the
+    // new session have been validated. Avoid awaiting a separate logout request
+    // before credential submission; login already handles prior cookie sessions.
     const res = await fetch(`${API_BASE_URL}/auth/login`, {
       method: 'POST',
       credentials: 'include',
@@ -175,12 +179,30 @@ export async function login(email: string, password: string, rememberMe = true):
       }
       throw new AuthError('Unable to sign in. Please check your details and try again.', res.status);
     }
-    const body: MeResponse = (await res.json()) as MeResponse;
+    const body: unknown = await res.json();
     if (generation !== meCacheGeneration) throw new AuthError('Sign-in was superseded by another authentication operation.');
-    const user = mapMe(body);
-    cacheAuthUser(user, generation);
+    if (isRecord(body) && body.mfaRequired === true && typeof body.challengeToken === 'string') return { mfaRequired: true, challengeToken: body.challengeToken };
+    const user = mapMe(body as MeResponse);
+    // The login response intentionally omits subscription entitlements. Do not
+    // cache it as a complete identity; the post-login /auth/me call must load
+    // permissions and plan modules before the sidebar filters navigation.
     return user;
   });
+}
+
+export async function verifyMfaLogin(challengeToken: string, code: string): Promise<AuthUser> {
+  const res = await fetch(`${API_BASE_URL}/auth/mfa/challenge`, {
+    method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ challengeToken, code }),
+  });
+  if (!res.ok) {
+    let message = 'The verification code is invalid or expired.';
+    try { const body: unknown = await res.json(); if (isRecord(body) && typeof body.message === 'string') message = body.message; } catch { /* Keep a generic challenge error. */ }
+    throw new AuthError(message, res.status);
+  }
+  const user = mapMe(await res.json() as MeResponse);
+  clearMeCache();
+  return user;
 }
 
 export async function requestPasswordReset(email: string): Promise<void> {
@@ -250,7 +272,6 @@ export async function demoLogin(role: DemoRoleKey): Promise<AuthUser> {
     const body: MeResponse = (await res.json()) as MeResponse;
     if (generation !== meCacheGeneration) throw new AuthError('Sign-in was superseded by another authentication operation.');
     const user = mapMe(body);
-    cacheAuthUser(user, generation);
     return user;
   });
 }
@@ -261,7 +282,8 @@ export async function logout(): Promise<void> {
 }
 
 export async function fetchMe(): Promise<AuthUser> {
-  if (cachedMe && cachedMe.expiresAt > Date.now()) return cachedMe.user;
+  const freshUser = getCachedAuthUser();
+  if (freshUser) return freshUser;
   if (!meRequest) {
     const generation = meCacheGeneration;
     const pending = (async () => {

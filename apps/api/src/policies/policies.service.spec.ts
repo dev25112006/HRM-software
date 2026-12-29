@@ -1,3 +1,4 @@
+import { NotFoundException } from "@nestjs/common";
 import { Prisma } from "@prisma/client";
 import { JwtPayload } from "../auth/crypto";
 import { PrismaService } from "../prisma/prisma.service";
@@ -28,7 +29,7 @@ const policyInput: PolicyInputDto = {
 function setup() {
   const tx = {
     policy: { create: jest.fn(), update: jest.fn() },
-    policyCategory: { findFirst: jest.fn() },
+    policyCategory: { findFirst: jest.fn(), upsert: jest.fn().mockResolvedValue({}) },
     policyVersion: {
       create: jest.fn(),
       update: jest.fn(),
@@ -60,13 +61,14 @@ function setup() {
       }),
       count: jest.fn().mockResolvedValue(0),
     },
-    department: { count: jest.fn().mockResolvedValue(0) },
+    department: { count: jest.fn().mockResolvedValue(0), findMany: jest.fn() },
     designation: { count: jest.fn().mockResolvedValue(0) },
     role: { count: jest.fn().mockResolvedValue(0) },
     policyCustomField: { findMany: jest.fn().mockResolvedValue([]) },
     policyAcknowledgement: { findMany: jest.fn() },
-    policy: { findFirst: jest.fn() },
-    policyVersion: { findFirst: jest.fn(), findMany: jest.fn() },
+    policy: { findFirst: jest.fn(), count: jest.fn() },
+    policyVersion: { findFirst: jest.fn(), findMany: jest.fn(), count: jest.fn() },
+    policyCategory: { findMany: jest.fn(), upsert: jest.fn().mockResolvedValue({}) },
     $transaction: jest.fn(async (run: (client: typeof tx) => Promise<unknown>) => run(tx)),
   };
   const notifications = { createForRecipients: jest.fn().mockResolvedValue(undefined) };
@@ -107,6 +109,45 @@ describe("PoliciesService policy workflows", () => {
     expect(error).toHaveBeenCalledWith(expect.stringContaining('"event":"policy.reminder.failed"'));
     expect(error).toHaveBeenCalledWith(expect.stringContaining('P2021'));
     expect(error).not.toHaveBeenCalledWith(expect.stringContaining('missing table'));
+  });
+
+  it("hides archived policies from employee direct detail and history routes", async () => {
+    const { service, prisma } = setup();
+    prisma.organizationMembership.findFirst.mockResolvedValue({ roleId: "employee-role", role: { permissions: [{ permission: { key: "policies.employee.view" } }] } });
+    prisma.employeeProfile.findFirst.mockResolvedValue({ id: "employee-profile", departmentId: "department-1", designationId: null });
+    prisma.policy.findFirst.mockResolvedValue({ id: "policy-1", reference: "POL-1", currentVersion: 1, archivedAt: new Date() });
+
+    await expect(service.get({ ...actor, sub: "employee-user", role: "employee", permissions: ["policies.employee.view"] }, "policy-1", "version-1")).rejects.toBeInstanceOf(NotFoundException);
+    await expect(service.history({ ...actor, sub: "employee-user", role: "employee", permissions: ["policies.employee.view"] }, "policy-1")).rejects.toBeInstanceOf(NotFoundException);
+    expect(prisma.policyVersion.findFirst).not.toHaveBeenCalled();
+    expect(prisma.policyVersion.findMany).not.toHaveBeenCalled();
+  });
+
+  it("supports role-targeted policy visibility for active members without an employee profile", async () => {
+    const { service } = setup();
+    const audienceWhere = (service as unknown as { audienceWhere: (access: object) => unknown }).audienceWhere.bind(service);
+
+    expect(audienceWhere({ organizationId: "org-1", userId: "hr-user", employeeProfileId: null, departmentId: null, designationId: null, roleId: "hr-role", permissions: ["policies.view"] })).toEqual({
+      OR: [{ roles: { some: { roleId: "hr-role", organizationId: "org-1" } } }],
+    });
+    expect(audienceWhere({ organizationId: "org-1", userId: "unassigned-user", employeeProfileId: null, departmentId: null, designationId: null, roleId: null, permissions: ["policies.view"] })).toEqual({ id: "__none__" });
+  });
+
+  it("counts only current published policy versions as published policies", async () => {
+    const { service, prisma } = setup();
+    prisma.$transaction.mockResolvedValue([]);
+    prisma.policy.count.mockResolvedValueOnce(4).mockResolvedValueOnce(1);
+    prisma.policyVersion.count.mockResolvedValue(2);
+    prisma.policyVersion.findMany.mockResolvedValue([{
+      id: "old-published-version", policyId: "policy-1", version: 1, status: "PUBLISHED", categoryId: "category-1",
+      policy: { id: "policy-1", reference: "POL-1", currentVersion: 2 }, acknowledgements: [], title: "Old version", revisionNotes: null, authorId: "admin-user", updatedAt: new Date(),
+    }]);
+    prisma.policyCategory.findMany.mockResolvedValue([]);
+    prisma.department.findMany.mockResolvedValue([]);
+
+    const result = await service.dashboard(actor);
+
+    expect(result.stats).toEqual(expect.objectContaining({ totalPolicies: 4, publishedPolicies: 0, draftPolicies: 2, archivedPolicies: 1 }));
   });
 
   it("creates a tenant-scoped draft and its first version transactionally", async () => {

@@ -21,6 +21,7 @@ export function renderPayslipPdf(input: {
   unpaidDays: string;
   netPay: string;
   status: string;
+  calculationNotes?: string[];
 }) {
   return renderPayslipDocumentPdf({
     branding: input.branding,
@@ -40,5 +41,6 @@ export function renderPayslipPdf(input: {
     unpaidDays: input.unpaidDays,
     netPay: input.netPay,
     status: input.status,
+    calculationNotes: input.calculationNotes,
   });
 }

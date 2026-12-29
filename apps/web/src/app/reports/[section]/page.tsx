@@ -3,7 +3,7 @@ import ReportsDashboard from '@/components/reports/ReportsDashboard';
 
 const REPORT_SECTIONS = new Set([
   'workforce', 'attendance', 'leave', 'payroll', 'recruitment', 'documents', 'vendors',
-  'projects', 'assets', 'helpdesk', 'training', 'onboarding',
+  'projects', 'assets', 'helpdesk', 'training', 'onboarding', 'personal',
 ]);
 
 export default async function ReportSectionPage({ params }: { params: Promise<{ section: string }> }) {

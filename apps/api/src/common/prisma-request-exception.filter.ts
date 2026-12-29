@@ -133,6 +133,11 @@ export class PrismaRequestExceptionFilter implements ExceptionFilter {
     if (typeof record.modelName === 'string' && /^[A-Za-z][A-Za-z0-9_]{0,79}$/.test(record.modelName)) {
       safe.modelName = record.modelName;
     }
+    // P2022's `column` field is useful for finding schema drift. Keep only a
+    // plain SQL identifier (optionally qualified), never arbitrary metadata.
+    if (typeof record.column === 'string' && /^(?:\"?[A-Za-z][A-Za-z0-9_]{0,79}\"?\.)?\"?[A-Za-z][A-Za-z0-9_]{0,79}\"?$/.test(record.column)) {
+      safe.column = record.column.replaceAll('"', '');
+    }
     if (Array.isArray(record.target)) {
       const target = record.target.filter((value): value is string => typeof value === 'string' && /^[A-Za-z][A-Za-z0-9_]{0,79}$/.test(value));
       if (target.length) safe.target = target.slice(0, 10);

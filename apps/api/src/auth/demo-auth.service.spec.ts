@@ -41,9 +41,9 @@ describe('AuthService demo login', () => {
       user: { findUnique: jest.fn() },
       auditLog: { create: jest.fn().mockResolvedValue({}) },
       $transaction: jest.fn(async (callback: (tx: any) => any) => callback(prisma)),
-      $transaction: jest.fn(async (callback: (tx: any) => any) => callback(prisma)),
       session: {
         create: jest.fn().mockResolvedValue({ id: 'session-id' }),
+        findFirst: jest.fn().mockResolvedValue({ id: 'session-id', userId: 'user-id', organizationId: 'org-id' }),
         updateMany: jest.fn().mockResolvedValue({ count: 1 }),
       },
     };
@@ -192,6 +192,8 @@ describe('AuthService demo login', () => {
 
     expect(prisma.session.updateMany).toHaveBeenCalledWith({
       where: {
+        id: 'session-id',
+        userId: 'user-id',
         refreshTokenHash: expect.any(String),
         revokedAt: null,
       },

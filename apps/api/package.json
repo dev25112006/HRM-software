@@ -4,6 +4,8 @@
   "private": true,
   "scripts": {
     "build": "pnpm --filter @hrm/shared build && node scripts/prisma.cjs generate-if-needed && nest build",
+    "perf:http": "node scripts/performance-http-smoke.mjs",
+    "perf:startup": "node scripts/performance-startup-smoke.mjs",
     "dev": "node scripts/dev-watch.cjs",
     "test:watch-lock": "node --test --test-isolation=none scripts/watch-lock.test.cjs scripts/prisma-generation-lock.test.cjs scripts/prisma-generation-retry.test.cjs",
     "start": "node dist/main.js",
@@ -11,6 +13,7 @@
     "lint": "eslint \"src/**/*.ts\" --cache --cache-location .cache/eslint/api",
     "typecheck": "tsc -p tsconfig.build.json --noEmit",
     "test": "jest",
+    "test:integration": "jest --config test/jest-e2e.json --runInBand",
     "test:watch": "jest --watch",
     "test:cov": "jest --coverage",
     "prisma:generate": "node scripts/prisma.cjs generate",

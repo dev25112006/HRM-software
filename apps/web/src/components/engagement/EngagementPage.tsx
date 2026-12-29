@@ -96,7 +96,7 @@ export function EngagementPage() {
   if (state === 'checking') return <div role="status" className="rounded-xl border border-border bg-card p-6">Checking Enterprise access…</div>;
   if (state === 'denied') return <section className="rounded-2xl border border-border bg-card p-8"><h1 className="text-2xl font-semibold">Enterprise feature</h1><p className="mt-2 text-sm text-muted-foreground">{user?.role === 'employee' || user?.permissions.includes('engagement.view') ? 'Employee engagement requires an active Enterprise subscription.' : 'Your organization role does not have access to employee engagement.'}</p></section>;
 
-  const totalPosts = feed?.meta.total ?? 0;
+  const totalPosts = feed?.stats.published ?? 0;
   const postTypes = new Set((feed?.data ?? []).map((post) => post.type)).size;
   const birthdaysCount = feed?.birthdays.length ?? 0;
 

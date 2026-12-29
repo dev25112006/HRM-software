@@ -32,11 +32,57 @@ let authMutationQueue: Promise<void> = Promise.resolve();
 let authMutationCount = 0;
 let redirectingToLogin = false;
 const inFlightGets = new Map<string, Promise<Response>>();
+const inFlightGetSignalIds = new WeakMap<AbortSignal, number>();
+let nextInFlightGetSignalId = 0;
+const responseCache = new Map<string, { response: Response; expiresAt: number; path: string; scope: string }>();
+let apiCacheScope = 'unresolved-session';
+let apiCacheGeneration = 0;
+// Keep permission-scoped browser data shorter-lived than the authoritative
+// session cache; no sensitive employee/payroll responses are admitted here.
+const API_REFERENCE_CACHE_TTL_MS = 15_000;
+
+function referenceCacheTtl(path: string): number {
+  const pathname = path.split('?', 1)[0] ?? path;
+  return /^\/employees\/(?:departments|branches|designations|profile-options)$/.test(pathname)
+    || pathname === '/attendance/shifts'
+    || pathname === '/documents/types'
+    ? API_REFERENCE_CACHE_TTL_MS
+    : 0;
+}
+
+export function setApiCacheScope(scope: string | null) {
+  const nextScope = scope ?? 'unresolved-session';
+  if (nextScope === apiCacheScope) return;
+  apiCacheScope = nextScope;
+  invalidateApiResponseCache();
+}
+
+export function invalidateApiResponseCache() {
+  apiCacheGeneration += 1;
+  responseCache.clear();
+}
+
+function invalidateReferenceCacheAfterMutation(mutationPath: string) {
+  const pathname = mutationPath.split('?', 1)[0] ?? mutationPath;
+  const affected = pathname.startsWith('/employees/') || pathname === '/employees'
+    ? new Set(['/employees/departments', '/employees/branches', '/employees/designations', '/employees/profile-options'])
+    : pathname === '/settings/departments' || pathname.startsWith('/settings/departments/')
+      ? new Set(['/employees/departments', '/settings/departments'])
+    : pathname === '/attendance/shifts' || pathname.startsWith('/attendance/shifts/')
+      ? new Set(['/attendance/shifts'])
+      : pathname === '/documents/types' || pathname.startsWith('/documents/types/')
+        ? new Set(['/documents/types'])
+        : new Set<string>();
+  if (affected.size === 0) return;
+  apiCacheGeneration += 1;
+  for (const [key, entry] of responseCache) if (entry.scope === apiCacheScope && affected.has(entry.path)) responseCache.delete(key);
+}
 
 /** Fence cached/in-flight requests when this browser changes authenticated identity. */
 export function invalidateAuthRequests() {
   authRequestGeneration += 1;
   inFlightGets.clear();
+  responseCache.clear();
   refreshController?.abort();
   refreshController = null;
   refreshPromise = null;
@@ -75,7 +121,16 @@ export async function clearAuthSession(expectedGeneration?: number): Promise<boo
 async function fetchGetOnce(url: string, init: RequestInit): Promise<Response> {
   const headers = new Headers(init.headers);
   const headerKey = [...headers.entries()].sort(([left], [right]) => left.localeCompare(right)).map(([key, value]) => `${key}:${value}`).join('\n');
-  const key = `${authRequestGeneration}\n${url}\n${init.credentials ?? 'include'}\n${init.cache ?? ''}\n${headerKey}`;
+  let signalKey = 'shared';
+  if (init.signal) {
+    let id = inFlightGetSignalIds.get(init.signal);
+    if (id === undefined) {
+      id = ++nextInFlightGetSignalId;
+      inFlightGetSignalIds.set(init.signal, id);
+    }
+    signalKey = `signal-${id}`;
+  }
+  const key = `${authRequestGeneration}\n${url}\n${init.credentials ?? 'include'}\n${init.cache ?? ''}\n${headerKey}\n${signalKey}`;
   let pending = inFlightGets.get(key);
   if (!pending) {
     pending = fetch(url, { ...init, credentials: 'include' });
@@ -140,7 +195,7 @@ const NO_REFRESH_PATHS = [
 ];
 const NO_REDIRECT_PATHS = [...NO_REFRESH_PATHS, '/auth/me'];
 
-export async function apiFetch(path: string, init: RequestInit = {}, retry = true): Promise<Response> {
+export async function apiFetch(path: string, init: RequestInit = {}, retry = true, invalidationRetry = 0): Promise<Response> {
   const requestGeneration = authRequestGeneration;
   // Requests started during a login/logout must not observe the cookies between
   // the old and new identity operations.
@@ -151,15 +206,21 @@ export async function apiFetch(path: string, init: RequestInit = {}, retry = tru
   }
   const normalizedPath = path.replace(/^(?:\/api-backend)+(\/|$)/, '$1');
   const url = `${API_BASE_URL}${normalizedPath}`;
+  const isGet = (init.method?.toUpperCase() ?? 'GET') === 'GET';
+  const cacheTtl = isGet && init.cache !== 'no-store' ? referenceCacheTtl(normalizedPath) : 0;
   const headers = new Headers(init.headers);
   const request: RequestInit = {
     ...init,
     credentials: 'include',
     headers,
   };
-  const res = request.method?.toUpperCase() === 'GET' || !request.method
-    ? await fetchGetOnce(url, request)
-    : await fetch(url, request);
+  const cacheKey = `${requestGeneration}\n${apiCacheScope}\n${url}\n${request.credentials ?? 'include'}\n${[...headers.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([key, value]) => `${key}:${value}`).join('\n')}`;
+  const cacheGeneration = apiCacheGeneration;
+  const cached = cacheTtl ? responseCache.get(cacheKey) : undefined;
+  if (cached && cached.expiresAt > Date.now()) return cached.response.clone();
+  if (cached) responseCache.delete(cacheKey);
+
+  const res = isGet ? await fetchGetOnce(url, request) : await fetch(url, request);
 
   if (requestGeneration !== authRequestGeneration) {
     if (request.method?.toUpperCase() === 'GET' || !request.method) return apiFetch(path, init, retry);
@@ -169,12 +230,34 @@ export async function apiFetch(path: string, init: RequestInit = {}, retry = tru
   const isAuthEndpoint = NO_REFRESH_PATHS.some((prefix) => path.startsWith(prefix));
   if (res.status === 401 && !isAuthEndpoint) {
     const refreshOutcome = retry ? await refreshSession() : 'unavailable';
-    if (refreshOutcome === 'refreshed') return apiFetch(path, init, false);
+    if (refreshOutcome === 'refreshed') return apiFetch(path, init, false, invalidationRetry);
     // The refresh can finish after a login or account switch. In that case its
     // 401 belongs to the previous identity and must not clear the new cookies.
     if (refreshOutcome !== 'unauthorized' || requestGeneration !== authRequestGeneration) return res;
     const cleared = await clearAuthSession(requestGeneration);
     if (cleared && !NO_REDIRECT_PATHS.some((prefix) => path.startsWith(prefix))) redirectToLogin();
+  }
+
+  if (isGet && requestGeneration === authRequestGeneration && cacheGeneration !== apiCacheGeneration && invalidationRetry < 2 && !request.signal?.aborted) {
+    // A GET that raced a successful mutation must not publish stale list state.
+    // Re-read after the invalidation, with a small retry bound under continuous writes.
+    return apiFetch(path, init, retry, invalidationRetry + 1);
+  }
+
+  if (cacheTtl && res.ok && requestGeneration === authRequestGeneration && cacheGeneration === apiCacheGeneration) {
+    responseCache.set(cacheKey, { response: res.clone(), expiresAt: Date.now() + cacheTtl, path: normalizedPath.split('?', 1)[0] ?? normalizedPath, scope: apiCacheScope });
+    while (responseCache.size > 100) responseCache.delete(responseCache.keys().next().value!);
+  } else if (!isGet && res.ok) {
+    invalidateReferenceCacheAfterMutation(normalizedPath);
+    const mutationPath = normalizedPath.split('?', 1)[0] ?? normalizedPath;
+    const setupRelevant = mutationPath.startsWith('/settings/organization')
+      || mutationPath.startsWith('/settings/departments')
+      || mutationPath.startsWith('/settings/roles')
+      || mutationPath === '/employees' || mutationPath.startsWith('/employees/')
+      || mutationPath.startsWith('/attendance/shifts')
+      || mutationPath.startsWith('/payroll/')
+      || mutationPath.startsWith('/leave/');
+    if (setupRelevant && typeof window !== 'undefined') window.dispatchEvent(new Event('organization-setup-readiness-invalidated'));
   }
 
   return res;

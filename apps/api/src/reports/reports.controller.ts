@@ -12,12 +12,15 @@ import { PlatformGuard } from '../platform/platform.guard';
 import { PlatformPermissions } from '../platform/platform.decorator';
 import { ReportQueryDto } from './reports.dto';
 import { ReportsService } from './reports.service';
+import { ReportTimingInterceptor } from './report-timing.interceptor';
 
 @Controller('reports')
+@UseInterceptors(ReportTimingInterceptor)
 export class ReportsController {
   constructor(private readonly reports: ReportsService, private readonly employees: EmployeesService) {}
 
   @Get('filter-options') filterOptions(@Req() req: AuthenticatedRequest, @Query() query: ReportQueryDto) { return this.reports.filterOptions(req.user as JwtPayload, query); }
+  @Get('basic-overview') basicOverview(@Req() req: AuthenticatedRequest, @Query() query: ReportQueryDto) { return this.reports.basicOverview(req.user as JwtPayload, query); }
   @Get('overview') overview(@Req() req: AuthenticatedRequest, @Query() query: ReportQueryDto) { return this.reports.overview(req.user as JwtPayload, query); }
   @Get('personal') personal(@Req() req: AuthenticatedRequest, @Query() query: ReportQueryDto) { return this.reports.personal(req.user as JwtPayload, query); }
   @Get('workforce') workforce(@Req() req: AuthenticatedRequest, @Query() query: ReportQueryDto) { return this.reports.workforce(req.user as JwtPayload, query); }
@@ -32,6 +35,8 @@ export class ReportsController {
   @Get('helpdesk') helpdesk(@Req() req: AuthenticatedRequest, @Query() query: ReportQueryDto) { return this.reports.helpdesk(req.user as JwtPayload, query); }
   @Get('training') training(@Req() req: AuthenticatedRequest, @Query() query: ReportQueryDto) { return this.reports.training(req.user as JwtPayload, query); }
   @Get('onboarding') onboarding(@Req() req: AuthenticatedRequest, @Query() query: ReportQueryDto) { return this.reports.onboarding(req.user as JwtPayload, query); }
+  @Get('offboarding') offboarding(@Req() req: AuthenticatedRequest, @Query() query: ReportQueryDto) { return this.reports.offboarding(req.user as JwtPayload, query); }
+  @Get('engagement') engagement(@Req() req: AuthenticatedRequest, @Query() query: ReportQueryDto) { return this.reports.engagement(req.user as JwtPayload, query); }
 
   @Get('platform') @UseGuards(PlatformGuard) @PlatformPermissions('platform.tenants.view')
   platform(@Req() req: AuthenticatedRequest, @Query() query: ReportQueryDto) { return this.reports.platform(req.user as JwtPayload, query); }

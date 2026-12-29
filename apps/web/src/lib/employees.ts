@@ -1,4 +1,6 @@
 import { apiFetch } from '@/lib/http';
+import { standardDepartmentOptions } from './department-options';
+export { standardDepartmentOptions, STANDARD_DEPARTMENTS } from './department-options';
 
 export type EmploymentStatus = 'ACTIVE' | 'PROBATION' | 'LEAVE_WITHOUT_PAY' | 'NOTICE_PERIOD' | 'TERMINATED' | 'RESIGNED' | 'RETIRED' | 'INACTIVE';
 export type EmploymentType = 'FULL_TIME' | 'PART_TIME' | 'CONTRACT' | 'INTERN' | 'SEASONAL' | 'TEMPORARY' | 'FREELANCER';
@@ -122,6 +124,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     try {
       const body = await res.json();
       message = body?.message ?? body?.error ?? message;
+      if (typeof body?.requestId === 'string') message = `${message} (reference: ${body.requestId})`;
     } catch {
       // ignore
     }
@@ -131,7 +134,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return (await res.json()) as T;
 }
 
-export async function fetchEmployees(params: Record<string, string | number | undefined>): Promise<EmployeeListResponse> {
+export async function fetchEmployees(params: Record<string, string | number | boolean | undefined>): Promise<EmployeeListResponse> {
   const search = new URLSearchParams();
   Object.entries(params).forEach(([key, value]) => {
     if (value !== undefined && value !== '' && value !== null) search.set(key, String(value));
@@ -161,44 +164,16 @@ export async function fetchEmployeeStats(): Promise<EmployeeStats> {
   return request<EmployeeStats>('/employees/stats');
 }
 
-export const STANDARD_DEPARTMENTS = [
-  'Operations',
-  'Marketing',
-  'Sales',
-  'Finance & Accounting',
-  'Human Resources (HR)',
-  'Information Technology (IT)',
-] as const;
-
-const departmentAliases: Record<(typeof STANDARD_DEPARTMENTS)[number], string[]> = {
-  Operations: ['operations'],
-  Marketing: ['marketing'],
-  Sales: ['sales'],
-  'Finance & Accounting': ['finance & accounting', 'finance', 'accounting'],
-  'Human Resources (HR)': ['human resources (hr)', 'human resources', 'hr'],
-  'Information Technology (IT)': ['information technology (it)', 'information technology', 'it'],
-};
-
-/** Maps existing tenant-owned department IDs to the standard labels without changing stored rows. */
-export function standardDepartmentOptions(rows: { id: string; name: string }[]): { id: string; name: string }[] {
-  const normalizedRows = rows.map((row) => ({ ...row, normalized: row.name.trim().toLocaleLowerCase() }));
-  return STANDARD_DEPARTMENTS.flatMap((name) => {
-    const aliases = departmentAliases[name];
-    const match = normalizedRows.find((row) => aliases.includes(row.normalized));
-    return match ? [{ id: match.id, name }] : [];
-  });
-}
-
 export async function fetchDepartments(): Promise<{ id: string; name: string }[]> {
   return standardDepartmentOptions(await request<{ id: string; name: string }[]>('/employees/departments'));
 }
 
 export async function fetchDepartmentOptions(): Promise<{ id: string; name: string }[]> {
-  const response = await request<{ data: { id: string; name: string }[]; count: number; limit: number | null; reached: boolean }>('/settings/departments');
+  const response = await request<{ data: { id: string; name: string; isActive?: boolean }[]; count: number; limit: number | null; reached: boolean }>('/settings/departments');
   if (!Array.isArray(response.data)) {
     throw new Error('The departments API returned an invalid response.');
   }
-  return standardDepartmentOptions(response.data);
+  return standardDepartmentOptions(response.data.filter((department) => department.isActive !== false));
 }
 
 export async function createDepartment(name: string): Promise<{ id: string; name: string }> {
@@ -232,6 +207,18 @@ export async function updateEmployee(id: string, payload: Record<string, unknown
   return request<Employee>(`/employees/${id}`, { method: 'PATCH', body: JSON.stringify(payload) });
 }
 
-export async function updateEmployeeStatus(id: string, status: EmploymentStatus): Promise<Employee> {
-  return request<Employee>(`/employees/${id}/status`, { method: 'PATCH', body: JSON.stringify({ status }) });
+export async function updateEmployeeStatus(id: string, status: EmploymentStatus, reason?: string): Promise<Employee> {
+  return request<Employee>(`/employees/${id}/status`, { method: 'PATCH', body: JSON.stringify({ status, ...(reason ? { reason } : {}) }) });
+}
+
+export async function archiveEmployee(id: string, reason: string): Promise<{ changed: boolean; archived: boolean }> {
+  return request(`/employees/${id}/archive`, { method: 'POST', body: JSON.stringify({ reason }) });
+}
+
+export async function restoreEmployee(id: string): Promise<{ changed: boolean; archived: boolean; employmentStatus: EmploymentStatus }> {
+  return request(`/employees/${id}/restore`, { method: 'POST' });
+}
+
+export async function deleteEmployeePermanently(id: string): Promise<{ deleted: true; fileCleanupPending: number }> {
+  return request(`/employees/${id}`, { method: 'DELETE' });
 }

@@ -15,8 +15,8 @@ try {
   }
   Push-Location $repoRoot
   try {
-    & pnpm --filter @hrm/api prisma:migrate:status
-    if ($LASTEXITCODE -ne 0) { throw "Prisma migration status failed with exit code $LASTEXITCODE. No migration was applied." }
+    & node (Join-Path $repoRoot 'apps\deployment\inspect-migration-target.cjs')
+    if ($LASTEXITCODE -ne 0) { throw "Read-only target inspection failed with exit code $LASTEXITCODE. No migration was applied." }
   }
   finally { Pop-Location }
 }

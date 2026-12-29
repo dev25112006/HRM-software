@@ -288,5 +288,36 @@ describe("EmployeeLifecycleService", () => {
         ),
       ).rejects.toBeInstanceOf(ForbiddenException);
     });
+
+    it('persists a comment only after tenant, case and task access checks pass', async () => {
+      const taskFindFirst = jest.fn().mockResolvedValue({ id: 'task-id', caseId: 'case-id', assignedToId: user.sub });
+      const caseFindFirst = jest.fn().mockResolvedValue({ id: 'case-id', managerApproverId: null, employeeProfile: { userId: user.sub } });
+      const createdComment = { id: 'comment-id', organizationId: user.orgId, taskId: 'task-id', body: '  Employee-visible update  ', author: { id: user.sub, firstName: 'Test', lastName: 'Employee' } };
+      const commentCreate = jest.fn().mockResolvedValue(createdComment);
+      const prisma = {
+        employeeLifecycleTask: { findFirst: taskFindFirst },
+        employeeLifecycleCase: { findFirst: caseFindFirst },
+        $transaction: jest.fn((callback: (tx: any) => unknown) => callback({ employeeLifecycleTaskComment: { create: commentCreate }, employeeLifecycleEvent: { create: jest.fn().mockResolvedValue({}) }, auditLog: { create: jest.fn().mockResolvedValue({}) } })),
+      } as unknown as PrismaService;
+      const service = new EmployeeLifecycleService(prisma, {} as DocumentStorage, {} as NotificationsService);
+
+      await expect(service.addTaskComment({ ...user, permissions: ['lifecycle.self'] }, 'task-id', { body: '  Employee-visible update  ' })).resolves.toEqual(createdComment);
+      expect(taskFindFirst).toHaveBeenCalledWith({ where: { id: 'task-id', organizationId: user.orgId }, select: { id: true, caseId: true, assignedToId: true } });
+      expect(commentCreate).toHaveBeenCalledWith(expect.objectContaining({ data: { organizationId: user.orgId, taskId: 'task-id', authorId: user.sub, body: 'Employee-visible update' } }));
+    });
+
+    it('does not disclose task comments when the task belongs to another organization', async () => {
+      const taskFindFirst = jest.fn().mockResolvedValue(null);
+      const commentCreate = jest.fn();
+      const prisma = {
+        employeeLifecycleTask: { findFirst: taskFindFirst },
+        $transaction: jest.fn(),
+      } as unknown as PrismaService;
+      const service = new EmployeeLifecycleService(prisma, {} as DocumentStorage, {} as NotificationsService);
+
+      await expect(service.addTaskComment(user, 'foreign-task', { body: 'Private tenant data' })).rejects.toBeInstanceOf(NotFoundException);
+      expect(taskFindFirst).toHaveBeenCalledWith(expect.objectContaining({ where: { id: 'foreign-task', organizationId: user.orgId } }));
+      expect(commentCreate).not.toHaveBeenCalled();
+    });
   });
 });

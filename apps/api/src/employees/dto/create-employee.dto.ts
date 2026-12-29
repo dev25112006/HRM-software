@@ -7,6 +7,7 @@ import {
   IsUUID,
   Matches,
   MaxLength,
+  MinLength,
   ValidateNested,
 } from 'class-validator';
 import { Type } from 'class-transformer';
@@ -34,12 +35,25 @@ export class CreateEmployeeDto {
   workEmail!: string;
 
   @IsOptional()
+  @IsString()
+  @MinLength(12)
+  @MaxLength(1024)
+  initialPassword?: string;
+
+  @IsOptional()
+  @IsString()
+  @MinLength(12)
+  @MaxLength(1024)
+  confirmPassword?: string;
+
+  @IsOptional()
   @IsEmail()
   personalEmail?: string;
 
   @IsOptional()
   @IsString()
   @MaxLength(40)
+  @Matches(/^(?=(?:\D*\d){7,15}\D*$)\+?[\d\s().-]{7,40}$/)
   phone?: string;
 
   @IsOptional()

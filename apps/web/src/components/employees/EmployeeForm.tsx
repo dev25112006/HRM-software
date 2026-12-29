@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import Link from 'next/link';
 import { currencyLabel, formatCurrency } from '@/lib/currency';
 import { useRouter } from 'next/navigation';
@@ -297,7 +297,11 @@ function Field({
 
 export function EmployeeForm({ mode, initial, onSave, onCancel }: EmployeeFormProps) {
   const router = useRouter();
+  const submitLock = useRef(false);
   const [form, setForm] = useState<FormValues>(() => mode === 'edit' && initial ? formValuesFromEmployee(initial) : { ...EMPTY_VALUES, hireDate: todayInput() });
+  const [initialPassword, setInitialPassword] = useState('');
+  const [confirmInitialPassword, setConfirmInitialPassword] = useState('');
+  const [showInitialPassword, setShowInitialPassword] = useState(false);
   const [photoReference, setPhotoReference] = useState<string | null>(initial?.user.avatarUrl ?? null);
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [saving, setSaving] = useState(false);
@@ -443,13 +447,17 @@ export function EmployeeForm({ mode, initial, onSave, onCancel }: EmployeeFormPr
 
   const saveEmployee = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (saving) return;
+    if (saving || submitLock.current) return;
     const nextErrors: Record<string, string> = {};
     if (!form.firstName.trim()) nextErrors.firstName = 'First name is required';
     if (!form.lastName.trim()) nextErrors.lastName = 'Last name is required';
     if (!form.workEmail.trim()) nextErrors.workEmail = 'Work email is required';
-    else if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(form.workEmail)) nextErrors.workEmail = 'Enter a valid email address';
+    else if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(form.workEmail.trim())) nextErrors.workEmail = 'Enter a valid email address';
     if (!form.hireDate) nextErrors.hireDate = 'Hire date is required';
+    if (form.phone.trim() && (!/^\+?[\d\s().-]+$/.test(form.phone) || form.phone.replace(/\D/g, '').length < 7 || form.phone.replace(/\D/g, '').length > 15)) nextErrors.phone = 'Enter a phone number with 7 to 15 digits';
+    if (form.emergencyContactPhone.trim() && (!/^\+?[\d\s().-]+$/.test(form.emergencyContactPhone) || form.emergencyContactPhone.replace(/\D/g, '').length < 7 || form.emergencyContactPhone.replace(/\D/g, '').length > 15)) nextErrors.emergencyContactPhone = 'Enter a phone number with 7 to 15 digits';
+    if (form.exitDate && form.hireDate && form.exitDate < form.hireDate) nextErrors.exitDate = 'Exit date cannot be before the hire date';
+    if (form.dateOfBirth && form.hireDate && form.dateOfBirth >= form.hireDate) nextErrors.dateOfBirth = 'Date of birth must be before the hire date';
     if (!form.employmentType) nextErrors.employmentType = 'Employment type is required';
     if (form.personalEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(form.personalEmail)) nextErrors.personalEmail = 'Enter a valid personal email';
     if (form.emergencyContactEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(form.emergencyContactEmail)) nextErrors.emergencyContactEmail = 'Enter a valid emergency contact email';
@@ -462,12 +470,16 @@ export function EmployeeForm({ mode, initial, onSave, onCancel }: EmployeeFormPr
       return;
     }
 
-    setSaving(true);
     setSubmitError(null);
+    if (mode === 'create' && initialPassword && initialPassword.length < 12) { setSubmitError('Initial password must be at least 12 characters.'); return; }
+    if (mode === 'create' && initialPassword !== confirmInitialPassword) { setSubmitError('Passwords do not match.'); return; }
+    submitLock.current = true;
+    setSaving(true);
     const payload = {
       firstName: form.firstName.trim(),
       lastName: form.lastName.trim(),
-      workEmail: form.workEmail.trim(),
+      workEmail: form.workEmail.trim().toLowerCase(),
+      ...(mode === 'create' && initialPassword ? { initialPassword, confirmPassword: confirmInitialPassword } : {}),
       personalEmail: form.personalEmail.trim() || null,
       phone: form.phone.trim() || undefined,
       employeeId: mode === 'create' ? form.employeeId.trim() || undefined : undefined,
@@ -500,6 +512,7 @@ export function EmployeeForm({ mode, initial, onSave, onCancel }: EmployeeFormPr
     } catch (error) {
       setSubmitError(error instanceof Error ? error.message : 'Failed to save employee.');
     } finally {
+      submitLock.current = false;
       setSaving(false);
     }
   };
@@ -704,11 +717,12 @@ export function EmployeeForm({ mode, initial, onSave, onCancel }: EmployeeFormPr
         <Field label="Organization name" value={organizationName} disabled />
         <Field label="Organization ID" value={organizationId} disabled />
         <SearchableCreatableSelect
-          label="Department"
+          label={departmentOptions.length > 0 ? "Department (required)" : "Department"}
           value={form.departmentId}
           options={departmentOptions}
           onChange={(value) => updateField('departmentId', value)}
         />
+        {departmentOptions.length > 0 && <p className="-mt-3 text-xs text-muted-foreground sm:col-span-2">Choose a department to save this employee. Department assignment changes are retained in employment history.</p>}
         <SearchableCreatableSelect
           label="Designation"
           value={form.designationId}
@@ -795,6 +809,11 @@ export function EmployeeForm({ mode, initial, onSave, onCancel }: EmployeeFormPr
                         <Field label="Account number" value={privateDetailsDraft.accountNumber ?? ''} onChange={(value) => setPrivateDetailsDraft((draft) => ({ ...draft, accountNumber: value || null }))} />
                         <Field label="IFSC code" value={privateDetailsDraft.ifscCode ?? ''} onChange={(value) => setPrivateDetailsDraft((draft) => ({ ...draft, ifscCode: value.toUpperCase() || null }))} />
                         <Field label="UAN" value={privateDetailsDraft.uan ?? ''} onChange={(value) => setPrivateDetailsDraft((draft) => ({ ...draft, uan: value || null }))} />
+                        <label className="grid gap-1 text-sm">PF membership / eligibility<select className="h-10 rounded-lg border border-border bg-background px-3" value={privateDetailsDraft.pfMembershipStatus ?? 'UNVERIFIED'} onChange={(event) => setPrivateDetailsDraft((draft) => ({ ...draft, pfMembershipStatus: event.target.value as NonNullable<PayrollPrivateDetails['pfMembershipStatus']> }))}><option value="UNVERIFIED">Needs verification</option><option value="VERIFIED_MEMBER">Verified member</option><option value="VERIFIED_NOT_COVERED">Verified not covered</option></select></label>
+                        {privateDetailsDraft.pfMembershipStatus === 'VERIFIED_NOT_COVERED' && <Field label="PF non-coverage evidence / reason" value={privateDetailsDraft.pfMembershipReason ?? ''} onChange={(value) => setPrivateDetailsDraft((draft) => ({ ...draft, pfMembershipReason: value || null }))} />}
+                        <Field label="ESIC insurance number" value={privateDetailsDraft.esiInsuranceNumber ?? ''} onChange={(value) => setPrivateDetailsDraft((draft) => ({ ...draft, esiInsuranceNumber: value || null }))} />
+                        <label className="grid gap-1 text-sm">ESI coverage<select className="h-10 rounded-lg border border-border bg-background px-3" value={privateDetailsDraft.esiCoverageStatus ?? 'UNVERIFIED'} onChange={(event) => setPrivateDetailsDraft((draft) => ({ ...draft, esiCoverageStatus: event.target.value as NonNullable<PayrollPrivateDetails['esiCoverageStatus']> }))}><option value="UNVERIFIED">Needs verification</option><option value="VERIFIED_MEMBER">Verified covered member</option><option value="VERIFIED_NOT_COVERED">Verified not covered</option></select></label>
+                        {privateDetailsDraft.esiCoverageStatus === 'VERIFIED_NOT_COVERED' && <Field label="ESI non-coverage evidence / reason" value={privateDetailsDraft.esiCoverageReason ?? ''} onChange={(value) => setPrivateDetailsDraft((draft) => ({ ...draft, esiCoverageReason: value || null }))} />}
                         <Field label="PAN" value={privateDetailsDraft.pan ?? ''} onChange={(value) => setPrivateDetailsDraft((draft) => ({ ...draft, pan: value.toUpperCase() || null }))} />
                         <SearchableCreatableSelect label="Tax regime" value={privateDetailsDraft.taxRegime ?? ''} onChange={(value) => setPrivateDetailsDraft((draft) => ({ ...draft, taxRegime: value ? value as 'OLD' | 'NEW' : null }))} placeholder="Search tax regimes" options={[{ value: 'OLD', label: 'Old' }, { value: 'NEW', label: 'New' }]} />
                         <div className="flex items-end justify-end"><Button type="button" variant="solid" disabled={privateDetailsSaving} onClick={() => void savePrivateDetails()}>{privateDetailsSaving ? 'Saving details…' : 'Save bank and tax details'}</Button></div>
@@ -835,6 +854,7 @@ export function EmployeeForm({ mode, initial, onSave, onCancel }: EmployeeFormPr
         </div>
       </div>
 
+      {mode === 'create' && <section className="rounded-xl border border-border bg-card p-4"><h2 className="font-semibold">Login account (optional)</h2><p className="mt-1 text-sm text-muted-foreground">Set an initial password to activate the login account immediately. Leave blank to use the invitation activation flow.</p><div className="mt-3 grid gap-3 sm:grid-cols-2"><label className="text-sm">Initial password<input autoComplete="new-password" type={showInitialPassword ? 'text' : 'password'} minLength={12} value={initialPassword} onChange={(event) => setInitialPassword(event.target.value)} className="mt-1 block w-full rounded-lg border border-input bg-background px-3 py-2"/><span className="mt-1 block text-xs text-muted-foreground">At least 12 characters.</span></label><label className="text-sm">Confirm password<input autoComplete="new-password" type={showInitialPassword ? 'text' : 'password'} minLength={12} value={confirmInitialPassword} onChange={(event) => setConfirmInitialPassword(event.target.value)} className="mt-1 block w-full rounded-lg border border-input bg-background px-3 py-2"/></label></div><button type="button" onClick={() => setShowInitialPassword((visible) => !visible)} className="mt-2 text-xs font-medium text-primary">{showInitialPassword ? 'Hide passwords' : 'Show passwords'}</button></section>}
       {referenceError && <div className="rounded-xl border border-danger/20 bg-danger/5 px-4 py-3 text-sm text-danger" role="alert">Failed to load employee reference data: {referenceError}</div>}
       {createdEmployee && <div role="status" className="space-y-3 rounded-lg border border-emerald-300 bg-emerald-50 p-4 text-sm text-emerald-900"><div><p className="font-semibold">Employee created successfully.</p><p className="mt-1">{createdEmployee.employeeId} · {createdEmployee.user.firstName} {createdEmployee.user.lastName} has been added to this organization.</p></div>{invitationDelivery && <p>{invitationDelivery === 'QUEUED' ? 'The account activation invitation was queued for delivery.' : invitationDelivery === 'SENT' ? 'The account activation invitation was sent.' : invitationDelivery === 'EXISTING_ACCOUNT_LINKED' ? 'The employee was linked to an existing People Pilot account.' : 'Invitation delivery failed. An administrator can retry it from Manage Account Access.'}</p>}<Button type="button" variant="outline" onClick={() => router.push('/employees')}>View employee directory</Button></div>}
       {submitError && <div className="rounded-xl border border-danger/20 bg-danger/5 px-4 py-3 text-sm text-danger" role="alert">{submitError}</div>}

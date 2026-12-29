@@ -2,16 +2,17 @@
 import { OrganizationStatus, Prisma, SubscriptionStatus, PublicDemoRequestStatus } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { JwtPayload, hashPassword, randomToken, sha256 } from '../auth/crypto';
-import { PlanEntitlementService } from './plan-entitlement.service';
+import { PlanEntitlementService, billableEmployeeMembershipWhere } from './plan-entitlement.service';
 import { assertSellablePlan, validatePlanEntitlements } from './plan-configuration';
 import { findLatestPlanChange, parseScheduledDowngrade } from './scheduled-plan-change';
 import { CommerceService } from '../commerce/commerce.service';
+import { isPlan2SalesEnabled } from '../commerce/approved-pricing';
 import { CreateManualWorkspaceDto, CreateProvisionedAdminDto } from './dto/manual-provisioning.dto';
 import { ProvisioningService } from '../provisioning/provisioning.service';
 import { AuthService } from '../auth/auth.service';
 import { PlatformOrganizationsQueryDto } from './dto/platform-organizations-query.dto';
 import { PlatformSubscriptionsQueryDto } from './dto/platform-subscriptions-query.dto';
-import { calculateBillingTotalMinor, calculateMonthlyTotalMinor, getConfiguredEmployeeLimit, getConfiguredUserLimit, getPerUserMonthlyFeeMinor } from './subscription-billing';
+import { calculateBillingTotalMinor, calculateMonthlyTotalMinor, getConfiguredEmployeeLimit, getConfiguredUserLimit, getPerUserMonthlyFeeMinor, getPricingRules } from './subscription-billing';
 
 @Injectable()
 export class PlatformService {
@@ -189,7 +190,7 @@ export class PlatformService {
       const data = await Promise.all(organizations.map(async ({ tenantSubscription, ...organization }) => {
         if (!tenantSubscription) return { organization, subscription: null };
         const registeredUsers = await tx.organizationMembership.count({ where: { organizationId: organization.id, user: { deletedAt: null, platformRoleId: null } } });
-        const employeeCount = await tx.organizationMembership.count({ where: { organizationId: organization.id, role: { key: 'employee' }, user: { deletedAt: null, platformRoleId: null, OR: [{ employeeProfiles: { none: { organizationId: organization.id } } }, { employeeProfiles: { some: { organizationId: organization.id, deletedAt: null, employmentStatus: { notIn: ['TERMINATED', 'RESIGNED', 'RETIRED', 'INACTIVE'] } } } }] } } });
+        const employeeCount = await tx.employeeProfile.count({ where: { organizationId: organization.id, deletedAt: null, employmentStatus: { notIn: ['TERMINATED', 'RESIGNED', 'RETIRED', 'INACTIVE'] } } });
         const entitlements = tenantSubscription.entitlements && typeof tenantSubscription.entitlements === 'object' && !Array.isArray(tenantSubscription.entitlements)
           ? tenantSubscription.entitlements as Record<string, unknown>
           : tenantSubscription.plan.entitlements && typeof tenantSubscription.plan.entitlements === 'object' && !Array.isArray(tenantSubscription.plan.entitlements)
@@ -198,13 +199,14 @@ export class PlatformService {
         const seatLimit = getConfiguredUserLimit(entitlements);
         const employeeLimit = getConfiguredEmployeeLimit(entitlements);
         const perUserMonthlyFeeMinor = getPerUserMonthlyFeeMinor(entitlements);
+        const pricingRules = getPricingRules(entitlements);
         const flatMonthlyFeeMinor = tenantSubscription.price?.amountMinor ?? null;
         const billingInterval = tenantSubscription.price?.billingInterval ?? null;
         const latest = await findLatestPlanChange(tx, organization.id, tenantSubscription.id);
         const billingTotalMinor = flatMonthlyFeeMinor !== null && (billingInterval === 'MONTHLY' || billingInterval === 'YEARLY')
-          ? calculateBillingTotalMinor(flatMonthlyFeeMinor, perUserMonthlyFeeMinor, registeredUsers, billingInterval)
+          ? calculateBillingTotalMinor(flatMonthlyFeeMinor, perUserMonthlyFeeMinor, employeeCount, billingInterval, pricingRules)
           : null;
-        return { organization, subscription: { ...tenantSubscription, scheduledChange: parseScheduledDowngrade(latest), usage: { registeredUsers, employeeCount, seatLimit, employeeLimit, availableSeats: seatLimit === null ? null : Math.max(0, seatLimit - registeredUsers), availableEmployees: employeeLimit === null ? null : Math.max(0, employeeLimit - employeeCount), flatMonthlyFeeMinor, perUserMonthlyFeeMinor, billingInterval, billingTotalMinor, monthlyTotalMinor: tenantSubscription.price?.billingInterval === 'MONTHLY' && flatMonthlyFeeMinor !== null ? calculateMonthlyTotalMinor(flatMonthlyFeeMinor, perUserMonthlyFeeMinor, registeredUsers) : null } } };
+        return { organization, subscription: { ...tenantSubscription, scheduledChange: parseScheduledDowngrade(latest), usage: { registeredUsers, employeeCount, seatLimit, employeeLimit, availableSeats: seatLimit === null ? null : Math.max(0, seatLimit - registeredUsers), availableEmployees: employeeLimit === null ? null : Math.max(0, employeeLimit - employeeCount), flatMonthlyFeeMinor, perUserMonthlyFeeMinor, billingInterval, billingTotalMinor, monthlyTotalMinor: tenantSubscription.price?.billingInterval === 'MONTHLY' && flatMonthlyFeeMinor !== null ? calculateMonthlyTotalMinor(flatMonthlyFeeMinor, perUserMonthlyFeeMinor, employeeCount, pricingRules) : null } } };
       }));
       return {
         data,
@@ -287,7 +289,7 @@ export class PlatformService {
 
   async listPendingAccountProvisioning(user: JwtPayload) {
     await this.assertAccess(user, 'platform.tenants.view');
-    return this.prisma.provisioningRequest.findMany({
+    const rows = await this.prisma.provisioningRequest.findMany({
       where: {
         status: { in: ['AWAITING_ACCOUNT_PROVISIONING', 'COMPLETED'] },
         order: { status: 'COMPLETED', payments: { some: { status: 'SUCCEEDED', verifiedAt: { not: null } } } },
@@ -298,6 +300,12 @@ export class PlatformService {
         organization: { include: { tenantSubscription: { include: { plan: { select: { id: true, key: true, name: true } } } } } },
         primaryAdmin: { select: { id: true, email: true, firstName: true, lastName: true } },
       },
+    });
+    const orderIds = rows.map((row) => row.order.id);
+    const emails = orderIds.length ? await this.prisma.emailNotification.findMany({ where: { category: 'COMMERCE', relatedEntityType: 'CommerceOrder', relatedEntityId: { in: orderIds } }, orderBy: { createdAt: 'desc' }, select: { id: true, relatedEntityId: true, status: true, createdAt: true, sentAt: true } }) : [];
+    return rows.map((row) => {
+      const latest = emails.find((email) => email.relatedEntityId === row.order.id);
+      return latest ? { ...row, order: { ...row.order, emailAttempts: [{ kind: 'MANUAL_WELCOME', status: latest.status, createdAt: latest.createdAt, sentAt: latest.sentAt }] } } : row;
     });
   }
 
@@ -677,9 +685,10 @@ export class PlatformService {
     if (!organization) throw new NotFoundException('Organization not found');
     const plan = await this.prisma.subscriptionPlan.findFirst({ where: { key: dto.planKey, isActive: true } });
     if (!plan || !['professional', 'enterprise'].includes(plan.key.toLowerCase())) throw new NotFoundException('Professional or Enterprise subscription plan not found');
+    if (plan.key.toLowerCase() === 'enterprise' && !isPlan2SalesEnabled()) throw new ForbiddenException('PLAN_2_SALES_PENDING_OWNER_CLEARANCE');
     const status = dto.status ?? 'TRIAL';
     const price = dto.priceId
-      ? await this.prisma.planPrice.findFirst({ where: { id: dto.priceId, planId: plan.id, isActive: true } })
+      ? await this.prisma.planPrice.findFirst({ where: { id: dto.priceId, planId: plan.id, isActive: true, amountMinor: { gt: 0 }, currency: 'INR', billingInterval: { in: ['MONTHLY', 'YEARLY'] } } })
       : null;
     if (dto.priceId && !price) throw new BadRequestException('Select an active price for the chosen plan');
     if (status === 'ACTIVE' && !price) throw new BadRequestException('Select an active plan price before activating a subscription');
@@ -740,17 +749,42 @@ export class PlatformService {
     await this.assertAccess(user, 'platform.tenants.manage');
     const allowed = Object.values(SubscriptionStatus);
     if (!allowed.includes(status as SubscriptionStatus)) throw new BadRequestException('Invalid subscription status');
-    const existing = await this.prisma.tenantSubscription.findUnique({ where: { organizationId } });
-    if (!existing) throw new NotFoundException('Subscription not found');
-    const updated = await this.prisma.tenantSubscription.update({ where: { organizationId }, data: { status: status as SubscriptionStatus } });
-    await this.prisma.auditLog.create({
-      data: { userId: user.sub, organizationId, action: 'platform.subscription.status.update', entityType: 'TenantSubscription', entityId: updated.id, oldValues: { status: existing.status } as Prisma.InputJsonValue, newValues: { status: updated.status } as Prisma.InputJsonValue },
+    return this.prisma.$transaction(async (tx) => {
+      const existing = await tx.tenantSubscription.findUnique({ where: { organizationId }, include: { plan: true, price: true } });
+      if (!existing) throw new NotFoundException('Subscription not found');
+      if (status === SubscriptionStatus.ACTIVE && existing.plan?.key?.toLowerCase() === 'enterprise' && !isPlan2SalesEnabled()) throw new ForbiddenException('PLAN_2_SALES_PENDING_OWNER_CLEARANCE');
+      if (status === SubscriptionStatus.ACTIVE) {
+        if (!existing.price || existing.price.amountMinor <= 0 || existing.price.currency !== 'INR' || !['MONTHLY', 'YEARLY'].includes(existing.price.billingInterval)) {
+          throw new BadRequestException('A valid INR monthly or yearly plan price is required before activating this subscription.');
+        }
+        if (existing.endsAt && existing.endsAt <= new Date()) {
+          throw new BadRequestException('This subscription has reached its renewal date. Complete a verified renewal before activating it.');
+        }
+        const entitlements = existing.entitlements ?? existing.plan.entitlements;
+        const registeredUsers = await this.planEntitlementService.countBillableUsers(tx, organizationId);
+        const userLimit = getConfiguredUserLimit(entitlements);
+        if (userLimit !== null && registeredUsers > userLimit) throw new BadRequestException(`Cannot activate ${existing.plan.name}: this workspace has ${registeredUsers} registered users and the plan allows ${userLimit}.`);
+        const employeeCount = await this.planEntitlementService.countBillableEmployees(tx, organizationId);
+        const employeeLimit = getConfiguredEmployeeLimit(entitlements);
+        if (employeeLimit !== null && employeeCount > employeeLimit) throw new BadRequestException(`Cannot activate ${existing.plan.name}: this workspace has ${employeeCount} employees and the plan allows ${employeeLimit}.`);
+      }
+      const updated = await tx.tenantSubscription.update({ where: { organizationId }, data: { status: status as SubscriptionStatus } });
+      await tx.auditLog.create({
+        data: { userId: user.sub, organizationId, action: 'platform.subscription.status.update', entityType: 'TenantSubscription', entityId: updated.id, oldValues: { status: existing.status } as Prisma.InputJsonValue, newValues: { status: updated.status } as Prisma.InputJsonValue },
+      });
+      return updated;
     });
-    return updated;
   }
 
   async getPlatformMe(user: JwtPayload) {
-    const dbUser = await this.assertAccess(user, 'platform.tenants.view');
+    if (!user.sub || user.orgId !== null) throw new ForbiddenException('Insufficient permissions');
+    const dbUser = await this.prisma.user.findUnique({
+      where: { id: user.sub },
+      include: { platformRole: { include: { permissions: { include: { permission: true } } } } },
+    });
+    if (!dbUser?.isActive || !dbUser.platformRole || dbUser.platformRole.scope !== 'PLATFORM') {
+      throw new ForbiddenException('Insufficient permissions');
+    }
     return {
       id: dbUser.id,
       email: dbUser.email,
@@ -1192,7 +1226,7 @@ export class PlatformService {
     await this.assertAccess(user, 'platform.tenants.view');
 
     const [employeeCount, subscription] = await Promise.all([
-      this.prisma.employeeProfile.count({ where: { organizationId } }),
+      this.planEntitlementService.countBillableEmployees(this.prisma, organizationId),
       this.prisma.tenantSubscription.findUnique({
         where: { organizationId },
         include: { plan: true },

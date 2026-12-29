@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useState, type FormEvent } from 'react';
+import { PROJECT_PRIORITIES, projectPriorityLabel } from '@/lib/project-priorities';
 import { apiFetch, API_BASE_URL, refreshSession } from '@/lib/http';
 
 type TaskAttachment = { id: string; fileName: string; mimeType: string; fileSize: number; uploadedById: string; createdAt: string };
@@ -11,7 +12,7 @@ type Activity = { id: string; entityId: string; action: string; createdAt: strin
 type Project = { id: string; code: string; name: string; managerId: string | null; members: TeamMember[]; activity?: Activity[] };
 
 const statuses = [['TODO', 'To do'], ['IN_PROGRESS', 'In progress'], ['IN_REVIEW', 'In review'], ['BLOCKED', 'Blocked'], ['COMPLETED', 'Completed']];
-const priorities = ['LOW', 'MEDIUM', 'HIGH', 'URGENT', 'CRITICAL'];
+const priorities = PROJECT_PRIORITIES;
 
 async function read<T>(response: Response): Promise<T> {
   const body = await response.json().catch(() => null);
@@ -148,7 +149,7 @@ export function TaskDetailsPanel({ task: initialTask, project, currentUserId, ca
       {editing && <form onSubmit={(event) => void save(event)} className="mt-4 grid gap-3 rounded-xl border border-border p-4 sm:grid-cols-2">
         <label className="text-sm font-medium sm:col-span-2">Task title<input required maxLength={200} value={form.title} onChange={(event) => setForm({ ...form, title: event.target.value })} className="mt-1 block h-10 w-full rounded-lg border border-border bg-background px-3" /></label>
         <label className="text-sm font-medium">Status<select value={form.status} onChange={(event) => setForm({ ...form, status: event.target.value })} className="mt-1 block h-10 w-full rounded-lg border border-border bg-background px-3">{statuses.map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>
-        <label className="text-sm font-medium">Priority<select value={form.priority} onChange={(event) => setForm({ ...form, priority: event.target.value })} className="mt-1 block h-10 w-full rounded-lg border border-border bg-background px-3">{priorities.map((value) => <option key={value} value={value}>{value === 'CRITICAL' ? 'Urgent' : value}</option>)}</select></label>
+        <label className="text-sm font-medium">Priority<select value={form.priority} onChange={(event) => setForm({ ...form, priority: event.target.value })} className="mt-1 block h-10 w-full rounded-lg border border-border bg-background px-3">{priorities.map((value) => <option key={value} value={value}>{projectPriorityLabel(value)}</option>)}</select></label>
         <label className="text-sm font-medium">Start date<input type="date" value={form.startDate} onChange={(event) => setForm({ ...form, startDate: event.target.value })} className="mt-1 block h-10 w-full rounded-lg border border-border bg-background px-3" /></label>
         <label className="text-sm font-medium">Due date<input type="date" value={form.dueDate} onChange={(event) => setForm({ ...form, dueDate: event.target.value })} className="mt-1 block h-10 w-full rounded-lg border border-border bg-background px-3" /></label>
         <label className="text-sm font-medium">Estimated hours<input type="number" min="0" step="0.25" value={form.estimatedHours} onChange={(event) => setForm({ ...form, estimatedHours: event.target.value })} className="mt-1 block h-10 w-full rounded-lg border border-border bg-background px-3" /></label>

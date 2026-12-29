@@ -1,3 +1,4 @@
+import { Logger } from '@nestjs/common';
 import { PrismaService } from './prisma.service';
 
 describe('PrismaService startup readiness', () => {
@@ -21,11 +22,46 @@ describe('PrismaService startup readiness', () => {
     const service = new PrismaService();
     const connect = jest.spyOn(service, '$connect').mockResolvedValue(undefined);
     const query = jest.spyOn(service, '$queryRaw')
-      .mockResolvedValueOnce([{ database: 'peoplepilot', schema: 'public' }])
+      .mockResolvedValueOnce([{ database: 'peoplepilot', schema: 'public', databaseUser: 'postgres.txcgqchklkwcxrrkmyyu' }])
+      .mockResolvedValueOnce([{ migrationName: '20261224150000_overtime_approvals', started: true, finished: false, rolledBack: false }])
+      .mockResolvedValueOnce([{
+        overtimeTable: false,
+        overtimeStatusEnum: false,
+        overtimeConstraints: [],
+        overtimeIndexes: [],
+        statutoryApplicabilityColumn: false,
+        statutoryApplicabilityEnum: false,
+      }])
       .mockResolvedValueOnce([{ ready: true }]);
+    const log = jest.spyOn(Logger.prototype, 'log').mockImplementation(() => undefined);
     await expect(service.onModuleInit()).resolves.toBeUndefined();
     expect(connect).toHaveBeenCalledTimes(1);
-    expect(query).toHaveBeenCalledTimes(2);
+    expect(query).toHaveBeenCalledTimes(4);
+    const loggedText = log.mock.calls.join('\n');
+    expect(loggedText).toContain('"supabaseProjectRef":"txcgqchklkwcxrrkmyyu"');
+    expect(loggedText).toContain('20261224150000_overtime_approvals');
+    expect(loggedText).not.toContain('postgres.txcgqchklkwcxrrkmyyu');
+  });
+
+  it('starts all independent schema diagnostics concurrently after the connection probe', async () => {
+    process.env.DATABASE_URL = 'postgresql://user:password@localhost:5432/hrm_perf_startup?schema=public';
+    const service = new PrismaService();
+    jest.spyOn(service, '$connect').mockResolvedValue(undefined);
+    const pending: Array<(value: unknown) => void> = [];
+    const query = jest.spyOn(service, '$queryRaw').mockImplementation(((strings: TemplateStringsArray) => {
+      const sql = strings.join('');
+      if (sql.includes('current_database')) return Promise.resolve([{ database: 'hrm_perf_startup', schema: 'public', databaseUser: 'postgres' }]) as never;
+      return new Promise((resolve) => pending.push(resolve)) as never;
+    }) as never);
+    jest.spyOn(Logger.prototype, 'log').mockImplementation(() => undefined);
+    jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
+
+    const startup = service.onModuleInit();
+    for (let attempt = 0; attempt < 5 && pending.length < 3; attempt += 1) await Promise.resolve();
+    expect(pending).toHaveLength(3);
+    expect(query).toHaveBeenCalledTimes(4);
+    pending.forEach((resolve) => resolve([]));
+    await expect(startup).resolves.toBeUndefined();
   });
 
   it('bounds unavailable database retries and logs only sanitized connection diagnostics', async () => {

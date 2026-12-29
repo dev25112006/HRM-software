@@ -19,6 +19,21 @@ export type PlanEntitlement = {
 
 type OrganizationSubscription = Prisma.TenantSubscriptionGetPayload<{ include: { plan: true } }>;
 
+export function billableEmployeeMembershipWhere(organizationId: string): Prisma.OrganizationMembershipWhereInput {
+  return {
+    organizationId,
+    role: { key: 'employee' },
+    user: {
+      deletedAt: null,
+      platformRoleId: null,
+      OR: [
+        { employeeProfiles: { none: { organizationId } } },
+        { employeeProfiles: { some: { organizationId, deletedAt: null, employmentStatus: { notIn: ['TERMINATED', 'RESIGNED', 'RETIRED', 'INACTIVE'] } } } },
+      ],
+    },
+  };
+}
+
 @Injectable()
 export class PlanEntitlementService {
   constructor(private readonly prisma: PrismaService) {}
@@ -36,20 +51,7 @@ export class PlanEntitlementService {
     // with tenant access. Offboarded profiles remain stored for history but no
     // longer consume an active employee seat. Memberships without a profile are
     // pending employee invitations and still reserve one seat.
-    return client.organizationMembership.count({
-      where: {
-        organizationId,
-        role: { key: 'employee' },
-        user: {
-          deletedAt: null,
-          platformRoleId: null,
-          OR: [
-            { employeeProfiles: { none: { organizationId } } },
-            { employeeProfiles: { some: { organizationId, deletedAt: null, employmentStatus: { notIn: ['TERMINATED', 'RESIGNED', 'RETIRED', 'INACTIVE'] } } } },
-          ],
-        },
-      },
-    });
+    return client.organizationMembership.count({ where: billableEmployeeMembershipWhere(organizationId) });
   }
 
   async enforceRegisteredUserLimit(client: PrismaService | Prisma.TransactionClient, organizationId: string, projectedTotal: number): Promise<void> {

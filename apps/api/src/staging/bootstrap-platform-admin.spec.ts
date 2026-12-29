@@ -43,7 +43,11 @@ describe('staging Platform Super Admin bootstrap', () => {
       data: permissionKeys.map((key) => ({ roleId: 'role-id', permissionId: `permission-${key}` })),
     });
     expect(tx.platformSetting.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ key: PLATFORM_BOOTSTRAP_MARKER }) }));
-    expect(prisma.$transaction).toHaveBeenCalledWith(expect.any(Function), { isolationLevel: 'Serializable' });
+    expect(prisma.$transaction).toHaveBeenCalledWith(expect.any(Function), {
+      isolationLevel: 'Serializable',
+      maxWait: 10000,
+      timeout: 30000,
+    });
     expect(tx.user.create.mock.calls[0][0].data.passwordHash).not.toBe(env.STAGING_ADMIN_PASSWORD);
     expect(env.STAGING_ADMIN_PASSWORD).toBeUndefined();
     expect(env.STAGING_ADMIN_BOOTSTRAP_SECRET).toBeUndefined();

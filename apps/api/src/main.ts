@@ -5,6 +5,7 @@ import { config as loadEnv } from 'dotenv';
 import compression from 'compression';
 import { resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { performance } from 'node:perf_hooks';
 import { EnvValidationError, validateEnv } from './config/env.validation';
 import { resolveHttpBinding } from './config/http-binding';
 import { PrismaRequestExceptionFilter } from './common/prisma-request-exception.filter';
@@ -75,7 +76,8 @@ async function bootstrap() {
     logStage('api.bootstrap.stage_started', { stage });
     const expressApp = app.getHttpAdapter().getInstance();
     expressApp.disable('x-powered-by');
-    app.use((request: { requestId?: string }, response: { setHeader(name: string, value: string): void }, next: () => void) => {
+    app.use((request: { requestId?: string; method?: string; route?: { path?: string } }, response: { setHeader(name: string, value: string): void; once(event: string, listener: () => void): void; statusCode?: number; getHeader(name: string): number | string | string[] | undefined }, next: () => void) => {
+      const startedAt = performance.now();
       request.requestId = randomUUID();
       response.setHeader('X-Request-Id', request.requestId);
       response.setHeader('X-Content-Type-Options', 'nosniff');
@@ -86,6 +88,17 @@ async function bootstrap() {
       if (process.env.NODE_ENV === 'production') {
         response.setHeader('Strict-Transport-Security', 'max-age=31536000');
       }
+      response.once('finish', () => {
+        bootstrapLogger.log(JSON.stringify({
+          event: 'http.request.completed',
+          requestId: request.requestId,
+          method: request.method ?? 'UNKNOWN',
+          route: request.route?.path ?? 'unmatched',
+          statusCode: response.statusCode ?? 0,
+          durationMs: Math.round((performance.now() - startedAt) * 10) / 10,
+          responseBytes: Number(response.getHeader('content-length') ?? 0) || null,
+        }));
+      });
       next();
     });
     app.use(compression({ threshold: 1024 }));

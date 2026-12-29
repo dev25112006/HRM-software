@@ -239,7 +239,9 @@ export class ProjectsService implements OnModuleInit, OnModuleDestroy {
     const access = await this.access(actor);
     const { organizationId } = access;
     if (!access.manageAll) throw new ForbiddenException('Project management permission required');
-    const code = (dto.code || dto.name.replace(/[^a-z0-9]/gi, '').slice(0, 8)).toUpperCase();
+    const name = dto.name.trim();
+    if (name.length < 2) throw new BadRequestException('Project name must contain at least 2 non-space characters');
+    const code = (dto.code?.trim() || name.replace(/[^a-z0-9]/gi, '').slice(0, 8)).toUpperCase();
     if (!code) throw new BadRequestException('Project code is required');
     this.validateDateOrder(dto.startDate, dto.deadline, 'Project start date must be on or before its deadline');
     const members = [...new Set([...(dto.memberIds ?? []), ...(dto.managerId ? [dto.managerId] : [])])];
@@ -248,7 +250,7 @@ export class ProjectsService implements OnModuleInit, OnModuleDestroy {
         await this.validateUsers(organizationId, members, tx);
         const project = await tx.project.create({
           data: {
-            organizationId, code, name: dto.name.trim(), description: dto.description?.trim() || null,
+            organizationId, code, name, description: dto.description?.trim() || null,
             managerId: dto.managerId ?? null, startDate: this.date(dto.startDate), deadline: this.date(dto.deadline),
             priority: dto.priority as ProjectPriority | undefined, status: dto.status as ProjectStatus | undefined,
             category: dto.category?.trim() || null, tags: dto.tags?.map((tag) => tag.trim()).filter(Boolean) ?? [], color: dto.color,

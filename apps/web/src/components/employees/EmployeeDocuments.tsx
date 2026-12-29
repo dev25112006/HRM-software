@@ -174,9 +174,9 @@ export default function EmployeeDocuments() {
       </div>
 
       {deleteTarget && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center px-4" role="dialog" aria-modal="true">
+        <div className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto overscroll-contain px-4 py-4 sm:items-center" role="dialog" aria-modal="true">
           <button type="button" className="absolute inset-0 bg-black/40" onClick={() => setDeleteTarget(null)} aria-label="Close" />
-          <Card className="mx-4 max-w-sm">
+          <Card className="mx-auto my-auto max-h-[calc(100dvh_-_2rem)] w-full min-w-0 max-w-sm overflow-y-auto overscroll-contain">
             <h2 className="text-base font-semibold text-foreground">Delete document</h2>
             <p className="mt-1 text-sm text-muted-foreground">Are you sure you want to delete &quot;{deleteTarget.name}&quot;? This cannot be undone in demo mode.</p>
             <div className="mt-4 flex justify-end gap-2">

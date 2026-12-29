@@ -1,16 +1,19 @@
-import { BadRequestException, ForbiddenException, Injectable, Logger, OnModuleDestroy, OnModuleInit, ServiceUnavailableException } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException, Injectable, Logger, OnModuleDestroy, OnModuleInit, ServiceUnavailableException } from '@nestjs/common';
 import { EmailNotificationStatus, Prisma } from '@prisma/client';
-import { createCipheriv, createDecipheriv, randomBytes, randomUUID } from 'node:crypto';
-import nodemailer, { type Transporter } from 'nodemailer';
+import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { isIP } from 'node:net';
+import nodemailer from 'nodemailer';
 import { PrismaService } from '../prisma/prisma.service';
 import { JwtPayload } from '../auth/crypto';
 
-export type EmailTemplate = 'employee_welcome' | 'account_access' | 'account_activated' | 'password_reset' | 'password_reset_confirmation' | 'interview_invitation' | 'interview_rescheduled' | 'interview_cancelled' | 'payslip_available' | 'policy_assignment';
+export type EmailTemplate = 'employee_welcome' | 'account_access' | 'account_activated' | 'password_reset' | 'password_reset_confirmation' | 'interview_invitation' | 'interview_rescheduled' | 'interview_cancelled' | 'payslip_available' | 'policy_assignment' | 'transactional_notice';
 type TemplateData = Record<string, string>;
 type QueueClient = Prisma.TransactionClient | PrismaService;
-type QueuedEmail = { organizationId?: string | null; recipient: string; category: string; templateKey: EmailTemplate; data: TemplateData; relatedEntityType?: string; relatedEntityId?: string; idempotencyKey: string; organizationSettings?: Prisma.JsonValue; };
+type QueuedEmail = { organizationId?: string | null; recipient: string; category: string; templateKey: EmailTemplate; data: TemplateData; relatedEntityType?: string; relatedEntityId?: string; idempotencyKey: string; organizationSettings?: Prisma.JsonValue; retryFailed?: boolean; };
 type RenderedEmail = { subject: string; text: string; html: string };
-type OrganizationEmailTemplate = { templateKey: EmailTemplate; name: string; subject: string; body: string; enabled: boolean };
+type EmailProvider = 'SMTP' | 'RESEND' | 'BREVO' | 'HTTP';
+type OrganizationTransportSetting = { provider?: EmailProvider; encryptedApiKey?: string; providers?: Partial<Record<EmailProvider, Record<string, unknown>>> };
+type EmailReadiness = { connectionVerifiedAt?: string; testAcceptedAt?: string; testDeliveredAt?: string; provider?: string; senderDomain?: string; senderDomainVerified?: boolean; spfVerified?: boolean; dkimVerified?: boolean; dmarcStatus?: 'record_found' | 'missing' | 'invalid' | 'not_checked'; providerMessageId?: string; dnsRecords?: Array<{ record: string; name: string; type: string; value: string; status: string; ttl: string | null; priority: number | null }> };
 const EDITABLE_TEMPLATES: Array<{ key: EmailTemplate; name: string; variables: string[] }> = [
   { key: 'employee_welcome', name: 'Welcome Email', variables: ['companyName', 'employeeName', 'employeeId', 'loginEmail', 'loginUrl', 'supportEmail'] },
   { key: 'interview_invitation', name: 'Interview Invitation', variables: ['companyName', 'candidateName', 'jobTitle', 'interviewDate', 'interviewTime', 'timeZone', 'mode', 'meetingUrl', 'location', 'interviewer', 'instructions', 'loginUrl', 'supportEmail'] },
@@ -32,6 +35,7 @@ export class EmailService implements OnModuleInit, OnModuleDestroy {
   private consecutiveQueueFailures = 0;
   private lastQueueErrorAt = 0;
   private lastEmailConfigSchemaWarnAt = 0;
+  private readonly testSendWindow = new Map<string, number[]>();
 
   constructor(private readonly prisma: PrismaService) {}
 
@@ -140,6 +144,11 @@ export class EmailService implements OnModuleInit, OnModuleDestroy {
         const body = `<p>Hello ${escapeHtml(name)},</p><p>A company policy has been published for you to review: <strong>${escapeHtml(d.policyTitle || 'Company policy')}</strong>.</p><p>Version: ${escapeHtml(d.version || '1')}</p>${link('Review assigned policies', this.appUrl('/policies'))}`;
         result = plain(subject, [`A company policy has been published for your review: ${d.policyTitle || 'Company policy'}.`, `Version: ${d.version || '1'}`, `Review: ${this.appUrl('/policies')}`]); result.html = shell(subject, body); return result;
       }
+      case 'transactional_notice': {
+        const subject = d.subject || 'A People Pilot update';
+        const body = `<p>Hello ${escapeHtml(name)},</p><p>${escapeHtml(d.message || 'There is an update in your People Pilot workspace.')}</p>${d.actionUrl ? link(escapeHtml(d.actionLabel || 'Open People Pilot'), d.actionUrl) : ''}`;
+        result = plain(subject, [d.message || 'There is an update in your People Pilot workspace.', ...(d.actionUrl ? [`${d.actionLabel || 'Open People Pilot'}: ${d.actionUrl}`] : [])]); result.html = shell(subject, body); return result;
+      }
     }
   }
 
@@ -188,6 +197,7 @@ export class EmailService implements OnModuleInit, OnModuleDestroy {
                 : undefined;
       if (prefKey && prefs[prefKey] === false) return null;
     }
+    if (['account_access', 'employee_welcome', 'password_reset', 'password_reset_confirmation'].includes(input.templateKey) && !input.organizationId) throw new ServiceUnavailableException({ code: 'EMAIL_READINESS_REQUIRED', message: 'Customer account email dispatch requires a verified organization email configuration.' });
     const organizationTemplate = input.organizationId
       ? input.organizationSettings !== undefined
         ? this.organizationTemplateFromSettings(input.organizationSettings, input.templateKey)
@@ -197,37 +207,193 @@ export class EmailService implements OnModuleInit, OnModuleDestroy {
     const rendered = organizationTemplate ? this.renderOrganizationTemplate(organizationTemplate, input.data) : this.render(input.templateKey, input.data);
     const appBase = process.env.APP_URL?.trim() || process.env.PUBLIC_APP_URL?.trim();
     const payload = this.encrypt({ ...rendered, text: `${rendered.text}\n\nLogin: ${appBase ? new URL('/login', appBase).toString() : 'http://localhost:3000/login'}` });
-    return client.emailNotification.upsert({ where: { idempotencyKey: input.idempotencyKey }, create: { organizationId: input.organizationId ?? null, recipient: input.recipient.trim().toLowerCase(), category: input.category, templateKey: input.templateKey, subject: rendered.subject.slice(0, 255), relatedEntityType: input.relatedEntityType, relatedEntityId: input.relatedEntityId, idempotencyKey: input.idempotencyKey, encryptedPayload: payload }, update: {} });
+    if (input.retryFailed) {
+      const existing = await client.emailNotification.findUnique({ where: { idempotencyKey: input.idempotencyKey }, select: { id: true, status: true } });
+      if (existing?.status === EmailNotificationStatus.FAILED) {
+        await client.emailNotification.updateMany({ where: { id: existing.id, status: EmailNotificationStatus.FAILED }, data: { status: EmailNotificationStatus.RETRYING, attempts: 0, nextAttemptAt: new Date(), lockedAt: null, failureReason: null, failureMessage: null, encryptedPayload: payload } });
+      }
+    }
+    return client.emailNotification.upsert({ where: { idempotencyKey: input.idempotencyKey }, create: { organizationId: input.organizationId ?? null, recipient: input.recipient.trim().toLowerCase(), category: input.category, templateKey: input.templateKey, subject: rendered.subject.slice(0, 255), relatedEntityType: input.relatedEntityType, relatedEntityId: input.relatedEntityId, idempotencyKey: input.idempotencyKey, encryptedPayload: payload, maxAttempts: 4 }, update: {} });
+  }
+
+  private async tenantConfig(organizationId: string) {
+    const stored = await this.organizationEmailConfiguration(this.prisma, organizationId);
+    if (stored) {
+        const settings = this.notificationSettings(stored.notificationSettings);
+        const transport = settings.__emailTransport as OrganizationTransportSetting | undefined;
+        const legacyBrevo = transport?.provider === 'BREVO' && transport.encryptedApiKey ? { encryptedApiKey: transport.encryptedApiKey } : undefined;
+        const providers = { ...(transport?.providers ?? {}), ...(legacyBrevo ? { BREVO: legacyBrevo } : {}) };
+        const provider = transport?.provider;
+        const selected: Record<string, unknown> | undefined = provider === 'SMTP' && !providers.SMTP && stored.username
+          ? { host: stored.host, port: stored.port, secure: stored.secure, username: stored.username, encryptedPassword: stored.encryptedPassword ?? undefined }
+          : provider ? providers[provider] : undefined;
+        const senderEmail = stored.senderEmail;
+        const senderName = stored.senderName?.replace(/["\r\n]/g, '').slice(0, 120) || undefined;
+        const replyTo = typeof settings.__replyTo === 'string' ? settings.__replyTo : undefined;
+        if (!provider || !selected) return null;
+        if (provider === 'BREVO' || provider === 'RESEND') return { provider, apiKey: typeof selected.encryptedApiKey === 'string' ? this.decryptSecret(selected.encryptedApiKey) : '', senderEmail, senderName, replyTo };
+        return { provider: 'SMTP' as const, host: String(selected.host ?? ''), port: Number(selected.port ?? 587), secure: Boolean(selected.secure), auth: selected.username ? { user: String(selected.username), pass: typeof selected.encryptedPassword === 'string' ? this.decryptSecret(selected.encryptedPassword) : '' } : undefined, senderEmail, senderName, replyTo, from: senderName ? `"${senderName}" <${senderEmail}>` : senderEmail };
+    }
+    return null;
+  }
+
+  private systemBrevoConfig() {
+    const apiKey = process.env.BREVO_API_KEY?.trim(); const senderEmail = process.env.BREVO_FROM_EMAIL?.trim();
+    if (!apiKey || !senderEmail) throw new Error('EMAIL_SYSTEM_RESET_SENDER_NOT_CONFIGURED');
+    return { provider: 'BREVO' as const, apiKey, senderEmail, senderName: process.env.BREVO_FROM_NAME?.replace(/["\r\n]/g, '').trim() || undefined, replyTo: process.env.BREVO_REPLY_TO?.trim() || undefined };
+  }
+
+  private systemProviderConfig() {
+    const endpoint = process.env.EMAIL_PROVIDER_URL?.trim();
+    const apiKey = process.env.EMAIL_PROVIDER_API_KEY?.trim();
+    if (endpoint && apiKey) return { provider: 'HTTP' as const, endpoint, apiKey, senderEmail: process.env.BREVO_FROM_EMAIL?.trim() || '', senderName: process.env.BREVO_FROM_NAME?.trim() || undefined, replyTo: process.env.BREVO_REPLY_TO?.trim() || undefined };
+    return this.systemBrevoConfig();
+  }
+
+  private systemResetConfig() {
+    return this.systemProviderConfig();
   }
 
   private async organizationConfig(organizationId?: string | null) {
-    if (organizationId) {
-      const stored = await this.organizationEmailConfiguration(this.prisma, organizationId);
-      if (stored) return { host: stored.host, port: stored.port, secure: stored.secure, auth: stored.username ? { user: stored.username, pass: stored.encryptedPassword ? this.decryptSecret(stored.encryptedPassword) : '' } : undefined, from: stored.senderName ? `"${stored.senderName.replace(/["\\r\\n]/g, '')}" <${stored.senderEmail}>` : stored.senderEmail };
-    }
-    return this.smtpConfig();
+    if (organizationId) return this.tenantConfig(organizationId);
+    return this.systemProviderConfig();
   }
 
-  async saveConfiguration(actor: JwtPayload, input: { host?: string; port?: number; secure?: boolean; username?: string; password?: string; appPassword?: string; senderEmail: string; senderName?: string; notificationSettings?: Record<string, boolean> }) {
+  private notificationSettings(value: Prisma.JsonValue | null | undefined): Record<string, unknown> {
+    return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
+  }
+
+  private smtpHostnameIssue(host: string) {
+    const normalizedHost = host.trim();
+    const labels = normalizedHost.split('.');
+    const validHostname = normalizedHost.length <= 253 && labels.every((label) => label.length > 0 && label.length <= 63 && /^[a-z\d](?:[a-z\d-]*[a-z\d])?$/i.test(label));
+    if (!normalizedHost) return 'SMTP hostname is required.';
+    if (/^[a-z][a-z\d+.-]*:\/\//i.test(normalizedHost) || /[\s/:?#@]/.test(normalizedHost)) return 'Enter the SMTP hostname only, without http:// or https://.';
+    if (!validHostname && isIP(normalizedHost) === 0) return 'Enter a valid SMTP hostname, such as smtp.gmail.com.';
+    return null;
+  }
+
+  private smtpConfigurationIssue(host: string, port: number, secure: boolean) {
+    const hostIssue = this.smtpHostnameIssue(host);
+    if (hostIssue) return hostIssue;
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return 'SMTP port must be an integer from 1 to 65535.';
+    if (port === 25) return 'SMTP port 25 is blocked by this Render deployment. Use a provider-supported port 465 or 587.';
+    if (port === 465 && !secure) return 'Port 465 requires implicit TLS.';
+    if (port === 587 && secure) return 'Port 587 requires STARTTLS with implicit TLS disabled.';
+    return null;
+  }
+
+  private smtpTransportOptions(config: { host?: string; port?: number; secure?: boolean; auth?: { user: string; pass: string } }) {
+    const host = config.host ?? '';
+    const port = config.port ?? 0;
+    const secure = Boolean(config.secure);
+    if (!config.auth?.user || !config.auth.pass) throw Object.assign(new Error('SMTP configuration is incomplete.'), { code: 'EMAIL_SMTP_CONFIGURATION_INVALID' });
+    const issue = this.smtpConfigurationIssue(host, port, secure);
+    if (issue) throw Object.assign(new Error(issue), { code: 'EMAIL_SMTP_CONFIGURATION_INVALID' });
+    return {
+      host: host.trim(),
+      port,
+      secure: port === 465 ? true : port === 587 ? false : secure,
+      requireTLS: !secure,
+      auth: config.auth,
+      connectionTimeout: 10000,
+      greetingTimeout: 10000,
+      socketTimeout: 20000,
+      tls: { minVersion: 'TLSv1.2' as const },
+    };
+  }
+
+  private async persistReadiness(organizationId: string, patch: Partial<EmailReadiness>) {
+    const stored = await this.organizationEmailConfiguration(this.prisma, organizationId);
+    if (!stored) return;
+    const settings = this.notificationSettings(stored.notificationSettings);
+    const current = settings.__emailReadiness && typeof settings.__emailReadiness === 'object' && !Array.isArray(settings.__emailReadiness)
+      ? settings.__emailReadiness as EmailReadiness : {};
+    await this.prisma.emailConfiguration.update({ where: { organizationId }, data: { notificationSettings: { ...settings, __emailReadiness: { ...current, ...patch } } } });
+  }
+
+  private readinessIssues(config: Awaited<ReturnType<EmailService['organizationConfig']>>, readiness: EmailReadiness, requireTestAcceptance: boolean) {
+    const missing: string[] = [];
+    if (!config) return ['organization email provider configuration and decryptable credentials'];
+    if (!config.senderEmail?.trim()) missing.push('organization sender email');
+    const domain = config.senderEmail.split('@').pop()?.toLowerCase() ?? '';
+    if (!readiness.connectionVerifiedAt || readiness.provider !== config.provider || readiness.senderDomain !== domain) {
+      missing.push(`current ${config.provider} authentication and sender diagnostics`);
+    }
+    if ((config.provider === 'BREVO' || config.provider === 'RESEND') && !readiness.senderDomainVerified) {
+      missing.push(`${config.provider} authenticated sender domain`);
+    }
+    if (requireTestAcceptance && !readiness.testAcceptedAt) missing.push(`${config.provider} accepted test message`);
+    return missing;
+  }
+
+  private async assertDispatchReady(client: QueueClient, organizationId: string, requireTestAcceptance = true) {
+    if (process.env.NODE_ENV === 'test') return;
+    const config = await this.organizationEmailConfiguration(client, organizationId);
+    const settings = this.notificationSettings(config?.notificationSettings);
+    const readiness = settings.__emailReadiness && typeof settings.__emailReadiness === 'object' && !Array.isArray(settings.__emailReadiness)
+      ? settings.__emailReadiness as EmailReadiness : {};
+    const activeConfig = await this.organizationConfig(organizationId);
+    const transport = settings.__emailTransport as OrganizationTransportSetting | undefined;
+    const missing = this.readinessIssues(activeConfig, readiness, requireTestAcceptance);
+    if (!transport?.provider || transport.provider !== activeConfig?.provider || config?.senderEmail?.trim().toLowerCase() !== activeConfig?.senderEmail?.trim().toLowerCase()) {
+      missing.push('active organization provider and sender configuration');
+    }
+    if (missing.length) throw new ServiceUnavailableException({ code: 'EMAIL_READINESS_REQUIRED', message: `Customer email dispatch is blocked. Complete: ${missing.join(', ')}.`, missing });
+  }
+
+  private async checkDmarc(domain: string): Promise<EmailReadiness['dmarcStatus']> {
+    try {
+      const { resolveTxt } = await import('node:dns/promises');
+      const rows = await resolveTxt(`_dmarc.${domain}`);
+      const records = rows.map((row) => row.join('').replace(/\s/g, '').toLowerCase()).filter((row) => row.startsWith('v=dmarc1;'));
+      return records.some((row) => /(?:^|;)p=(?:none|quarantine|reject)(?:;|$)/.test(row)) ? 'record_found' : 'invalid';
+    } catch { return 'missing'; }
+  }
+
+  async saveConfiguration(actor: JwtPayload, input: { provider: EmailProvider; apiKey?: string; host?: string; port?: number; secure?: boolean; username?: string; password?: string; senderEmail: string; senderName?: string; replyTo?: string; notificationSettings?: Record<string, boolean> }) {
     this.assertAdmin(actor);
     const previous = await this.prisma.emailConfiguration.findUnique({ where: { organizationId: actor.orgId! } });
+    const provider = input.provider;
     const senderEmail = input.senderEmail.trim().toLowerCase();
-    const usesLegacySmtp = Boolean(input.host && input.port !== undefined && input.secure !== undefined);
-    const host = usesLegacySmtp ? input.host!.trim() : 'smtp.gmail.com';
-    const port = usesLegacySmtp ? input.port! : 587;
-    const secure = usesLegacySmtp ? input.secure! : false;
-    const username = usesLegacySmtp ? input.username?.trim() || null : senderEmail;
-    const appPassword = (input.appPassword ?? input.password)?.replace(/\s/g, '').trim();
-    const previousCredentialMatches = previous?.encryptedPassword
-      && previous.host === host
-      && previous.username === username
-      && previous.senderEmail.toLowerCase() === senderEmail;
-    if (username && !appPassword && !previousCredentialMatches) {
-      throw new BadRequestException(usesLegacySmtp ? 'SMTP password is required for this account.' : 'Enter the Google App Password for this email address.');
+    const senderDomain = senderEmail.split('@').pop() ?? '';
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(senderEmail)) throw new BadRequestException('Sender email is invalid.');
+    if (input.replyTo && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(input.replyTo.trim())) throw new BadRequestException('Reply-to email is invalid.');
+    const previousSettings = this.notificationSettings(previous?.notificationSettings);
+    const previousTransport = previousSettings.__emailTransport as OrganizationTransportSetting | undefined;
+    const providerConfigs = { ...(previousTransport?.providers ?? {}) } as Partial<Record<EmailProvider, Record<string, unknown>>>;
+    if (previousTransport?.provider === 'BREVO' && previousTransport.encryptedApiKey) providerConfigs.BREVO ??= { encryptedApiKey: previousTransport.encryptedApiKey };
+    if (previousTransport?.provider === 'SMTP' && previous?.username && !providerConfigs.SMTP) providerConfigs.SMTP = { host: previous.host, port: previous.port, secure: previous.secure, username: previous.username, encryptedPassword: previous.encryptedPassword ?? undefined };
+    const previousProvider = providerConfigs[provider] ?? {};
+    if (provider === 'BREVO' || provider === 'RESEND') {
+      const apiKey = input.apiKey?.trim();
+      if (apiKey) providerConfigs[provider] = { ...previousProvider, encryptedApiKey: this.encryptSecret(apiKey) };
+      if (typeof providerConfigs[provider]?.encryptedApiKey !== 'string') throw new BadRequestException(`${provider === 'BREVO' ? 'Brevo' : 'Resend'} API key is required.`);
+    } else {
+      const host = input.host?.trim() || String(previousProvider.host ?? '');
+      const port = input.port ?? Number(previousProvider.port ?? 587);
+      const username = input.username?.trim() || String(previousProvider.username ?? '');
+      const password = input.password?.trim();
+      const secure = input.secure ?? port === 465;
+      const issue = this.smtpConfigurationIssue(host, port, secure);
+      if (issue) throw new BadRequestException(issue);
+      if (!username) throw new BadRequestException('SMTP username is required.');
+      if (password) previousProvider.encryptedPassword = this.encryptSecret(password);
+      if (typeof previousProvider.encryptedPassword !== 'string') throw new BadRequestException('SMTP password is required.');
+      providerConfigs.SMTP = { ...previousProvider, host, port, secure, username };
     }
-    const data = { host, port, secure, username, encryptedPassword: appPassword ? this.encryptSecret(appPassword) : previous?.encryptedPassword ?? null, senderEmail, senderName: input.senderName?.trim() || null, ...(input.notificationSettings ? { notificationSettings: input.notificationSettings } : {}) };
-    const saved = await this.prisma.$transaction(async (tx) => {
-      const value = await tx.emailConfiguration.upsert({ where: { organizationId: actor.orgId! }, create: { organizationId: actor.orgId!, ...data }, update: data });
+    const notificationSettings = {
+      ...previousSettings,
+      ...(input.notificationSettings ?? {}),
+      __emailTransport: { provider, providers: providerConfigs },
+      __replyTo: input.replyTo?.trim().toLowerCase() || null,
+      __emailReadiness: { connectionVerifiedAt: null, testAcceptedAt: null, provider, senderDomain, senderDomainVerified: false, spfVerified: false, dkimVerified: false, dmarcStatus: 'not_checked' },
+    };
+    const senderName = input.senderName?.replace(/["\r\n]/g, '').trim().slice(0, 120) || null;
+    const selectedSmtp = providerConfigs.SMTP;
+    const data = { host: typeof selectedSmtp?.host === 'string' ? selectedSmtp.host : provider === 'BREVO' ? 'api.brevo.com' : provider === 'RESEND' ? 'api.resend.com' : '', port: provider === 'SMTP' ? Number(selectedSmtp?.port) : 443, secure: provider === 'SMTP' ? Boolean(selectedSmtp?.secure) : true, username: provider === 'SMTP' ? String(selectedSmtp?.username ?? '') : null, encryptedPassword: provider === 'SMTP' && typeof selectedSmtp?.encryptedPassword === 'string' ? selectedSmtp.encryptedPassword : null, senderEmail, senderName, notificationSettings };
+    await this.prisma.$transaction(async (tx) => {
+      const value = await tx.emailConfiguration.upsert({ where: { organizationId: actor.orgId! }, create: { organizationId: actor.orgId!, ...data, notificationSettings: notificationSettings as Prisma.InputJsonValue }, update: { ...data, notificationSettings: notificationSettings as Prisma.InputJsonValue } });
       await tx.auditLog.create({ data: { userId: actor.sub, organizationId: actor.orgId, action: 'email.configuration.updated', entityType: 'EmailConfiguration', entityId: value.id } });
       return value;
     });
@@ -239,7 +405,7 @@ export class EmailService implements OnModuleInit, OnModuleDestroy {
     const allowed = ['employeeWelcome', 'accountAccess', 'interviewNotifications', 'payslipNotifications'];
     if (Object.keys(settings).some((key) => !allowed.includes(key)) || Object.values(settings).some((value) => typeof value !== 'boolean')) throw new BadRequestException('Notification settings are invalid');
     const current = await this.prisma.emailConfiguration.findUnique({ where: { organizationId: actor.orgId! } });
-    if (!current) throw new BadRequestException('Save SMTP configuration before updating notification settings');
+    if (!current) throw new BadRequestException('Save Brevo configuration before updating notification settings');
     const prior = current.notificationSettings && typeof current.notificationSettings === 'object' && !Array.isArray(current.notificationSettings) ? current.notificationSettings as Record<string, boolean> : {};
     await this.prisma.$transaction(async (tx) => {
       await tx.emailConfiguration.update({ where: { organizationId: actor.orgId! }, data: { notificationSettings: { ...prior, ...settings } } });
@@ -248,10 +414,28 @@ export class EmailService implements OnModuleInit, OnModuleDestroy {
     return this.getConfiguration(actor);
   }
 
-  private smtpConfig() {
-    const host = process.env.SMTP_HOST?.trim(); const port = Number(process.env.SMTP_PORT || 587); const fromEmail = process.env.SMTP_FROM_EMAIL?.trim();
-    if (!host || !Number.isInteger(port) || port < 1 || port > 65535 || !fromEmail) return null;
-    return { host, port, secure: /^(1|true|yes)$/i.test(process.env.SMTP_SECURE || ''), auth: process.env.SMTP_USER ? { user: process.env.SMTP_USER, pass: process.env.SMTP_PASSWORD || '' } : undefined, from: process.env.SMTP_FROM_NAME ? `"${process.env.SMTP_FROM_NAME.replace(/["\r\n]/g, '')}" <${fromEmail}>` : fromEmail };
+  private async brevoRequest(path: string, apiKey: string, body?: Record<string, unknown>) {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 10000);
+    try {
+      const response = await fetch(`https://api.brevo.com${path}`, { method: body ? 'POST' : 'GET', headers: { accept: 'application/json', 'content-type': 'application/json', 'api-key': apiKey }, ...(body ? { body: JSON.stringify(body) } : {}), signal: controller.signal });
+      const responseText = response.status === 204 ? '' : await response.text();
+      let responseBody: Record<string, unknown> = {};
+      try { responseBody = responseText ? JSON.parse(responseText) as Record<string, unknown> : {}; } catch { responseBody = {}; }
+      const providerRequestId = ['x-request-id', 'x-correlation-id', 'x-sib-request-id'].map((header) => response.headers.get(header)).find((value): value is string => Boolean(value && /^[A-Za-z0-9._:-]{1,120}$/.test(value)));
+      if (!response.ok) {
+        const providerCode = typeof responseBody.code === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(responseBody.code)
+          ? responseBody.code
+          : response.status === 401 || response.status === 403 ? 'authentication_or_permission_error' : response.status === 429 ? 'rate_limited' : 'request_rejected';
+        const providerMessage = this.safeProviderText(responseBody.message ?? responseText);
+        throw Object.assign(new Error(`EMAIL_PROVIDER_HTTP_${response.status}`), { providerStatus: response.status, providerCode, providerMessage, providerRequestId });
+      }
+      if (providerRequestId) responseBody.__providerRequestId = providerRequestId;
+      return responseBody;
+    } catch (error) {
+      if (error instanceof Error && error.name === 'AbortError') throw Object.assign(new Error('EMAIL_PROVIDER_TIMEOUT'), { code: 'ETIMEDOUT' });
+      throw error;
+    } finally { clearTimeout(timeout); }
   }
 
   private safeProviderText(value: unknown) {
@@ -261,67 +445,107 @@ export class EmailService implements OnModuleInit, OnModuleDestroy {
       .replace(/[A-Za-z0-9_-]{40,}/g, '[redacted]').slice(0, 180);
   }
 
+  private providerIdempotencyKey(value: string) {
+    const bytes = createHash('sha256').update(value).digest().subarray(0, 16);
+    bytes[6] = (bytes[6]! & 0x0f) | 0x40;
+    bytes[8] = (bytes[8]! & 0x3f) | 0x80;
+    const hex = bytes.toString('hex');
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+  }
+
   private deliveryFailure(error: unknown) {
     const value = error && typeof error === 'object' ? error as Record<string, unknown> : {};
     const cause = value.cause && typeof value.cause === 'object' ? value.cause as Record<string, unknown> : {};
     const message = error instanceof Error ? error.message : '';
     const providerStatus = typeof value.providerStatus === 'number' ? value.providerStatus : Number(message.match(/^EMAIL_PROVIDER_HTTP_(\d{3})$/)?.[1]) || undefined;
-    const smtpResponseCode = typeof value.responseCode === 'number' ? value.responseCode : undefined;
     const codeValue = typeof value.providerCode === 'string' ? value.providerCode : typeof value.code === 'string' ? value.code : typeof cause.code === 'string' ? cause.code : undefined;
     const normalizedCode = codeValue?.toUpperCase().replace(/[^A-Z0-9_]/g, '').slice(0, 48);
     const command = typeof value.command === 'string' && /^[A-Z0-9_-]{1,24}$/i.test(value.command) ? value.command.toUpperCase() : undefined;
     const rawDiagnosticText = value.responseText ?? value.response ?? value.providerMessage ?? message;
-    const tlsFailure = /(?:TLS|SSL|CERTIFICATE|HANDSHAKE|WRONG VERSION)/i.test(`${normalizedCode ?? ''} ${message} ${typeof rawDiagnosticText === 'string' ? rawDiagnosticText : ''}`);
+    const providerRequestId = typeof value.providerRequestId === 'string' && /^[A-Za-z0-9._:-]{1,120}$/.test(value.providerRequestId) ? value.providerRequestId : undefined;
     let errorCode = message.match(/^EMAIL_[A-Z0-9_]{3,100}$/)?.[0];
     if (!errorCode && providerStatus) errorCode = `EMAIL_PROVIDER_HTTP_${providerStatus}${normalizedCode ? `_${normalizedCode}` : ''}`;
     if (!errorCode && error instanceof Error && error.name === 'AbortError') errorCode = 'EMAIL_PROVIDER_TIMEOUT';
-    if (!errorCode && tlsFailure) errorCode = `EMAIL_SMTP_TLS_FAILURE${normalizedCode ? `_${normalizedCode}` : ''}`;
-    if (!errorCode && normalizedCode) errorCode = `${error instanceof TypeError ? 'EMAIL_PROVIDER_NETWORK' : 'SMTP'}_${normalizedCode}${smtpResponseCode ? `_${smtpResponseCode}` : ''}`;
+    if (!errorCode && normalizedCode) errorCode = `EMAIL_PROVIDER_${normalizedCode}`;
     errorCode ??= 'EMAIL_DELIVERY_FAILED';
     const responseText = this.safeProviderText(rawDiagnosticText);
-    const permanent = errorCode === 'EMAIL_TRANSPORT_NOT_CONFIGURED'
+    const permanent = ['EMAIL_TRANSPORT_NOT_CONFIGURED', 'EMAIL_SYSTEM_RESET_SENDER_NOT_CONFIGURED', 'EMAIL_SYSTEM_RESET_SENDER_INVALID', 'EMAIL_SENDER_NOT_AUTHORIZED', 'EMAIL_DOMAIN_NOT_AUTHENTICATED', 'EMAIL_UNSUPPORTED_PROVIDER', 'EMAIL_READINESS_REQUIRED'].includes(errorCode)
       || (providerStatus !== undefined && providerStatus >= 400 && providerStatus < 500 && providerStatus !== 408 && providerStatus !== 429)
-      || (smtpResponseCode !== undefined && smtpResponseCode >= 500)
-      || tlsFailure
-      || ['EAUTH', 'EENVELOPE'].includes(normalizedCode ?? '');
-    return { errorCode: errorCode.slice(0, 120), permanent, providerStatus, providerCode: normalizedCode, smtpResponseCode, command, responseText, errorName: error instanceof Error ? error.name.slice(0, 60) : 'UnknownError' };
+      || normalizedCode === 'EAUTH';
+    return { errorCode: errorCode.slice(0, 120), permanent, provider: typeof value.provider === 'string' ? value.provider.slice(0, 32) : undefined, providerStatus, providerCode: normalizedCode, providerRequestId, command, responseText, errorName: error instanceof Error ? error.name.slice(0, 60) : 'UnknownError' };
+  }
+
+  private providerMessage(details: ReturnType<EmailService['deliveryFailure']>) {
+    if (details.errorCode === 'EMAIL_READINESS_REQUIRED') return 'Email is blocked until the current provider, sender and test-send readiness checks pass.';
+    if (details.provider === 'SMTP') {
+      if (details.providerCode === 'EAUTH' || details.errorCode.includes('AUTH')) return 'SMTP authentication failed. Check the organization SMTP username and password.';
+      if (details.errorCode.includes('TLS')) return 'SMTP TLS negotiation failed. Check the port and encryption mode.';
+      if (details.errorCode.includes('TIMEOUT') || details.errorCode.includes('NETWORK') || details.errorCode.includes('ETIMEDOUT') || details.errorCode.includes('ENOTFOUND')) return 'SMTP connection failed. Check the hostname, DNS and outbound network access.';
+      return details.responseText || 'SMTP rejected the message. Check the sender and recipient.';
+    }
+    if (details.provider === 'RESEND') {
+      if (details.errorCode.includes('HTTP_429')) return 'Resend rate limit reached; retry scheduled.';
+      if (details.errorCode.includes('TIMEOUT') || details.errorCode.includes('NETWORK')) return 'Resend HTTPS request failed; retry scheduled.';
+      return details.responseText || 'Resend rejected the message. Check the API key, sender and recipient.';
+    }
+    if (details.errorCode === 'EMAIL_TRANSPORT_NOT_CONFIGURED') return 'No organization Brevo provider is configured. Save an API key and authorized sender.';
+    if (details.errorCode === 'EMAIL_SYSTEM_RESET_SENDER_NOT_CONFIGURED') return 'System password-reset email needs organization Brevo settings or BREVO_API_KEY and BREVO_FROM_EMAIL.';
+    if (details.errorCode === 'EMAIL_SENDER_NOT_AUTHORIZED') return 'The configured sender is not an active authorized sender in Brevo.';
+    if (details.errorCode === 'EMAIL_DOMAIN_NOT_AUTHENTICATED') return 'The sender domain is not verified and authenticated in Brevo. Add the exact records shown in the Brevo dashboard.';
+    if (details.errorCode.includes('HTTP_401') || details.errorCode.includes('HTTP_403') || details.errorCode.includes('AUTH')) return 'Brevo rejected API authentication. Check the saved API key and account access.';
+    if (details.errorCode.includes('HTTP_429')) return 'Brevo rate limit reached; retry scheduled.';
+    if (details.providerStatus === 404) return `Brevo could not find the requested resource. ${details.responseText ?? 'Check whether the sender domain exists in this Brevo account.'}`;
+    if (details.providerStatus === 403 && details.providerCode?.includes('PERMISSION')) return `The Brevo API key lacks permission for this operation. ${details.responseText ?? ''}`.trim();
+    if (details.errorCode.includes('HTTP_4')) return details.responseText || 'Brevo permanently rejected the request. Check sender authorization and message validation.';
+    if (details.errorCode.includes('TIMEOUT') || details.errorCode.includes('NETWORK') || details.errorCode.includes('ETIMEDOUT') || details.errorCode.includes('ENOTFOUND')) return 'Brevo HTTPS request failed. Check API host connectivity and retry.';
+    return details.responseText || 'Brevo rejected the message. Check the sender and recipient configuration.';
   }
 
   async getConfiguration(actor: JwtPayload) {
     this.assertAdmin(actor);
     const organization = await this.organizationEmailConfiguration(this.prisma, actor.orgId!);
-    const smtp = this.smtpConfig();
-    const providerUrlConfigured = Boolean(process.env.EMAIL_PROVIDER_URL?.trim());
-    const providerKeyConfigured = Boolean(process.env.EMAIL_PROVIDER_API_KEY?.trim());
-    const provider = providerUrlConfigured && providerKeyConfigured;
-    const smtpHostConfigured = Boolean(organization ? organization.host?.trim() : process.env.SMTP_HOST?.trim());
-    const smtpPortConfigured = Boolean(organization ? organization.port : process.env.SMTP_PORT?.trim());
-    const usernameConfigured = Boolean(organization ? organization.username : process.env.SMTP_USER?.trim());
-    const passwordConfigured = Boolean(organization ? organization.encryptedPassword : process.env.SMTP_PASSWORD?.trim());
-    const senderConfigured = Boolean(organization?.senderEmail?.trim() || process.env.SMTP_FROM_EMAIL?.trim());
-    const tlsMode = organization
-      ? organization.secure ? 'implicit_tls' : 'starttls'
-      : smtp ? smtp.secure ? 'implicit_tls' : 'starttls' : 'not_configured';
-    const settings = organization?.notificationSettings && typeof organization.notificationSettings === 'object' && !Array.isArray(organization.notificationSettings) ? organization.notificationSettings as Record<string, boolean> : {};
-    const source = organization ? 'ORGANIZATION' : smtp ? 'SMTP_ENV' : provider ? 'HTTP_PROVIDER_ENV' : 'UNCONFIGURED';
+    const settings = this.notificationSettings(organization?.notificationSettings);
+    const transport = settings.__emailTransport as OrganizationTransportSetting | undefined;
+    const selectedProvider = transport?.provider ?? 'UNCONFIGURED';
+    const providerConfigs = transport?.providers ?? {};
+    const selectedConfig = selectedProvider === 'UNCONFIGURED' ? undefined : providerConfigs[selectedProvider];
+    const apiKeyConfigured = Boolean(selectedConfig?.encryptedApiKey || (transport?.provider === 'BREVO' && transport.encryptedApiKey));
+    const smtpConfigured = Boolean(selectedConfig?.host && selectedConfig?.username && selectedConfig?.encryptedPassword);
+    const senderConfigured = Boolean(organization?.senderEmail?.trim());
+    const readiness = settings.__emailReadiness && typeof settings.__emailReadiness === 'object' && !Array.isArray(settings.__emailReadiness) ? settings.__emailReadiness as EmailReadiness : null;
+    const source = selectedProvider !== 'UNCONFIGURED' ? 'ORGANIZATION' : 'UNCONFIGURED';
+    const configured = Boolean((selectedProvider === 'SMTP' ? smtpConfigured : apiKeyConfigured) && senderConfigured);
+    const readinessRecord = (readiness?.dnsRecords ?? []) as NonNullable<EmailReadiness['dnsRecords']>;
     return {
       source,
-      configured: Boolean(organization || smtp || provider),
+      configured,
+      provider: selectedProvider ?? 'UNCONFIGURED',
       diagnostics: {
-        transport: source,
-        smtpHostConfigured,
-        smtpPortConfigured,
-        usernameConfigured,
-        passwordConfigured,
+        transport: selectedProvider === 'SMTP' ? 'SMTP' : selectedProvider === 'UNCONFIGURED' ? source : 'HTTPS API',
         senderConfigured,
-        tlsMode,
-        providerUrlConfigured,
-        providerKeyConfigured,
+        tlsMode: selectedProvider === 'SMTP' ? (organization?.secure ? 'implicit_tls' : 'starttls_required') : 'https',
+        providerUrlConfigured: selectedProvider !== 'UNCONFIGURED',
+        providerKeyConfigured: apiKeyConfigured,
+        smtpHostConfigured: Boolean(organization?.host && selectedProvider === 'SMTP'),
+        smtpPortConfigured: Boolean(organization?.port && selectedProvider === 'SMTP'),
+        usernameConfigured: Boolean(organization?.username && selectedProvider === 'SMTP'),
+        passwordConfigured: Boolean(organization?.encryptedPassword && selectedProvider === 'SMTP'),
+        smtpHostValid: selectedProvider === 'SMTP' && organization ? !this.smtpHostnameIssue(organization.host ?? '') : false,
+        smtpConfigurationIssue: selectedProvider === 'SMTP' && organization ? this.smtpConfigurationIssue(organization.host ?? '', organization.port ?? 0, organization.secure ?? false) : null,
+        smtpUsernameMatchesSender: selectedProvider === 'SMTP' && organization ? organization.username?.trim().toLowerCase() === organization.senderEmail?.trim().toLowerCase() : null,
         appUrlConfigured: Boolean(process.env.APP_URL?.trim() || process.env.PUBLIC_APP_URL?.trim()),
       },
-      smtp: organization ? { fromEmail: organization.senderEmail, fromName: organization.senderName, passwordConfigured: Boolean(organization.encryptedPassword) } : smtp ? { fromEmail: process.env.SMTP_FROM_EMAIL, fromName: process.env.SMTP_FROM_NAME ?? null, passwordConfigured: Boolean(process.env.SMTP_PASSWORD) } : null,
-      notificationSettings: { employeeWelcome: true, accountAccess: true, interviewNotifications: true, payslipNotifications: true, ...settings },
-      delivery: 'SMTP accepted; inbox delivery/bounce requires provider feedback',
+      smtp: selectedProvider === 'SMTP' ? { host: organization?.host ?? '', port: organization?.port ?? 587, secure: organization?.secure ?? false, fromEmail: organization?.senderEmail ?? '', fromName: organization?.senderName, replyTo: typeof settings.__replyTo === 'string' ? settings.__replyTo : null, usernameConfigured: Boolean(organization?.username), passwordConfigured: Boolean(organization?.encryptedPassword) } : null,
+      providerCredentials: { apiKeyConfigured, smtpPasswordConfigured: Boolean(organization?.encryptedPassword && selectedProvider === 'SMTP') },
+      configuredProviders: {
+        SMTP: Boolean(providerConfigs.SMTP?.host || (transport?.provider === 'SMTP' && organization?.host) ? (providerConfigs.SMTP?.encryptedPassword || organization?.encryptedPassword) : false),
+        RESEND: Boolean(providerConfigs.RESEND?.encryptedApiKey),
+        BREVO: Boolean(providerConfigs.BREVO?.encryptedApiKey || (transport?.provider === 'BREVO' && transport.encryptedApiKey)),
+      },
+      sender: organization ? { email: organization.senderEmail, name: organization.senderName, replyTo: typeof settings.__replyTo === 'string' ? settings.__replyTo : null } : null,
+      notificationSettings: { employeeWelcome: true, accountAccess: true, interviewNotifications: true, payslipNotifications: true, ...Object.fromEntries(['employeeWelcome', 'accountAccess', 'interviewNotifications', 'payslipNotifications'].filter((key) => typeof settings[key] === 'boolean').map((key) => [key, settings[key]])) },
+      readiness: readiness ? { provider: selectedProvider, senderDomain: readiness.senderDomain ?? null, connectionVerifiedAt: readiness.connectionVerifiedAt ?? null, testAcceptedAt: readiness.testAcceptedAt ?? null, testDeliveredAt: readiness.testDeliveredAt ?? null, senderAuthorization: selectedProvider === 'SMTP' ? (readiness.testAcceptedAt ? 'from_accepted_in_test' : 'smtp_auth_does_not_verify_sender') : readiness.connectionVerifiedAt && readiness.senderDomainVerified ? 'verified_by_provider' : 'not_checked', senderDomainVerified: Boolean(readiness.senderDomainVerified), spf: readiness.spfVerified ? 'verified_by_provider' : selectedProvider === 'SMTP' ? 'not_checked_smtp' : 'not_checked', dkim: readiness.dkimVerified ? 'verified_by_provider' : selectedProvider === 'SMTP' ? 'not_checked_smtp' : 'not_checked', dmarc: readiness.dmarcStatus ?? 'not_checked', providerMessageId: readiness.providerMessageId ?? null, dnsRecords: readinessRecord, readyForInvitations: Boolean(configured && readiness.connectionVerifiedAt && (selectedProvider === 'SMTP' || readiness.senderDomainVerified) && readiness.testAcceptedAt) } : null,
+      delivery: 'Provider acceptance is recorded as SENT; delivery status depends on authenticated provider feedback.',
     };
   }
 
@@ -332,38 +556,152 @@ export class EmailService implements OnModuleInit, OnModuleDestroy {
   async verifyConnection(actor: JwtPayload) {
     this.assertAdmin(actor);
     const config = await this.organizationConfig(actor.orgId);
-    if (!config) {
-      if (process.env.EMAIL_PROVIDER_URL?.trim() && process.env.EMAIL_PROVIDER_API_KEY?.trim()) {
-        return {
-          verified: false,
-          diagnostic: {
-            code: 'HTTP_PROVIDER_HANDSHAKE_UNSUPPORTED',
-            errorName: 'ProviderVerificationUnavailable',
-            message: 'An HTTP email provider is configured. Use a controlled test message and inspect its delivery log; SMTP connection verification does not apply.',
-          },
-        };
-      }
-      throw new ServiceUnavailableException('SMTP or an HTTP email provider is not configured on the API server or organization');
+    if (!config) return { verified: false, message: 'Save provider credentials and an organization sender before running diagnostics.', checks: [] };
+    const checks: Array<{ check: string; status: 'passed' | 'failed'; elapsedMs: number; errorCode?: string; message?: string; providerStatus?: number; providerCode?: string; providerRequestId?: string; providerResponse?: string }> = [];
+    const timed = async (check: string, run: () => Promise<void>) => {
+      const started = Date.now();
+      try { await run(); checks.push({ check, status: 'passed', elapsedMs: Date.now() - started }); }
+      catch (error) { const detail = this.deliveryFailure(error); checks.push({ check, status: 'failed', elapsedMs: Date.now() - started, errorCode: detail.errorCode, message: this.providerMessage(detail), providerStatus: detail.providerStatus, providerCode: detail.providerCode, providerRequestId: detail.providerRequestId, providerResponse: detail.responseText }); }
+    };
+    if (config.provider === 'SMTP') {
+      const started = Date.now();
+      try {
+        if (!config.host || !config.auth?.user || !config.auth?.pass) throw new Error('SMTP configuration is incomplete.');
+        const transport = nodemailer.createTransport({ ...this.smtpTransportOptions(config), connectionTimeout: 8000, greetingTimeout: 8000, socketTimeout: 15000 });
+        try { await transport.verify(); } finally { transport.close(); }
+        checks.push({ check: 'smtp_connection_and_authentication', status: 'passed', elapsedMs: Date.now() - started });
+      } catch (error) { const details = this.deliveryFailure(error); details.provider = 'SMTP'; checks.push({ check: 'smtp_connection_and_authentication', status: 'failed', elapsedMs: Date.now() - started, errorCode: details.errorCode, message: this.providerMessage(details), providerCode: details.providerCode }); }
+      const verified = checks.every((check) => check.status === 'passed');
+      if (verified) await this.persistReadiness(actor.orgId!, { connectionVerifiedAt: new Date().toISOString(), provider: 'SMTP', senderDomain: config.senderEmail.split('@').pop()?.toLowerCase(), senderDomainVerified: false, spfVerified: false, dkimVerified: false, dmarcStatus: 'not_checked' });
+      return { verified, checks, diagnosticAt: new Date().toISOString(), message: verified ? 'SMTP connection and authentication passed. Send a test message to verify sender acceptance.' : checks[0]?.message ?? 'SMTP diagnostics failed.' };
     }
-    const transport = nodemailer.createTransport({ host: config.host, port: config.port, secure: config.secure, auth: config.auth, connectionTimeout: 10000, greetingTimeout: 10000, socketTimeout: 15000 });
-    try { await transport.verify(); return { verified: true }; }
-    catch (error) {
-      const diagnostic = this.deliveryFailure(error);
-      return { verified: false, diagnostic: { code: diagnostic.errorCode, errorName: diagnostic.errorName, smtpResponseCode: diagnostic.smtpResponseCode, command: diagnostic.command, message: diagnostic.responseText } };
+    if (config.provider === 'RESEND') {
+      const started = Date.now();
+      try {
+        const response = await fetch('https://api.resend.com/domains?limit=100', { headers: { authorization: `Bearer ${config.apiKey}` }, signal: AbortSignal.timeout(15000) });
+        const body = await response.json().catch(() => ({})) as { data?: Array<{ name?: string; status?: string; capabilities?: { sending?: string }; records?: Array<{ record?: string; status?: string; name?: string; type?: string; value?: string }> }>; message?: string };
+        if (!response.ok) throw Object.assign(new Error(body.message || `EMAIL_PROVIDER_HTTP_${response.status}`), { providerStatus: response.status, provider: 'RESEND' });
+        checks.push({ check: 'resend_api_authentication', status: 'passed', elapsedMs: Date.now() - started });
+        const domainName = config.senderEmail.split('@').pop()?.toLowerCase() ?? '';
+        const domain = body.data?.find((row) => row.name?.toLowerCase() === domainName);
+        const verified = domain?.status?.toLowerCase() === 'verified' && domain.capabilities?.sending?.toLowerCase() !== 'disabled';
+        const dnsRecords = (domain?.records ?? []).map((row) => ({ record: row.record ?? 'unknown', name: row.name ?? '', type: row.type ?? '', value: row.value ?? '', status: row.status ?? 'unknown', ttl: null, priority: null }));
+        await this.persistReadiness(actor.orgId!, { connectionVerifiedAt: new Date().toISOString(), provider: 'RESEND', senderDomain: domainName, senderDomainVerified: Boolean(verified), dnsRecords });
+        if (!verified) checks.push({ check: 'sender_domain_readiness', status: 'failed', elapsedMs: Date.now() - started, errorCode: 'RESEND_SENDER_DOMAIN_UNVERIFIED', message: 'Resend authenticated, but this sender domain is not verified for sending.' });
+        const passed = Boolean(verified);
+        return { verified: passed, checks, dnsRecords, diagnosticAt: new Date().toISOString(), message: passed ? 'Resend authentication and sender domain verification passed.' : checks.at(-1)?.message };
+      } catch (error) { const details = this.deliveryFailure(error); checks.push({ check: 'resend_api_authentication', status: 'failed', elapsedMs: Date.now() - started, errorCode: details.errorCode, message: this.providerMessage(details), providerStatus: details.providerStatus }); return { verified: false, checks, message: this.providerMessage(details) }; }
     }
-    finally { transport.close(); }
+    let domains: any = null; let senders: any = null;
+    await timed('https_connectivity_and_api_authentication', async () => { await this.brevoRequest('/v3/account', config.apiKey); });
+    if (checks.at(-1)?.status === 'passed') await timed('sender_authorization', async () => {
+      senders = await this.brevoRequest(`/v3/senders?email=${encodeURIComponent(config.senderEmail)}`, config.apiKey);
+      const rows = Array.isArray(senders?.senders) ? senders.senders : [];
+      if (!rows.some((row: any) => String(row.email).toLowerCase() === config.senderEmail.toLowerCase() && row.active === true)) throw Object.assign(new Error('EMAIL_SENDER_NOT_AUTHORIZED'), { code: 'EMAIL_SENDER_NOT_AUTHORIZED' });
+    });
+    const domain = config.senderEmail.split('@').pop()?.toLowerCase() || '';
+    if (checks.at(-1)?.status === 'passed') await timed('sender_domain_dns_authentication', async () => {
+      domains = await this.brevoRequest(`/v3/senders/domains/${encodeURIComponent(domain)}`, config.apiKey);
+      if (!domains?.verified || !domains?.authenticated || domains?.dns_records?.dkim_record?.status !== true || domains?.dns_records?.dmarc_record?.status !== true) throw Object.assign(new Error('EMAIL_DOMAIN_NOT_AUTHENTICATED'), { code: 'EMAIL_DOMAIN_NOT_AUTHENTICATED' });
+    });
+    const verified = checks.length === 3 && checks.every((check) => check.status === 'passed');
+    const dnsRecords = domains?.dns_records ? Object.entries(domains.dns_records).map(([record, value]: [string, any]) => ({ record, name: String(value.host_name ?? ''), type: String(value.type ?? ''), value: String(value.value ?? ''), status: value.status ? 'verified' : 'pending', ttl: null, priority: null })) : [];
+    if (verified) await this.persistReadiness(actor.orgId!, { connectionVerifiedAt: new Date().toISOString(), provider: 'BREVO', senderDomain: domain, senderDomainVerified: true, spfVerified: Boolean(domains?.dns_records?.spf_record?.status), dkimVerified: Boolean(domains?.dns_records?.dkim_record?.status), dmarcStatus: domains?.dns_records?.dmarc_record?.status ? 'record_found' : 'not_checked', dnsRecords });
+    return { verified, checks, dnsRecords, diagnosticAt: new Date().toISOString(), message: verified ? 'Brevo HTTPS API authentication, sender authorization, and sender-domain DNS authentication passed. Send a controlled test message to verify provider acceptance.' : checks.find((check) => check.status === 'failed')?.message ?? 'Brevo diagnostics failed.' };
   }
 
-  async sendTest(actor: JwtPayload, recipient: string) {
+  async sendTest(actor: JwtPayload, recipient: string, suppliedIdempotencyKey: string) {
     this.assertAdmin(actor);
-    const org = await this.prisma.organization.findUnique({ where: { id: actor.orgId! }, select: { name: true } });
+    const requestKey = suppliedIdempotencyKey.trim();
+    if (requestKey.length < 8 || requestKey.length > 120) throw new BadRequestException('Email test idempotency key is invalid.');
+    const normalizedRecipient = recipient.trim().toLowerCase();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedRecipient)) throw new BadRequestException('Test recipient email is invalid.');
+    const idempotencyKey = `email-test:${createHash('sha256').update(`${actor.orgId}:${requestKey}`).digest('hex')}`;
+    const prior = await this.prisma.emailNotification.findUnique({ where: { idempotencyKey } });
+    if (prior) {
+      if (prior.recipient !== normalizedRecipient || prior.category !== 'SYSTEM_TEST') throw new BadRequestException('Email test idempotency key was already used for another request.');
+      if (prior.status === EmailNotificationStatus.SENT) return { accepted: true, delivered: false, id: prior.relatedEntityId, provider: prior.provider, providerMessageId: prior.providerMessageId, status: 'ACCEPTED', duplicate: true };
+      throw new ConflictException('This email test request was already processed or is still in progress. Use a new idempotency key to retry.');
+    }
+    const effectiveConfig = await this.organizationConfig(actor.orgId);
+    if (!effectiveConfig) throw new ServiceUnavailableException('Configure an email provider before sending a test message.');
+    const verification = await this.verifyConnection(actor);
+    if (!verification.verified) throw new BadRequestException(verification.message || `${effectiveConfig.provider} authentication, sender authorization, and domain readiness could not be verified.`);
+    const senderDomain = effectiveConfig.senderEmail.split('@').pop()?.toLowerCase() ?? '';
+    const testReadinessIssues = this.readinessIssues(effectiveConfig, { provider: effectiveConfig.provider, senderDomain, connectionVerifiedAt: new Date().toISOString(), senderDomainVerified: effectiveConfig.provider !== 'SMTP' }, false);
+    if (testReadinessIssues.length) throw new BadRequestException({ code: 'EMAIL_READINESS_REQUIRED', message: `Controlled test send is blocked. Complete: ${testReadinessIssues.join(', ')}.`, missing: testReadinessIssues });
+    const windowKey = actor.orgId!;
+    const nowMs = Date.now();
+    const recentSends = (this.testSendWindow.get(windowKey) ?? []).filter((time) => nowMs - time < 60 * 60 * 1000);
+    if (recentSends.length >= 5) throw new ConflictException('The organization test-email limit is 5 messages per hour. Try again later.');
+    recentSends.push(nowMs); this.testSendWindow.set(windowKey, recentSends);
     const id = randomUUID();
-    await this.prisma.$transaction(async (tx) => {
-      const queued = await this.enqueue(tx, { organizationId: actor.orgId!, recipient, category: 'SYSTEM_TEST', templateKey: 'account_access', idempotencyKey: `email-test:${id}`, data: { companyName: org?.name || 'People Pilot', employeeName: 'Administrator', loginEmail: recipient, activationUrl: this.appUrl('/login'), loginUrl: this.appUrl('/login') }, relatedEntityType: 'EmailTest', relatedEntityId: id });
-      if (!queued) throw new ServiceUnavailableException('The test message was not added to the email queue');
-      await tx.auditLog.create({ data: { userId: actor.sub, organizationId: actor.orgId, action: 'email.test.queued', entityType: 'EmailTest', entityId: id } });
+    const payload: RenderedEmail = {
+      subject: 'MYR HRM — Live SMTP Verification',
+      text: 'This is a controlled live email test from the MYR HRM staging application. It confirms that the configured email transport can send messages successfully.',
+      html: '<p>This is a controlled live email test from the MYR HRM staging application.</p><p>It confirms that the configured email transport can send messages successfully.</p>',
+    };
+    const now = new Date();
+    const notification = await this.prisma.emailNotification.create({ data: { organizationId: actor.orgId!, recipient: normalizedRecipient, category: 'SYSTEM_TEST', templateKey: 'system_test', subject: payload.subject.slice(0, 255), relatedEntityType: 'EmailTest', relatedEntityId: id, idempotencyKey, encryptedPayload: '', status: EmailNotificationStatus.PROCESSING, attempts: 1, maxAttempts: 1, nextAttemptAt: now, lockedAt: now } });
+    try {
+      const providerResult = await this.deliver(actor.orgId!, normalizedRecipient, payload, idempotencyKey);
+      await this.prisma.$transaction([
+        this.prisma.emailNotification.update({ where: { idempotencyKey }, data: { status: EmailNotificationStatus.SENT, provider: providerResult.provider, providerMessageId: providerResult.providerMessageId, sentAt: new Date(), lockedAt: null } }),
+        this.prisma.emailDeliveryAttempt.create({ data: { emailNotificationId: notification.id, status: EmailNotificationStatus.SENT, provider: providerResult.provider, providerStatus: providerResult.providerStatus, providerCode: providerResult.provider === 'SMTP' ? 'SMTP_ACCEPTED' : 'API_ACCEPTED', providerMessageId: providerResult.providerMessageId } }),
+        this.prisma.auditLog.create({ data: { userId: actor.sub, organizationId: actor.orgId, action: 'email.test.accepted', entityType: 'EmailTest', entityId: id, newValues: { provider: providerResult.provider, providerMessageId: providerResult.providerMessageId ?? null } } }),
+      ]);
+      await this.persistReadiness(actor.orgId!, { testAcceptedAt: new Date().toISOString(), provider: providerResult.provider, providerMessageId: providerResult.providerMessageId });
+      this.logger.log(JSON.stringify({ event: 'email.test.accepted', notificationId: notification.id, organizationId: actor.orgId, provider: providerResult.provider, providerStatus: providerResult.providerStatus, providerRequestId: providerResult.providerRequestId, providerMessageId: providerResult.providerMessageId }));
+      return { accepted: true, delivered: false, id, provider: providerResult.provider, providerMessageId: providerResult.providerMessageId ?? null, providerStatus: providerResult.providerStatus ?? null, providerRequestId: providerResult.providerRequestId ?? null, providerResponse: providerResult.providerResponse ?? null, status: 'ACCEPTED' };
+    } catch (error) {
+      const details = this.deliveryFailure(error);
+      const provider = error && typeof error === 'object' && typeof (error as Record<string, unknown>).provider === 'string' ? String((error as Record<string, unknown>).provider) : effectiveConfig.provider;
+      details.provider = provider;
+      const message = this.providerMessage(details).slice(0, 500);
+      this.logger.warn(JSON.stringify({ event: 'email.test.failed', notificationId: notification.id, organizationId: actor.orgId, ...details }));
+      await this.prisma.$transaction([
+        this.prisma.emailNotification.update({ where: { idempotencyKey }, data: { status: EmailNotificationStatus.FAILED, provider, failureReason: details.errorCode, failureMessage: message, lockedAt: null } }),
+        this.prisma.emailDeliveryAttempt.create({ data: { emailNotificationId: notification.id, status: EmailNotificationStatus.FAILED, errorCode: details.errorCode, provider, providerStatus: details.providerStatus, providerCode: details.providerCode, failureMessage: message } }),
+        this.prisma.auditLog.create({ data: { userId: actor.sub, organizationId: actor.orgId, action: 'email.test.failed', entityType: 'EmailTest', entityId: id, newValues: { provider, errorCode: details.errorCode, retryable: !details.permanent } } }),
+      ]);
+      throw new ServiceUnavailableException({ code: details.errorCode, message, provider, providerStatus: details.providerStatus, providerCode: details.providerCode, providerRequestId: details.providerRequestId, providerResponse: details.responseText, retryable: !details.permanent });
+    }
+  }
+
+  async processBrevoWebhook(body: unknown, authorization: string) {
+    const token = process.env.BREVO_WEBHOOK_BEARER_TOKEN?.trim();
+    if (!token) throw new ServiceUnavailableException('Brevo webhook authentication is not configured');
+    const actual = authorization.startsWith('Bearer ') ? authorization.slice(7).trim() : '';
+    const expected = Buffer.from(token); const supplied = Buffer.from(actual);
+    if (expected.length !== supplied.length || !timingSafeEqual(expected, supplied)) throw new ForbiddenException('Brevo webhook authorization failed');
+    if (!body || typeof body !== 'object' || Array.isArray(body)) throw new BadRequestException('Email webhook body is invalid');
+    const data = body as Record<string, unknown>;
+    const eventType = typeof data.event === 'string' ? data.event : '';
+    const providerMessageId = typeof data['message-id'] === 'string' ? data['message-id'] : typeof data.messageId === 'string' ? data.messageId : undefined;
+    if (!eventType || !providerMessageId) throw new BadRequestException('Email webhook event is missing its event type or provider message ID');
+    const targetStatus: EmailNotificationStatus | undefined = eventType === 'delivered' ? EmailNotificationStatus.DELIVERED
+      : eventType === 'hard_bounce' ? EmailNotificationStatus.BOUNCED
+        : eventType === 'spam' ? EmailNotificationStatus.COMPLAINED
+          : eventType === 'blocked' || eventType === 'invalid' ? EmailNotificationStatus.FAILED : undefined;
+    if (!targetStatus) return { received: true, ignored: true };
+    const notification = await this.prisma.emailNotification.findFirst({ where: { provider: 'BREVO', providerMessageId }, select: { id: true, organizationId: true, category: true, relatedEntityType: true } });
+    if (!notification) return { received: true, matched: false };
+    const allowedPreviousStatuses = targetStatus === EmailNotificationStatus.DELIVERED
+      ? [EmailNotificationStatus.SENT]
+      : [EmailNotificationStatus.SENT, EmailNotificationStatus.DELIVERED];
+    const accepted = await this.prisma.$transaction(async (tx) => {
+      const changed = await tx.emailNotification.updateMany({
+        where: { id: notification.id, status: { in: allowedPreviousStatuses } },
+        data: { status: targetStatus, ...(targetStatus === EmailNotificationStatus.FAILED || targetStatus === EmailNotificationStatus.BOUNCED || targetStatus === EmailNotificationStatus.COMPLAINED ? { failureReason: eventType.toUpperCase().replaceAll('.', '_'), failureMessage: typeof data.reason === 'string' ? (this.safeProviderText(data.reason) ?? eventType).slice(0, 500) : eventType } : {}) },
+      });
+      if (changed.count !== 1) return false;
+      await tx.emailDeliveryAttempt.create({ data: { emailNotificationId: notification.id, status: targetStatus, provider: 'BREVO', providerCode: eventType, providerMessageId } });
+      return true;
     });
-    return { queued: true, id };
+    if (accepted && targetStatus === EmailNotificationStatus.DELIVERED && notification.category === 'SYSTEM_TEST' && notification.relatedEntityType === 'EmailTest' && notification.organizationId) {
+      await this.persistReadiness(notification.organizationId, { testDeliveredAt: new Date().toISOString() });
+    }
+    return { received: true, matched: true, updated: accepted, status: accepted ? targetStatus : 'DUPLICATE_OR_STALE' };
   }
 
   preview(actor: JwtPayload, template: EmailTemplate) {
@@ -448,55 +786,92 @@ export class EmailService implements OnModuleInit, OnModuleDestroy {
     return { subject: rendered.subject, text: rendered.text, html: rendered.html };
   }
 
-  async list(actor: JwtPayload, page = 1, pageSize = 25, category?: string, status?: EmailNotificationStatus, search?: string) {
+  async list(actor: JwtPayload, page = 1, pageSize = 25, category?: string, status?: EmailNotificationStatus, search?: string, from?: string, to?: string) {
     this.assertAdmin(actor); page = Math.max(1, Math.min(100000, Math.floor(page))); pageSize = Math.max(1, Math.min(100, Math.floor(pageSize)));
-    const where: Prisma.EmailNotificationWhereInput = { organizationId: actor.orgId, ...(category ? { category } : {}), ...(status ? { status } : {}), ...(search ? { recipient: { contains: search.trim().slice(0, 160), mode: 'insensitive' } } : {}) };
-    const [data, total] = await this.prisma.$transaction([this.prisma.emailNotification.findMany({ where, orderBy: { createdAt: 'desc' }, skip: (page - 1) * pageSize, take: pageSize, select: { id: true, recipient: true, category: true, templateKey: true, subject: true, relatedEntityType: true, relatedEntityId: true, status: true, attempts: true, maxAttempts: true, failureReason: true, createdAt: true, sentAt: true, nextAttemptAt: true, idempotencyKey: true, deliveryAttempts: { orderBy: { attemptedAt: 'desc' }, take: 32, select: { status: true, errorCode: true, attemptedAt: true } } } }), this.prisma.emailNotification.count({ where })]);
-    return { data, page, pageSize, total, totalPages: Math.ceil(total / pageSize) };
+    const start = from ? new Date(from) : undefined; const end = to ? new Date(to) : undefined;
+    if ((start && Number.isNaN(start.valueOf())) || (end && Number.isNaN(end.valueOf()))) throw new BadRequestException('Email log date filter is invalid.');
+    if (start && end && start > end) throw new BadRequestException('Email log start date must be before end date.');
+    const where: Prisma.EmailNotificationWhereInput = { organizationId: actor.orgId, ...(category ? { category } : {}), ...(status ? { status } : {}), ...(search ? { recipient: { contains: search.trim().slice(0, 160), mode: 'insensitive' } } : {}), ...(start || end ? { createdAt: { ...(start ? { gte: start } : {}), ...(end ? { lte: end } : {}) } } : {}) };
+    const [data, total] = await this.prisma.$transaction([this.prisma.emailNotification.findMany({ where, orderBy: { createdAt: 'desc' }, skip: (page - 1) * pageSize, take: pageSize, select: { id: true, recipient: true, category: true, templateKey: true, subject: true, relatedEntityType: true, status: true, attempts: true, maxAttempts: true, provider: true, failureReason: true, failureMessage: true, createdAt: true, sentAt: true, nextAttemptAt: true } }), this.prisma.emailNotification.count({ where })]);
+    return {
+      data: data.map((item) => ({
+        ...item,
+        nextAttemptAt: item.status === EmailNotificationStatus.PENDING || item.status === EmailNotificationStatus.RETRYING ? item.nextAttemptAt : null,
+      })),
+      page,
+      pageSize,
+      total,
+      totalPages: Math.ceil(total / pageSize),
+    };
   }
 
   async retry(actor: JwtPayload, id: string) {
     this.assertAdmin(actor);
+    if (process.env.NODE_ENV !== 'test') {
+      const connection = await this.verifyConnection(actor);
+      if (!connection.verified) throw new BadRequestException(connection.message || 'Brevo API, sender authorization, and domain authentication must pass before retrying a failed email.');
+    }
     await this.prisma.$transaction(async (tx) => {
-      const message = await tx.emailNotification.findFirst({ where: { id, organizationId: actor.orgId, status: EmailNotificationStatus.FAILED }, select: { templateKey: true, relatedEntityType: true, relatedEntityId: true } });
+      const message = await tx.emailNotification.findFirst({ where: { id, organizationId: actor.orgId, status: EmailNotificationStatus.FAILED }, select: { templateKey: true, relatedEntityType: true, relatedEntityId: true, failureReason: true, failureMessage: true } });
       if (!message) throw new BadRequestException('Email is not eligible for retry');
+      if (/recipient|invalid.*address|(?:mailbox|address).*(?:unknown|unavailable|does not exist|rejected)/i.test(`${message.failureReason ?? ''} ${message.failureMessage ?? ''}`)) throw new BadRequestException('The recipient or message was permanently rejected. Correct the email address before sending a new message.');
+      await this.assertDispatchReady(tx, actor.orgId!);
       const invitationId = message.relatedEntityId;
       if (message.templateKey === 'account_access' && message.relatedEntityType === 'OrganizationInvitation' && typeof invitationId === 'string') {
         const invitation = await tx.organizationInvitation.findFirst({ where: { id: invitationId as string, organizationId: actor.orgId! }, select: { status: true, expiresAt: true } });
         if (!invitation || invitation.status !== 'PENDING' || invitation.expiresAt <= new Date()) throw new BadRequestException('The invitation is no longer valid. Resend the invitation to issue a fresh link.');
       }
-      const updated = await tx.emailNotification.updateMany({ where: { id, organizationId: actor.orgId, status: EmailNotificationStatus.FAILED }, data: { status: EmailNotificationStatus.RETRYING, attempts: 0, nextAttemptAt: new Date(), lockedAt: null } });
+      const updated = await tx.emailNotification.updateMany({ where: { id, organizationId: actor.orgId, status: EmailNotificationStatus.FAILED }, data: { status: EmailNotificationStatus.RETRYING, attempts: 0, maxAttempts: 4, nextAttemptAt: new Date(), lockedAt: null } });
       if (updated.count !== 1) throw new BadRequestException('Email is not eligible for retry');
       await tx.auditLog.create({ data: { userId: actor.sub, organizationId: actor.orgId, action: 'email.notification.retry', entityType: 'EmailNotification', entityId: id } });
     });
     return { queued: true };
   }
 
-  private async deliver(organizationId: string | null, recipient: string, payload: RenderedEmail) {
-    const config = await this.organizationConfig(organizationId);
+  private async deliver(organizationId: string | null, recipient: string, payload: RenderedEmail, idempotencyKey = `email-${randomUUID()}`, systemResetOnly = false, enforceReadiness = false): Promise<{ provider: string; providerMessageId?: string; providerResponse?: string; providerStatus?: number; providerRequestId?: string }> {
+    const config = systemResetOnly
+      ? organizationId ? (await this.tenantConfig(organizationId) ?? this.systemResetConfig()) : this.systemResetConfig()
+      : await this.organizationConfig(organizationId);
+    if (organizationId && enforceReadiness) {
+      try { await this.assertDispatchReady(this.prisma, organizationId); }
+      catch (error) {
+        const failure = new Error('EMAIL_READINESS_REQUIRED') as Error & Record<string, unknown>;
+        failure.provider = config?.provider ?? 'ORGANIZATION';
+        failure.providerMessage = error instanceof Error ? error.message : 'Organization email readiness is incomplete.';
+        throw failure;
+      }
+    }
     if (config) {
-      const transporter: Transporter = nodemailer.createTransport({ host: config.host, port: config.port, secure: config.secure, auth: config.auth, connectionTimeout: 10000, greetingTimeout: 10000, socketTimeout: 20000 });
-      try { await transporter.sendMail({ from: config.from, to: recipient, subject: payload.subject, text: payload.text, html: payload.html }); }
-      finally { transporter.close(); }
-      return;
-    }
-    const endpoint = process.env.EMAIL_PROVIDER_URL; const key = process.env.EMAIL_PROVIDER_API_KEY;
-    if (!endpoint || !key) throw new Error('EMAIL_TRANSPORT_NOT_CONFIGURED');
-    const response = await fetch(endpoint, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${key}` }, body: JSON.stringify({ to: recipient, subject: payload.subject, text: payload.text, html: payload.html }), signal: AbortSignal.timeout(15000) });
-    if (!response.ok) {
-      const responseText = (await response.text()).slice(0, 2048);
-      let providerCode: string | undefined; let providerMessage: string | undefined;
+      if (config.provider === 'HTTP') {
+        const response = await fetch(config.endpoint, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${config.apiKey}`, 'Idempotency-Key': idempotencyKey }, body: JSON.stringify({ to: recipient, subject: payload.subject, text: payload.text, html: payload.html }), signal: AbortSignal.timeout(15000) });
+        const responseText = await response.text();
+        let body: Record<string, unknown> = {}; try { body = responseText ? JSON.parse(responseText) as Record<string, unknown> : {}; } catch { /* provider response may be empty */ }
+        const requestId = response.headers.get('x-request-id') ?? undefined;
+        if (!response.ok) throw Object.assign(new Error(`EMAIL_PROVIDER_HTTP_${response.status}`), { providerStatus: response.status, providerCode: typeof body.code === 'string' ? body.code : undefined, providerMessage: this.safeProviderText(body.message ?? responseText), providerRequestId: requestId, provider: 'HTTP' });
+        return { provider: 'HTTP', providerMessageId: typeof body.messageId === 'string' ? body.messageId.slice(0, 255) : typeof body.id === 'string' ? body.id.slice(0, 255) : undefined, providerStatus: response.status, providerRequestId: requestId, providerResponse: 'Configured email adapter accepted the message.' };
+      }
+      if (config.provider === 'BREVO') {
+        const info = await this.brevoRequest('/v3/smtp/email', config.apiKey, { sender: { email: config.senderEmail, ...(config.senderName ? { name: config.senderName } : {}) }, to: [{ email: recipient }], ...(config.replyTo ? { replyTo: { email: config.replyTo } } : {}), subject: payload.subject, textContent: payload.text, htmlContent: payload.html, headers: { IdempotencyKey: this.providerIdempotencyKey(idempotencyKey), 'X-Mailin-custom': `hrm-id:${createHash('sha256').update(idempotencyKey).digest('hex').slice(0, 32)}` } });
+        return { provider: 'BREVO', providerMessageId: typeof info.messageId === 'string' ? info.messageId.slice(0, 255) : undefined, providerStatus: 201, providerRequestId: typeof info.__providerRequestId === 'string' ? info.__providerRequestId : undefined, providerResponse: 'Brevo accepted the message.' };
+      }
+      if (config.provider === 'RESEND') {
+        const from = config.senderName ? `"${config.senderName.replace(/["\r\n]/g, '')}" <${config.senderEmail}>` : config.senderEmail;
+        const response = await fetch('https://api.resend.com/emails', { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${config.apiKey}`, 'Idempotency-Key': idempotencyKey }, body: JSON.stringify({ from, to: [recipient], ...(config.replyTo ? { reply_to: config.replyTo } : {}), subject: payload.subject, text: payload.text, html: payload.html }), signal: AbortSignal.timeout(15000) });
+        const responseText = await response.text();
+        let body: Record<string, unknown> = {}; try { body = responseText ? JSON.parse(responseText) as Record<string, unknown> : {}; } catch { /* response may be empty */ }
+        const requestId = ['x-request-id', 'resend-id'].map((header) => response.headers.get(header)).find(Boolean) ?? undefined;
+        if (!response.ok) throw Object.assign(new Error(`EMAIL_PROVIDER_HTTP_${response.status}`), { providerStatus: response.status, providerCode: typeof body.name === 'string' ? body.name : undefined, providerMessage: this.safeProviderText(body.message ?? responseText), providerRequestId: requestId, provider: 'RESEND' });
+        return { provider: 'RESEND', providerMessageId: typeof body.id === 'string' ? body.id.slice(0, 255) : undefined, providerStatus: response.status, providerRequestId: requestId, providerResponse: 'Resend accepted the message.' };
+      }
+      const transporter = nodemailer.createTransport(this.smtpTransportOptions(config));
       try {
-        const body = JSON.parse(responseText) as Record<string, unknown>;
-        providerCode = typeof body.code === 'string' ? body.code : typeof body.error === 'string' ? body.error : undefined;
-        providerMessage = typeof body.message === 'string' ? body.message : typeof body.error_description === 'string' ? body.error_description : undefined;
-      } catch { /* Keep the status and sanitized non-JSON text for diagnostics. */ }
-      const failure = new Error(`EMAIL_PROVIDER_HTTP_${response.status}`) as Error & Record<string, unknown>;
-      failure.providerStatus = response.status;
-      failure.providerCode = providerCode;
-      failure.providerMessage = providerMessage ?? responseText;
-      throw failure;
+        const info = await transporter.sendMail({ from: config.from, to: recipient, ...(config.replyTo ? { replyTo: config.replyTo } : {}), subject: payload.subject, text: payload.text, html: payload.html, messageId: `<${idempotencyKey.replace(/[^a-zA-Z0-9._-]/g, '').slice(0, 180)}@hrm.local>` });
+        if (!info.accepted?.some((address) => address.toLowerCase() === recipient.toLowerCase())) throw Object.assign(new Error('SMTP server did not accept the test recipient.'), { code: 'EMAIL_SMTP_RECIPIENT_NOT_ACCEPTED' });
+        return { provider: 'SMTP', providerMessageId: info.serverMessageId?.slice(0, 255), providerResponse: this.safeProviderText(info.response) };
+      } finally { transporter.close(); }
     }
+    if (organizationId && !config) throw new Error('EMAIL_TRANSPORT_NOT_CONFIGURED');
+    throw new Error(systemResetOnly ? 'EMAIL_SYSTEM_RESET_SENDER_NOT_CONFIGURED' : 'EMAIL_TRANSPORT_NOT_CONFIGURED');
   }
 
   private async claimNext() {
@@ -579,21 +954,24 @@ export class EmailService implements OnModuleInit, OnModuleDestroy {
       for (let i = 0; i < 10; i += 1) {
         const item = await this.claimNext();
         if (!item) break;
-        let status: EmailNotificationStatus = EmailNotificationStatus.SENT; let errorCode: string | null = null;
-        try { await this.deliver(item.organizationId, item.recipient, this.decrypt(item.encryptedPayload)); }
+        let status: EmailNotificationStatus = EmailNotificationStatus.SENT; let errorCode: string | null = null; let providerResult: Awaited<ReturnType<EmailService['deliver']>> | undefined; let failureDetails: ReturnType<EmailService['deliveryFailure']> | undefined;
+        try { const reset = ['password_reset', 'password_reset_confirmation'].includes(item.templateKey); providerResult = await this.deliver(item.organizationId, item.recipient, this.decrypt(item.encryptedPayload), item.idempotencyKey, reset, !reset); }
         catch (error) {
           const diagnostic = this.deliveryFailure(error);
+          (diagnostic as typeof diagnostic & { provider?: string }).provider = error && typeof error === 'object' && typeof (error as Record<string, unknown>).provider === 'string' ? String((error as Record<string, unknown>).provider) : 'UNKNOWN';
+          failureDetails = diagnostic;
           errorCode = diagnostic.errorCode;
           status = diagnostic.permanent || item.attempts >= item.maxAttempts ? EmailNotificationStatus.FAILED : EmailNotificationStatus.RETRYING;
           this.logger.warn(JSON.stringify({ event: 'email.delivery.failed', notificationId: item.id, organizationId: item.organizationId, category: item.category, relatedEntityType: item.relatedEntityType, relatedEntityId: item.relatedEntityId, attempts: item.attempts, status, ...diagnostic }));
         }
-        const backoffSeconds = Math.min(21600, 30 * (2 ** Math.min(item.attempts - 1, 10)));
+        const baseBackoffSeconds = Math.min(21600, 30 * (2 ** Math.min(item.attempts - 1, 10)));
+        const backoffSeconds = Math.min(21600, Math.ceil(baseBackoffSeconds * (0.8 + Math.random() * 0.4)));
         await this.prisma.$transaction([
-          this.prisma.emailDeliveryAttempt.create({ data: { emailNotificationId: item.id, status, errorCode } }),
-          this.prisma.emailNotification.update({ where: { id: item.id }, data: { status, sentAt: status === EmailNotificationStatus.SENT ? new Date() : undefined, encryptedPayload: status === EmailNotificationStatus.SENT ? '' : undefined, failureReason: errorCode, nextAttemptAt: status === EmailNotificationStatus.RETRYING ? new Date(Date.now() + backoffSeconds * 1000) : undefined, lockedAt: null } }),
+          this.prisma.emailDeliveryAttempt.create({ data: { emailNotificationId: item.id, status, errorCode, provider: (failureDetails as (typeof failureDetails & { provider?: string }) | undefined)?.provider ?? providerResult?.provider, providerStatus: failureDetails?.providerStatus ?? providerResult?.providerStatus, providerCode: failureDetails?.providerCode ?? (providerResult ? providerResult.provider === 'SMTP' ? 'SMTP_ACCEPTED' : 'API_ACCEPTED' : undefined), failureMessage: failureDetails ? this.providerMessage(failureDetails).slice(0, 500) : null, providerMessageId: providerResult?.providerMessageId } }),
+          this.prisma.emailNotification.update({ where: { id: item.id }, data: { status, provider: (failureDetails as (typeof failureDetails & { provider?: string }) | undefined)?.provider ?? providerResult?.provider, providerMessageId: providerResult?.providerMessageId, failureMessage: failureDetails ? this.providerMessage(failureDetails).slice(0, 500) : null, sentAt: status === EmailNotificationStatus.SENT ? new Date() : undefined, encryptedPayload: status === EmailNotificationStatus.SENT ? '' : undefined, failureReason: errorCode, nextAttemptAt: status === EmailNotificationStatus.RETRYING ? new Date(Date.now() + backoffSeconds * 1000) : undefined, lockedAt: null } }),
         ]);
         if (status === EmailNotificationStatus.SENT) {
-          this.logger.log(JSON.stringify({ event: 'email.delivery.accepted', notificationId: item.id, organizationId: item.organizationId, category: item.category, relatedEntityType: item.relatedEntityType, relatedEntityId: item.relatedEntityId, attempts: item.attempts, providerAccepted: true }));
+          this.logger.log(JSON.stringify({ event: 'email.delivery.accepted', notificationId: item.id, organizationId: item.organizationId, category: item.category, relatedEntityType: item.relatedEntityType, relatedEntityId: item.relatedEntityId, attempts: item.attempts, providerAccepted: true, providerRequestId: providerResult?.providerRequestId, providerMessageId: providerResult?.providerMessageId }));
         }
       }
       this.consecutiveQueueFailures = 0;

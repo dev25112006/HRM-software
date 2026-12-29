@@ -13,10 +13,27 @@ import { OrganizationSettingsDto } from './organization-settings.dto';
 import { PersonalSettingsDto } from './personal-settings.dto';
 import { PlatformSettingsDto } from './platform-settings.dto';
 import { CreateDepartmentDto, UpdateDepartmentDto } from './department.dto';
+import { buildSetupReadiness, SETUP_STEP_COUNT, type StoredSetupProgress } from './setup-readiness';
 import { DocumentStorage } from '../documents/document-storage';
 import { UploadedFile } from '../common/uploaded-file';
+import { organizationPreferences } from '../common/organization-preferences';
 
 export const PROFILE_PHOTO_MAX_BYTES = 5 * 1024 * 1024;
+const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+type SetupWizardProgress = {
+  currentStep: number;
+  skippedSteps: number[];
+  reviewedSteps: number[];
+  dismissed: boolean;
+  updatedAt: string;
+  completedAt: string | null;
+};
+
+function matchesImageSignature(file: UploadedFile): boolean {
+  if (file.mimetype === 'image/png') return file.buffer.length >= PNG_SIGNATURE.length && file.buffer.subarray(0, PNG_SIGNATURE.length).equals(PNG_SIGNATURE);
+  if (file.mimetype === 'image/jpeg') return file.buffer.length >= 4 && file.buffer[0] === 0xff && file.buffer[1] === 0xd8 && file.buffer[2] === 0xff && file.buffer.at(-2) === 0xff && file.buffer.at(-1) === 0xd9;
+  return false;
+}
 
 @Injectable()
 export class SettingsService {
@@ -36,6 +53,7 @@ export class SettingsService {
     if (file.buffer.length > this.getProfilePhotoLimitBytes()) throw new BadRequestException(`Profile images must be ${(this.getProfilePhotoLimitBytes() / (1024 * 1024)).toFixed(0)} MB or smaller`);
     const extension = /\.([a-z0-9]+)$/i.exec(file.originalname)?.[1]?.toLowerCase();
     if (!['image/png', 'image/jpeg'].includes(file.mimetype) || !['png', 'jpg', 'jpeg'].includes(extension ?? '') || (file.mimetype === 'image/png' && extension !== 'png') || (file.mimetype === 'image/jpeg' && !['jpg', 'jpeg'].includes(extension ?? ''))) throw new BadRequestException('Profile images must be PNG or JPG/JPEG files with a matching extension');
+    if (!matchesImageSignature(file)) throw new BadRequestException('The selected file content does not match a PNG or JPG image');
     const stored = await storage.save(file, { organizationId, ownerId: userId, category: 'profile-photos' });
     const reference = `profile-photo:${file.mimetype}:${stored.storageKey}`;
     const previousAvatarRef: { value: string | null } = { value: null };
@@ -93,6 +111,7 @@ export class SettingsService {
     if (!file?.buffer?.length) throw new BadRequestException('Select a PNG or JPG company logo');
     const extension = /\.([a-z0-9]+)$/i.exec(file.originalname)?.[1]?.toLowerCase();
     if (!['image/png', 'image/jpeg'].includes(file.mimetype) || !['png', 'jpg', 'jpeg'].includes(extension ?? '') || (file.mimetype === 'image/png' && extension !== 'png') || (file.mimetype === 'image/jpeg' && !['jpg', 'jpeg'].includes(extension ?? ''))) throw new BadRequestException('Company logos must be PNG or JPG/JPEG files with a matching extension');
+    if (!matchesImageSignature(file)) throw new BadRequestException('The selected file content does not match a PNG or JPG image');
     const stored = await storage.save(file, { organizationId, ownerId: userId, category: 'company-branding' });
     const reference = `company-logo:${file.mimetype}:${stored.storageKey}`;
     const current = this.getSettingsObject(membership.organization.settings);
@@ -179,13 +198,13 @@ export class SettingsService {
     if (subscription.plan.key.toLowerCase() === 'enterprise') return;
     const limit = typeof snapshot.maxDepartments === 'number' ? snapshot.maxDepartments : catalog.maxDepartments;
     if (typeof limit !== 'number') return;
-    const count = await client.department.count({ where: { organizationId, deletedAt: null } });
+    const count = await client.department.count({ where: { organizationId, deletedAt: null, isActive: true } });
     if (count >= limit) throw new BadRequestException({ code: 'DEPARTMENT_LIMIT_REACHED', currentCount: count, limit, message: `Department limit reached (${count}/${limit}). Upgrade your plan to create more departments.` });
   }
 
   async listDepartments(organizationId: string, userId: string) {
     const membership = await this.getAuthorizedMembership(organizationId, userId);
-    if (membership.role?.key !== 'org_admin' && !membership.role?.permissions.some(({ permission }) => ['employees.view', 'employees.create', 'employees.update'].includes(permission.key))) throw new ForbiddenException('Department access requires employee management permission');
+    if (membership.role?.key === 'employee' || (membership.role?.key !== 'org_admin' && !membership.role?.permissions.some(({ permission }) => ['employees.view', 'employees.create', 'employees.update'].includes(permission.key)))) throw new ForbiddenException('Department access requires employee management permission');
     const [departments, activeCount, subscription] = await Promise.all([
       this.prisma.department.findMany({
         where: { organizationId, deletedAt: null },
@@ -197,7 +216,7 @@ export class SettingsService {
           employeeProfiles: { where: { deletedAt: null }, select: { id: true, employeeId: true, employmentStatus: true, user: { select: { firstName: true, lastName: true, email: true } } }, orderBy: { employeeId: 'asc' } },
         },
       }),
-      this.prisma.department.count({ where: { organizationId, deletedAt: null } }),
+      this.prisma.department.count({ where: { organizationId, deletedAt: null, isActive: true } }),
       this.prisma.tenantSubscription.findUnique({ where: { organizationId }, include: { plan: { select: { key: true, entitlements: true } } } }),
     ]);
     const snapshot = subscription?.entitlements && typeof subscription.entitlements === 'object' && !Array.isArray(subscription.entitlements) ? subscription.entitlements as Record<string, unknown> : {};
@@ -231,11 +250,12 @@ export class SettingsService {
   }
 
   async updateDepartment(organizationId: string, userId: string, departmentId: string, dto: UpdateDepartmentDto) {
-    await this.getAuthorizedMembership(organizationId, userId);
+    await this.getDepartmentManagerMembership(organizationId, userId);
     try {
       return await this.prisma.$transaction(async (tx) => {
         const existing = await tx.department.findFirst({ where: { id: departmentId, organizationId, deletedAt: null } });
         if (!existing) throw new NotFoundException('Department not found');
+        if (!existing.isActive && dto.isActive === true) await this.enforceDepartmentLimit(tx, organizationId);
         await this.validateDepartmentRelations(tx, organizationId, { branchId: dto.branchId === undefined ? existing.branchId : dto.branchId, headId: dto.headId === undefined ? existing.headId : dto.headId, parentId: dto.parentId === undefined ? existing.parentId : dto.parentId }, departmentId);
         const name = dto.name?.trim();
         if (name && name.toLowerCase() !== existing.name.toLowerCase()) {
@@ -255,15 +275,47 @@ export class SettingsService {
   }
 
   async deleteDepartment(organizationId: string, userId: string, departmentId: string) {
-    await this.getAuthorizedMembership(organizationId, userId);
+    await this.getDepartmentManagerMembership(organizationId, userId);
     return this.prisma.$transaction(async (tx) => {
       const existing = await tx.department.findFirst({ where: { id: departmentId, organizationId, deletedAt: null } });
       if (!existing) throw new NotFoundException('Department not found');
-      const deletedAt = new Date();
-      const updated = await tx.department.update({ where: { id: departmentId }, data: { isActive: false, deletedAt } });
-      await tx.auditLog.create({ data: { organizationId, userId, action: 'settings.department.delete', entityType: 'Department', entityId: departmentId, oldValues: { name: existing.name, isActive: existing.isActive }, newValues: { name: existing.name, deletedAt: deletedAt.toISOString() } } });
-      return { id: updated.id, deleted: true };
+      if (!existing.isActive) return { id: existing.id, archived: true, changed: false };
+      const updated = await tx.department.update({ where: { id: departmentId }, data: { isActive: false } });
+      await tx.auditLog.create({ data: { organizationId, userId, action: 'settings.department.archive', entityType: 'Department', entityId: departmentId, oldValues: { name: existing.name, isActive: existing.isActive }, newValues: { name: existing.name, isActive: false } } });
+      return { id: updated.id, archived: true, changed: true };
     });
+  }
+
+  async previewDepartmentArchive(organizationId: string, userId: string, departmentId: string) {
+    await this.getDepartmentManagerMembership(organizationId, userId);
+    const department = await this.prisma.department.findFirst({
+      where: { id: departmentId, organizationId, deletedAt: null },
+      select: {
+        id: true, name: true, code: true, isActive: true,
+        _count: { select: {
+          employeeProfiles: true, employmentRecords: true, designations: true,
+          engagementAudience: true, documentRequirements: true, leavePolicies: true,
+          supportTickets: true, shiftAssignments: true, jobOpenings: true,
+          policyAudience: true, holidays: true,
+        } },
+      },
+    });
+    if (!department) throw new NotFoundException('Department not found');
+    const [attendanceRecords, leaveApplications, payrollRecords] = await Promise.all([
+      this.prisma.attendanceRecord.count({ where: { organizationId, employeeProfile: { organizationId, departmentId } } }),
+      this.prisma.leaveApplication.count({ where: { organizationId, employeeProfile: { organizationId, departmentId } } }),
+      this.prisma.payrollRecord.count({ where: { organizationId, employeeProfile: { organizationId, departmentId } } }),
+    ]);
+    return {
+      dryRun: true,
+      organizationId,
+      departmentId: department.id,
+      department: { id: department.id, name: department.name, code: department.code, isActive: department.isActive },
+      action: 'ARCHIVE_ONLY' as const,
+      willFreeActiveDepartmentSlot: department.isActive,
+      deletesRecords: false as const,
+      references: { ...department._count, attendanceRecords, leaveApplications, payrollRecords },
+    };
   }
 
   private async requirePlatformAdmin(role: string | null, userId: string) {
@@ -361,6 +413,20 @@ export class SettingsService {
     return membership;
   }
 
+  private async getDepartmentManagerMembership(organizationId: string, userId: string) {
+    const membership = await this.prisma.organizationMembership.findFirst({
+      where: { userId, organizationId, isActive: true, accountAccessStatus: 'ACTIVE' },
+      include: { role: { include: { permissions: { include: { permission: true } } } } },
+    });
+    if (!membership) throw new ForbiddenException('No active organization membership');
+    const roleKey = membership.role?.key;
+    const canManage = roleKey === 'org_admin' || membership.role?.permissions.some(
+      ({ permission }) => ['employees.view', 'employees.update'].includes(permission.key),
+    );
+    if (!canManage) throw new ForbiddenException('Department access requires employee management permission');
+    return membership;
+  }
+
   private getSettingsObject(
     value: Prisma.JsonValue,
   ): Record<string, unknown> {
@@ -373,6 +439,99 @@ export class SettingsService {
     }
 
     return {};
+  }
+
+  async getSetupWizard(organizationId: string, userId: string, role: string | null) {
+    if (role === 'platform_admin') throw new ForbiddenException('Organization setup is available to organization administrators');
+    const membership = await this.getAuthorizedMembership(organizationId, userId);
+    if (membership.role?.key !== 'org_admin') throw new ForbiddenException('Only organization administrators can manage setup readiness');
+
+    const organization = await this.prisma.organization.findFirst({
+      where: { id: organizationId, deletedAt: null },
+      select: { id: true, name: true, settings: true, _count: { select: { branches: true, departments: true, designations: true, shifts: true, holidays: true, leaveTypes: true, employeeProfiles: true, documentTypes: true, policies: true, memberships: true } } },
+    });
+    if (!organization) throw new NotFoundException('Organization not found');
+    const settings = this.getSettingsObject(organization.settings);
+    const [subscription, activeBranches, activeDepartments, activeEmployees, activeMembers, activeMembersWithRole, designationUsageCount, employeesWithActiveDesignation, activeShifts, currentLeavePolicies, permissionedOrganizationRoles, activeSalaryStructures] = await Promise.all([
+      this.prisma.tenantSubscription.findUnique({ where: { organizationId }, select: { entitlements: true, plan: { select: { entitlements: true } } } }),
+      this.prisma.branch.count({ where: { organizationId, deletedAt: null, isActive: true } }),
+      this.prisma.department.count({ where: { organizationId, deletedAt: null, isActive: true } }),
+      this.prisma.employeeProfile.count({ where: { organizationId, deletedAt: null, employmentStatus: 'ACTIVE' } }),
+      this.prisma.organizationMembership.count({ where: { organizationId, isActive: true, accountAccessStatus: 'ACTIVE' } }),
+      this.prisma.organizationMembership.count({ where: { organizationId, isActive: true, accountAccessStatus: 'ACTIVE', roleId: { not: null }, role: { scope: RoleScope.ORGANIZATION, permissions: { some: {} } } } }),
+      this.prisma.employeeProfile.count({ where: { organizationId, deletedAt: null, employmentStatus: 'ACTIVE', designationId: { not: null } } }),
+      this.prisma.employeeProfile.count({ where: { organizationId, deletedAt: null, employmentStatus: 'ACTIVE', designationId: { not: null }, designation: { is: { isActive: true, deletedAt: null } } } }),
+      this.prisma.shift.findMany({ where: { organizationId, isActive: true }, select: { workdays: true } }),
+      this.prisma.leavePolicy.count({ where: { organizationId, effectiveFrom: { lte: new Date() }, leaveType: { is: { organizationId, isActive: true, deletedAt: null } } } }),
+      this.prisma.role.count({ where: { organizationId, scope: RoleScope.ORGANIZATION, permissions: { some: {} } } }),
+      this.prisma.salaryStructure.count({ where: { organizationId, isActive: true } }),
+    ]);
+    const planEntitlements = subscription?.plan?.entitlements && typeof subscription.plan.entitlements === 'object' && !Array.isArray(subscription.plan.entitlements)
+      ? subscription.plan.entitlements as Record<string, unknown> : {};
+    const tenantEntitlements = subscription?.entitlements && typeof subscription.entitlements === 'object' && !Array.isArray(subscription.entitlements)
+      ? subscription.entitlements as Record<string, unknown> : {};
+    const modules = { ...planEntitlements, ...tenantEntitlements }.modules;
+    const payrollEntitled = Array.isArray(modules) && modules.some((module) => typeof module === 'string' && ['payroll', 'payroll-management'].includes(module));
+    const isIndia = typeof settings.companyCountry === 'string' && ['india', 'भारत'].includes(settings.companyCountry.trim().toLowerCase());
+    const organizationProfileComplete = Boolean(organization.name.trim() && typeof settings.companyAddress === 'string' && settings.companyAddress.trim() && typeof settings.companyCountry === 'string' && settings.companyCountry.trim() && typeof settings.timezone === 'string' && settings.timezone.trim() && typeof settings.currency === 'string' && settings.currency.trim() && (!isIndia || settings.timezone === 'Asia/Kolkata'));
+    const hasWorkdays = (value: unknown) => Array.isArray(value) && value.length > 0 && value.every((day) => Number.isInteger(day) && day >= 0 && day <= 6);
+    const attendancePolicy = settings.attendancePolicy && typeof settings.attendancePolicy === 'object' && !Array.isArray(settings.attendancePolicy) ? settings.attendancePolicy as Record<string, unknown> : {};
+    const attendanceConfigured = hasWorkdays(attendancePolicy.workdays) || hasWorkdays(settings.workingDays) || activeShifts.some((shift) => hasWorkdays(shift.workdays));
+    const stored = settings.__setupWizard && typeof settings.__setupWizard === 'object' && !Array.isArray(settings.__setupWizard)
+      ? settings.__setupWizard as StoredSetupProgress : {};
+    const readiness = buildSetupReadiness({
+      organizationProfileComplete,
+      activeDepartments,
+      designationUsageCount,
+      employeesWithActiveDesignation,
+      activeEmployees,
+      attendanceConfigured,
+      leavePoliciesConfigured: currentLeavePolicies > 0,
+      payrollEntitled,
+      payrollConfigured: activeSalaryStructures > 0,
+      activeMemberships: activeMembers,
+      activeMembershipsWithPermissionedOrganizationRole: activeMembersWithRole,
+      permissionedOrganizationRoles,
+    }, stored);
+    return {
+      organizationId: organization.id,
+      ...readiness,
+      counts: { ...organization._count, branches: activeBranches, departments: activeDepartments, employeeProfiles: activeEmployees, memberships: activeMembers, membershipsWithOrganizationRole: activeMembersWithRole, designationUsage: designationUsageCount, employeesWithActiveDesignation, currentLeavePolicies, permissionedOrganizationRoles, activeSalaryStructures },
+      payrollEntitled,
+    };
+  }
+  async updateSetupWizard(organizationId: string, userId: string, role: string | null, input: { currentStep?: number; skipStep?: number; reviewStep?: number; dismiss?: boolean }) {
+    if (role === 'platform_admin') throw new ForbiddenException('Organization setup is available to organization administrators');
+    const membership = await this.getAuthorizedMembership(organizationId, userId);
+    if (membership.role?.key !== 'org_admin') throw new ForbiddenException('Only organization administrators can manage setup readiness');
+    if (input.currentStep !== undefined && (!Number.isInteger(input.currentStep) || input.currentStep < 1 || input.currentStep > SETUP_STEP_COUNT)) throw new BadRequestException(`Choose a setup step from 1 to ${SETUP_STEP_COUNT}`);
+    for (const step of [input.skipStep, input.reviewStep]) if (step !== undefined && (!Number.isInteger(step) || step < 1 || step > SETUP_STEP_COUNT)) throw new BadRequestException(`Choose a setup step from 1 to ${SETUP_STEP_COUNT}`);
+    if (input.reviewStep !== undefined && ![4, 8].includes(input.reviewStep)) throw new BadRequestException('Only employee roster and role review can be confirmed manually');
+    const settings = this.getSettingsObject(membership.organization.settings);
+    const existing = settings.__setupWizard && typeof settings.__setupWizard === 'object' && !Array.isArray(settings.__setupWizard)
+      ? settings.__setupWizard as Partial<SetupWizardProgress> : {};
+    const skippedSteps = new Set(Array.isArray(existing.skippedSteps) ? existing.skippedSteps.filter(Number.isInteger) as number[] : []);
+    const reviewedSteps = new Set(Array.isArray(existing.reviewedSteps) ? existing.reviewedSteps.filter(Number.isInteger) as number[] : []);
+    if (input.skipStep !== undefined) skippedSteps.add(input.skipStep);
+    if (input.reviewStep !== undefined) { reviewedSteps.add(input.reviewStep); skippedSteps.delete(input.reviewStep); }
+    const next: SetupWizardProgress = {
+      currentStep: input.currentStep ?? existing.currentStep ?? 1,
+      skippedSteps: [...skippedSteps].filter((step) => step >= 1 && step <= SETUP_STEP_COUNT).sort((a, b) => a - b),
+      reviewedSteps: [...reviewedSteps].filter((step) => step >= 1 && step <= SETUP_STEP_COUNT).sort((a, b) => a - b),
+      dismissed: input.dismiss ?? existing.dismissed === true,
+      updatedAt: new Date().toISOString(),
+      completedAt: existing.completedAt ?? null,
+    };
+    await this.prisma.$transaction(async (tx) => {
+      await tx.organization.update({ where: { id: organizationId }, data: { settings: { ...settings, __setupWizard: next } as Prisma.InputJsonValue } });
+      await tx.auditLog.create({ data: { organizationId, userId, action: 'setup_wizard.progress.update', entityType: 'Organization', entityId: organizationId, newValues: { currentStep: next.currentStep, skippedSteps: next.skippedSteps, reviewedSteps: next.reviewedSteps } } });
+    });
+    const result = await this.getSetupWizard(organizationId, userId, role);
+    if (result.complete && !next.completedAt) {
+      next.completedAt = new Date().toISOString();
+      await this.prisma.organization.update({ where: { id: organizationId }, data: { settings: { ...settings, __setupWizard: next } as Prisma.InputJsonValue } });
+    }
+    return result;
   }
 
   async getOrganizationSettings(
@@ -389,6 +548,7 @@ export class SettingsService {
     const settings = this.getSettingsObject(
       membership.organization.settings,
     );
+    const preferences = organizationPreferences(settings);
 
     const result = {
       organizationId: membership.organization.id,
@@ -403,12 +563,12 @@ export class SettingsService {
       companyPostalCode: typeof settings.companyPostalCode === 'string' ? settings.companyPostalCode : '',
       companyWebsite: typeof settings.companyWebsite === 'string' ? settings.companyWebsite : '',
       companyLogoRef: typeof settings.companyLogoRef === 'string' ? settings.companyLogoRef : null,
-      timezone: settings.timezone ?? 'UTC',
-      currency: typeof settings.currency === 'string' ? settings.currency : 'USD',
-      locale: settings.locale ?? 'en',
+      timezone: preferences.timeZone,
+      currency: preferences.currency,
+      locale: preferences.locale,
       seoSettings: settings.seoSettings ?? { metaTitle: '', metaKeywords: '', metaDescription: '', canonicalUrl: '', ogTitle: '', ogDescription: '', ogImageUrl: '' },
       recordPrefixes: settings.recordPrefixes ?? { employee: 'EMP-', invoice: 'INV-', candidate: 'CAND-', referral: 'REF-', client: 'CLI-', ticket: 'TIC-', job: 'JOB-', asset: 'AST-' },
-      languageSettings: settings.languageSettings ?? { defaultLanguage: 'en', availableLanguages: ['en'], languageSwitcher: false, timezone: 'UTC', dateFormat: 'DD/MM/YYYY', timeFormat: '24h', financialYearStart: 'APRIL', startingMonth: 'JANUARY' },
+      languageSettings: settings.languageSettings ?? { defaultLanguage: 'en', availableLanguages: ['en'], languageSwitcher: false, timezone: preferences.timeZone, dateFormat: 'DD/MM/YYYY', timeFormat: '24h', financialYearStart: 'APRIL', startingMonth: 'JANUARY' },
       modulePreferences: settings.modulePreferences ?? { employees: true, clients: true, projects: true, contacts: true, companies: true, deals: true, leads: true, pipeline: true, activities: true, sales: true, accounting: true, reports: true },
       branchManagement: settings.branchManagement ?? true,
       departmentManagement: settings.departmentManagement ?? true,
@@ -465,13 +625,14 @@ export class SettingsService {
     });
     if (!membership) throw new ForbiddenException('No active organization membership');
     const settings = this.getSettingsObject(membership.organization.settings);
+    const preferences = organizationPreferences(settings);
     const language = settings.languageSettings && typeof settings.languageSettings === 'object' && !Array.isArray(settings.languageSettings)
       ? settings.languageSettings as Record<string, unknown> : {};
     const requested = Array.isArray(language.availableLanguages) ? language.availableLanguages : ['en'];
     const availableLanguages = requested.filter((value): value is 'en' | 'hi' => value === 'en' || value === 'hi');
     const safeLanguages = availableLanguages.length ? availableLanguages : ['en'];
     const defaultLanguage = safeLanguages.includes(language.defaultLanguage as 'en' | 'hi') ? language.defaultLanguage as 'en' | 'hi' : safeLanguages[0]!;
-    return { defaultLanguage, availableLanguages: safeLanguages, languageSwitcher: language.languageSwitcher === true };
+    return { defaultLanguage, availableLanguages: safeLanguages, languageSwitcher: language.languageSwitcher === true, currency: preferences.currency, timeZone: preferences.timeZone, formatLocale: preferences.locale };
   }
 
   async updateOrganizationSettings(
@@ -552,6 +713,7 @@ export class SettingsService {
       ...(dto.recordPrefixes ? { recordPrefixes: { ...(currentSettings.recordPrefixes as object ?? {}), ...dto.recordPrefixes } } : {}),
       ...(dto.languageSettings ? { languageSettings: { ...(currentSettings.languageSettings as object ?? {}), ...dto.languageSettings } } : {}),
       ...(dto.modulePreferences ? { modulePreferences: { ...(currentSettings.modulePreferences as object ?? {}), ...dto.modulePreferences } } : {}),
+      ...(dto.attendancePolicy ? { attendancePolicy: { ...(currentSettings.attendancePolicy as object ?? {}), ...dto.attendancePolicy } } : {}),
     };
 
     const changedKeys = Object.keys(updates);
@@ -645,20 +807,49 @@ export class SettingsService {
   }
 
   async getOrganizationPermissions(organizationId: string | null, userId: string) {
-    await this.requireRoleManager(organizationId, userId);
+    const { membership } = await this.requireRoleManager(organizationId, userId);
+    const isAdmin = membership.role?.key === 'org_admin';
+    const delegatedKeys = new Set(membership.role?.permissions.map(({ permission }) => permission.key) ?? []);
     return this.prisma.permission.findMany({
-      where: { NOT: { key: { startsWith: 'platform.' } } },
+      where: { NOT: { key: { startsWith: 'platform.' } }, ...(!isAdmin ? { key: { in: [...delegatedKeys] } } : {}) },
       orderBy: [{ module: 'asc' }, { key: 'asc' }],
       select: { key: true, name: true, description: true, module: true, action: true },
     });
   }
 
+  async createOrganizationRole(organizationId: string | null, userId: string, input: { name: string; description?: string | null; permissionKeys: string[] }) {
+    const { organizationId: tenantId, membership } = await this.requireRoleManager(organizationId, userId);
+    const name = input.name.trim();
+    const key = `custom_${name.normalize('NFKD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 48)}`;
+    if (key === 'custom_') throw new BadRequestException('Role name must contain letters or numbers');
+    const keys = [...new Set(input.permissionKeys)];
+    const isAdmin = membership.role?.key === 'org_admin';
+    const delegatedKeys = new Set(membership.role?.permissions.map(({ permission }) => permission.key) ?? []);
+    if (!isAdmin && keys.some((permissionKey) => !delegatedKeys.has(permissionKey))) throw new ForbiddenException('You cannot delegate permissions you do not hold');
+    const permissions = await this.prisma.permission.findMany({ where: { key: { in: keys }, NOT: { key: { startsWith: 'platform.' } }, ...(!isAdmin ? { key: { in: keys.filter((permissionKey) => delegatedKeys.has(permissionKey)) } } : {}) }, select: { id: true, key: true } });
+    if (permissions.length !== keys.length) throw new ForbiddenException('Unknown or platform-scoped permissions cannot be assigned');
+    try {
+      return await this.prisma.$transaction(async (tx) => {
+        const role = await tx.role.create({ data: { name, key, scope: RoleScope.ORGANIZATION, organizationId: tenantId, description: input.description?.trim() || null, isSystem: false } });
+        if (permissions.length) await tx.rolePermission.createMany({ data: permissions.map(({ id }) => ({ roleId: role.id, permissionId: id })) });
+        await tx.auditLog.create({ data: { organizationId: tenantId, userId, action: 'settings.role.create', entityType: 'Role', entityId: role.id, newValues: { key, permissionKeys: keys } } });
+        return { id: role.id, name: role.name, key: role.key, isSystem: role.isSystem, permissionKeys: keys };
+      });
+    } catch (error) {
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') throw new ConflictException('A role with this name already exists');
+      throw error;
+    }
+  }
+
   async updateOrganizationRolePermissions(organizationId: string | null, userId: string, roleId: string, permissionKeys: string[]) {
-    const { organizationId: tenantId } = await this.requireRoleManager(organizationId, userId);
+    const { organizationId: tenantId, membership } = await this.requireRoleManager(organizationId, userId);
     const role = await this.prisma.role.findFirst({ where: { id: roleId, organizationId: tenantId, scope: RoleScope.ORGANIZATION } });
     if (!role) throw new NotFoundException('Organization role not found');
     if (role.isSystem) throw new ForbiddenException('Built-in roles cannot be edited');
     const keys = [...new Set(permissionKeys)];
+    const isAdmin = membership.role?.key === 'org_admin';
+    const delegatedKeys = new Set(membership.role?.permissions.map(({ permission }) => permission.key) ?? []);
+    if (!isAdmin && keys.some((permissionKey) => !delegatedKeys.has(permissionKey))) throw new ForbiddenException('You cannot delegate permissions you do not hold');
     const permissions = await this.prisma.permission.findMany({ where: { key: { in: keys }, NOT: { key: { startsWith: 'platform.' } } }, select: { id: true, key: true } });
     if (permissions.length !== keys.length) throw new ForbiddenException('Unknown or platform-scoped permissions cannot be assigned');
     const previous = await this.prisma.rolePermission.findMany({ where: { roleId }, include: { permission: { select: { key: true } } } });
@@ -812,10 +1003,14 @@ export class SettingsService {
   }
 
   async revokePersonalSession(userId: string, sessionId: string) {
-    const result = await this.prisma.session.updateMany({ where: { id: sessionId, userId, revokedAt: null }, data: { revokedAt: new Date() } });
-    if (result.count !== 1) throw new NotFoundException('Active session not found');
-    await this.prisma.auditLog.create({ data: { userId, action: 'session.revoke', entityType: 'Session', entityId: sessionId } });
-    return { revoked: true };
+    return this.prisma.$transaction(async (tx) => {
+      const session = await tx.session.findFirst({ where: { id: sessionId, userId, revokedAt: null }, select: { organizationId: true } });
+      if (!session) throw new NotFoundException('Active session not found');
+      const result = await tx.session.updateMany({ where: { id: sessionId, userId, revokedAt: null }, data: { revokedAt: new Date() } });
+      if (result.count !== 1) throw new NotFoundException('Active session not found');
+      await tx.auditLog.create({ data: { userId, organizationId: session.organizationId, action: 'session.revoke', entityType: 'Session', entityId: sessionId } });
+      return { revoked: true };
+    });
   }
 
   async listPersonalSecurityActivity(userId: string) {

@@ -1,11 +1,17 @@
 'use client';
 
 import { useEffect } from 'react';
+import dynamic from 'next/dynamic';
 import { useRouter } from 'next/navigation';
 import { useAuth } from '@/lib/use-auth';
 import { DashboardAnalytics } from '@/components/dashboard/DashboardAnalytics';
-import { EngagementDashboardSection } from '@/components/engagement/EngagementDashboardSection';
-import { EmployeeAttendanceQuickActions } from '@/components/attendance/EmployeeAttendanceQuickActions';
+
+const EngagementDashboardSection = dynamic(() => import('@/components/engagement/EngagementDashboardSection').then((module) => module.EngagementDashboardSection), {
+  loading: () => <div aria-busy="true" className="h-36 animate-pulse rounded-xl bg-muted" />,
+});
+const EmployeeAttendanceQuickActions = dynamic(() => import('@/components/attendance/EmployeeAttendanceQuickActions').then((module) => module.EmployeeAttendanceQuickActions), {
+  loading: () => <div aria-busy="true" className="h-28 animate-pulse rounded-xl bg-muted" />,
+});
 
 export default function DashboardPage() {
   const { user, loading } = useAuth();

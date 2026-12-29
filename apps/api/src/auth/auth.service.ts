@@ -10,6 +10,7 @@ import {
 } from '@nestjs/common';
 import { Prisma, RoleScope } from '@prisma/client';
 import { randomUUID } from 'node:crypto';
+import { createOtpAuthUri, createTotpSecret, decryptTotpSecret, encryptTotpSecret, recoveryCode, recoveryCodeHash, verifyTotp } from './mfa-crypto';
 import { PrismaService } from '../prisma/prisma.service';
 import { EmailService } from '../email/email.service';
 import { getSubscriptionLifecycle } from './subscription-lifecycle';
@@ -44,7 +45,7 @@ export class AuthService {
 
   async requestPasswordReset(email: string, meta: { ipAddress?: string; userAgent?: string } = {}) {
     const normalizedEmail = email.trim().toLowerCase();
-    const user = await this.prisma.user.findUnique({ where: { email: normalizedEmail }, select: { id: true, email: true, isActive: true, deletedAt: true, passwordHash: true } });
+    const user = await this.prisma.user.findUnique({ where: { email: normalizedEmail }, select: { id: true, email: true, isActive: true, deletedAt: true, passwordHash: true, memberships: { where: { isActive: true, accountAccessStatus: 'ACTIVE', organization: { is: { status: 'ACTIVE', deletedAt: null } } }, select: { organizationId: true }, take: 2 } } });
     if (!user || !user.isActive || user.deletedAt || !user.passwordHash) {
       return { accepted: true };
     }
@@ -59,7 +60,14 @@ export class AuthService {
       await tx.auditLog.create({ data: { userId: user.id, action: 'auth.password_reset.requested', entityType: 'User', entityId: user.id, ipAddress: meta.ipAddress, userAgent: meta.userAgent } });
       if (this.email) {
         const resetUrl = `${this.appUrl('/reset-password')}#token=${encodeURIComponent(rawToken)}`;
-        await this.email.enqueue(tx, { recipient: user.email, category: 'ACCOUNT_ACCESS', templateKey: 'password_reset', idempotencyKey: `password-reset:${tokenId}`, data: { employeeName: user.email, loginEmail: user.email, resetUrl } });
+        const organizationId = user.memberships?.length === 1 ? user.memberships[0]!.organizationId : undefined;
+        try {
+          await this.email.enqueue(tx, { organizationId, recipient: user.email, category: 'ACCOUNT_ACCESS', templateKey: 'password_reset', idempotencyKey: `password-reset:${tokenId}`, data: { employeeName: user.email, loginEmail: user.email, resetUrl } });
+        } catch (error) {
+          const code = error && typeof error === 'object' && 'response' in error && (error as { response?: { code?: string } }).response?.code
+            ? (error as { response: { code: string } }).response.code : 'EMAIL_DISPATCH_BLOCKED';
+          this.logger.warn(JSON.stringify({ event: 'auth.password_reset.email_blocked', organizationId: organizationId ?? null, code }));
+        }
       }
     });
     return { accepted: true };
@@ -82,13 +90,16 @@ export class AuthService {
       const rows = await tx.$queryRaw<Array<{ id: string; userId: string }>>(Prisma.sql`UPDATE "PasswordResetToken" SET "usedAt" = NOW() WHERE "tokenHash" = ${tokenHash} AND "usedAt" IS NULL AND "expiresAt" > NOW() RETURNING "id", "userId"`);
       const reset = rows[0];
       if (!reset) throw new BadRequestException('RESET_TOKEN_INVALID_OR_EXPIRED');
-      const activeUser = await tx.user.findFirst({ where: { id: reset.userId, isActive: true, deletedAt: null }, select: { id: true, email: true, firstName: true, lastName: true } });
+      const activeUser = await tx.user.findFirst({ where: { id: reset.userId, isActive: true, deletedAt: null }, select: { id: true, email: true, firstName: true, lastName: true, memberships: { where: { isActive: true, accountAccessStatus: 'ACTIVE', organization: { is: { status: 'ACTIVE', deletedAt: null } } }, select: { organizationId: true }, take: 2 } } });
       if (!activeUser) throw new BadRequestException('RESET_TOKEN_INVALID_OR_EXPIRED');
       await tx.user.update({ where: { id: reset.userId }, data: { passwordHash: hashPassword(password) } });
       await tx.session.updateMany({ where: { userId: reset.userId, revokedAt: null }, data: { revokedAt: new Date() } });
       await tx.$executeRaw(Prisma.sql`UPDATE "PasswordResetToken" SET "usedAt" = NOW() WHERE "userId" = ${reset.userId} AND "usedAt" IS NULL`);
       await tx.auditLog.create({ data: { userId: reset.userId, action: 'auth.password_reset.completed', entityType: 'User', entityId: reset.userId, ipAddress: meta.ipAddress, userAgent: meta.userAgent } });
-      if (this.email) await this.email.enqueue(tx, { recipient: activeUser.email, category: 'ACCOUNT_ACCESS', templateKey: 'password_reset_confirmation', idempotencyKey: `password-reset-confirmed:${reset.id}`, data: { employeeName: `${activeUser.firstName} ${activeUser.lastName}`, loginEmail: activeUser.email } });
+      if (this.email) {
+        const organizationId = activeUser.memberships?.length === 1 ? activeUser.memberships[0]!.organizationId : undefined;
+        await this.email.enqueue(tx, { organizationId, recipient: activeUser.email, category: 'ACCOUNT_ACCESS', templateKey: 'password_reset_confirmation', idempotencyKey: `password-reset-confirmed:${reset.id}`, data: { employeeName: `${activeUser.firstName} ${activeUser.lastName}`, loginEmail: activeUser.email } });
+      }
     });
     return { reset: true };
   }
@@ -148,8 +159,18 @@ export class AuthService {
     return { membership, permissions };
   }
 
-  async login(email: string, password: string, meta: { ipAddress?: string; userAgent?: string; previousRefreshTokens?: string[]; previousAccessTokens?: string[] }) {
+  async login(email: string, password: string, meta: { ipAddress?: string; userAgent?: string; previousRefreshTokens?: string[]; previousAccessTokens?: string[]; rememberMe?: boolean }) {
     const user = await this.validateCredentials(email, password);
+    if (user.mfaEnabledAt && user.mfaSecretEncrypted) {
+      const challengeToken = randomToken(32);
+      await this.prisma.mfaLoginChallenge.deleteMany({ where: { OR: [{ expiresAt: { lt: new Date() } }, { consumedAt: { lt: new Date(Date.now() - 24 * 60 * 60 * 1000) } }] } });
+      await this.prisma.mfaLoginChallenge.create({ data: { userId: user.id, tokenHash: sha256(challengeToken), expiresAt: new Date(Date.now() + 5 * 60 * 1000), rememberMe: meta.rememberMe ?? false } });
+      return { mfaRequired: true as const, challengeToken };
+    }
+    return this.issueLoginSession(user, meta);
+  }
+
+  private async issueLoginSession(user: Awaited<ReturnType<AuthService['validateCredentials']>>, meta: { ipAddress?: string; userAgent?: string; previousRefreshTokens?: string[]; previousAccessTokens?: string[] }) {
     let result: Awaited<ReturnType<AuthService['issueSession']>>;
     if (user.platformRole) {
       if (user.platformRole.scope !== RoleScope.PLATFORM) {
@@ -171,6 +192,91 @@ export class AuthService {
     for (const token of new Set(meta.previousAccessTokens ?? [])) await this.logout(undefined, token);
     for (const token of new Set(meta.previousRefreshTokens ?? [])) await this.logout(token);
     return result;
+  }
+
+  async mfaStatus(userId: string) {
+    const user = await this.prisma.user.findUnique({ where: { id: userId }, select: { mfaEnabledAt: true, mfaSecretEncrypted: true, mfaRecoveryCodeHashes: true } });
+    if (!user) throw new UnauthorizedException('Account unavailable');
+    return { enabled: Boolean(user.mfaEnabledAt && user.mfaSecretEncrypted), recoveryCodesRemaining: user.mfaEnabledAt ? user.mfaRecoveryCodeHashes.length : 0 };
+  }
+
+  async beginMfaEnrollment(userId: string) {
+    const user = await this.prisma.user.findUnique({ where: { id: userId }, select: { email: true, mfaEnabledAt: true } });
+    if (!user) throw new UnauthorizedException('Account unavailable');
+    if (user.mfaEnabledAt) throw new BadRequestException('Multi-factor authentication is already enabled');
+    const secret = createTotpSecret();
+    await this.prisma.user.update({ where: { id: userId }, data: { mfaSecretEncrypted: encryptTotpSecret(secret) } });
+    return { secret, otpauthUrl: createOtpAuthUri(secret, user.email) };
+  }
+
+  async confirmMfaEnrollment(userId: string, code: string) {
+    const user = await this.prisma.user.findUnique({ where: { id: userId }, select: { mfaEnabledAt: true, mfaSecretEncrypted: true } });
+    if (!user?.mfaSecretEncrypted || user.mfaEnabledAt) throw new BadRequestException('Start a new multi-factor enrollment first');
+    if (!verifyTotp(decryptTotpSecret(user.mfaSecretEncrypted), code)) throw new UnauthorizedException('Verification code is invalid');
+    const codes = Array.from({ length: 10 }, () => recoveryCode());
+    const result = await this.prisma.user.updateMany({ where: { id: userId, mfaEnabledAt: null, mfaSecretEncrypted: user.mfaSecretEncrypted }, data: { mfaEnabledAt: new Date(), mfaRecoveryCodeHashes: codes.map(recoveryCodeHash) } });
+    if (result.count !== 1) throw new BadRequestException('Multi-factor enrollment changed; start again');
+    await this.prisma.auditLog.create({ data: { userId, action: 'auth.mfa.enabled', entityType: 'User', entityId: userId } });
+    return { enabled: true, recoveryCodes: codes };
+  }
+
+  async disableMfa(userId: string, code: string, currentSessionId?: string) {
+    if (!await this.verifyAndConsumeMfaCode(userId, code)) throw new UnauthorizedException('Verification code is invalid');
+    await this.prisma.$transaction(async (tx) => {
+      await tx.user.update({ where: { id: userId }, data: { mfaSecretEncrypted: null, mfaEnabledAt: null, mfaRecoveryCodeHashes: [] } });
+      await tx.session.updateMany({ where: { userId, revokedAt: null, ...(currentSessionId ? { id: { not: currentSessionId } } : {}) }, data: { revokedAt: new Date() } });
+      await tx.mfaLoginChallenge.updateMany({ where: { userId, consumedAt: null }, data: { consumedAt: new Date() } });
+      await tx.auditLog.create({ data: { userId, action: 'auth.mfa.disabled', entityType: 'User', entityId: userId } });
+    });
+    return { enabled: false };
+  }
+
+  private async verifyAndConsumeMfaCode(userId: string, code: string): Promise<boolean> {
+    const user = await this.prisma.user.findUnique({ where: { id: userId }, select: { mfaEnabledAt: true, mfaSecretEncrypted: true, mfaRecoveryCodeHashes: true } });
+    if (!user?.mfaEnabledAt || !user.mfaSecretEncrypted) return false;
+    if (/^\d{6}$/.test(code) && verifyTotp(decryptTotpSecret(user.mfaSecretEncrypted), code)) return true;
+    const hash = recoveryCodeHash(code);
+    if (!user.mfaRecoveryCodeHashes.includes(hash)) return false;
+    return this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw(Prisma.sql`SELECT "id" FROM "User" WHERE "id" = ${userId} FOR UPDATE`);
+      const current = await tx.user.findUnique({ where: { id: userId }, select: { mfaRecoveryCodeHashes: true, mfaEnabledAt: true } });
+      if (!current?.mfaEnabledAt || !current.mfaRecoveryCodeHashes.includes(hash)) return false;
+      await tx.user.update({ where: { id: userId }, data: { mfaRecoveryCodeHashes: current.mfaRecoveryCodeHashes.filter((item) => item !== hash) } });
+      await tx.auditLog.create({ data: { userId, action: 'auth.mfa.recovery_code.used', entityType: 'User', entityId: userId } });
+      return true;
+    });
+  }
+
+  async verifyMfaChallenge(token: string, code: string, meta: { ipAddress?: string; userAgent?: string; previousRefreshTokens?: string[]; previousAccessTokens?: string[] }) {
+    const tokenHash = sha256(token);
+    const challenge = await this.prisma.mfaLoginChallenge.findFirst({ where: { tokenHash, consumedAt: null, expiresAt: { gt: new Date() }, attempts: { lt: 5 } }, select: { id: true, userId: true, rememberMe: true } });
+    if (!challenge) throw new UnauthorizedException('MFA challenge is invalid or expired');
+    const attempt = await this.prisma.mfaLoginChallenge.updateMany({ where: { id: challenge.id, consumedAt: null, expiresAt: { gt: new Date() }, attempts: { lt: 5 } }, data: { attempts: { increment: 1 } } });
+    if (attempt.count !== 1 || !await this.verifyAndConsumeMfaCode(challenge.userId, code)) throw new UnauthorizedException('Verification code is invalid');
+    const consumed = await this.prisma.mfaLoginChallenge.updateMany({ where: { id: challenge.id, consumedAt: null, attempts: { lte: 5 } }, data: { consumedAt: new Date() } });
+    if (consumed.count !== 1) throw new UnauthorizedException('MFA challenge has already been used');
+    const user = await this.prisma.user.findUnique({ where: { id: challenge.userId }, include: { platformRole: { include: { permissions: { include: { permission: true } } } }, memberships: { where: { isActive: true } } } });
+    if (!user || !user.isActive || user.deletedAt || !user.mfaEnabledAt) throw new UnauthorizedException('Account unavailable');
+    return { ...(await this.issueLoginSession(user, meta)), rememberMe: challenge.rememberMe };
+  }
+
+  async recordFailedLoginAttempt(meta: { ipAddress?: string; userAgent?: string }) {
+    try {
+      await this.prisma.auditLog.create({
+        data: {
+          action: 'auth.login.failed',
+          entityType: 'AuthenticationAttempt',
+          entityId: randomUUID(),
+          ipAddress: meta.ipAddress,
+          userAgent: meta.userAgent,
+          newValues: { reason: 'credentials_or_account_state' },
+        },
+      });
+    } catch {
+      // Keep the same generic authentication response when audit storage is
+      // unavailable; do not log the submitted identity or credential.
+      this.logger.error('Failed to persist authentication failure audit event');
+    }
   }
 
   private async issueSession(
@@ -413,19 +519,26 @@ export class AuthService {
     // Its signature still safely identifies the session to revoke; this token
     // is never accepted for authentication when expired.
     const payload = accessToken ? verifyJwt(accessToken, this.jwtSecret, { allowExpired: true }) : null;
-    if (payload?.sid) {
-      const revoked = await this.prisma.session.updateMany({
-        where: { id: payload.sid, userId: payload.sub, revokedAt: null },
-        data: { revokedAt: new Date() },
-      });
-      if (revoked.count > 0) await this.prisma.auditLog.create({ data: { userId: payload.sub, organizationId: payload.orgId, action: 'auth.logout', entityType: 'Session', entityId: payload.sid } });
-    }
-    if (refreshToken) {
-      await this.prisma.session.updateMany({
-        where: { refreshTokenHash: sha256(refreshToken), revokedAt: null },
-        data: { revokedAt: new Date() },
-      });
-    }
+    if (!payload?.sid && !refreshToken) return;
+    await this.prisma.$transaction(async (tx) => {
+      if (payload?.sid) {
+        const revoked = await tx.session.updateMany({
+          where: { id: payload.sid, userId: payload.sub, revokedAt: null },
+          data: { revokedAt: new Date() },
+        });
+        if (revoked.count > 0) await tx.auditLog.create({ data: { userId: payload.sub, organizationId: payload.orgId, action: 'auth.logout', entityType: 'Session', entityId: payload.sid } });
+      }
+      if (refreshToken) {
+        const tokenHash = sha256(refreshToken);
+        const session = await tx.session.findFirst({ where: { refreshTokenHash: tokenHash, revokedAt: null }, select: { id: true, userId: true, organizationId: true } });
+        if (!session) return;
+        const revoked = await tx.session.updateMany({
+          where: { id: session.id, userId: session.userId, refreshTokenHash: tokenHash, revokedAt: null },
+          data: { revokedAt: new Date() },
+        });
+        if (revoked.count > 0) await tx.auditLog.create({ data: { userId: session.userId, organizationId: session.organizationId, action: 'auth.logout', entityType: 'Session', entityId: session.id } });
+      }
+    });
   }
 
   async me(payload: JwtPayload) {

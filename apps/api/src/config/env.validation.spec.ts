@@ -20,7 +20,10 @@ describe('production environment security configuration', () => {
     expect(validateEnv({ NODE_ENV: 'test', JWT_SECRET: productionEnv.JWT_SECRET, DATABASE_URL: productionEnv.DATABASE_URL })).toMatchObject({
       DATABASE_CONNECT_MAX_ATTEMPTS: 5,
       DATABASE_CONNECT_RETRY_BASE_MS: 1000,
+      ATTENDANCE_STALE_PUNCH_AUTO_CLOSE_ENABLED: 'false',
     });
+    expect(validateEnv({ NODE_ENV: 'test', JWT_SECRET: productionEnv.JWT_SECRET, DATABASE_URL: productionEnv.DATABASE_URL, ATTENDANCE_STALE_PUNCH_AUTO_CLOSE_ENABLED: 'true' }).ATTENDANCE_STALE_PUNCH_AUTO_CLOSE_ENABLED).toBe('true');
+    expect(() => validateEnv({ NODE_ENV: 'test', JWT_SECRET: productionEnv.JWT_SECRET, DATABASE_URL: productionEnv.DATABASE_URL, ATTENDANCE_STALE_PUNCH_AUTO_CLOSE_ENABLED: 'yes' })).toThrow('ATTENDANCE_STALE_PUNCH_AUTO_CLOSE_ENABLED');
     expect(() => validateEnv({ NODE_ENV: 'test', JWT_SECRET: productionEnv.JWT_SECRET, DATABASE_URL: productionEnv.DATABASE_URL, DATABASE_CONNECT_MAX_ATTEMPTS: '11' })).toThrow('DATABASE_CONNECT_MAX_ATTEMPTS');
   });
 

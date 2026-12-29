@@ -1,4 +1,5 @@
 import { BadRequestException, ForbiddenException } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
 import { ProjectsService } from './projects.service';
 
 describe('ProjectsService tenancy and access', () => {
@@ -72,6 +73,54 @@ describe('ProjectsService tenancy and access', () => {
     expect(prisma.organizationMembership.findMany).toHaveBeenCalledWith(expect.objectContaining({
       where: expect.objectContaining({ organizationId: 'org-a', userId: { in: ['user-from-org-b'] }, accountAccessStatus: 'ACTIVE' }),
     }));
+  });
+
+  it('rejects whitespace-only project names at the service boundary', async () => {
+    const prisma = { organizationMembership: { findFirst: jest.fn().mockResolvedValue({ role: { key: 'org_admin' } }) } };
+    const service = new ProjectsService(prisma as never, {} as never);
+    await expect(service.create({ ...actor, role: 'org_admin', permissions: ['projects.manage'] }, { name: '   ' })).rejects.toMatchObject({ message: expect.stringContaining('Project name') });
+  });
+
+  it('creates an organization-scoped project and audits the actor', async () => {
+    const project = { id: 'project-new', organizationId: 'org-a', code: 'DELIVERY', name: 'Delivery plan' };
+    const tx = {
+      organizationMembership: { findMany: jest.fn().mockResolvedValue([{ userId: 'member-a' }, { userId: 'manager-a' }]) },
+      project: { create: jest.fn().mockResolvedValue(project) },
+      auditLog: { create: jest.fn().mockResolvedValue({}) },
+    };
+    const prisma: any = {
+      organizationMembership: { findFirst: jest.fn().mockResolvedValue({ role: { key: 'org_admin' } }) },
+      $transaction: jest.fn((run: (client: any) => unknown) => run(tx)),
+    };
+    const service = new ProjectsService(prisma, {} as never);
+
+    await expect(service.create({ ...actor, role: 'org_admin', permissions: ['projects.manage'] }, {
+      name: 'Delivery plan', managerId: 'manager-a', memberIds: ['member-a'],
+    })).resolves.toEqual(project);
+
+    expect(tx.project.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({
+      organizationId: 'org-a', code: 'DELIVERY', managerId: 'manager-a',
+    }) }));
+    expect(tx.auditLog.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ organizationId: 'org-a', action: 'project.create', entityId: 'project-new' }) }));
+  });
+
+  it('does not create a project when the actor lacks project management access', async () => {
+    const prisma: any = { organizationMembership: { findFirst: jest.fn().mockResolvedValue({ role: { key: 'employee' } }) }, $transaction: jest.fn() };
+    const service = new ProjectsService(prisma, {} as never);
+    await expect(service.create(actor, { name: 'Delivery plan' })).rejects.toBeInstanceOf(ForbiddenException);
+    expect(prisma.$transaction).not.toHaveBeenCalled();
+  });
+
+  it('returns a useful conflict when a project code is submitted twice', async () => {
+    const duplicate = new Prisma.PrismaClientKnownRequestError('duplicate project code', { code: 'P2002', clientVersion: 'test' });
+    const tx = {
+      organizationMembership: { findMany: jest.fn().mockResolvedValue([]) },
+      project: { create: jest.fn().mockRejectedValue(duplicate) },
+      auditLog: { create: jest.fn() },
+    };
+    const prisma: any = { organizationMembership: { findFirst: jest.fn().mockResolvedValue({ role: { key: 'org_admin' } }) }, $transaction: jest.fn((run: (client: any) => unknown) => run(tx)) };
+    const service = new ProjectsService(prisma, {} as never);
+    await expect(service.create({ ...actor, role: 'org_admin', permissions: ['projects.manage'] }, { name: 'Delivery plan' })).rejects.toThrow('That project code is already in use');
   });
 
   it('rejects assigning a manager outside the tenant when updating a project', async () => {
