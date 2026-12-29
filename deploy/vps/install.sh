@@ -44,6 +44,18 @@ if [[ ! -e /etc/systemd/system/hrm-api.service ]]; then
   done
 fi
 
+# Never take over files that another app on this server already uses.
+site=/etc/nginx/sites-available/hrm
+if [[ -e "$site" ]] && ! grep -qF "server_name $HRM_DOMAIN;" "$site"; then
+  die "$site already exists for another domain. Rename that site first."
+fi
+for unit in hrm-api hrm-web; do
+  file="/etc/systemd/system/$unit.service"
+  if [[ -e "$file" ]] && ! grep -q '^Description=People Pilot HRM' "$file"; then
+    die "$file already exists for another app. Rename that service first."
+  fi
+done
+
 log "Installing PostgreSQL, nginx and tools"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -q
@@ -231,7 +243,6 @@ systemctl daemon-reload
 systemctl enable -q hrm-api hrm-web
 
 log "Configuring nginx for $HRM_DOMAIN"
-site=/etc/nginx/sites-available/hrm
 if [[ ! -e "$site" ]]; then
   cat > /etc/nginx/conf.d/hrm-upgrade.conf <<'NGINX'
 map $http_upgrade $hrm_connection_upgrade {
