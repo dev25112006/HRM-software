@@ -132,3 +132,6 @@ test-results/
 # Local-only live QA artifacts
 /.qa-live/
 /.qa-live-*.png
+
+# Local release checkouts (nested git repositories)
+/.codex-release/
