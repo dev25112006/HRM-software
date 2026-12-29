@@ -8,7 +8,7 @@ import {
   StagingSafetyError,
 } from './staging-safety';
 
-const PLATFORM_ADMIN_PERMISSIONS = [
+export const PLATFORM_ADMIN_PERMISSIONS = [
   { key: 'platform.tenants.view', name: 'View tenants', module: 'platform', action: 'tenants.view' },
   { key: 'platform.tenants.manage', name: 'Manage tenants', module: 'platform', action: 'tenants.manage' },
   { key: 'platform.plans.manage', name: 'Manage subscription plans and prices', module: 'platform.plans', action: 'manage' },

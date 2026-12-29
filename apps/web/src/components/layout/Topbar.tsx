@@ -90,7 +90,8 @@ export function Topbar({
     let socket: Socket | undefined;
     void import('socket.io-client').then(({ io }) => {
       if (!active) return;
-      socket = io(`${API}/notifications`, { withCredentials: true, transports: ['websocket', 'polling'], reconnection: true });
+      // Socket.IO reads the URL path as the namespace, so the /api-backend prefix must not be in it.
+      socket = io(`${new URL(API).origin}/notifications`, { withCredentials: true, transports: ['websocket', 'polling'], reconnection: true });
       socket.on('connect', () => void loadNotifications());
       socket.on('notification', (item: StoredNotification) => {
         setNotifications((current) => current.some((n) => n.id === item.id) ? current : [item, ...current].slice(0, 100));
