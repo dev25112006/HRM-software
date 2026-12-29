@@ -36,6 +36,10 @@ jobs:
         with:
           persist-credentials: false
 
+      # setup-node needs pnpm on the PATH to locate the store it caches.
+      - name: Make pnpm available for dependency caching
+        run: corepack enable pnpm
+
       - name: Set up Node.js
         uses: actions/setup-node@v7
         with:
