@@ -304,8 +304,9 @@ describe('EmailService Brevo transport', () => {
   });
 
   it('logs sanitized delivery failures with tenant and related-record correlation', async () => {
+    (service as any).queueSchemaReady = true;
     const payload = (service as any).encrypt({ subject: 'Invitation', text: 'test body', html: '' });
-    const item = { id: 'notification-1', organizationId: 'org-1', category: 'ACCOUNT_ACCESS', relatedEntityType: 'OrganizationInvitation', relatedEntityId: 'invitation-1', recipient: 'private@example.test', encryptedPayload: payload, attempts: 1, maxAttempts: 8 };
+    const item = { id: 'notification-1', organizationId: 'org-1', category: 'ACCOUNT_ACCESS', relatedEntityType: 'OrganizationInvitation', relatedEntityId: 'invitation-1', recipient: 'private@example.test', encryptedPayload: payload, attempts: 8, maxAttempts: 8 };
     (service as any).claimNext = jest.fn().mockResolvedValueOnce(item).mockResolvedValueOnce(null);
     (service as any).deliver = jest.fn().mockRejectedValue(Object.assign(new Error('535 Authentication failed for private@example.test token=private-token'), { code: 'EAUTH', responseCode: 535, command: 'AUTH' }));
     prisma.emailDeliveryAttempt.create.mockResolvedValue({ id: 'attempt-1' });
@@ -315,12 +316,13 @@ describe('EmailService Brevo transport', () => {
     await service.processQueue();
 
     const event = JSON.parse(warning.mock.calls[0]![0] as string);
-    expect(event).toMatchObject({ event: 'email.delivery.failed', notificationId: 'notification-1', organizationId: 'org-1', category: 'ACCOUNT_ACCESS', relatedEntityType: 'OrganizationInvitation', relatedEntityId: 'invitation-1', attempts: 1, status: 'FAILED', errorCode: 'SMTP_EAUTH_535', smtpResponseCode: 535, command: 'AUTH' });
+    expect(event).toMatchObject({ event: 'email.delivery.failed', notificationId: 'notification-1', organizationId: 'org-1', category: 'ACCOUNT_ACCESS', relatedEntityType: 'OrganizationInvitation', relatedEntityId: 'invitation-1', attempts: 8, status: 'FAILED', errorCode: 'EMAIL_PROVIDER_EAUTH', providerCode: 'EAUTH', command: 'AUTH' });
     expect(JSON.stringify(event)).not.toContain('private@example.test');
     expect(JSON.stringify(event)).not.toContain('private-token');
   });
 
   it('logs accepted delivery with tenant correlation and no recipient data', async () => {
+    (service as any).queueSchemaReady = true;
     const payload = (service as any).encrypt({ subject: 'Test', text: 'test body', html: '' });
     const item = { id: 'notification-test', organizationId: 'org-1', category: 'SYSTEM_TEST', relatedEntityType: 'EmailTest', relatedEntityId: 'test-1', recipient: 'private@example.test', encryptedPayload: payload, attempts: 1, maxAttempts: 8 };
     (service as any).claimNext = jest.fn().mockResolvedValueOnce(item).mockResolvedValueOnce(null);
