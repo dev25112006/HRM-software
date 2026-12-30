@@ -24,6 +24,12 @@ export class TenantGuard implements CanActivate {
     if (path.startsWith('/api/v1/admin/')) {
       return user?.orgId === null && user.role === 'platform_admin';
     }
+    // The platform settings page is mounted under /settings for historical
+    // compatibility. Only allow a platform-scoped identity to reach its
+    // controller-level PlatformGuard; tenant identities remain tenant-scoped.
+    if (path === '/api/v1/settings/platform') {
+      return user?.orgId === null && user.role === 'platform_admin';
+    }
     // Platform reports are separately protected by PlatformGuard and require a platform permission.
     if (path === '/reports/platform') return true;
     if (path.startsWith('/auth') || path === '/' || path.startsWith('/health')) {

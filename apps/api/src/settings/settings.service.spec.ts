@@ -59,6 +59,12 @@ describe('SettingsService role boundaries', () => {
     expect(prisma.platformSetting.findUnique).not.toHaveBeenCalled();
   });
 
+  it('loads persisted platform profile and branding fields without exposing email credentials', async () => {
+    prisma.user.findFirst.mockResolvedValue({ id: 'root-user' });
+    prisma.platformSetting.findUnique.mockResolvedValue({ value: { companyName: 'People Pilot', companySlug: 'people-pilot', timezone: 'UTC', locale: 'en', emailConfig: 'must-not-be-returned' } });
+    await expect(service.getPlatformSettings('platform_admin', 'root-user')).resolves.toEqual({ companyName: 'People Pilot', companySlug: 'people-pilot', timezone: 'UTC', locale: 'en' });
+  });
+
   it('creates distinct departments for Enterprise within the authenticated tenant', async () => {
     prisma.organizationMembership.findFirst.mockResolvedValue({ role: { key: 'org_admin', permissions: [] } });
     prisma.tenantSubscription.findUnique.mockResolvedValue({ entitlements: {}, plan: { key: 'enterprise', entitlements: { maxDepartments: 1 } } });
