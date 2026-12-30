@@ -2,12 +2,6 @@ name: HRM Monorepo CI
 
 on:
   workflow_dispatch:
-    inputs:
-      deploy_vps:
-        description: Deploy this main commit to the production VPS after CI succeeds
-        required: true
-        default: false
-        type: boolean
   push:
     branches:
       - main
@@ -150,7 +144,7 @@ jobs:
   deploy:
     name: Deploy to VPS
     needs: linux-build-test
-    if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.deploy_vps == true }}
+    if: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
