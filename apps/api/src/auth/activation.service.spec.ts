@@ -13,7 +13,7 @@ describe('organization staff invitation activation', () => {
     tx = {
       organizationInvitation: { findUnique: jest.fn().mockResolvedValue(invitation), updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
       user: { update: jest.fn().mockResolvedValue({ id: 'user-1' }) },
-      organizationMembership: { updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
+      organizationMembership: { updateMany: jest.fn().mockResolvedValue({ count: 1 }), upsert: jest.fn().mockResolvedValue({}) },
       auditLog: { create: jest.fn().mockResolvedValue({}) },
     };
     prisma = {
@@ -59,5 +59,13 @@ describe('organization staff invitation activation', () => {
     await expect(service.activateOrganizationInvite(token, 'a-secure-password-123')).rejects.toThrow('PRIMARY_ADMIN_REQUIRES_MANUAL_PROVISIONING');
     expect(prisma.user.findUnique).not.toHaveBeenCalled();
     expect(prisma.$transaction).not.toHaveBeenCalled();
+  });
+
+  it('creates a user and assigns only the invited organization role when no account exists', async () => {
+    prisma.user.findUnique.mockResolvedValue(null);
+    tx.user.create = jest.fn().mockResolvedValue({ id: 'new-user', email: invitation.email, firstName: 'New', lastName: 'Member' });
+    await expect(service.activateOrganizationInvite(token, 'a-secure-password-123')).resolves.toEqual({ activated: true });
+    expect(tx.user.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ email: invitation.email, isActive: true, emailVerified: true }) }));
+    expect(tx.organizationMembership.upsert).toHaveBeenCalledWith({ where: { userId_organizationId: { userId: 'new-user', organizationId: 'org-1' } }, update: { roleId: 'role-admin-1', isActive: true }, create: { userId: 'new-user', organizationId: 'org-1', roleId: 'role-admin-1', isActive: true } });
   });
 });

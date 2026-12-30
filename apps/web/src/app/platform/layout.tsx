@@ -6,12 +6,14 @@ import Link from 'next/link';
 import {
   BarChart, Building2, ChevronLeft, ChevronRight, CreditCard, FileText, Search,
   LayoutDashboard, Mail, Package, Settings, ShieldCheck, ShoppingCart, Users, UserPlus,
+  Moon, Sun,
 } from 'lucide-react';
 import { fetchMe, logout as apiLogout } from '@/lib/auth';
 import * as P from '@/lib/platform';
 import { BrandLogo } from '@/components/branding/BrandLogo';
 import { GlobalSearch } from '@/components/layout/GlobalSearch';
 import { canOpenPlatformRoute } from '@/lib/platform-route-access';
+import { useTheme } from '@/components/providers/ThemeProvider';
 
 const navItems = [
   { href: '/platform', label: 'Dashboard', Icon: LayoutDashboard },
@@ -43,6 +45,7 @@ export default function PlatformLayout({ children }: { children: React.ReactNode
   const [collapsed, setCollapsed] = useState(false);
   const [sidebarPreferenceLoaded, setSidebarPreferenceLoaded] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
+  const { theme, setTheme } = useTheme();
 
   useEffect(() => {
     const openSearch = (event: KeyboardEvent) => {
@@ -169,6 +172,10 @@ export default function PlatformLayout({ children }: { children: React.ReactNode
                 </div>
               </div>
               <div className="flex items-center gap-3">
+                <div role="group" aria-label="Theme" className="inline-flex rounded-lg border border-border bg-muted/40 p-0.5">
+                  <button type="button" aria-label="Light theme" aria-pressed={theme === 'light'} onClick={() => setTheme('light')} className={`inline-flex h-9 items-center gap-1 rounded-md px-2 text-xs font-medium transition-colors sm:px-3 ${theme === 'light' ? 'bg-card text-foreground shadow-sm' : 'text-muted-foreground hover:text-foreground'}`}><Sun className="h-4 w-4" /><span className="hidden sm:inline">Light</span></button>
+                  <button type="button" aria-label="Dark theme" aria-pressed={theme === 'dark'} onClick={() => setTheme('dark')} className={`inline-flex h-9 items-center gap-1 rounded-md px-2 text-xs font-medium transition-colors sm:px-3 ${theme === 'dark' ? 'bg-card text-foreground shadow-sm' : 'text-muted-foreground hover:text-foreground'}`}><Moon className="h-4 w-4" /><span className="hidden sm:inline">Dark</span></button>
+                </div>
                 <button type="button" onClick={() => setSearchOpen(true)} aria-label="Search organizations" className="inline-flex items-center gap-2 rounded-lg border border-border px-3 py-2 text-sm text-muted-foreground hover:bg-muted"><Search className="h-4 w-4" /><span className="hidden sm:inline">Search</span><kbd className="hidden rounded border border-border px-1 text-[10px] sm:inline">Ctrl K</kbd></button>
                 <div className="text-right">
                 <p className="text-sm font-medium text-foreground">{user?.firstName} {user?.lastName}</p>

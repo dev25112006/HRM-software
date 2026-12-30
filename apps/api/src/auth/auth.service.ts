@@ -740,19 +740,23 @@ export class AuthService {
     }
     if (invitation.role?.key === 'org_admin' && invitation.organization?.provisioningRequest) throw new BadRequestException('PRIMARY_ADMIN_REQUIRES_MANUAL_PROVISIONING');
     if (!invitation.organization || invitation.organization.status !== 'ACTIVE') throw new BadRequestException('ORGANIZATION_NOT_ACTIVE');
-    const user = await this.prisma.user.findUnique({ where: { email: invitation.email } });
-    if (!user || user.passwordHash || user.isActive) throw new BadRequestException('ACCOUNT_NOT_AWAITING_ACTIVATION');
+    if (!invitation.roleId || !invitation.role) throw new BadRequestException('INVITATION_ROLE_UNAVAILABLE');
+    const existingUser = await this.prisma.user.findUnique({ where: { email: invitation.email } });
+    if (existingUser && (existingUser.passwordHash || existingUser.isActive)) throw new BadRequestException('ACCOUNT_NOT_AWAITING_ACTIVATION');
     await this.prisma.$transaction(async (tx) => {
       const current = await tx.organizationInvitation.findUnique({ where: { id: invitation.id } });
       if (!current || current.status !== 'PENDING' || current.revokedAt || current.expiresAt <= new Date()) throw new BadRequestException('ACTIVATION_TOKEN_INVALID_OR_EXPIRED');
       const consumed = await tx.organizationInvitation.updateMany({ where: { id: current.id, status: 'PENDING', redeemedAt: null, revokedAt: null, expiresAt: { gt: new Date() } }, data: { status: 'REDEEMED', redeemedAt: new Date() } });
       if (consumed.count !== 1) throw new BadRequestException('ACTIVATION_TOKEN_INVALID_OR_EXPIRED');
-      await tx.user.update({ where: { id: user.id }, data: { passwordHash: hashPassword(password), isActive: true, emailVerified: true } });
+      const user = existingUser
+        ? await tx.user.update({ where: { id: existingUser.id }, data: { passwordHash: hashPassword(password), isActive: true, emailVerified: true } })
+        : await tx.user.create({ data: { email: invitation.email, passwordHash: hashPassword(password), firstName: 'New', lastName: 'Member', isActive: true, emailVerified: true } });
       if (invitation.role?.key === 'org_admin') {
         const membership = await tx.organizationMembership.updateMany({ where: { userId: user.id, organizationId: current.organizationId, roleId: current.roleId, isActive: false }, data: { isActive: true } });
-        if (membership.count !== 1) throw new BadRequestException('MANUAL_ADMIN_MEMBERSHIP_NOT_FOUND');
+        if (existingUser && membership.count !== 1) throw new BadRequestException('MANUAL_ADMIN_MEMBERSHIP_NOT_FOUND');
+        if (!existingUser) await tx.organizationMembership.upsert({ where: { userId_organizationId: { userId: user.id, organizationId: current.organizationId } }, update: { roleId: current.roleId, isActive: true }, create: { userId: user.id, organizationId: current.organizationId, roleId: current.roleId, isActive: true } });
       } else {
-        await tx.organizationMembership.updateMany({ where: { userId: user.id, organizationId: current.organizationId }, data: { isActive: true } });
+        await tx.organizationMembership.upsert({ where: { userId_organizationId: { userId: user.id, organizationId: current.organizationId } }, update: { roleId: current.roleId, isActive: true }, create: { userId: user.id, organizationId: current.organizationId, roleId: current.roleId, isActive: true } });
       }
       await tx.auditLog.create({ data: { userId: user.id, organizationId: current.organizationId, action: 'account.activated', entityType: 'User', entityId: user.id, newValues: { method: 'paid_onboarding_invitation' } as Prisma.InputJsonValue } });
       if (this.email) {

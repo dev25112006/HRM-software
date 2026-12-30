@@ -478,6 +478,79 @@ test('Super Admin saves versioned currency prices and tax settings, then reloads
   await expect(page.getByLabel('USD tax mode')).toHaveValue('EXCLUSIVE');
 });
 
+test('Enterprise uses the shared currency pricing editor and validates its ten employee minimum', async ({ page }) => {
+  const planId = '77777777-7777-4777-8777-777777777777';
+  const prices = [
+    { id: 'enterprise-inr-monthly-legacy', pricingKind: 'LEGACY_FLAT', currency: 'INR', billingInterval: 'MONTHLY', amountMinor: 899_900, version: 1, isActive: true },
+    { id: 'enterprise-inr-yearly-legacy', pricingKind: 'LEGACY_FLAT', currency: 'INR', billingInterval: 'YEARLY', amountMinor: 9_898_900, version: 1, isActive: true },
+  ];
+  let plan = {
+    id: planId,
+    key: 'enterprise',
+    name: 'Enterprise',
+    description: 'Advanced HR',
+    isActive: false,
+    tierRank: 2,
+    entitlements: { maxUsers: 60, maxEmployees: 60, minimumBillableEmployees: 10, salesEnabled: false },
+    prices,
+    product: { slug: 'hrm', name: 'HRM', isActive: true },
+  };
+  const savedPriceRequests = [];
+  let planUpdates = 0;
+  await mockPlatform(page);
+  await page.route(/\/platform\/plans(?:\?.*)?$/, async (route) => {
+    if (route.request().resourceType() === 'document') return route.continue();
+    await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify([plan]) });
+  });
+  await page.route('**/platform/plans/modules', async (route) => {
+    await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify([]) });
+  });
+  await page.route(`**/platform/plans/${planId}`, async (route) => {
+    planUpdates++;
+    plan = { ...plan, ...route.request().postDataJSON() };
+    await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(plan) });
+  });
+  await page.route(`**/api/v1/admin/plans/${planId}/prices`, async (route) => {
+    const body = route.request().postDataJSON();
+    savedPriceRequests.push(body);
+    prices.push({ id: `enterprise-added-${savedPriceRequests.length}`, pricingKind: body.pricingKind, currency: body.currency, billingInterval: body.interval, amountMinor: body.amountMinor, version: 2, isActive: true });
+    await route.fulfill({ status: 201, contentType: 'application/json', body: JSON.stringify(prices.at(-1)) });
+  });
+
+  await page.goto('/platform/plans');
+  await expect(page.getByRole('heading', { name: 'Subscription plans' })).toBeVisible();
+  const enterprise = page.locator('article').filter({ has: page.getByRole('heading', { name: 'Enterprise' }) });
+  await expect(enterprise.getByLabel('INR yearly base rate')).toHaveValue('');
+  await expect(enterprise.getByLabel('INR six-monthly base rate')).toHaveValue('');
+  await expect(enterprise.getByLabel('USD yearly base rate')).toHaveValue('');
+  await expect(enterprise.getByLabel('USD six-monthly base rate')).toBeDisabled();
+  await expect(enterprise.getByLabel('SAR tax rate in basis points')).toBeVisible();
+  await expect(enterprise.getByLabel('SAR tax mode')).toBeVisible();
+  await expect(enterprise.getByText('No current per-employee prices configured')).toBeVisible();
+
+  const minimum = enterprise.getByLabel('Minimum employees (minimum 10)');
+  for (const invalid of ['9', '-1', '10.5']) {
+    await minimum.fill(invalid);
+    await enterprise.getByRole('button', { name: 'Save plan' }).click();
+    await expect(page.getByRole('main').getByRole('alert')).toContainText('whole number of at least 10');
+    expect(planUpdates).toBe(0);
+  }
+
+  await minimum.fill('10');
+  await enterprise.getByLabel('USD yearly base rate').fill('91');
+  await enterprise.getByLabel('USD tax rate in basis points').fill('825');
+  await enterprise.getByLabel('USD tax mode').selectOption('EXCLUSIVE');
+  await enterprise.getByRole('button', { name: 'Save plan' }).click();
+  await expect(page.getByText(/and its currency price versions were saved/i)).toBeVisible();
+  expect(planUpdates).toBe(1);
+  expect(plan.entitlements).toMatchObject({ minimumBillableEmployees: 10, taxByCurrency: { USD: { taxRateBasisPoints: 825, taxMode: 'EXCLUSIVE' } } });
+  expect(savedPriceRequests).toContainEqual({ amountMinor: 9_100, currency: 'USD', interval: 'YEARLY', pricingKind: 'BASE' });
+  await expect(enterprise.getByLabel('Minimum employees (minimum 10)')).toHaveValue('10');
+  await expect(enterprise.getByLabel('USD yearly base rate')).toHaveValue('91');
+  await expect(enterprise.getByLabel('USD tax mode')).toHaveValue('EXCLUSIVE');
+  await expect(enterprise.getByRole('checkbox', { name: /Sales and checkout enabled/ })).not.toBeChecked();
+});
+
 test('Super Admin assigns Professional and reloads the persisted employee count, cycle, and capacity', async ({ page }) => {
   const { assignmentRequests, getSaved } = await mockAssignmentPage(page);
   await page.goto('/platform/subscriptions');

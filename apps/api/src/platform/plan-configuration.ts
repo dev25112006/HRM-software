@@ -55,6 +55,9 @@ export function planModuleOptions() {
 export function validatePlanEntitlements(value: unknown): Prisma.InputJsonValue {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new BadRequestException('PLAN_ENTITLEMENTS_MUST_BE_AN_OBJECT');
   const entitlements = value as Record<string, unknown>;
+  if (entitlements.minimumBillableEmployees === undefined || entitlements.minimumBillableEmployees === null) {
+    entitlements.minimumBillableEmployees = 10;
+  }
   if (entitlements.attendanceLocationRequired !== undefined && typeof entitlements.attendanceLocationRequired !== 'boolean') throw new BadRequestException('INVALID_PLAN_ENTITLEMENT:attendanceLocationRequired:expected_boolean');
   for (const key of ['attendanceImageCapture', 'advancedLeaveManagement', 'advancedDocuments', 'detailedPayslips', 'aiChatbot', 'assetManagement', 'employeeHelpdesk', 'trainingDevelopment', 'advancedAnalytics', 'shiftManagement', 'announcements', 'basicReports', 'statutoryPayroll', 'attritionRisk', 'attendanceAnomalyReports', 'payrollInsights', 'hrSummaries', 'customRoles', 'apiAccess', 'webhooks']) {
     if (entitlements[key] !== undefined && typeof entitlements[key] !== 'boolean') throw new BadRequestException(`INVALID_PLAN_ENTITLEMENT:${key}:expected_boolean`);

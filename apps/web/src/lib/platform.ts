@@ -16,6 +16,7 @@ export type PlatformOverview = {
   monthlyMetrics: Array<{ month: string; organizations: number; subscriptions: number; users: number; verifiedPayments: number; revenueMinor: number }>;
 };
 export type PlatformInvitation = { id: string; organizationId: string; email: string; roleId?: string | null; status: string; expiresAt: string; redeemedAt?: string | null; revokedAt?: string | null; createdAt: string; organization?: { id: string; name: string; slug: string }; role?: { id: string; name: string; key: string } | null; invitationToken?: string };
+export type PlatformInvitationDelivery = { lastEmailAttemptAt?: string | null; deliveryStatus?: string; deliveryFailureReason?: string | null; deliveryFailureMessage?: string | null; deliveredAt?: string | null };
 export type PaidProvisioning = {
   id: string; status: string; primaryAdminUserId?: string | null;
   order: { id: string; organizationName: string; ownerName: string; ownerEmail: string; amountMinor: number; currency: string; plan: { id: string; key: string; name: string }; payments: Array<{ provider: string; verifiedAt: string }> ; emailAttempts?: Array<{ kind: string; status: string; createdAt: string; sentAt?: string | null }> };
@@ -71,10 +72,12 @@ export async function createProvisionedAdmin(orderId: string, payload: Record<st
 export async function resendProvisionedAdminCredentials(orderId: string, payload: Record<string, unknown> = {}) { return request<{ organizationId: string; emailDelivery: { status: string; sent: boolean } }>(`/platform/provisioning/${encodeURIComponent(orderId)}/resend-credentials`, { method: 'POST', body: JSON.stringify(payload) }); }
 export async function fetchPlatformInvitations(organizationId?: string) {
   const q = organizationId ? `?organizationId=${encodeURIComponent(organizationId)}` : '';
-  return request<PlatformInvitation[]>(`/platform/invitations${q}`);
+  return request<Array<PlatformInvitation & PlatformInvitationDelivery>>(`/platform/invitations${q}`);
 }
 export async function createPlatformInvitation(payload: Record<string, unknown>) { return request<PlatformInvitation>('/platform/invitations', { method: 'POST', body: JSON.stringify(payload) }); }
 export async function revokePlatformInvitation(id: string, reason?: string) { return request<PlatformInvitation>(`/platform/invitations/${id}/revoke`, { method: 'POST', body: JSON.stringify({ reason }) }); }
+export async function issuePlatformInvitationLink(id: string) { return request<{ invitationId: string; expiresAt: string; activationUrl: string }>(`/platform/invitations/${encodeURIComponent(id)}/issue-link`, { method: 'POST' }); }
+export async function resendPlatformInvitation(id: string) { return request<{ invitationId: string; expiresAt: string; emailDelivery: { status: string; notificationId: string } }>(`/platform/invitations/${encodeURIComponent(id)}/resend`, { method: 'POST' }); }
 
 export type PlatformAdminInvitation = { id: string; email: string; platformRoleId: string; status: string; expiresAt: string; redeemedAt?: string | null; revokedAt?: string | null; createdAt: string; platformRole?: { id: string; key: string; name: string } | null; invitationToken?: string };
 export async function fetchPlatformAdminInvitations(params: Record<string, string | number | undefined> = {}) {

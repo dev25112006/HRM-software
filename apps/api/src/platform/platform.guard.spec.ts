@@ -69,5 +69,7 @@ describe('PlatformGuard plan management permission', () => {
   it('protects platform settings reads and updates with separate view and manage grants', () => {
     expect(Reflect.getMetadata(PLATFORM_PERMISSIONS_KEY, SettingsController.prototype.getPlatformSettings)).toEqual(['platform.tenants.view']);
     expect(Reflect.getMetadata(PLATFORM_PERMISSIONS_KEY, SettingsController.prototype.updatePlatformSettings)).toEqual(['platform.tenants.manage']);
+    expect(Reflect.getMetadata(PLATFORM_PERMISSIONS_KEY, CommerceController.prototype.payuConfigurationStatus)).toEqual(['platform.tenants.view']);
+    expect(Reflect.getMetadata(PLATFORM_PERMISSIONS_KEY, CommerceController.prototype.updatePayuConfiguration)).toEqual(['platform.tenants.manage']);
   });
 });

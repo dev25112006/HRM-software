@@ -6,6 +6,8 @@ import { AuthenticatedRequest } from '../auth/auth.types';
 import { PlatformGuard } from '../platform/platform.guard';
 import { PlatformPermissions } from '../platform/platform.decorator';
 import { CommerceService } from './commerce.service';
+import { Patch } from '@nestjs/common';
+import { PayuConfigurationDto } from './payu-configuration.dto';
 
 class OrderDto {
   @IsString() @MinLength(2) productSlug!: string;
@@ -159,6 +161,12 @@ export class CommerceController {
 
   @UseGuards(PlatformGuard) @PlatformPermissions('platform.tenants.view')
   @Get('admin/payments/payu/status') payuConfigurationStatus() { return this.commerce.payuConfigurationStatus(); }
+
+  @UseGuards(PlatformGuard) @PlatformPermissions('platform.tenants.manage')
+  @Patch('admin/payments/payu/config') updatePayuConfiguration(@Body() dto: PayuConfigurationDto, @Req() req: AuthenticatedRequest) {
+    if (!req.user?.sub) throw new UnauthorizedException();
+    return this.commerce.updatePayuConfiguration(dto, req.user.sub);
+  }
 
   @UseGuards(PlatformGuard) @PlatformPermissions('platform.tenants.manage')
   @Post('admin/provisioning/:jobId/retry') retry(@Param('jobId') id: string, @Req() req: AuthenticatedRequest) {

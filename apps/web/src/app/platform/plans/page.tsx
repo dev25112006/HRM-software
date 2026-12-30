@@ -113,8 +113,12 @@ function buildEntitlements(draft: EntitlementDraft) {
     ['displayOrder', draft.displayOrder, Number.MAX_SAFE_INTEGER, 'Display order'],
   ] as const;
   for (const [key, raw, maximum, label] of pricingFields) {
-    if (!raw) continue;
-    const value = Number(raw);
+    const normalizedRaw = key === 'minimumBillableEmployees' && !raw.trim() ? '10' : raw;
+    if (!normalizedRaw) continue;
+    const value = Number(normalizedRaw);
+    if (key === 'minimumBillableEmployees' && (!Number.isSafeInteger(value) || value < 10)) {
+      throw new Error('Minimum billable employees must be a whole number of at least 10.');
+    }
     if (!Number.isSafeInteger(value) || value < 0 || value > maximum) throw new Error(`${label} must be a non-negative whole number${maximum === Number.MAX_SAFE_INTEGER ? '' : ` no greater than ${maximum}`}.`);
     if (key === 'minimumBillableEmployees' && value < 10) throw new Error('Minimum billable employees must be at least 10.');
     entitlements[key] = value;
@@ -371,7 +375,7 @@ export default function PlatformPlansPage() {
               <CommercialPricingEditor value={edit.entitlements.commercialPricing} onChange={(commercialPricing) => updateEntitlements(plan.id, { commercialPricing })} />
               {plan.key.toLowerCase() === 'enterprise' && <label className="flex items-center gap-2 rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-950"><input type="checkbox" checked={edit.entitlements.salesEnabled} onChange={(event) => updateEntitlements(plan.id, { salesEnabled: event.target.checked })} /> Sales and checkout enabled (requires owner clearance and the deployment safety gate)</label>}
               <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={edit.isActive} onChange={(event) => updateEdit(plan.id, { isActive: event.target.checked })} /> Active in catalog (sales access is controlled separately)</label>
-              <div className="flex flex-wrap items-center justify-between gap-3"><div className="flex flex-wrap gap-2">{(plan.prices ?? []).map((price) => <span key={price.id} className="rounded-md bg-slate-100 px-2 py-1 text-xs">{formatCurrency(price.amountMinor / 100, price.currency)} / {price.billingInterval.toLowerCase()}  |  v{price.version}</span>)}{!plan.prices?.length && <span className="text-xs text-slate-500">No prices configured</span>}</div><button type="button" onClick={() => void save(plan)} className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white">Save plan</button></div>
+              <div className="flex flex-wrap items-center justify-between gap-3"><div className="flex flex-wrap gap-2">{(plan.prices ?? []).filter((price) => price.pricingKind === 'BASE' || price.pricingKind === 'ADD_ON').map((price) => <span key={price.id} className="rounded-md bg-slate-100 px-2 py-1 text-xs">{formatCurrency(price.amountMinor / 100, price.currency)} / {price.billingInterval.toLowerCase()}  |  v{price.version}</span>)}{!(plan.prices ?? []).some((price) => price.pricingKind === 'BASE' || price.pricingKind === 'ADD_ON') && <span className="text-xs text-slate-500">No current per-employee prices configured</span>}</div><button type="button" onClick={() => void save(plan)} className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white">Save plan</button></div>
             </article>
           );
         })}

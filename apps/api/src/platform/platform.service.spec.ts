@@ -5,6 +5,7 @@ import { PlanEntitlementService } from './plan-entitlement.service';
 import { CommerceService } from '../commerce/commerce.service';
 import { ProvisioningService } from '../provisioning/provisioning.service';
 import { AuthService } from '../auth/auth.service';
+import { EmailService } from '../email/email.service';
 import { PLAN_MODULES } from './plan-configuration';
 
 describe('PlatformService', () => {
@@ -94,7 +95,7 @@ describe('PlatformService', () => {
       },
       employeeProfile: { count: jest.fn().mockResolvedValue(3) },
       provisioningRequest: { findUnique: jest.fn(), findMany: jest.fn(), update: jest.fn() },
-      emailNotification: { findMany: jest.fn().mockResolvedValue([]) },
+      emailNotification: { findMany: jest.fn().mockResolvedValue([]), findFirst: jest.fn().mockResolvedValue(null), create: jest.fn(), updateMany: jest.fn().mockResolvedValue({ count: 0 }) },
       session: { updateMany: jest.fn() },
     };
 
@@ -105,6 +106,7 @@ describe('PlatformService', () => {
         { provide: CommerceService, useValue: { sendProvisioningWelcomeEmail: jest.fn().mockResolvedValue({ status: 'SENT', sent: true }), sendManualWorkspaceInvitation: jest.fn().mockResolvedValue({ status: 'SENT', sent: true }) } },
         { provide: ProvisioningService, useValue: { createManualWorkspace: jest.fn() } },
         { provide: AuthService, useValue: { requestPasswordReset: jest.fn().mockResolvedValue({ accepted: true }) } },
+        { provide: EmailService, useValue: { enqueue: jest.fn().mockResolvedValue({ id: 'email-1', status: 'PENDING', createdAt: new Date() }) } },
         { provide: PlanEntitlementService, useValue: { getPlanEntitlement: jest.fn().mockResolvedValue({ isActive: true, employeeLimit: null }), countBillableUsers: jest.fn().mockResolvedValue(0), countBillableEmployees: jest.fn().mockResolvedValue(0), enforceRegisteredUserLimit: jest.fn().mockResolvedValue(undefined) } },
       ],
     }).compile();
@@ -153,7 +155,7 @@ describe('PlatformService', () => {
     prisma.product.findFirst.mockResolvedValue({ id: 'product-1', slug: 'hrm', isActive: true });
     const modules = key === 'professional' ? ['dashboard', 'employees', 'attendance', 'leave', 'recruitment', 'payroll', 'reports', 'settings'] : PLAN_MODULES.map(({ key: moduleKey }) => moduleKey);
     const entitlements = { maxUsers: key === 'professional' ? 15 : 60, maxEmployees: key === 'professional' ? 15 : 60, perUserMonthlyFeeMinor: key === 'professional' ? 4900 : 5900, modules, attendanceLocationRequired: key === 'enterprise' };
-    const savedEntitlements = { ...entitlements, attendanceLocationRequired: key === 'enterprise', ...(key === 'enterprise' ? { salesEnabled: false } : {}) };
+    const savedEntitlements = { ...entitlements, minimumBillableEmployees: 10, attendanceLocationRequired: key === 'enterprise', ...(key === 'enterprise' ? { salesEnabled: false } : {}) };
     prisma.subscriptionPlan.create.mockResolvedValue({ id: `${key}-id`, key, name: key, entitlements: savedEntitlements, isActive: false });
 
     const result = await service.createPlan(platformUser, { key, name: key, isActive: false, entitlements });
@@ -166,7 +168,7 @@ describe('PlatformService', () => {
     prisma.user.findUnique.mockResolvedValue({ id: 'platform-user', isActive: true, platformRole: { scope: 'PLATFORM', permissions: [{ permission: { key: 'platform.plans.manage' } }] } });
     prisma.subscriptionPlan.findUnique.mockResolvedValue({ id: 'plan-1', name: 'Growth', description: null, tierRank: 2, isActive: false, entitlements: {} });
     const entitlements = { maxEmployees: 125, maxStorageMb: 25000, modules: ['employees', 'attendance', 'leave', 'payroll'], attendanceLocationRequired: false };
-    const savedEntitlements = { ...entitlements, attendanceLocationRequired: false };
+    const savedEntitlements = { ...entitlements, minimumBillableEmployees: 10, attendanceLocationRequired: false };
     prisma.subscriptionPlan.update.mockResolvedValue({ id: 'plan-1', name: 'Growth', entitlements: savedEntitlements, isActive: false });
 
     const result = await service.updatePlan(platformUser, 'plan-1', { entitlements, isActive: false });
@@ -395,6 +397,66 @@ describe('PlatformService', () => {
     prisma.organizationInvitation.findUnique.mockResolvedValue({ id: 'inv-1', email: 'admin@acme.com', status: 'PENDING', expiresAt: new Date(Date.now() - 10000), organizationId: 'org-1', organization: { id: 'org-1', status: 'ACTIVE' } });
     prisma.organizationInvitation.update.mockResolvedValue({ id: 'inv-1', status: 'EXPIRED' });
     await expect(service.acceptInvitation({ token: 'token', password: 'password123' })).rejects.toThrow('expired');
+  });
+
+  it('issues a fresh one-use activation link while persisting only its hash', async () => {
+    const priorAppUrl = process.env.APP_URL;
+    process.env.APP_URL = 'https://peoplepilot.example';
+    try {
+      prisma.user.findUnique.mockResolvedValue({ id: 'platform-user', isActive: true, platformRole: { scope: 'PLATFORM', permissions: [{ permission: { key: 'platform.tenants.manage' } }] } });
+      prisma.organizationInvitation.findUnique.mockResolvedValue({ id: 'inv-1', organizationId: 'org-1', email: 'member@example.test', status: 'PENDING', roleId: 'role-1', expiresAt: new Date(Date.now() - 1000), redeemedAt: null, revokedAt: null, organization: { id: 'org-1', name: 'Acme', status: 'ACTIVE' }, role: { id: 'role-1', key: 'org_admin', name: 'Organization Admin' } });
+      prisma.organizationInvitation.update.mockImplementation(async ({ data }: any) => ({ id: 'inv-1', ...data }));
+      const result = await service.issueInvitationLink(platformUser as any, 'inv-1');
+      const parsed = new URL(result.activationUrl);
+      const token = new URLSearchParams(parsed.hash.slice(1)).get('token');
+      expect(parsed.origin).toBe('https://peoplepilot.example');
+      expect(parsed.pathname).toBe('/activate');
+      expect(token).toMatch(/^[a-f0-9]{64}$/);
+      expect(prisma.organizationInvitation.update).toHaveBeenCalledWith(expect.objectContaining({ where: { id: 'inv-1' }, data: expect.objectContaining({ tokenHash: expect.any(String), expiresAt: expect.any(Date) }) }));
+      const storedHash = prisma.organizationInvitation.update.mock.calls[0][0].data.tokenHash;
+      expect(storedHash).not.toBe(token);
+      expect(prisma.emailNotification.updateMany).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({ relatedEntityId: 'inv-1', status: { in: ['PENDING', 'RETRYING'] } }), data: expect.objectContaining({ encryptedPayload: '', failureReason: 'EMAIL_INVITATION_TOKEN_ROTATED' }) }));
+      expect(result).not.toHaveProperty('tokenHash');
+      expect(JSON.stringify(prisma.auditLog.create.mock.calls)).not.toContain(token);
+    } finally {
+      if (priorAppUrl === undefined) delete process.env.APP_URL; else process.env.APP_URL = priorAppUrl;
+    }
+  });
+
+  it('resends through the platform provider and records only safe delivery metadata', async () => {
+    prisma.user.findUnique.mockResolvedValue({ id: 'platform-user', isActive: true, platformRole: { scope: 'PLATFORM', permissions: [{ permission: { key: 'platform.tenants.manage' } }] } });
+    prisma.organizationInvitation.findUnique.mockResolvedValue({ id: 'inv-2', organizationId: 'org-2', email: 'member@example.test', status: 'PENDING', roleId: 'role-2', expiresAt: new Date(Date.now() + 10000), redeemedAt: null, revokedAt: null, organization: { id: 'org-2', name: 'Acme', status: 'ACTIVE' }, role: { id: 'role-2', key: 'employee', name: 'Employee' } });
+    prisma.organizationInvitation.update.mockImplementation(async ({ data }: any) => ({ id: 'inv-2', ...data }));
+    const result = await service.resendInvitation(platformUser as any, 'inv-2');
+    expect(result.emailDelivery.status).toBe('PENDING');
+    expect(JSON.stringify(result)).not.toMatch(/token|activationUrl/i);
+    expect((service as any).email.enqueue).toHaveBeenCalledWith(prisma, expect.objectContaining({ organizationId: 'org-2', category: 'PLATFORM_INVITATION', platformProvider: true, recipient: 'member@example.test', relatedEntityId: 'inv-2' }));
+  });
+
+  it('rejects resend attempts when an invitation email was just queued', async () => {
+    prisma.user.findUnique.mockResolvedValue({ id: 'platform-user', isActive: true, platformRole: { scope: 'PLATFORM', permissions: [{ permission: { key: 'platform.tenants.manage' } }] } });
+    prisma.organizationInvitation.findUnique.mockResolvedValue({ id: 'inv-3', organizationId: 'org-3', email: 'member@example.test', status: 'PENDING', roleId: 'role-3', expiresAt: new Date(Date.now() + 10000), redeemedAt: null, revokedAt: null, organization: { id: 'org-3', name: 'Acme', status: 'ACTIVE' }, role: { id: 'role-3', key: 'employee', name: 'Employee' } });
+    prisma.emailNotification.findFirst.mockResolvedValue({ id: 'recent-email' });
+    await expect(service.resendInvitation(platformUser as any, 'inv-3')).rejects.toMatchObject({ status: 429 });
+    expect((service as any).email.enqueue).not.toHaveBeenCalled();
+  });
+
+  it('denies link issuing without the platform tenant manage permission', async () => {
+    prisma.user.findUnique.mockResolvedValue({ id: 'org-admin', isActive: true, platformRole: null });
+    await expect(service.issueInvitationLink({ sub: 'org-admin' } as any, 'inv-4')).rejects.toThrow('Insufficient permissions');
+    expect(prisma.organizationInvitation.findUnique).not.toHaveBeenCalled();
+  });
+
+  it('lists invitation delivery metadata without selecting or returning token hashes', async () => {
+    prisma.user.findUnique.mockResolvedValue({ id: 'platform-user', isActive: true, platformRole: { scope: 'PLATFORM', permissions: [{ permission: { key: 'platform.tenants.view' } }] } });
+    const createdAt = new Date('2026-12-30T10:00:00Z');
+    const attemptedAt = new Date('2026-12-30T10:01:00Z');
+    prisma.organizationInvitation.findMany.mockResolvedValue([{ id: 'inv-5', organizationId: 'org-5', email: 'solution@example.test', roleId: 'role-admin', status: 'PENDING', expiresAt: new Date(Date.now() + 60_000), redeemedAt: null, revokedAt: null, createdAt, organization: { id: 'org-5', name: 'MYR Advance Solution', slug: 'myr-advance' }, role: { id: 'role-admin', name: 'Organization Admin', key: 'org_admin' } }]);
+    prisma.emailNotification.findMany.mockResolvedValue([{ relatedEntityId: 'inv-5', status: 'FAILED', failureReason: 'EMAIL_PROVIDER_EAUTH', failureMessage: 'SMTP authentication failed.', createdAt, sentAt: null, deliveryAttempts: [{ attemptedAt, status: 'FAILED' }] }]);
+    const result = await service.listInvitations({ sub: 'platform-user' } as any);
+    expect(result[0]).toMatchObject({ email: 'solution@example.test', organization: { name: 'MYR Advance Solution' }, role: { key: 'org_admin' }, deliveryStatus: 'FAILED', deliveryFailureMessage: 'SMTP authentication failed.', lastEmailAttemptAt: attemptedAt });
+    expect(prisma.organizationInvitation.findMany.mock.calls[0][0].select).not.toHaveProperty('tokenHash');
+    expect(JSON.stringify(result)).not.toMatch(/tokenHash|activationUrl/i);
   });
 
   it('creates the primary admin only for verified paid orders without returning credentials', async () => {

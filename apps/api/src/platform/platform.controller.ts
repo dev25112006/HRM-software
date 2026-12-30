@@ -196,6 +196,18 @@ export class PlatformController {
     );
   }
 
+  @Post('invitations/:id/issue-link')
+  @PlatformPermissions('platform.tenants.manage')
+  issueInvitationLink(@Req() req: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string) {
+    return this.service.issueInvitationLink(req.user as JwtPayload, id);
+  }
+
+  @Post('invitations/:id/resend')
+  @PlatformPermissions('platform.tenants.manage')
+  resendInvitation(@Req() req: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string) {
+    return this.service.resendInvitation(req.user as JwtPayload, id);
+  }
+
   @Post('invitations/:id/revoke')
   @PlatformPermissions('platform.tenants.manage')
   revokeInvitation(
