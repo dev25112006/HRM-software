@@ -2,10 +2,11 @@
 # Build and switch to the newest commit of the configured branch.
 # Run as the app user (slip):  bash ~/hrm/deploy.sh
 # Go back to an earlier build: bash ~/hrm/deploy.sh --rollback
+# GitHub Actions uses --from-github over SSH, set up by setup-autodeploy.sh.
 set -Eeuo pipefail
 
 main() {
-  local home shared current previous sha release
+  local home shared current previous sha release wanted="" live
   home="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
   shared="$home/shared"
   current="$home/current"
@@ -15,8 +16,18 @@ main() {
   source "$shared/deploy.env"
   export PATH="$shared/bin:/opt/hrm-node/bin:$PATH" CI=true COREPACK_ENABLE_DOWNLOAD_PROMPT=0 NEXT_TELEMETRY_DISABLED=1
 
+  if [[ "${1:-}" == --from-github ]]; then
+    from_github "$home"
+    return
+  fi
+  if [[ "${1:-}" == --commit ]]; then
+    wanted="${2:-}"
+    [[ "$wanted" =~ ^[0-9a-f]{40}$ ]] || { echo "Deploy failed: --commit needs a full commit id." >&2; exit 1; }
+  fi
+
   exec 9>"$shared/deploy.lock"
-  flock -n 9 || { echo "Another deploy is running." >&2; exit 1; }
+  # An automatic deploy waits for a running one; a person is told right away.
+  flock -w "$([[ -n "$wanted" ]] && echo 1200 || echo 0)" 9 || { echo "Another deploy is running." >&2; exit 1; }
   previous="$(readlink "$current" 2>/dev/null || true)"
 
   if [[ "${1:-}" == --rollback ]]; then
@@ -31,6 +42,18 @@ main() {
   echo "==> Fetching $HRM_BRANCH"
   git --git-dir="$home/repo.git" fetch -q "$HRM_REPO" "$HRM_BRANCH"
   sha="$(git --git-dir="$home/repo.git" rev-parse FETCH_HEAD)"
+  if [[ -n "$wanted" ]]; then
+    # Deploy exactly the commit that passed the checks, and only from this branch.
+    git --git-dir="$home/repo.git" merge-base --is-ancestor "$wanted" "$sha" \
+      || { echo "Deploy failed: ${wanted:0:7} is not on $HRM_BRANCH." >&2; exit 1; }
+    sha="$wanted"
+    live="${previous##*-}"
+    if [[ -n "$live" && "$live" != "${sha:0:7}" ]] \
+      && git --git-dir="$home/repo.git" merge-base --is-ancestor "$sha" "$live" 2>/dev/null; then
+      echo "==> Skipped: the live version $live is newer than ${sha:0:7}"
+      return
+    fi
+  fi
   release="$home/releases/$(date -u +%Y%m%d%H%M%S)-${sha:0:7}"
   mkdir "$release"
   trap 'echo "Deploy failed; the running version was not changed." >&2; rm -rf "$release"' ERR
@@ -72,6 +95,26 @@ main() {
     [[ "$old" == "$release" || "$old" == "$previous" ]] || rm -rf "$old"
   done
   echo "==> Live: ${sha:0:7}"
+}
+
+# Entry point of the GitHub Actions SSH key. The key can run nothing else, and
+# the only input it accepts is a commit id. The build continues if the
+# connection drops. GitHub's log is public, so it gets progress lines only.
+from_github() {
+  local home="$1" commit="${SSH_ORIGINAL_COMMAND:-}" log pid
+  [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || { echo "Deploy failed: expected a commit id." >&2; exit 1; }
+  (umask 077; mkdir -p "$home/logs")
+  find "$home/logs" -name 'deploy-*.log' -mtime +30 -delete
+  log="$home/logs/deploy-$(date -u +%Y%m%d%H%M%S)-${commit:0:7}.log"
+  (umask 077; : > "$log")
+  setsid bash "$home/deploy.sh" --commit "$commit" >> "$log" 2>&1 < /dev/null &
+  pid=$!
+  tail -n +1 -f --pid="$pid" "$log" \
+    | grep --line-buffered -E '^(==> |Deploy failed|The new version did not|Another deploy)' || true
+  if ! wait "$pid"; then
+    echo "The deploy failed. Full log on the server: $log" >&2
+    exit 1
+  fi
 }
 
 switch_to() {

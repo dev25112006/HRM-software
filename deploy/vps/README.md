@@ -57,6 +57,34 @@ migrations, switches over and checks health. If the new version is unhealthy it
 returns to the previous build. Database migrations are not undone by a rollback.
 Change `HRM_BRANCH` in `/home/slip/hrm/shared/deploy.env` to follow another branch.
 
+## Automatic updates from GitHub
+
+Every push or merge to `main` runs the checks in `.github/workflows/ci.yml`. If
+they pass, GitHub logs in to the server and deploys that exact commit with
+`deploy.sh`, so the backup, health check and return to the previous build above
+also apply. If the checks fail, the live site is not touched.
+
+To turn it on, log in to the server as root and run:
+
+```bash
+rm -rf /root/hrm-autodeploy
+git clone --depth 1 https://github.com/dev25112006/HRM-software.git /root/hrm-autodeploy
+bash /root/hrm-autodeploy/deploy/vps/setup-autodeploy.sh
+```
+
+It prints one long line. In GitHub, open Settings > Secrets and variables >
+Actions > New repository secret, name it `VPS_DEPLOY_KEY` and paste the line. Then
+open Actions > HRM Monorepo CI > Run workflow to deploy the first time.
+
+- The key can only deploy commits of the configured branch. It cannot open a shell.
+- The provider's firewall must let GitHub reach the server's SSH port.
+- Running the setup again replaces the key, so update the secret afterwards.
+- To turn it off, delete the secret, and remove the line ending in
+  `hrm-github-deploy` from `/home/slip/.ssh/authorized_keys`.
+- GitHub shows progress only, because its log is public. The full logs are in
+  `/home/slip/hrm/logs`.
+- After a manual `--rollback`, the next push to `main` deploys again.
+
 ## Backups
 
 A backup runs daily at 02:30 server time and before every update. Files are kept
