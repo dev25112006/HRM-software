@@ -282,7 +282,7 @@ export class EmployeeAiService {
 
   async tokenPackages(user: JwtPayload) {
     this.assertAiAdmin(user); await this.assertAiEntitlement(user);
-    const providerReady = this.commerce?.isAiTokenPaymentReady() === true;
+    const providerReady = await this.commerce?.isAiTokenPaymentReady() === true;
     const platformAiReady = this.provider.isConfigured();
     const packages = this.configuredPackages();
     return { available: providerReady && platformAiReady && packages.length > 0, reason: !packages.length ? 'AI_TOKEN_PACKAGES_NOT_CONFIGURED' : !providerReady ? 'AI_TOKEN_PAYMENT_NOT_CONFIGURED' : !platformAiReady ? 'AI_PLATFORM_PROVIDER_NOT_CONFIGURED' : null, packages: providerReady && platformAiReady ? packages : [] };
