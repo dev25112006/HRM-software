@@ -1,5 +1,6 @@
 import { EmailNotificationStatus } from '@prisma/client';
 import { EmailService } from './email.service';
+import { sha256 } from '../auth/crypto';
 
 describe('EmailService Brevo transport', () => {
   const key = 'a'.repeat(64);
@@ -8,7 +9,7 @@ describe('EmailService Brevo transport', () => {
     organization: { findUnique: jest.fn().mockResolvedValue({ name: 'Acme' }), findFirst: jest.fn().mockResolvedValue(null) },
     emailConfiguration: { findUnique: jest.fn().mockResolvedValue(null), upsert: jest.fn(), update: jest.fn() },
     emailNotification: { upsert: jest.fn(), create: jest.fn(), findUnique: jest.fn().mockResolvedValue(null), findFirst: jest.fn(), findMany: jest.fn(), count: jest.fn(), updateMany: jest.fn(), update: jest.fn() },
-    organizationInvitation: { findFirst: jest.fn() },
+    organizationInvitation: { findFirst: jest.fn(), findUnique: jest.fn() },
     emailDeliveryAttempt: { create: jest.fn() }, auditLog: { create: jest.fn() },
     $transaction: jest.fn((work: any) => typeof work === 'function' ? work(prisma) : Promise.all(work)),
   };
@@ -49,6 +50,36 @@ describe('EmailService Brevo transport', () => {
     await service.enqueue(prisma, { recipient: 'owner@example.test', category: 'COMMERCE', templateKey: 'transactional_notice', data: { subject: 'Payment confirmed', message: 'Your payment was confirmed.' }, idempotencyKey: 'commerce:order-1:confirmation', relatedEntityType: 'CommerceOrder', relatedEntityId: 'order-1', retryFailed: true });
     expect(prisma.emailNotification.updateMany).toHaveBeenCalledWith(expect.objectContaining({ where: { id: 'email-failed-1', status: EmailNotificationStatus.FAILED }, data: expect.objectContaining({ status: EmailNotificationStatus.RETRYING, attempts: 0 }) }));
     expect(prisma.emailNotification.upsert).toHaveBeenCalledWith(expect.objectContaining({ where: { idempotencyKey: 'commerce:order-1:confirmation' }, update: {} }));
+  });
+
+  it('queues platform invitations without using organization SMTP or organization templates', async () => {
+    prisma.emailNotification.upsert.mockResolvedValue({ id: 'platform-invitation-email', status: EmailNotificationStatus.PENDING });
+    await service.enqueue(prisma, { organizationId: 'org-1', platformProvider: true, recipient: 'member@example.test', category: 'PLATFORM_INVITATION', templateKey: 'account_access', data: { companyName: 'Acme', employeeName: 'Member', loginEmail: 'member@example.test', activationUrl: 'https://app.example.test/activate#token=secret-token', expiry: '7 days' }, idempotencyKey: 'platform-invitation:inv-1:hash', relatedEntityType: 'OrganizationInvitation', relatedEntityId: 'inv-1' });
+    expect(prisma.emailConfiguration.findUnique).not.toHaveBeenCalled();
+    const queued = prisma.emailNotification.upsert.mock.calls[0][0].create;
+    expect(queued).toMatchObject({ organizationId: 'org-1', category: 'PLATFORM_INVITATION', recipient: 'member@example.test', relatedEntityId: 'inv-1' });
+    expect(queued.encryptedPayload).not.toContain('secret-token');
+  });
+
+  it('routes a current platform invitation through the system provider and rejects a rotated token before delivery', async () => {
+    (service as any).queueSchemaReady = true;
+    const token = 'one-time-invitation-token';
+    const encryptedPayload = (service as any).encrypt({ subject: 'Invitation', text: 'Activate safely', html: '', activationUrl: `https://app.example.test/activate#token=${token}` });
+    const item = { id: 'platform-notification', organizationId: 'org-1', category: 'PLATFORM_INVITATION', relatedEntityType: 'OrganizationInvitation', relatedEntityId: 'inv-1', recipient: 'member@example.test', encryptedPayload, idempotencyKey: 'platform-invitation:inv-1:hash', attempts: 1, maxAttempts: 8 };
+    (service as any).claimNext = jest.fn().mockResolvedValueOnce(item).mockResolvedValueOnce(null);
+    prisma.organizationInvitation.findUnique.mockResolvedValue({ tokenHash: sha256(token), status: 'PENDING', expiresAt: new Date(Date.now() + 60_000), revokedAt: null, redeemedAt: null });
+    const deliver = jest.spyOn(service as any, 'deliver').mockResolvedValue({ provider: 'SMTP' });
+    prisma.emailDeliveryAttempt.create.mockResolvedValue({ id: 'attempt-platform' });
+    prisma.emailNotification.update.mockResolvedValue({});
+    await service.processQueue();
+    expect(deliver).toHaveBeenCalledWith(null, 'member@example.test', expect.objectContaining({ activationUrl: expect.stringContaining(token) }), expect.any(String), false, false);
+
+    (service as any).claimNext = jest.fn().mockResolvedValueOnce(item).mockResolvedValueOnce(null);
+    prisma.organizationInvitation.findUnique.mockResolvedValue({ tokenHash: sha256('new-token'), status: 'PENDING', expiresAt: new Date(Date.now() + 60_000), revokedAt: null, redeemedAt: null });
+    deliver.mockClear();
+    await service.processQueue();
+    expect(deliver).not.toHaveBeenCalled();
+    expect(prisma.emailNotification.update).toHaveBeenLastCalledWith(expect.objectContaining({ data: expect.objectContaining({ status: 'FAILED', failureReason: 'EMAIL_INVITATION_TOKEN_STALE' }) }));
   });
 
   it('encrypts organization API credentials and never returns them', async () => {

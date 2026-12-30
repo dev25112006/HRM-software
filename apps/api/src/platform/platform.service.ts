@@ -10,6 +10,7 @@ import { isPlan2SalesEnabled } from '../commerce/approved-pricing';
 import { CreateManualWorkspaceDto, CreateProvisionedAdminDto } from './dto/manual-provisioning.dto';
 import { ProvisioningService } from '../provisioning/provisioning.service';
 import { AuthService } from '../auth/auth.service';
+import { EmailService } from '../email/email.service';
 import { PlatformOrganizationsQueryDto } from './dto/platform-organizations-query.dto';
 import { PlatformSubscriptionsQueryDto } from './dto/platform-subscriptions-query.dto';
 import { calculateBillingTotalMinor, calculateMonthlyTotalMinor, getConfiguredEmployeeLimit, getConfiguredUserLimit, getPerUserMonthlyFeeMinor, getPricingRules } from './subscription-billing';
@@ -22,6 +23,7 @@ export class PlatformService {
     private readonly commerce: CommerceService,
     private readonly provisioning: ProvisioningService,
     private readonly auth: AuthService,
+    private readonly email?: EmailService,
   ) {}
 
   async getDocumentPlatformOverview(user: JwtPayload) {
@@ -442,7 +444,7 @@ export class PlatformService {
       },
     });
 
-    return { invitation, invitationToken: rawToken };
+    return { invitation: { id: invitation.id, organizationId: invitation.organizationId, email: invitation.email, roleId: invitation.roleId, status: invitation.status, expiresAt: invitation.expiresAt, createdAt: invitation.createdAt } };
   }
 
   async acceptInvitation(dto: any) {
@@ -550,18 +552,99 @@ export class PlatformService {
       },
     });
 
-    return updated;
+    return { id: updated.id, organizationId: updated.organizationId, email: updated.email, roleId: updated.roleId, status: updated.status, expiresAt: updated.expiresAt, revokedAt: updated.revokedAt, createdAt: updated.createdAt };
   }
 
   async listInvitations(user: JwtPayload, organizationId?: string) {
     await this.assertAccess(user, 'platform.tenants.view');
     const where: any = {};
     if (organizationId) where.organizationId = organizationId;
-    return this.prisma.organizationInvitation.findMany({
+    const invitations = await this.prisma.organizationInvitation.findMany({
       where,
       orderBy: { createdAt: 'desc' },
-      include: { organization: { select: { id: true, name: true, slug: true } }, role: { select: { id: true, name: true, key: true } } },
+      select: { id: true, organizationId: true, email: true, roleId: true, status: true, expiresAt: true, redeemedAt: true, revokedAt: true, createdAt: true, organization: { select: { id: true, name: true, slug: true } }, role: { select: { id: true, name: true, key: true } } },
     });
+    if (!invitations.length) return [];
+    const notifications = await this.prisma.emailNotification.findMany({
+      where: { relatedEntityType: 'OrganizationInvitation', relatedEntityId: { in: invitations.map((item) => item.id) }, category: { in: ['PLATFORM_INVITATION', 'ACCOUNT_ACCESS'] } },
+      orderBy: { createdAt: 'desc' },
+      select: { relatedEntityId: true, status: true, failureReason: true, failureMessage: true, createdAt: true, sentAt: true, deliveryAttempts: { orderBy: { attemptedAt: 'desc' }, take: 1, select: { attemptedAt: true, status: true } } },
+    });
+    const latestByInvite = new Map<string, (typeof notifications)[number]>();
+    for (const notification of notifications) if (notification.relatedEntityId && !latestByInvite.has(notification.relatedEntityId)) latestByInvite.set(notification.relatedEntityId, notification);
+    return invitations.map((invitation) => {
+      const latest = latestByInvite.get(invitation.id);
+      return { ...invitation, status: invitation.status === 'PENDING' && invitation.expiresAt <= new Date() ? 'EXPIRED' : invitation.status, lastEmailAttemptAt: latest?.deliveryAttempts[0]?.attemptedAt ?? latest?.createdAt ?? null, deliveryStatus: latest?.status ?? 'NOT_SENT', deliveryFailureReason: latest?.failureReason ?? null, deliveryFailureMessage: latest?.failureMessage ?? null, deliveredAt: latest?.sentAt ?? null };
+    });
+  }
+
+  private readonly invitationActionRateLimits = new Map<string, number[]>();
+
+  private checkInvitationActionRateLimit(actorId: string, invitationId: string) {
+    const now = Date.now();
+    const key = `${actorId}:${invitationId}`;
+    const recent = (this.invitationActionRateLimits.get(key) ?? []).filter((time) => now - time < 60 * 60 * 1000);
+    if (recent.length >= 5) throw new HttpException('Too many invitation actions. Try again later.', HttpStatus.TOO_MANY_REQUESTS);
+    recent.push(now);
+    this.invitationActionRateLimits.set(key, recent);
+  }
+
+  private invitationActivationUrl(token: string) {
+    const base = process.env.APP_URL?.trim() || process.env.PUBLIC_APP_URL?.trim() || (process.env.NODE_ENV === 'production' ? '' : 'http://localhost:3000');
+    if (!base) throw new HttpException('Application origin is not configured.', HttpStatus.SERVICE_UNAVAILABLE);
+    const origin = new URL(base);
+    if (process.env.NODE_ENV === 'production' && origin.protocol !== 'https:') throw new HttpException('Application origin must use HTTPS.', HttpStatus.SERVICE_UNAVAILABLE);
+    const url = new URL('/activate', origin);
+    url.hash = new URLSearchParams({ token }).toString();
+    return url.toString();
+  }
+
+  private async rotateOrganizationInvitation(user: JwtPayload, id: string, shouldResend: boolean) {
+    await this.assertAccess(user, 'platform.tenants.manage');
+    this.checkInvitationActionRateLimit(user.sub, id);
+    const rawToken = randomToken(32);
+    const tokenHash = sha256(rawToken);
+    const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
+    const activationUrl = this.invitationActivationUrl(rawToken);
+    const result = await this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT "id" FROM "OrganizationInvitation" WHERE "id" = ${id} FOR UPDATE`;
+      const invitation = await tx.organizationInvitation.findUnique({ where: { id }, include: { organization: { select: { id: true, name: true, status: true } }, role: { select: { id: true, key: true, name: true } } } });
+      if (!invitation) throw new NotFoundException('Invitation not found');
+      if (invitation.status !== 'PENDING' || invitation.revokedAt || invitation.redeemedAt) throw new ConflictException('Invitation is not eligible for a new link.');
+      if (!invitation.organization || invitation.organization.status !== 'ACTIVE') throw new ConflictException('Organization is not active.');
+      if (shouldResend) {
+        const recent = await tx.emailNotification.findFirst({ where: { relatedEntityType: 'OrganizationInvitation', relatedEntityId: id, category: 'PLATFORM_INVITATION', createdAt: { gt: new Date(Date.now() - 30_000) } }, select: { id: true } });
+        if (recent) throw new HttpException('An invitation email was just queued. Check its delivery status before retrying.', HttpStatus.TOO_MANY_REQUESTS);
+      }
+      const updated = await tx.organizationInvitation.update({ where: { id }, data: { tokenHash, expiresAt, invitedById: user.sub } });
+      await tx.emailNotification.updateMany({ where: { relatedEntityType: 'OrganizationInvitation', relatedEntityId: id, category: { in: ['PLATFORM_INVITATION', 'ACCOUNT_ACCESS'] }, status: { in: ['PENDING', 'RETRYING'] } }, data: { status: 'FAILED', encryptedPayload: '', lockedAt: null, failureReason: 'EMAIL_INVITATION_TOKEN_ROTATED', failureMessage: 'Invitation link was replaced by an administrator.' } });
+      let emailNotification: { id: string; status: string; createdAt: Date } | null = null;
+      if (shouldResend) {
+        emailNotification = await this.email!.enqueue(tx, {
+          organizationId: invitation.organizationId,
+          recipient: invitation.email,
+          category: 'PLATFORM_INVITATION',
+          templateKey: 'account_access',
+          idempotencyKey: `platform-invitation:${id}:${tokenHash}`,
+          relatedEntityType: 'OrganizationInvitation',
+          relatedEntityId: id,
+          platformProvider: true,
+          data: { companyName: invitation.organization.name, employeeName: invitation.email, loginEmail: invitation.email, activationUrl, expiry: '7 days' },
+        });
+        if (!emailNotification) throw new ConflictException('Invitation email could not be queued.');
+      }
+      await tx.auditLog.create({ data: { userId: user.sub, organizationId: invitation.organizationId, action: shouldResend ? 'platform.invitation.email_queued' : 'platform.invitation.link_issued', entityType: 'OrganizationInvitation', entityId: id, newValues: { email: invitation.email, expiresAt: expiresAt.toISOString(), deliveryStatus: emailNotification?.status ?? null } as Prisma.InputJsonValue } });
+      return { invitation: updated, emailNotification };
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+    return { invitationId: result.invitation.id, expiresAt: result.invitation.expiresAt, ...(shouldResend ? { emailDelivery: { status: result.emailNotification?.status ?? 'PENDING', notificationId: result.emailNotification?.id } } : { activationUrl }) };
+  }
+
+  async issueInvitationLink(user: JwtPayload, id: string) {
+    return this.rotateOrganizationInvitation(user, id, false);
+  }
+
+  async resendInvitation(user: JwtPayload, id: string) {
+    return this.rotateOrganizationInvitation(user, id, true);
   }
 
   private demoRateLimits = new Map<string, number[]>();

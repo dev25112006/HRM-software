@@ -4,13 +4,13 @@ import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID, 
 import { isIP } from 'node:net';
 import nodemailer from 'nodemailer';
 import { PrismaService } from '../prisma/prisma.service';
-import { JwtPayload } from '../auth/crypto';
+import { JwtPayload, sha256 } from '../auth/crypto';
 
 export type EmailTemplate = 'employee_welcome' | 'account_access' | 'account_activated' | 'password_reset' | 'password_reset_confirmation' | 'interview_invitation' | 'interview_rescheduled' | 'interview_cancelled' | 'payslip_available' | 'policy_assignment' | 'transactional_notice';
 type TemplateData = Record<string, string>;
 type QueueClient = Prisma.TransactionClient | PrismaService;
-type QueuedEmail = { organizationId?: string | null; recipient: string; category: string; templateKey: EmailTemplate; data: TemplateData; relatedEntityType?: string; relatedEntityId?: string; idempotencyKey: string; organizationSettings?: Prisma.JsonValue; retryFailed?: boolean; };
-type RenderedEmail = { subject: string; text: string; html: string };
+type QueuedEmail = { organizationId?: string | null; recipient: string; category: string; templateKey: EmailTemplate; data: TemplateData; relatedEntityType?: string; relatedEntityId?: string; idempotencyKey: string; organizationSettings?: Prisma.JsonValue; retryFailed?: boolean; platformProvider?: boolean; };
+type RenderedEmail = { subject: string; text: string; html: string; activationUrl?: string };
 type EmailProvider = 'SMTP' | 'RESEND' | 'BREVO' | 'HTTP';
 type OrganizationTransportSetting = { provider?: EmailProvider; encryptedApiKey?: string; providers?: Partial<Record<EmailProvider, Record<string, unknown>>> };
 type PlatformSmtpSetting = { enabled?: boolean; host?: string; port?: number; encryption?: 'TLS' | 'SSL'; username?: string; encryptedPassword?: string; senderEmail?: string; senderName?: string };
@@ -182,7 +182,7 @@ export class EmailService implements OnModuleInit, OnModuleDestroy {
 
   async enqueue(client: QueueClient, input: QueuedEmail) {
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(input.recipient)) throw new BadRequestException('Email recipient is invalid');
-    if (input.organizationId && input.templateKey !== 'password_reset' && input.templateKey !== 'password_reset_confirmation') {
+    if (input.organizationId && !input.platformProvider && input.templateKey !== 'password_reset' && input.templateKey !== 'password_reset_confirmation') {
       const config = await this.organizationEmailConfiguration(client, input.organizationId, { notificationSettings: true });
       const prefs = config?.notificationSettings && typeof config.notificationSettings === 'object' && !Array.isArray(config.notificationSettings) ? config.notificationSettings as Record<string, boolean> : {};
       const prefKey = input.category === 'SYSTEM_TEST'
@@ -199,7 +199,7 @@ export class EmailService implements OnModuleInit, OnModuleDestroy {
       if (prefKey && prefs[prefKey] === false) return null;
     }
     if (['account_access', 'employee_welcome'].includes(input.templateKey) && !input.organizationId) throw new ServiceUnavailableException({ code: 'EMAIL_READINESS_REQUIRED', message: 'Customer account email dispatch requires an organization email configuration.' });
-    const organizationTemplate = input.organizationId
+    const organizationTemplate = input.organizationId && !input.platformProvider
       ? input.organizationSettings !== undefined
         ? this.organizationTemplateFromSettings(input.organizationSettings, input.templateKey)
         : await this.findOrganizationTemplate(client, input.organizationId, input.templateKey)
@@ -207,7 +207,7 @@ export class EmailService implements OnModuleInit, OnModuleDestroy {
     if (organizationTemplate?.enabled === false) return null;
     const rendered = organizationTemplate ? this.renderOrganizationTemplate(organizationTemplate, input.data) : this.render(input.templateKey, input.data);
     const appBase = process.env.APP_URL?.trim() || process.env.PUBLIC_APP_URL?.trim();
-    const payload = this.encrypt({ ...rendered, text: `${rendered.text}\n\nLogin: ${appBase ? new URL('/login', appBase).toString() : 'http://localhost:3000/login'}` });
+    const payload = this.encrypt({ ...rendered, ...(input.platformProvider && input.data.activationUrl ? { activationUrl: input.data.activationUrl } : {}), text: `${rendered.text}\n\nLogin: ${appBase ? new URL('/login', appBase).toString() : 'http://localhost:3000/login'}` });
     if (input.retryFailed) {
       const existing = await client.emailNotification.findUnique({ where: { idempotencyKey: input.idempotencyKey }, select: { id: true, status: true } });
       if (existing?.status === EmailNotificationStatus.FAILED) {
@@ -544,13 +544,14 @@ export class EmailService implements OnModuleInit, OnModuleDestroy {
     if (!errorCode && normalizedCode) errorCode = `EMAIL_PROVIDER_${normalizedCode}`;
     errorCode ??= 'EMAIL_DELIVERY_FAILED';
     const responseText = this.safeProviderText(rawDiagnosticText);
-    const permanent = ['EMAIL_TRANSPORT_NOT_CONFIGURED', 'EMAIL_SYSTEM_RESET_SENDER_NOT_CONFIGURED', 'EMAIL_SYSTEM_RESET_SENDER_INVALID', 'EMAIL_SENDER_NOT_AUTHORIZED', 'EMAIL_DOMAIN_NOT_AUTHENTICATED', 'EMAIL_UNSUPPORTED_PROVIDER', 'EMAIL_READINESS_REQUIRED'].includes(errorCode)
+    const permanent = ['EMAIL_TRANSPORT_NOT_CONFIGURED', 'EMAIL_SYSTEM_RESET_SENDER_NOT_CONFIGURED', 'EMAIL_SYSTEM_RESET_SENDER_INVALID', 'EMAIL_SENDER_NOT_AUTHORIZED', 'EMAIL_DOMAIN_NOT_AUTHENTICATED', 'EMAIL_UNSUPPORTED_PROVIDER', 'EMAIL_READINESS_REQUIRED', 'EMAIL_INVITATION_TOKEN_STALE'].includes(errorCode)
       || (providerStatus !== undefined && providerStatus >= 400 && providerStatus < 500 && providerStatus !== 408 && providerStatus !== 429)
       || normalizedCode === 'EAUTH';
     return { errorCode: errorCode.slice(0, 120), permanent, provider: typeof value.provider === 'string' ? value.provider.slice(0, 32) : undefined, providerStatus, providerCode: normalizedCode, providerRequestId, command, responseText, errorName: error instanceof Error ? error.name.slice(0, 60) : 'UnknownError' };
   }
 
   private providerMessage(details: ReturnType<EmailService['deliveryFailure']>) {
+    if (details.errorCode === 'EMAIL_INVITATION_TOKEN_STALE') return 'Invitation link was replaced or expired; this queued message was not sent.';
     if (details.errorCode === 'EMAIL_READINESS_REQUIRED') return 'Email is blocked until the current provider, sender and test-send readiness checks pass.';
     if (details.provider === 'SMTP') {
       if (details.providerCode === 'EAUTH' || details.errorCode.includes('AUTH')) return 'SMTP authentication failed. Check the organization SMTP username and password.';
@@ -959,7 +960,7 @@ export class EmailService implements OnModuleInit, OnModuleDestroy {
       ] },
       orderBy: { createdAt: 'asc' },
       take: 50,
-      select: { id: true, organizationId: true, category: true, status: true, attempts: true, maxAttempts: true },
+      select: { id: true, organizationId: true, category: true, relatedEntityType: true, relatedEntityId: true, status: true, attempts: true, maxAttempts: true },
     });
 
     for (const candidate of candidates) {
@@ -1030,7 +1031,21 @@ export class EmailService implements OnModuleInit, OnModuleDestroy {
         const item = await this.claimNext();
         if (!item) break;
         let status: EmailNotificationStatus = EmailNotificationStatus.SENT; let errorCode: string | null = null; let providerResult: Awaited<ReturnType<EmailService['deliver']>> | undefined; let failureDetails: ReturnType<EmailService['deliveryFailure']> | undefined;
-        try { const reset = ['password_reset', 'password_reset_confirmation'].includes(item.templateKey); providerResult = await this.deliver(item.organizationId, item.recipient, this.decrypt(item.encryptedPayload), item.idempotencyKey, reset, !reset); }
+        try {
+          const reset = ['password_reset', 'password_reset_confirmation'].includes(item.templateKey);
+          const platformProvider = item.category === 'PLATFORM_INVITATION';
+          const payload = this.decrypt(item.encryptedPayload);
+          if (['PLATFORM_INVITATION', 'ACCOUNT_ACCESS'].includes(item.category) && item.relatedEntityType === 'OrganizationInvitation' && item.relatedEntityId) {
+            const activationUrl = payload.activationUrl ?? payload.text.match(/https?:\/\/[^\s]+/g)?.find((url) => url.includes('/activate') && url.includes('#token='));
+            const fragment = typeof activationUrl === 'string' ? new URL(activationUrl).hash.slice(1) : '';
+            const token = new URLSearchParams(fragment).get('token');
+            const current = token ? await this.prisma.organizationInvitation.findUnique({ where: { id: item.relatedEntityId }, select: { tokenHash: true, status: true, expiresAt: true, revokedAt: true, redeemedAt: true } }) : null;
+            if ((platformProvider || activationUrl) && (!token || !current || current.tokenHash !== sha256(token) || current.status !== 'PENDING' || current.revokedAt || current.redeemedAt || current.expiresAt <= new Date())) {
+              throw Object.assign(new Error('EMAIL_INVITATION_TOKEN_STALE'), { code: 'EMAIL_INVITATION_TOKEN_STALE' });
+            }
+          }
+          providerResult = await this.deliver(platformProvider ? null : item.organizationId, item.recipient, payload, item.idempotencyKey, reset, !reset && !platformProvider);
+        }
         catch (error) {
           const diagnostic = this.deliveryFailure(error);
           (diagnostic as typeof diagnostic & { provider?: string }).provider = error && typeof error === 'object' && typeof (error as Record<string, unknown>).provider === 'string' ? String((error as Record<string, unknown>).provider) : 'UNKNOWN';

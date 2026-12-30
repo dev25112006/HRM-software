@@ -9,9 +9,10 @@ import { SubscriptionsModule } from './subscriptions.module';
 import { CommerceModule } from '../commerce/commerce.module';
 import { ProvisioningModule } from '../provisioning/provisioning.module';
 import { AuthModule } from '../auth/auth.module';
+import { EmailModule } from '../email/email.module';
 
 @Module({
-  imports: [SubscriptionsModule, CommerceModule, ProvisioningModule, AuthModule],
+  imports: [SubscriptionsModule, CommerceModule, ProvisioningModule, AuthModule, EmailModule],
   controllers: [PlatformController, PublicController],
   providers: [PlatformService, PlatformGuard],
   exports: [PlatformService],
