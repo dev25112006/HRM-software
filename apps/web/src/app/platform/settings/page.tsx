@@ -2,6 +2,7 @@
 
 import { type FormEvent, useEffect, useState } from 'react';
 import { apiFetch } from '@/lib/http';
+import { PlatformSmtpConfiguration } from './platform-smtp-configuration';
 
 type PlatformSettings = { companyName?: string; companySlug?: string; timezone?: string; locale?: string; features?: Record<string, boolean>; securityPolicy?: string };
 type PayuConfigurationStatus = { gateway: 'PayU'; environment: string; providerMode: string; configured: boolean; merchantKeyConfigured: boolean; merchantSaltConfigured: boolean; callbackUrlsConfigured: boolean; webhookUrlConfigured: boolean; paymentEndpoint: string; verifyEndpoint: string; webhookUrl: string | null; statistics: { pending: number; succeeded: number; failed: number }; lastSuccessful: { providerPaymentId: string; amountMinor: number; currency: string; verifiedAt: string } | null; lastFailed: { providerPaymentId: string; amountMinor: number; currency: string; updatedAt: string } | null };
@@ -35,6 +36,7 @@ export default function PlatformSettingsPage() {
       {payu && <><div className="mt-5 grid gap-3 sm:grid-cols-2 lg:grid-cols-4"><StatusItem label="Environment" value={payu.environment.toUpperCase()} /><StatusItem label="Application mode" value={payu.providerMode.toUpperCase()} /><StatusItem label="Merchant key" value={payu.merchantKeyConfigured ? 'Configured' : 'Missing'} /><StatusItem label="Merchant salt" value={payu.merchantSaltConfigured ? 'Configured · masked' : 'Missing'} /><StatusItem label="Return URLs" value={payu.callbackUrlsConfigured ? 'Configured' : 'Missing'} /><StatusItem label="Webhook URL" value={payu.webhookUrlConfigured ? 'Configured' : 'Not configured'} /><StatusItem label="Pending / successful / failed" value={`${payu.statistics.pending} / ${payu.statistics.succeeded} / ${payu.statistics.failed}`} /><StatusItem label="Verify endpoint" value={payu.verifyEndpoint} /></div><p className="mt-4 break-all text-xs text-slate-500">Hosted checkout endpoint: {payu.paymentEndpoint}{payu.webhookUrl && <><br />Webhook endpoint: {payu.webhookUrl}</>}</p><p className="mt-3 rounded-lg bg-amber-50 p-3 text-xs text-amber-900">Changing credentials or enabling production payments requires environment/secret-manager changes and an end-to-end provider test. Recurring billing and refunds are not enabled by this configuration screen.</p></>}
     </section>
     <aside className="rounded-xl border border-slate-200 bg-slate-50 p-4 text-sm text-slate-600"><strong className="text-slate-900">Administrative modules:</strong> Manage platform users, organizations, plans, billing and audit records from their existing dedicated sections. Email provider credentials remain environment-managed and are intentionally not exposed here.</aside>
+    <PlatformSmtpConfiguration />
   </div>;
 }
 
