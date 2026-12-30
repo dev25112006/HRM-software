@@ -37,6 +37,7 @@ describe('TenantGuard platform settings route', () => {
 
   it('lets a platform-scoped Super Admin reach the protected settings controller', () => {
     expect(makeGuard().canActivate(makeContext('/api/v1/settings/platform', { sub: 'platform-admin', role: 'platform_admin', orgId: null }))).toBe(true);
+    expect(makeGuard().canActivate(makeContext('/settings/platform', { sub: 'platform-admin', role: 'platform_admin', orgId: null }))).toBe(true);
   });
 
   it.each(['org_admin', 'hr_manager', 'employee'])('denies organization-scoped %s access to platform settings', (role) => {

@@ -20,7 +20,7 @@ class PlatformSmtpTestDto {
   @IsEmail() @MaxLength(254) recipient!: string;
 }
 
-@Controller('admin/platform-email')
+@Controller('api/v1/admin/platform-email')
 export class PlatformEmailController {
   constructor(private readonly email: EmailService) {}
 
