@@ -28,8 +28,9 @@ jobs:
     env:
       CI: "true"
       DATABASE_URL: postgresql://hrm_ci:hrm_ci@127.0.0.1:5432/hrm_ci?schema=public
-      API_INTERNAL_URL: http://127.0.0.1:4000
-      NEXT_PUBLIC_URL: https://app.invalid
+      # Fixed into the website build. They must match shared/web.env on the VPS.
+      API_INTERNAL_HOSTPORT: 127.0.0.1:4300
+      NEXT_PUBLIC_URL: https://ppilot.appmyr.com
 
     steps:
       - name: Check out source
@@ -125,18 +126,35 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+      - name: Pack the build for the VPS
+        if: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
+        run: |
+          bash deploy/vps/package-build.sh "$RUNNER_TEMP/hrm-build-$GITHUB_SHA.tar.gz"
+
+      - name: Upload the build
+        if: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
+        uses: actions/upload-artifact@v7
+        with:
+          path: ${{ runner.temp }}/hrm-build-${{ github.sha }}.tar.gz
+          archive: false
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 3
+
   deploy:
     name: Deploy to VPS
     needs: linux-build-test
     if: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
-    permissions: {}
+    permissions:
+      actions: read
     steps:
       # VPS_DEPLOY_KEY is the line printed by deploy/vps/setup-autodeploy.sh.
       - name: Update the live site
         env:
           VPS_DEPLOY_KEY: ${{ secrets.VPS_DEPLOY_KEY }}
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           if [[ -z "$VPS_DEPLOY_KEY" ]]; then
             echo "::warning::Not deployed: the VPS_DEPLOY_KEY secret is not set. See deploy/vps/README.md."
@@ -151,9 +169,10 @@ jobs:
           read -r user host port < "$dir/bundle"
           sed -n 2p "$dir/bundle" > "$dir/known_hosts"
           tail -n +3 "$dir/bundle" > "$dir/key"
+          # The server uses this short-lived, read-only token to fetch the build.
           ssh -T -i "$dir/key" -p "$port" -l "$user" \
             -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=20 \
             -o ServerAliveInterval=30 -o ServerAliveCountMax=6 \
             -o StrictHostKeyChecking=yes -o HostKeyAlias=hrm-vps \
             -o UserKnownHostsFile="$dir/known_hosts" \
-            "$host" "$GITHUB_SHA"
+            "$host" "$GITHUB_SHA" <<<"$GITHUB_RUN_ID $GITHUB_TOKEN"
