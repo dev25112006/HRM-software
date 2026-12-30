@@ -17,7 +17,8 @@ defaults:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # A newer push must never interrupt a deploy that is already running.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   linux-build-test:
@@ -123,3 +124,36 @@ jobs:
           path: ci-logs/
           if-no-files-found: ignore
           retention-days: 7
+
+  deploy:
+    name: Deploy to VPS
+    needs: linux-build-test
+    if: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions: {}
+    steps:
+      # VPS_DEPLOY_KEY is the line printed by deploy/vps/setup-autodeploy.sh.
+      - name: Update the live site
+        env:
+          VPS_DEPLOY_KEY: ${{ secrets.VPS_DEPLOY_KEY }}
+        run: |
+          if [[ -z "$VPS_DEPLOY_KEY" ]]; then
+            echo "::warning::Not deployed: the VPS_DEPLOY_KEY secret is not set. See deploy/vps/README.md."
+            exit 0
+          fi
+          umask 077
+          dir="$(mktemp -d)"
+          trap 'rm -rf "$dir"' EXIT
+          tr -d '[:space:]' <<<"$VPS_DEPLOY_KEY" | base64 -d > "$dir/bundle" \
+            || { echo "::error::VPS_DEPLOY_KEY is incomplete. Copy the whole line again."; exit 1; }
+          # Line 1: user, host and port. Line 2: server identity. Rest: private key.
+          read -r user host port < "$dir/bundle"
+          sed -n 2p "$dir/bundle" > "$dir/known_hosts"
+          tail -n +3 "$dir/bundle" > "$dir/key"
+          ssh -T -i "$dir/key" -p "$port" -l "$user" \
+            -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=20 \
+            -o ServerAliveInterval=30 -o ServerAliveCountMax=6 \
+            -o StrictHostKeyChecking=yes -o HostKeyAlias=hrm-vps \
+            -o UserKnownHostsFile="$dir/known_hosts" \
+            "$host" "$GITHUB_SHA"
