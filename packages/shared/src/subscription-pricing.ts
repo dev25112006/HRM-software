@@ -1,6 +1,6 @@
 export const MIN_BILLABLE_EMPLOYEES = 10;
 
-export type SubscriptionBillingInterval = 'MONTHLY' | 'YEARLY';
+export type SubscriptionBillingInterval = 'MONTHLY' | 'YEARLY' | 'SIX_MONTHLY';
 export type SubscriptionTaxMode = 'INCLUSIVE' | 'EXCLUSIVE';
 
 export type SubscriptionPricingInput = {
@@ -76,7 +76,7 @@ export function calculateSubscriptionPrice(input: SubscriptionPricingInput): Sub
     !Number.isSafeInteger(minimumBillableEmployees) || minimumBillableEmployees < 0) {
     throw new Error('INVALID_SUBSCRIPTION_BILLING_INPUT');
   }
-  const months = input.periodMonths ?? (interval === 'MONTHLY' ? 1 : interval === 'YEARLY' ? 12 : 0);
+  const months = input.periodMonths ?? (interval === 'MONTHLY' ? 1 : interval === 'YEARLY' ? 12 : interval === 'SIX_MONTHLY' ? 6 : 0);
   if (!Number.isSafeInteger(months) || months < 1 || months > 120) throw new Error('SUBSCRIPTION_REQUIRES_VALID_BILLING_PERIOD');
   if (discountBasisPoints !== null && (!Number.isSafeInteger(discountBasisPoints) || discountBasisPoints < 0 || discountBasisPoints > 10_000)) {
     throw new Error('INVALID_SUBSCRIPTION_DISCOUNT');

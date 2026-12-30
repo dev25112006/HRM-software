@@ -1,5 +1,5 @@
 import { Body, Controller, Get, Headers, Param, Post, Req, Res, UnauthorizedException, UseGuards } from '@nestjs/common';
-import { IsBoolean, IsEmail, IsIn, IsInt, IsObject, IsOptional, IsString, Max, Min, MinLength } from 'class-validator';
+import { IsArray, IsBoolean, IsDateString, IsEmail, IsIn, IsInt, IsObject, IsOptional, IsString, Max, Min, MinLength } from 'class-validator';
 import type { Request, Response } from 'express';
 import { Public } from '../auth/decorators/public.decorator';
 import { AuthenticatedRequest } from '../auth/auth.types';
@@ -10,8 +10,9 @@ import { CommerceService } from './commerce.service';
 class OrderDto {
   @IsString() @MinLength(2) productSlug!: string;
   @IsString() @MinLength(2) planKey!: string;
-  @IsIn(['MONTHLY', 'YEARLY', 'ONE_TIME']) interval!: 'MONTHLY' | 'YEARLY' | 'ONE_TIME';
+  @IsIn(['MONTHLY', 'YEARLY', 'SIX_MONTHLY', 'ONE_TIME']) interval!: 'MONTHLY' | 'YEARLY' | 'SIX_MONTHLY' | 'ONE_TIME';
   @IsString() currency!: string;
+  @IsOptional() @IsString() discountCode?: string;
   @IsString() @MinLength(2) organizationName!: string;
   @IsString() @MinLength(2) organizationSlug!: string;
   @IsString() @MinLength(2) ownerName!: string;
@@ -22,6 +23,7 @@ class ApprovedOrderDto {
   @IsString() billingCountry!: string;
   @IsIn(['YEARLY', 'SIX_MONTHLY']) billingCycle!: 'YEARLY' | 'SIX_MONTHLY';
   @IsInt() @Min(0) @Max(100000) employeeCount!: number;
+  @IsOptional() @IsString() discountCode?: string;
   @IsString() @MinLength(2) organizationName!: string;
   @IsString() @MinLength(2) organizationSlug!: string;
   @IsString() @MinLength(2) ownerName!: string;
@@ -41,7 +43,28 @@ class PlanDto {
 }
 class ProductStatusDto { @IsBoolean() isActive!: boolean }
 class PlanUpdateDto { @IsOptional() @IsString() @MinLength(2) name?: string; @IsOptional() @IsString() description?: string; @IsOptional() @IsInt() @Min(0) @Max(10000) tierRank?: number; @IsOptional() @IsBoolean() isActive?: boolean; @IsOptional() @IsObject() entitlements?: Record<string, unknown> }
-class PriceDto { @IsInt() @Min(1) @Max(2147483647) amountMinor!: number; @IsString() currency!: string; @IsIn(['MONTHLY', 'YEARLY', 'ONE_TIME']) interval!: 'MONTHLY' | 'YEARLY' | 'ONE_TIME' }
+class PriceDto { @IsInt() @Min(1) @Max(2147483647) amountMinor!: number; @IsString() currency!: string; @IsIn(['YEARLY', 'SIX_MONTHLY']) interval!: 'YEARLY' | 'SIX_MONTHLY'; @IsIn(['BASE', 'ADD_ON']) pricingKind!: 'BASE' | 'ADD_ON' }
+class DiscountDto {
+  @IsOptional() @IsString() id?: string;
+  @IsString() name!: string;
+  @IsOptional() @IsString() description?: string;
+  @IsString() code!: string;
+  @IsIn(['PERCENTAGE', 'FIXED_AMOUNT']) discountType!: 'PERCENTAGE' | 'FIXED_AMOUNT';
+  @IsInt() @Min(1) @Max(2147483647) value!: number;
+  @IsOptional() @IsString() currency?: string;
+  @IsArray() @IsString({ each: true }) eligiblePlanKeys!: string[];
+  @IsArray() @IsString({ each: true }) eligibleCurrencies!: string[];
+  @IsArray() @IsIn(['MONTHLY', 'YEARLY', 'SIX_MONTHLY', 'ONE_TIME'], { each: true }) eligibleBillingCycles!: Array<'MONTHLY' | 'YEARLY' | 'SIX_MONTHLY' | 'ONE_TIME'>;
+  @IsInt() @Min(0) minimumEmployees!: number;
+  @IsBoolean() allowStacking!: boolean;
+  @IsDateString() startsAt!: string;
+  @IsDateString() expiresAt!: string;
+  @IsOptional() @IsInt() @Min(1) maxUses?: number;
+  @IsInt() @Min(1) maxUsesPerCustomer!: number;
+  @IsBoolean() isActive!: boolean;
+  @IsBoolean() isFoundingOffer!: boolean;
+  @IsOptional() @IsBoolean() foundingOfferApproved?: boolean;
+}
 class PaymentSessionDto { @IsString() @MinLength(32) accessToken!: string }
 class SandboxPaymentCompletionDto { @IsIn(['SUCCEEDED', 'FAILED', 'CANCELLED']) status!: 'SUCCEEDED' | 'FAILED' | 'CANCELLED' }
 
@@ -109,6 +132,15 @@ export class CommerceController {
 
   @UseGuards(PlatformGuard) @PlatformPermissions('platform.plans.manage')
   @Post('admin/plans') createPlan(@Body() dto: PlanDto, @Req() req: AuthenticatedRequest) { if (!req.user?.sub) throw new UnauthorizedException(); return this.commerce.createPlan(dto, req.user.sub); }
+
+  @UseGuards(PlatformGuard) @PlatformPermissions('platform.plans.manage')
+  @Get('admin/discounts') discounts() { return this.commerce.adminDiscounts(); }
+
+  @UseGuards(PlatformGuard) @PlatformPermissions('platform.plans.manage')
+  @Post('admin/discounts') createDiscount(@Body() dto: DiscountDto, @Req() req: AuthenticatedRequest) { if (!req.user?.sub) throw new UnauthorizedException(); return this.commerce.saveDiscount(dto, req.user.sub); }
+
+  @UseGuards(PlatformGuard) @PlatformPermissions('platform.plans.manage')
+  @Post('admin/discounts/:id/update') updateDiscount(@Param('id') id: string, @Body() dto: DiscountDto, @Req() req: AuthenticatedRequest) { if (!req.user?.sub) throw new UnauthorizedException(); return this.commerce.saveDiscount({ ...dto, id }, req.user.sub); }
 
   @UseGuards(PlatformGuard) @PlatformPermissions('platform.plans.manage')
   @Post('admin/plans/:planId/prices') createPrice(@Param('planId') id: string, @Body() dto: PriceDto, @Req() req: AuthenticatedRequest) { if (!req.user?.sub) throw new UnauthorizedException(); return this.commerce.createPrice(id, dto, req.user.sub); }

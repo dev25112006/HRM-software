@@ -35,18 +35,30 @@ describe('plan entitlement configuration', () => {
   });
 
   it('validates explicit billing rules and tax mode configuration', () => {
-    expect(validatePlanEntitlements({ minimumBillableEmployees: 4, includedEmployees: 2, discountBasisPoints: 1250, creditMinor: 500, taxRateBasisPoints: 1800, taxMode: 'INCLUSIVE' })).toEqual({ minimumBillableEmployees: 4, includedEmployees: 2, discountBasisPoints: 1250, creditMinor: 500, taxRateBasisPoints: 1800, taxMode: 'INCLUSIVE' });
-    for (const invalid of [{ discountBasisPoints: 10001 }, { taxRateBasisPoints: -1 }, { minimumBillableEmployees: 1.5 }, { taxMode: 'UNKNOWN' }]) {
+    expect(validatePlanEntitlements({ minimumBillableEmployees: 10, includedEmployees: 2, discountBasisPoints: 1250, creditMinor: 500, taxRateBasisPoints: 1800, taxMode: 'INCLUSIVE' })).toEqual({ minimumBillableEmployees: 10, includedEmployees: 2, discountBasisPoints: 1250, creditMinor: 500, taxRateBasisPoints: 1800, taxMode: 'INCLUSIVE' });
+    expect(validatePlanEntitlements({ taxByCurrency: { INR: { taxRateBasisPoints: 1800, taxMode: 'INCLUSIVE' }, USD: { taxRateBasisPoints: 0, taxMode: 'EXCLUSIVE' } } })).toEqual({ taxByCurrency: { INR: { taxRateBasisPoints: 1800, taxMode: 'INCLUSIVE' }, USD: { taxRateBasisPoints: 0, taxMode: 'EXCLUSIVE' } } });
+    for (const invalid of [{ discountBasisPoints: 10001 }, { taxRateBasisPoints: -1 }, { minimumBillableEmployees: 1.5 }, { minimumBillableEmployees: 9 }, { taxMode: 'UNKNOWN' }]) {
       expect(() => validatePlanEntitlements(invalid)).toThrow(BadRequestException);
     }
+    for (const invalid of [{ taxByCurrency: [] }, { taxByCurrency: { EUR: { taxRateBasisPoints: 500 } } }, { taxByCurrency: { USD: { taxRateBasisPoints: 1.5 } } }]) {
+      expect(() => validatePlanEntitlements(invalid)).toThrow(BadRequestException);
+    }
+    expect(() => validatePlanEntitlements({ minimumBillableEmployees: 9 })).toThrow('INVALID_PLAN_ENTITLEMENT:minimumBillableEmployees:must_be_at_least_10');
   });
 
-  it('requires a monthly price, user cap, per-user fee, and module before plan activation', () => {
-    const valid = { maxUsers: 10, perUserMonthlyFeeMinor: 4500, modules: ['employees'] };
+  it('validates the persisted plan sales gate and administration metadata', () => {
+    expect(validatePlanEntitlements({ salesEnabled: false, planCategory: 'SUBSCRIPTION', supportLevel: 'PRIORITY', displayOrder: 2, effectiveDate: '2026-12-20' })).toEqual({ salesEnabled: false, planCategory: 'SUBSCRIPTION', supportLevel: 'PRIORITY', displayOrder: 2, effectiveDate: '2026-12-20' });
+    expect(() => validatePlanEntitlements({ salesEnabled: 'yes' })).toThrow('INVALID_PLAN_ENTITLEMENT:salesEnabled:expected_boolean');
+    expect(() => validatePlanEntitlements({ displayOrder: -1 })).toThrow('INVALID_PLAN_ENTITLEMENT:displayOrder:expected_non_negative_safe_integer');
+  });
+
+  it('requires an active base price, user and employee caps, and modules before plan activation', () => {
+    const valid = { maxUsers: 10, maxEmployees: 10, modules: ['employees'] };
     expect(() => assertSellablePlan({ ...valid, modules: [] }, 1)).toThrow('CONFIGURE_SUPPORTED_MODULE_ENTITLEMENTS_BEFORE_ACTIVATING_A_PLAN');
-    expect(() => assertSellablePlan(valid, 0)).toThrow('AN_ACTIVE_MONTHLY_PRICE_IS_REQUIRED_BEFORE_ACTIVATING_A_PLAN');
+    expect(() => assertSellablePlan(valid, 0)).toThrow('AN_ACTIVE_BASE_PRICE_IS_REQUIRED_BEFORE_ACTIVATING_A_PLAN');
     expect(() => assertSellablePlan({ modules: ['employees'] }, 1)).toThrow('A_POSITIVE_MAXIMUM_REGISTERED_USER_LIMIT_IS_REQUIRED_BEFORE_ACTIVATING_A_PLAN');
     expect(() => assertSellablePlan(valid, 1)).not.toThrow();
+    expect(() => assertSellablePlan({ ...valid, maxEmployees: 9 }, 1)).toThrow('EMPLOYEE_LIMIT_CANNOT_BE_BELOW_MINIMUM_BILLABLE_EMPLOYEES');
   });
 
   it('serves UI module choices from the enforced plan module catalog', () => {

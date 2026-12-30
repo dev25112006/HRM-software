@@ -138,6 +138,24 @@ export class AssignSubscriptionDto {
   priceId?: string;
 
   @IsOptional()
+  @IsString()
+  billingCountry?: string;
+
+  @IsOptional()
+  @IsIn(['INR', 'USD', 'AED', 'SAR'])
+  billingCurrency?: 'INR' | 'USD' | 'AED' | 'SAR';
+
+  @IsOptional()
+  @IsInt()
+  @Min(10)
+  employeeCount?: number;
+
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  additionalEmployeeCapacity?: number;
+
+  @IsOptional()
   @IsIn(['TRIAL', 'ACTIVE'])
   status?: 'TRIAL' | 'ACTIVE';
 

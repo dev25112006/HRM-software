@@ -2730,6 +2730,11 @@ model TenantSubscription {
   endsAt           DateTime?
   trialEndsAt      DateTime?
   suspensionReason SubscriptionSuspensionReason?
+  billingCountry   String?                       @db.VarChar(2)
+  billingCurrency  String?                       @db.VarChar(3)
+  scheduledEmployeeCapacity Int?
+  scheduledEmployeeCapacityAt DateTime?
+  scheduledEmployeeCapacityCancelledAt DateTime?
   entitlements     Json?
   createdAt        DateTime                      @default(now())
   updatedAt        DateTime                      @updatedAt
@@ -3390,7 +3395,27 @@ enum OutboxStatus {
 enum BillingInterval {
   MONTHLY
   YEARLY
+  SIX_MONTHLY
   ONE_TIME
+}
+
+enum PlanPriceKind {
+  BASE
+  ADD_ON
+  LEGACY_FLAT
+}
+
+enum DiscountType {
+  PERCENTAGE
+  FIXED_AMOUNT
+}
+
+enum DiscountRedemptionStatus {
+  RESERVED
+  CONFIRMED
+  RELEASED
+  EXPIRED
+  CANCELLED
 }
 
 enum ProvisioningStatus {
@@ -3417,6 +3442,7 @@ model PlanPrice {
   planId              String
   plan                SubscriptionPlan     @relation(fields: [planId], references: [id], onDelete: Cascade)
   billingInterval     BillingInterval
+  pricingKind         PlanPriceKind        @default(BASE)
   amountMinor         Int
   currency            String               @db.VarChar(3)
   version             Int                  @default(1)
@@ -3425,8 +3451,53 @@ model PlanPrice {
   orders              CommerceOrder[]
   tenantSubscriptions TenantSubscription[]
 
-  @@unique([planId, billingInterval, currency, version])
+  @@unique([planId, billingInterval, currency, pricingKind, version])
   @@index([planId, isActive])
+}
+
+model SubscriptionDiscount {
+  id                  String                              @id @default(uuid())
+  name                String
+  description         String?
+  code                String                              @unique
+  discountType        DiscountType
+  value               Int
+  currency            String?                             @db.VarChar(3)
+  eligiblePlanKeys    String[]                            @default([])
+  eligibleCurrencies  String[]                            @default([])
+  eligibleBillingCycles BillingInterval[]                 @default([])
+  minimumEmployees    Int                                 @default(0)
+  allowStacking       Boolean                             @default(false)
+  startsAt            DateTime
+  expiresAt           DateTime
+  maxUses             Int?
+  maxUsesPerCustomer  Int                                 @default(1)
+  isActive            Boolean                             @default(false)
+  isFoundingOffer     Boolean                             @default(false)
+  foundingOfferApproved Boolean                           @default(false)
+  createdAt           DateTime                            @default(now())
+  updatedAt           DateTime                            @updatedAt
+  redemptions         SubscriptionDiscountRedemption[]
+
+  @@index([isActive, startsAt, expiresAt])
+}
+
+model SubscriptionDiscountRedemption {
+  id                  String                @id @default(uuid())
+  discountId          String
+  discount            SubscriptionDiscount  @relation(fields: [discountId], references: [id], onDelete: Restrict)
+  orderId             String                @unique
+  order               CommerceOrder         @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  customerId          String
+  discountMinor       Int
+  originalTotalMinor  Int
+  finalTotalMinor     Int
+  status              DiscountRedemptionStatus           @default(RESERVED)
+  reservationExpiresAt DateTime?
+  confirmedAt         DateTime?
+  createdAt           DateTime              @default(now())
+
+  @@index([discountId, customerId])
 }
 
 model CommerceCustomer {
@@ -3457,6 +3528,8 @@ model CommerceOrder {
   ownerEmail          String
   planSnapshot        Json
   amountMinor         Int
+  discountCode        String?
+  discountMinor       Int                    @default(0)
   currency            String                 @db.VarChar(3)
   status              CommerceOrderStatus    @default(PENDING_PAYMENT)
   idempotencyKey      String                 @unique
@@ -3464,6 +3537,7 @@ model CommerceOrder {
   createdAt           DateTime               @default(now())
   updatedAt           DateTime               @updatedAt
   payments            CommercePayment[]
+  discountRedemption  SubscriptionDiscountRedemption?
   invoice             CommerceInvoice?
   webhookEvents       PaymentWebhookEvent[]
   outboxEvents        CommerceOutbox[]

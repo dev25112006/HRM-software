@@ -6,13 +6,13 @@ import { PlanEntitlementService, billableEmployeeMembershipWhere } from './plan-
 import { assertSellablePlan, validatePlanEntitlements } from './plan-configuration';
 import { findLatestPlanChange, parseScheduledDowngrade } from './scheduled-plan-change';
 import { CommerceService } from '../commerce/commerce.service';
-import { isPlan2SalesEnabled } from '../commerce/approved-pricing';
+import { isCatalogPlanSalesEnabled, isPlan2SalesEnabled } from '../commerce/approved-pricing';
 import { CreateManualWorkspaceDto, CreateProvisionedAdminDto } from './dto/manual-provisioning.dto';
 import { ProvisioningService } from '../provisioning/provisioning.service';
 import { AuthService } from '../auth/auth.service';
 import { PlatformOrganizationsQueryDto } from './dto/platform-organizations-query.dto';
 import { PlatformSubscriptionsQueryDto } from './dto/platform-subscriptions-query.dto';
-import { calculateBillingTotalMinor, calculateMonthlyTotalMinor, getConfiguredEmployeeLimit, getConfiguredUserLimit, getPerUserMonthlyFeeMinor, getPricingRules } from './subscription-billing';
+import { calculateBillingBreakdownMinor, calculateBillingTotalMinor, calculateMonthlyTotalMinor, getConfiguredEmployeeLimit, getConfiguredUserLimit, getPerUserMonthlyFeeMinor, getPricingRules } from './subscription-billing';
 
 @Injectable()
 export class PlatformService {
@@ -180,8 +180,11 @@ export class PlatformService {
             select: {
               id: true, organizationId: true, planId: true, priceId: true, status: true, entitlements: true,
               startsAt: true, endsAt: true, trialEndsAt: true,
+              billingCountry: true, billingCurrency: true,
+              suspensionReason: true,
+              scheduledEmployeeCapacity: true, scheduledEmployeeCapacityAt: true, scheduledEmployeeCapacityCancelledAt: true,
               plan: { select: { id: true, key: true, name: true, description: true, entitlements: true } },
-              price: { select: { id: true, billingInterval: true, amountMinor: true, currency: true, version: true } },
+              price: { select: { id: true, billingInterval: true, amountMinor: true, currency: true, version: true, pricingKind: true } },
             },
           },
         },
@@ -198,15 +201,25 @@ export class PlatformService {
             : {};
         const seatLimit = getConfiguredUserLimit(entitlements);
         const employeeLimit = getConfiguredEmployeeLimit(entitlements);
-        const perUserMonthlyFeeMinor = getPerUserMonthlyFeeMinor(entitlements);
-        const pricingRules = getPricingRules(entitlements);
-        const flatMonthlyFeeMinor = tenantSubscription.price?.amountMinor ?? null;
+        const employeePriced = tenantSubscription.price?.pricingKind === 'BASE';
+        const addOnPrice = employeePriced && tenantSubscription.price
+          ? await (tx.planPrice as any).findFirst({ where: { planId: tenantSubscription.planId, isActive: true, currency: tenantSubscription.price.currency, billingInterval: tenantSubscription.price.billingInterval, pricingKind: 'ADD_ON' }, orderBy: { version: 'desc' }, select: { amountMinor: true } })
+          : null;
+        const perUserMonthlyFeeMinor = employeePriced ? addOnPrice?.amountMinor ?? null : getPerUserMonthlyFeeMinor(entitlements);
+        const pricingRules = getPricingRules(entitlements, tenantSubscription.billingCurrency ?? tenantSubscription.price?.currency);
+        const flatMonthlyFeeMinor = employeePriced ? 0 : tenantSubscription.price?.amountMinor ?? null;
         const billingInterval = tenantSubscription.price?.billingInterval ?? null;
         const latest = await findLatestPlanChange(tx, organization.id, tenantSubscription.id);
-        const billingTotalMinor = flatMonthlyFeeMinor !== null && (billingInterval === 'MONTHLY' || billingInterval === 'YEARLY')
-          ? calculateBillingTotalMinor(flatMonthlyFeeMinor, perUserMonthlyFeeMinor, employeeCount, billingInterval, pricingRules)
+        const billingTotalMinor = tenantSubscription.price && billingInterval && (employeePriced || perUserMonthlyFeeMinor !== null)
+          ? employeePriced
+            ? calculateBillingTotalMinor(0, tenantSubscription.price.amountMinor, employeeCount, billingInterval as 'MONTHLY' | 'YEARLY' | 'SIX_MONTHLY', pricingRules)
+            : calculateBillingTotalMinor(tenantSubscription.price.amountMinor, perUserMonthlyFeeMinor ?? 0, employeeCount, billingInterval as 'MONTHLY' | 'YEARLY' | 'SIX_MONTHLY', pricingRules)
           : null;
-        return { organization, subscription: { ...tenantSubscription, scheduledChange: parseScheduledDowngrade(latest), usage: { registeredUsers, employeeCount, seatLimit, employeeLimit, availableSeats: seatLimit === null ? null : Math.max(0, seatLimit - registeredUsers), availableEmployees: employeeLimit === null ? null : Math.max(0, employeeLimit - employeeCount), flatMonthlyFeeMinor, perUserMonthlyFeeMinor, billingInterval, billingTotalMinor, monthlyTotalMinor: tenantSubscription.price?.billingInterval === 'MONTHLY' && flatMonthlyFeeMinor !== null ? calculateMonthlyTotalMinor(flatMonthlyFeeMinor, perUserMonthlyFeeMinor, employeeCount, pricingRules) : null } } };
+        const monthlyTotalMinor = employeePriced && tenantSubscription.price
+          ? calculateMonthlyTotalMinor(0, tenantSubscription.price.amountMinor, employeeCount, pricingRules)
+          : tenantSubscription.price?.billingInterval === 'MONTHLY' && flatMonthlyFeeMinor !== null && perUserMonthlyFeeMinor !== null
+            ? calculateMonthlyTotalMinor(flatMonthlyFeeMinor, perUserMonthlyFeeMinor, employeeCount, pricingRules) : null;
+        return { organization, subscription: { ...tenantSubscription, scheduledChange: parseScheduledDowngrade(latest), usage: { registeredUsers, employeeCount, seatLimit, employeeLimit, availableSeats: seatLimit === null ? null : Math.max(0, seatLimit - registeredUsers), availableEmployees: employeeLimit === null ? null : Math.max(0, employeeLimit - employeeCount), flatMonthlyFeeMinor, perUserMonthlyFeeMinor, billingInterval, billingTotalMinor, monthlyTotalMinor } } };
       }));
       return {
         data,
@@ -621,7 +634,7 @@ export class PlatformService {
     return this.prisma.subscriptionPlan.findMany({
       where: { key: { in: ['professional', 'enterprise'] }, isActive: true, product: { slug: 'hrm', isActive: true } },
       orderBy: [{ tierRank: 'asc' }, { name: 'asc' }],
-      include: { prices: { where: { isActive: true, amountMinor: { gt: 0 }, currency: 'INR', billingInterval: { in: ['MONTHLY', 'YEARLY'] } }, orderBy: [{ billingInterval: 'asc' }, { version: 'desc' }] } },
+      include: { prices: { where: { isActive: true, amountMinor: { gt: 0 }, currency: { in: ['INR', 'USD', 'AED', 'SAR'] }, billingInterval: { in: ['MONTHLY', 'YEARLY', 'SIX_MONTHLY'] } }, orderBy: [{ currency: 'asc' }, { billingInterval: 'asc' }, { version: 'desc' }] } },
     });
   }
 
@@ -637,7 +650,7 @@ export class PlatformService {
       : await this.prisma.product.findFirst({ where: { slug: 'hrm', isActive: true } });
     if (!product || product.slug !== 'hrm') throw new BadRequestException('ACTIVE_HRM_PRODUCT_REQUIRED');
     const validatedEntitlements = dto.entitlements === undefined ? undefined : validatePlanEntitlements(dto.entitlements);
-    const entitlements = validatedEntitlements && { ...(validatedEntitlements as Record<string, unknown>), attendanceLocationRequired: key === 'enterprise' } as Prisma.InputJsonValue;
+    const entitlements = validatedEntitlements && { ...(validatedEntitlements as Record<string, unknown>), attendanceLocationRequired: key === 'enterprise', ...(key === 'enterprise' ? { salesEnabled: false } : {}) } as Prisma.InputJsonValue;
     if (dto.isActive) assertSellablePlan(entitlements, 0);
     const plan = await this.prisma.subscriptionPlan.create({
       data: { key, name, description: dto.description, productId: product.id, isActive: false, tierRank: dto.tierRank ?? (key === 'professional' ? 1 : 2), entitlements },
@@ -657,9 +670,12 @@ export class PlatformService {
       ? { ...(validatedEntitlements as Record<string, unknown>), attendanceLocationRequired: existing.key === 'enterprise' } as Prisma.InputJsonValue
       : validatedEntitlements;
     const nextActive = dto.isActive ?? existing.isActive;
+    if (existing.key?.toLowerCase() === 'enterprise' && (entitlements as Record<string, unknown> | null)?.salesEnabled === true && !isPlan2SalesEnabled()) {
+      throw new ForbiddenException('PLAN_2_SALES_PENDING_OWNER_CLEARANCE');
+    }
     if (nextActive) {
       if (!['professional', 'enterprise'].includes(existing.key.toLowerCase())) throw new BadRequestException('Only Professional and Enterprise can be active customer plans');
-      const activePriceCount = await this.prisma.planPrice.count({ where: { planId: id, isActive: true, amountMinor: { gt: 0 }, currency: 'INR', billingInterval: 'MONTHLY' } });
+      const activePriceCount = await (this.prisma.planPrice as any).count({ where: { planId: id, isActive: true, amountMinor: { gt: 0 }, currency: { in: ['INR', 'USD', 'AED', 'SAR'] }, billingInterval: { in: ['YEARLY', 'SIX_MONTHLY'] }, pricingKind: 'BASE' } });
       assertSellablePlan(entitlements, activePriceCount);
     }
     const updated = await this.prisma.subscriptionPlan.update({
@@ -676,71 +692,111 @@ export class PlatformService {
     await this.assertAccess(user, 'platform.tenants.view');
     const subscription = await this.prisma.tenantSubscription.findUnique({ where: { organizationId }, include: { plan: true, price: true } });
     if (!subscription) throw new NotFoundException('Subscription not found');
-    return subscription;
+    const [registeredUsers, activeEmployees, payments, events, redemptions] = await Promise.all([
+      this.prisma.organizationMembership.count({ where: { organizationId, user: { deletedAt: null, platformRoleId: null } } }),
+      this.prisma.employeeProfile.count({ where: { organizationId, deletedAt: null, employmentStatus: { notIn: ['TERMINATED', 'RESIGNED', 'RETIRED', 'INACTIVE'] } } }),
+      this.prisma.commercePayment.findMany({ where: { order: { organizationId } }, orderBy: { createdAt: 'desc' }, take: 50, select: { id: true, provider: true, providerPaymentId: true, status: true, amountMinor: true, currency: true, verifiedAt: true, createdAt: true } }),
+      this.prisma.tenantSubscriptionEvent.findMany({ where: { organizationId }, orderBy: { createdAt: 'desc' }, take: 50, select: { id: true, action: true, oldValues: true, newValues: true, createdAt: true, actor: { select: { firstName: true, lastName: true } } } }),
+      (this.prisma as any).subscriptionDiscountRedemption.findMany({ where: { order: { organizationId } }, orderBy: { createdAt: 'desc' }, take: 50, include: { discount: { select: { id: true, name: true, code: true, isFoundingOffer: true, discountType: true, value: true, currency: true } }, order: { select: { id: true, status: true, amountMinor: true, currency: true, discountCode: true, discountMinor: true } } } }),
+    ]);
+    const entitlements = subscription.entitlements && typeof subscription.entitlements === 'object' && !Array.isArray(subscription.entitlements)
+      ? subscription.entitlements as Record<string, unknown>
+      : subscription.plan.entitlements as Record<string, unknown>;
+    const baseEmployeeCapacity = getConfiguredEmployeeLimit(entitlements) ?? 0;
+    const purchasedAdditionalEmployeeCapacity = typeof entitlements.additionalEmployeeCapacity === 'number' && Number.isSafeInteger(entitlements.additionalEmployeeCapacity)
+      ? entitlements.additionalEmployeeCapacity : 0;
+    return {
+      ...subscription,
+      usage: {
+        registeredUsers,
+        activeEmployees,
+        baseEmployeeCapacity,
+        purchasedAdditionalEmployeeCapacity,
+        totalEmployeeCapacity: baseEmployeeCapacity + purchasedAdditionalEmployeeCapacity,
+      },
+      payments,
+      events,
+      redemptions,
+    };
   }
 
-  async assignSubscription(user: JwtPayload, organizationId: string, dto: { planKey: string; priceId?: string; status?: 'TRIAL' | 'ACTIVE'; trialEndsAt?: string }) {
+  async assignSubscription(user: JwtPayload, organizationId: string, dto: { planKey: string; priceId?: string; status?: 'TRIAL' | 'ACTIVE'; trialEndsAt?: string; billingCountry?: string; billingCurrency?: 'INR' | 'USD' | 'AED' | 'SAR'; employeeCount?: number; additionalEmployeeCapacity?: number }) {
     await this.assertAccess(user, 'platform.tenants.manage');
     const organization = await this.prisma.organization.findFirst({ where: { id: organizationId, deletedAt: null } });
     if (!organization) throw new NotFoundException('Organization not found');
     const plan = await this.prisma.subscriptionPlan.findFirst({ where: { key: dto.planKey, isActive: true } });
     if (!plan || !['professional', 'enterprise'].includes(plan.key.toLowerCase())) throw new NotFoundException('Professional or Enterprise subscription plan not found');
-    if (plan.key.toLowerCase() === 'enterprise' && !isPlan2SalesEnabled()) throw new ForbiddenException('PLAN_2_SALES_PENDING_OWNER_CLEARANCE');
+    if (!isCatalogPlanSalesEnabled(plan)) throw new ForbiddenException('PLAN_2_SALES_PENDING_OWNER_CLEARANCE');
+    const subscriptionModel = this.prisma.tenantSubscription as any;
+    const prior = await subscriptionModel.findUnique({
+      where: { organizationId },
+      select: { billingCountry: true, billingCurrency: true, price: { select: { currency: true } } },
+    });
+    const organizationSettings = organization.settings && typeof organization.settings === 'object' && !Array.isArray(organization.settings)
+      ? organization.settings as Record<string, unknown> : {};
+    const billingSettings = organizationSettings.billing && typeof organizationSettings.billing === 'object' && !Array.isArray(organizationSettings.billing)
+      ? organizationSettings.billing as Record<string, unknown> : {};
+    const configuredCountry = typeof billingSettings.country === 'string' ? billingSettings.country.trim().toUpperCase() : null;
+    const configuredCurrency = typeof billingSettings.currency === 'string' ? billingSettings.currency.trim().toUpperCase() : null;
+    const persistedPriceCurrency = prior?.price?.currency ?? null;
+    if (prior?.billingCurrency && persistedPriceCurrency && prior.billingCurrency !== persistedPriceCurrency) {
+      throw new ConflictException('SUBSCRIPTION_BILLING_CURRENCY_DATA_MISMATCH');
+    }
+    const lockedCurrency = prior?.billingCurrency ?? persistedPriceCurrency;
+    const countryFromCurrency: Record<string, string> = { INR: 'IN', SAR: 'SA', AED: 'AE' };
+    const billingCountryValue = dto.billingCountry ?? prior?.billingCountry ?? configuredCountry ??
+      (lockedCurrency ? countryFromCurrency[lockedCurrency] : null) ?? (prior ? null : 'IN');
+    if (!billingCountryValue) throw new BadRequestException('LEGACY_SUBSCRIPTION_BILLING_COUNTRY_REQUIRES_ADMIN_RESOLUTION');
+    const billingCountry = billingCountryValue.trim().toUpperCase();
+    if (!/^[A-Z]{2}$/.test(billingCountry)) throw new BadRequestException('INVALID_BILLING_COUNTRY');
+    const suggestedCurrency = billingCountry === 'IN' ? 'INR' : billingCountry === 'SA' ? 'SAR' : billingCountry === 'AE' ? 'AED' : 'USD';
+    const billingCurrency = lockedCurrency ?? dto.billingCurrency ?? configuredCurrency ?? suggestedCurrency;
+    if (billingCurrency !== suggestedCurrency) throw new BadRequestException('BILLING_CURRENCY_MUST_MATCH_CONFIRMED_COUNTRY');
+    if (prior && lockedCurrency && lockedCurrency !== billingCurrency) throw new ConflictException('SUBSCRIPTION_BILLING_CURRENCY_IS_LOCKED');
+    if (prior?.billingCountry && prior.billingCountry !== billingCountry) throw new ConflictException('SUBSCRIPTION_BILLING_COUNTRY_IS_LOCKED');
     const status = dto.status ?? 'TRIAL';
-    const price = dto.priceId
-      ? await this.prisma.planPrice.findFirst({ where: { id: dto.priceId, planId: plan.id, isActive: true, amountMinor: { gt: 0 }, currency: 'INR', billingInterval: { in: ['MONTHLY', 'YEARLY'] } } })
-      : null;
-    if (dto.priceId && !price) throw new BadRequestException('Select an active price for the chosen plan');
-    if (status === 'ACTIVE' && !price) throw new BadRequestException('Select an active plan price before activating a subscription');
+    const priceModel = this.prisma.planPrice as any;
+    const price = dto.priceId ? await priceModel.findFirst({ where: { id: dto.priceId, planId: plan.id, isActive: true, amountMinor: { gt: 0 }, currency: billingCurrency, pricingKind: 'BASE', billingInterval: { in: billingCurrency === 'INR' ? ['YEARLY', 'SIX_MONTHLY'] : ['YEARLY'] } } }) : null;
+    if (dto.priceId && !price) throw new BadRequestException('Select an active base price in the locked currency and a supported billing cycle');
+    if (status === 'ACTIVE' && !price) throw new BadRequestException('Select an active base price before activating a subscription');
+    if (price?.billingInterval === 'SIX_MONTHLY' && billingCurrency !== 'INR') throw new BadRequestException('INTERNATIONAL_BILLING_IS_ANNUAL_ONLY');
+    const employeeCount = await this.planEntitlementService.countBillableEmployees(this.prisma, organizationId);
+    if (dto.employeeCount !== undefined && dto.employeeCount !== employeeCount) throw new ConflictException('EMPLOYEE_COUNT_CHANGED_REFRESH_ASSIGNMENT');
     if (status === 'ACTIVE') {
       const registeredUsers = await this.planEntitlementService.countBillableUsers(this.prisma, organizationId);
       const limit = getConfiguredUserLimit(plan.entitlements);
-      if (limit !== null && registeredUsers > limit) throw new BadRequestException(`Cannot activate ${plan.name}: this workspace has ${registeredUsers} registered users and the plan allows ${limit}. Remove memberships or choose a plan with enough seats.`);
-      const employeeCount = await this.planEntitlementService.countBillableEmployees(this.prisma, organizationId);
+      if (limit !== null && registeredUsers > limit) throw new BadRequestException('Workspace registered-user count exceeds the selected plan limit');
       const employeeLimit = getConfiguredEmployeeLimit(plan.entitlements);
-      if (employeeLimit !== null && employeeCount > employeeLimit) throw new BadRequestException(`Cannot activate ${plan.name}: this workspace has ${employeeCount} employees and the plan allows ${employeeLimit}. Remove or deactivate employee records or choose a plan with enough capacity.`);
+      const extra = dto.additionalEmployeeCapacity ?? 0;
+      if (employeeLimit !== null && employeeCount > employeeLimit + extra) throw new BadRequestException('Workspace employees exceed base plan plus purchased add-on capacity');
     }
+    const extraCapacity = dto.additionalEmployeeCapacity ?? 0;
+    if (!Number.isSafeInteger(extraCapacity) || extraCapacity < 0) throw new BadRequestException('INVALID_ADDITIONAL_EMPLOYEE_CAPACITY');
+    const addOnPrice = extraCapacity > 0 && price ? await priceModel.findFirst({ where: { planId: plan.id, isActive: true, currency: billingCurrency, billingInterval: price.billingInterval, pricingKind: 'ADD_ON' }, orderBy: { version: 'desc' } }) : null;
+    if (extraCapacity > 0 && (!addOnPrice || addOnPrice.amountMinor <= 0)) throw new BadRequestException('ADD_ON_PRICE_NOT_CONFIGURED_FOR_SELECTED_PLAN_CURRENCY_AND_CYCLE');
+    const months = price?.billingInterval === 'YEARLY' ? 12 : price?.billingInterval === 'SIX_MONTHLY' ? 6 : 1;
+    const addOnTermMinor = BigInt(addOnPrice?.amountMinor ?? 0) * BigInt(extraCapacity) * BigInt(months);
+    if (addOnTermMinor > BigInt(Number.MAX_SAFE_INTEGER)) throw new BadRequestException('SUBSCRIPTION_AMOUNT_EXCEEDS_SAFE_INTEGER');
+    const pricingBreakdown = price
+      ? calculateBillingBreakdownMinor(Number(addOnTermMinor), price.amountMinor, employeeCount, price.billingInterval as 'MONTHLY' | 'YEARLY' | 'SIX_MONTHLY', getPricingRules(plan.entitlements, billingCurrency))
+      : null;
+    const totalMinor = BigInt(pricingBreakdown?.totalMinor ?? 0);
     const trialEndsAt = dto.trialEndsAt ? new Date(dto.trialEndsAt) : null;
-    if (status === 'TRIAL' && trialEndsAt && trialEndsAt <= new Date()) {
-      throw new BadRequestException('Trial end date must be in the future');
-    }
-    if (status === 'ACTIVE' && dto.trialEndsAt) {
-      throw new BadRequestException('An active subscription cannot have a trial end date');
-    }
+    if (status === 'TRIAL' && trialEndsAt && trialEndsAt <= new Date()) throw new BadRequestException('Trial end date must be in the future');
+    if (status === 'ACTIVE' && dto.trialEndsAt) throw new BadRequestException('An active subscription cannot have a trial end date');
 
     return this.prisma.$transaction(async (tx) => {
       const existing = await tx.tenantSubscription.findUnique({ where: { organizationId }, include: { plan: { select: { key: true } } } });
-      const subscription = await tx.tenantSubscription.upsert({
+      const source = plan.entitlements && typeof plan.entitlements === 'object' && !Array.isArray(plan.entitlements) ? plan.entitlements as Record<string, unknown> : {};
+      const entitlements = { ...source, additionalEmployeeCapacity: extraCapacity, subscriptionBilling: { billingCountry, billingCurrency, employeeCountAtPurchase: employeeCount, billableEmployeesAtPurchase: pricingBreakdown?.billableEmployees ?? Math.max(10, employeeCount), amountMinor: Number(totalMinor), billingCycle: price?.billingInterval ?? null, pricingBreakdown } } as Prisma.InputJsonValue;
+      const model = tx.tenantSubscription as any;
+      const subscription = await model.upsert({
         where: { organizationId },
-        update: {
-          planId: plan.id,
-          priceId: price?.id ?? null,
-          status,
-          trialEndsAt: status === 'TRIAL' ? trialEndsAt : null,
-          entitlements: plan.entitlements ?? Prisma.JsonNull,
-        },
-        create: {
-          organizationId,
-          planId: plan.id,
-          priceId: price?.id ?? null,
-          status,
-          startsAt: new Date(),
-          trialEndsAt: status === 'TRIAL' ? trialEndsAt : null,
-          entitlements: plan.entitlements ?? Prisma.JsonNull,
-        },
+        update: { planId: plan.id, priceId: price?.id ?? null, status, trialEndsAt: status === 'TRIAL' ? trialEndsAt : null, entitlements, billingCountry, billingCurrency },
+        create: { organizationId, planId: plan.id, priceId: price?.id ?? null, status, startsAt: new Date(), trialEndsAt: status === 'TRIAL' ? trialEndsAt : null, entitlements, billingCountry, billingCurrency },
         include: { plan: true, price: true },
       });
-      await tx.auditLog.create({
-        data: {
-          userId: user.sub,
-          organizationId,
-          action: existing ? 'platform.subscription.change' : 'platform.subscription.assign',
-          entityType: 'TenantSubscription',
-          entityId: subscription.id,
-          oldValues: existing ? { planKey: existing.plan.key, status: existing.status, trialEndsAt: existing.trialEndsAt?.toISOString() ?? null } : undefined,
-          newValues: { planKey: plan.key, priceId: subscription.priceId, billingInterval: price?.billingInterval ?? null, status: subscription.status, trialEndsAt: subscription.trialEndsAt?.toISOString() ?? null },
-        },
-      });
+      await tx.auditLog.create({ data: { userId: user.sub, organizationId, action: existing ? 'platform.subscription.change' : 'platform.subscription.assign', entityType: 'TenantSubscription', entityId: subscription.id, oldValues: existing ? { planKey: existing.plan.key, status: existing.status } : undefined, newValues: { planKey: plan.key, priceId: subscription.priceId, billingInterval: price?.billingInterval ?? null, billingCountry, billingCurrency, additionalEmployeeCapacity: extraCapacity, amountMinor: Number(totalMinor), status: subscription.status } } });
       return subscription;
     });
   }
@@ -752,10 +808,10 @@ export class PlatformService {
     return this.prisma.$transaction(async (tx) => {
       const existing = await tx.tenantSubscription.findUnique({ where: { organizationId }, include: { plan: true, price: true } });
       if (!existing) throw new NotFoundException('Subscription not found');
-      if (status === SubscriptionStatus.ACTIVE && existing.plan?.key?.toLowerCase() === 'enterprise' && !isPlan2SalesEnabled()) throw new ForbiddenException('PLAN_2_SALES_PENDING_OWNER_CLEARANCE');
+      if (status === SubscriptionStatus.ACTIVE && !isCatalogPlanSalesEnabled(existing.plan)) throw new ForbiddenException('PLAN_2_SALES_PENDING_OWNER_CLEARANCE');
       if (status === SubscriptionStatus.ACTIVE) {
-        if (!existing.price || existing.price.amountMinor <= 0 || existing.price.currency !== 'INR' || !['MONTHLY', 'YEARLY'].includes(existing.price.billingInterval)) {
-          throw new BadRequestException('A valid INR monthly or yearly plan price is required before activating this subscription.');
+        if (!existing.price || existing.price.amountMinor <= 0 || existing.price.currency !== 'INR' || !['MONTHLY', 'YEARLY', 'SIX_MONTHLY'].includes(existing.price.billingInterval)) {
+          throw new BadRequestException('A valid INR yearly or six-monthly plan price is required before activating this subscription.');
         }
         if (existing.endsAt && existing.endsAt <= new Date()) {
           throw new BadRequestException('This subscription has reached its renewal date. Complete a verified renewal before activating it.');

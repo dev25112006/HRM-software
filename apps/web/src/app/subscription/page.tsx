@@ -8,10 +8,10 @@ import { formatCurrency } from '@/lib/currency';
 import { exceededPlanUsage } from '@/lib/plan-usage';
 import { calculateSubscriptionPrice, getBillableEmployeeQuantity, MIN_BILLABLE_EMPLOYEES } from '@hrm/shared';
 
-type Price = { id: string; amountMinor: number; currency: string; billingInterval: 'MONTHLY' | 'YEARLY' | 'ONE_TIME' };
+type Price = { id: string; amountMinor: number; currency: string; billingInterval: 'MONTHLY' | 'SIX_MONTHLY' | 'YEARLY' | 'ONE_TIME' };
 type Plan = { id: string; key: string; name: string; description?: string | null; tierRank: number; isActive: boolean; entitlements?: Record<string, unknown> | null; prices: Price[] };
-type ScheduledChange = { eventId: string; targetPlanId: string; targetPlanKey: string; targetPlanName: string; targetPriceId: string; flatMonthlyFeeMinor: number; billingInterval: 'MONTHLY' | 'YEARLY'; seatLimit: number | null; employeeLimit: number | null; effectiveAt: string };
-type Current = { subscription: null | { id: string; status: string; accessRestricted: boolean; renewalRequired: boolean; intentionallyPaused: boolean; suspensionReason?: string | null; startsAt?: string | null; expiresAt?: string | null; graceEndsAt?: string | null; plan: { id: string; key: string; name: string; tierRank: number }; scheduledChange?: ScheduledChange | null; price: Price | null; entitlements: Record<string, unknown> }; usage: null | { billableUsers: number; employeeCount: number; userLimit: number | null; employeeLimit: number | null; availableSeats: number | null; availableEmployees: number | null; perUserMonthlyFeeMinor: number | null; flatMonthlyFeeMinor: number | null; monthlyTotalMinor: number | null; billingTotalMinor: number | null; billingInterval: 'MONTHLY' | 'YEARLY' | null; isWithinLimit: boolean | null; isWithinEmployeeLimit: boolean | null }; quantityReconciliation?: { estimatedEmployeesAtSignup: number | null; actualEmployees: number; minimumBillableEmployees: number; purchasedBillableEmployees: number | null; currentBillableEmployees: number; additionalEmployeesRequiringConfirmation: number; removalEffectiveAt: string | null; changeRequiresAdministratorConfirmation: boolean; chargeOnReconciliation: false }; daysRemaining: number | null };
+type ScheduledChange = { eventId: string; targetPlanId: string; targetPlanKey: string; targetPlanName: string; targetPriceId: string; flatMonthlyFeeMinor: number; billingInterval: 'MONTHLY' | 'SIX_MONTHLY' | 'YEARLY'; seatLimit: number | null; employeeLimit: number | null; effectiveAt: string };
+type Current = { subscription: null | { id: string; status: string; accessRestricted: boolean; renewalRequired: boolean; intentionallyPaused: boolean; suspensionReason?: string | null; startsAt?: string | null; expiresAt?: string | null; graceEndsAt?: string | null; billingCountry?: string | null; billingCurrency?: string | null; scheduledEmployeeCapacity?: number | null; scheduledEmployeeCapacityAt?: string | null; scheduledEmployeeCapacityCancelledAt?: string | null; plan: { id: string; key: string; name: string; tierRank: number }; scheduledChange?: ScheduledChange | null; price: Price | null; entitlements: Record<string, unknown> }; usage: null | { billableUsers: number; employeeCount: number; userLimit: number | null; employeeLimit: number | null; availableSeats: number | null; availableEmployees: number | null; perUserMonthlyFeeMinor: number | null; employeeAddOnPriceMinor?: number | null; flatMonthlyFeeMinor: number | null; monthlyTotalMinor: number | null; billingTotalMinor: number | null; billingInterval: 'MONTHLY' | 'SIX_MONTHLY' | 'YEARLY' | null; isWithinLimit: boolean | null; isWithinEmployeeLimit: boolean | null }; quantityReconciliation?: { estimatedEmployeesAtSignup: number | null; actualEmployees: number; minimumBillableEmployees: number; purchasedBillableEmployees: number | null; currentBillableEmployees: number; additionalEmployeesRequiringConfirmation: number; removalEffectiveAt: string | null; changeRequiresAdministratorConfirmation: boolean; chargeOnReconciliation: false }; daysRemaining: number | null };
 type Payment = { id: string; provider: string; providerPaymentId: string; status: string; amountMinor: number; currency: string; verifiedAt?: string | null; createdAt: string; order: { planSnapshot: { planName?: string; action?: string; purpose?: string; quantity?: number } | null; status: string; invoice?: { invoiceNumber: string; issuedAt: string } | null } };
 type Event = { id: string; action: string; createdAt: string; newValues?: Record<string, unknown> | null; actor?: { firstName: string; lastName: string } | null };
 type PayuSession = { provider: string; fields: Record<string, string>; checkoutUrl: string };
@@ -81,7 +81,7 @@ export default function SubscriptionPage() {
   const [payments, setPayments] = useState<Payment[]>([]);
   const [events, setEvents] = useState<Event[]>([]);
   const [selectedPlanKey, setSelectedPlanKey] = useState('');
-  const [billingInterval, setBillingInterval] = useState<'MONTHLY' | 'YEARLY'>('MONTHLY');
+  const [billingInterval, setBillingInterval] = useState<'SIX_MONTHLY' | 'YEARLY'>('YEARLY');
   const [busy, setBusy] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -89,7 +89,10 @@ export default function SubscriptionPage() {
   const [confirmSchedule, setConfirmSchedule] = useState(false);
   const [confirmCancel, setConfirmCancel] = useState(false);
   const [addOnOpen, setAddOnOpen] = useState(false);
+  const [addOnKind, setAddOnKind] = useState<'USER' | 'EMPLOYEE'>('USER');
   const [addOnQuantity, setAddOnQuantity] = useState('1');
+  const [capacityReductionOpen, setCapacityReductionOpen] = useState(false);
+  const [capacityReductionQuantity, setCapacityReductionQuantity] = useState('10');
   const billingRef = useRef<HTMLElement>(null);
 
   const refresh = useCallback(async () => {
@@ -106,7 +109,8 @@ export default function SubscriptionPage() {
       ]);
       setCurrent(subscription); setPlans(availablePlans); setEvents(history); setPayments(paymentHistory);
       setSelectedPlanKey(subscription.subscription?.scheduledChange?.targetPlanKey ?? '');
-      if (subscription.subscription?.price?.billingInterval === 'YEARLY') setBillingInterval('YEARLY');
+      if (subscription.subscription?.price?.billingInterval === 'SIX_MONTHLY') setBillingInterval('SIX_MONTHLY');
+      else setBillingInterval('YEARLY');
       setError('');
     } catch (cause) { setError(cause instanceof Error ? cause.message : 'Subscription details are unavailable.'); }
     finally { setLoading(false); }
@@ -129,11 +133,6 @@ export default function SubscriptionPage() {
   const tone = latestPayment?.status === 'PENDING' || latestPayment?.status === 'FAILED' ? 'amber' : statusTone(status, Boolean(subscription?.accessRestricted));
   const statusLabel = !subscription ? 'No active subscription' : latestPayment?.status === 'PENDING' ? 'Payment pending' : latestPayment?.status === 'FAILED' ? 'Latest payment failed' : status.replaceAll('_', ' ');
   const canPurchaseAddOns = canPay && status === 'ACTIVE' && !subscription?.accessRestricted;
-  const purchasedAdditionalSeats = typeof subscription?.entitlements.additionalUserCapacity === 'number' &&
-    Number.isSafeInteger(subscription.entitlements.additionalUserCapacity) && subscription.entitlements.additionalUserCapacity > 0
-    ? subscription.entitlements.additionalUserCapacity : 0;
-  const includedSeats = usage?.userLimit == null ? null : Math.max(0, usage.userLimit - purchasedAdditionalSeats);
-
   const actionFor = (plan: Plan, cycle: Price['billingInterval']): 'SUBSCRIBE' | 'RENEW' | 'UPGRADE' | 'DOWNGRADE' | 'SWITCH_CYCLE' | null => {
     if (scheduled?.targetPlanKey === plan.key && (status === 'PAST_DUE' || status === 'EXPIRED' || subscription?.renewalRequired)) return 'RENEW';
     if (!subscription || status === 'EXPIRED' || status === 'CANCELLED' || status === 'TRIAL') return 'SUBSCRIBE';
@@ -146,14 +145,15 @@ export default function SubscriptionPage() {
   const renewalAction = renewalPlan ? actionFor(renewalPlan, scheduled?.billingInterval ?? subscription?.price?.billingInterval ?? billingInterval) : null;
   const renewalPrice = renewalPlan?.prices.find((item) => item.billingInterval === (scheduled?.billingInterval ?? subscription?.price?.billingInterval));
   const parsedAddOnQuantity = Number(addOnQuantity);
-  const addOnFee = usage?.perUserMonthlyFeeMinor;
+  const addOnFee = addOnKind === 'EMPLOYEE' ? usage?.employeeAddOnPriceMinor : usage?.perUserMonthlyFeeMinor;
   const addOnBillingInterval = usage?.billingInterval;
-  const addOnMonths = usage?.billingInterval === 'YEARLY' ? 12 : 1;
+  const addOnMonths = usage?.billingInterval === 'YEARLY' ? 12 : usage?.billingInterval === 'SIX_MONTHLY' ? 6 : 1;
   const addOnTotalMinor = addOnFee != null && Number.isSafeInteger(parsedAddOnQuantity) && parsedAddOnQuantity > 0
     ? addOnFee * parsedAddOnQuantity * addOnMonths
     : null;
   const addOnTotalIsSafe = addOnTotalMinor !== null && Number.isSafeInteger(addOnTotalMinor) && addOnTotalMinor <= 2_147_483_647;
-  const addOnPriceConfigured = usage?.userLimit !== null && usage?.userLimit !== undefined &&
+  const addOnLimit = addOnKind === 'EMPLOYEE' ? usage?.employeeLimit : usage?.userLimit;
+  const addOnPriceConfigured = addOnLimit !== null && addOnLimit !== undefined &&
     addOnFee !== null && addOnFee !== undefined && addOnFee > 0 && Boolean(addOnBillingInterval);
 
   const doCheckout = async (plan: Plan, price: Price, action: 'SUBSCRIBE' | 'RENEW' | 'UPGRADE' | 'SWITCH_CYCLE') => {
@@ -168,25 +168,26 @@ export default function SubscriptionPage() {
       redirectToPayuSession(body.paymentSession as PayuSession);
     } catch (cause) { setError(cause instanceof Error ? cause.message : 'Could not start checkout.'); setBusy(null); }
   };
-  const purchaseAdditionalUsers = async () => {
+  const purchaseAdditionalCapacity = async () => {
     const quantity = Number(addOnQuantity);
     if (!Number.isSafeInteger(quantity) || quantity < 1) {
       setError('Enter a whole number of additional users greater than zero.');
       return;
     }
-    setBusy('add-on-users'); setError(''); setNotice('');
+    setBusy(`add-on-${addOnKind.toLowerCase()}`); setError(''); setNotice('');
     try {
-      const response = await apiFetch('/subscriptions/add-on-users/checkout', {
+      const resource = addOnKind === 'EMPLOYEE' ? 'employees' : 'users';
+      const response = await apiFetch(`/subscriptions/add-on-${resource}/checkout`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'Idempotency-Key': crypto.randomUUID() },
         body: JSON.stringify({ quantity }),
       });
       const body = await response.json();
-      if (!response.ok) throw new Error(body?.message ?? 'Could not start the additional-user checkout.');
+      if (!response.ok) throw new Error(body?.message ?? `Could not start the additional-${resource} checkout.`);
       setAddOnOpen(false);
       redirectToPayuSession(body.paymentSession as PayuSession);
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : 'Could not start the additional-user checkout.');
+      setError(cause instanceof Error ? cause.message : `Could not start the additional-${addOnKind.toLowerCase()} checkout.`);
       setBusy(null);
     }
   };
@@ -208,6 +209,34 @@ export default function SubscriptionPage() {
       const body = await response.json(); if (!response.ok) throw new Error(body?.message ?? 'Could not cancel scheduled change.');
       setNotice('Scheduled plan change cancelled.'); await refresh();
     } catch (cause) { setError(cause instanceof Error ? cause.message : 'Could not cancel scheduled change.'); }
+    finally { setBusy(null); }
+  };
+  const scheduleEmployeeCapacityReduction = async () => {
+    const quantity = Number(capacityReductionQuantity);
+    if (!Number.isSafeInteger(quantity) || quantity < 10) {
+      setError('Enter a whole employee capacity of at least 10.');
+      return;
+    }
+    setBusy('schedule-employee-capacity'); setError(''); setNotice('');
+    try {
+      const response = await apiFetch('/subscriptions/employee-capacity/schedule', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ quantity }) });
+      const body = await response.json();
+      if (!response.ok) throw new Error(body?.message ?? 'Could not schedule employee capacity reduction.');
+      setCapacityReductionOpen(false);
+      setNotice(`Employee capacity is scheduled to reduce to ${quantity} at the next renewal.`);
+      await refresh();
+    } catch (cause) { setError(cause instanceof Error ? cause.message : 'Could not schedule employee capacity reduction.'); }
+    finally { setBusy(null); }
+  };
+  const cancelEmployeeCapacityReduction = async () => {
+    setBusy('cancel-employee-capacity'); setError(''); setNotice('');
+    try {
+      const response = await apiFetch('/subscriptions/employee-capacity/cancel', { method: 'POST' });
+      const body = await response.json();
+      if (!response.ok) throw new Error(body?.message ?? 'Could not cancel employee capacity reduction.');
+      setNotice('Scheduled employee capacity reduction cancelled.');
+      await refresh();
+    } catch (cause) { setError(cause instanceof Error ? cause.message : 'Could not cancel employee capacity reduction.'); }
     finally { setBusy(null); }
   };
 
@@ -239,7 +268,20 @@ export default function SubscriptionPage() {
 
       {supportsUserAddOns && <section aria-label="Subscription actions" className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-[#e7e3f2] bg-white p-5 shadow-[0_4px_18px_rgba(37,30,79,.04)] sm:p-6">
         <div><p className="text-xs font-semibold uppercase tracking-[.13em] text-amber-700">Workspace capacity</p><h2 className="mt-1 text-lg font-bold text-[#252943]">{isEnterprise ? 'Enterprise user capacity' : 'Professional plan actions'}</h2><p className="mt-1 text-sm text-slate-500">Add registered-user capacity using your current plan’s configured per-user price.</p></div>
-        {canPay ? <button type="button" disabled={!canPurchaseAddOns} onClick={() => { setError(''); setAddOnOpen(true); }} className="inline-flex items-center justify-center gap-2 rounded-xl bg-amber-700 px-5 py-3 text-sm font-semibold text-white transition hover:bg-amber-800 disabled:cursor-not-allowed disabled:opacity-50"><Users size={17}/> Add Additional Users</button> : <p className="text-sm text-slate-500">Billing permission required</p>}
+        {canPay ? <div className="flex flex-wrap gap-2"><button type="button" disabled={!canPurchaseAddOns} onClick={() => { setAddOnKind('USER'); setError(''); setAddOnOpen(true); }} className="inline-flex items-center justify-center gap-2 rounded-xl bg-slate-700 px-4 py-3 text-sm font-semibold text-white disabled:cursor-not-allowed disabled:opacity-50"><Users size={17}/> Add Account Seats</button><button type="button" disabled={!canPurchaseAddOns || !(usage?.employeeAddOnPriceMinor && usage.employeeAddOnPriceMinor > 0)} onClick={() => { setAddOnKind('EMPLOYEE'); setError(''); setAddOnOpen(true); }} className="inline-flex items-center justify-center gap-2 rounded-xl bg-amber-700 px-4 py-3 text-sm font-semibold text-white disabled:cursor-not-allowed disabled:opacity-50"><Users size={17}/> Add Employee Capacity</button></div> : <p className="text-sm text-slate-500">Billing permission required</p>}
+      </section>}
+
+      {subscription && <section aria-label="Scheduled employee capacity" className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-[#e7e3f2] bg-white p-5 shadow-[0_4px_18px_rgba(37,30,79,.04)] sm:p-6">
+        <div>
+          <p className="text-xs font-semibold uppercase tracking-[.13em] text-amber-700">Renewal capacity</p>
+          <h2 className="mt-1 text-lg font-bold text-[#252943]">Scheduled employee reduction</h2>
+          <p className="mt-1 text-sm text-slate-500">Current: {usage?.employeeLimit ?? 'Not configured'} · Active employees: {usage?.employeeCount ?? 0} · Renewal: {date(subscription.expiresAt) ?? 'Not scheduled'}</p>
+          {subscription.scheduledEmployeeCapacity != null && <p className="mt-2 text-sm font-semibold text-amber-800">Requested capacity: {subscription.scheduledEmployeeCapacity} · Effective: {date(subscription.scheduledEmployeeCapacityAt)}</p>}
+        </div>
+        {canPay && <div className="flex gap-2">
+          <button type="button" disabled={status !== 'ACTIVE'} onClick={() => setCapacityReductionOpen(true)} className="rounded-xl border border-amber-200 px-4 py-2.5 text-sm font-semibold text-amber-800 disabled:opacity-50">Schedule reduction</button>
+          {subscription.scheduledEmployeeCapacity != null && <button type="button" disabled={Boolean(busy)} onClick={() => void cancelEmployeeCapacityReduction()} className="rounded-xl border border-slate-200 px-4 py-2.5 text-sm font-semibold text-slate-700">Cancel scheduled reduction</button>}
+        </div>}
       </section>}
 
       <div className={`grid items-start gap-6 ${isEnterprise ? 'grid-cols-1' : 'xl:grid-cols-[minmax(0,1.65fr)_minmax(310px,.85fr)]'}`}>
@@ -248,25 +290,39 @@ export default function SubscriptionPage() {
             const isCurrent = subscription?.plan.id === plan.id;
             const selectedCycle = isCurrent ? billingInterval : actionFor(plan, billingInterval) === 'SUBSCRIBE' ? billingInterval : subscription?.price?.billingInterval ?? billingInterval;
             const action = actionFor(plan, selectedCycle); const ent = plan.entitlements ?? {};
-            const perEmployee = typeof ent.perUserMonthlyFeeMinor === 'number' && Number.isSafeInteger(ent.perUserMonthlyFeeMinor) && ent.perUserMonthlyFeeMinor >= 0 ? ent.perUserMonthlyFeeMinor : null;
             const modules = Array.isArray(ent.modules) ? ent.modules.filter((module): module is string => typeof module === 'string') : [];
             const price = plan.prices.find((item) => item.billingInterval === selectedCycle);
+            const perEmployee = price?.amountMinor ?? null;
             const activeEmployees = current?.quantityReconciliation?.actualEmployees ?? usage?.employeeCount ?? 0;
-            const minEmployees = typeof ent.minimumBillableEmployees === 'number' && Number.isSafeInteger(ent.minimumBillableEmployees) && ent.minimumBillableEmployees >= 0 ? ent.minimumBillableEmployees : MIN_BILLABLE_EMPLOYEES;
+            const minEmployees = typeof ent.minimumBillableEmployees === 'number' && Number.isSafeInteger(ent.minimumBillableEmployees)
+              ? Math.max(MIN_BILLABLE_EMPLOYEES, ent.minimumBillableEmployees) : MIN_BILLABLE_EMPLOYEES;
             const billableEmployees = getBillableEmployeeQuantity(activeEmployees, minEmployees);
+            const taxes = ent.taxByCurrency && typeof ent.taxByCurrency === 'object' && !Array.isArray(ent.taxByCurrency)
+              ? ent.taxByCurrency as Record<string, unknown> : {};
+            const currencyTax = taxes[price?.currency ?? ''] && typeof taxes[price?.currency ?? ''] === 'object' && !Array.isArray(taxes[price?.currency ?? ''])
+              ? taxes[price?.currency ?? ''] as Record<string, unknown> : {};
+            const taxRateBasisPoints = currencyTax.taxRateBasisPoints ?? (price?.currency === 'INR' ? ent.taxRateBasisPoints : null);
+            const taxMode = currencyTax.taxMode === 'EXCLUSIVE' || currencyTax.taxMode === 'INCLUSIVE'
+              ? currencyTax.taxMode
+              : price?.currency === 'INR' && ent.taxMode === 'EXCLUSIVE' ? 'EXCLUSIVE' : 'INCLUSIVE';
             let estimateMinor: number | null = null;
-            if (price && perEmployee !== null && (selectedCycle === 'MONTHLY' || selectedCycle === 'YEARLY')) {
+            if (price && perEmployee !== null && (selectedCycle === 'SIX_MONTHLY' || selectedCycle === 'YEARLY')) {
               try {
-                estimateMinor = calculateSubscriptionPrice({ planPriceMinor: price.amountMinor, perEmployeeMonthlyFeeMinor: perEmployee, activeEmployees, interval: selectedCycle, minimumBillableEmployees: minEmployees, includedEmployees: typeof ent.includedEmployees === 'number' ? ent.includedEmployees : 0, discountBasisPoints: typeof ent.discountBasisPoints === 'number' ? ent.discountBasisPoints : null, creditMinor: typeof ent.creditMinor === 'number' ? ent.creditMinor : 0, taxRateBasisPoints: typeof ent.taxRateBasisPoints === 'number' ? ent.taxRateBasisPoints : null, taxMode: ent.taxMode === 'INCLUSIVE' ? 'INCLUSIVE' : 'EXCLUSIVE' }).totalMinor;
+                estimateMinor = calculateSubscriptionPrice({ planPriceMinor: 0, perEmployeeMonthlyFeeMinor: perEmployee, activeEmployees, interval: selectedCycle, minimumBillableEmployees: minEmployees, includedEmployees: typeof ent.includedEmployees === 'number' ? ent.includedEmployees : 0, discountBasisPoints: typeof ent.discountBasisPoints === 'number' ? ent.discountBasisPoints : null, creditMinor: typeof ent.creditMinor === 'number' ? ent.creditMinor : 0, taxRateBasisPoints: typeof taxRateBasisPoints === 'number' ? taxRateBasisPoints : null, taxMode }).totalMinor;
               } catch { estimateMinor = null; }
             }
-            const monthlyPrice = plan.prices.find((item) => item.billingInterval === 'MONTHLY'); const yearlyPrice = plan.prices.find((item) => item.billingInterval === 'YEARLY');
+            const sixMonthlyPrice = plan.prices.find((item) => item.billingInterval === 'SIX_MONTHLY'); const yearlyPrice = plan.prices.find((item) => item.billingInterval === 'YEARLY');
             const estimateFor = (candidate: Price | undefined) => {
-              if (!candidate || perEmployee === null || (candidate.billingInterval !== 'MONTHLY' && candidate.billingInterval !== 'YEARLY')) return null;
-              try { return calculateSubscriptionPrice({ planPriceMinor: candidate.amountMinor, perEmployeeMonthlyFeeMinor: perEmployee, activeEmployees, interval: candidate.billingInterval, minimumBillableEmployees: minEmployees, includedEmployees: typeof ent.includedEmployees === 'number' ? ent.includedEmployees : 0, discountBasisPoints: typeof ent.discountBasisPoints === 'number' ? ent.discountBasisPoints : null, creditMinor: typeof ent.creditMinor === 'number' ? ent.creditMinor : 0, taxRateBasisPoints: typeof ent.taxRateBasisPoints === 'number' ? ent.taxRateBasisPoints : null, taxMode: ent.taxMode === 'INCLUSIVE' ? 'INCLUSIVE' : 'EXCLUSIVE' }).totalMinor; }
+              if (!candidate || (candidate.billingInterval !== 'SIX_MONTHLY' && candidate.billingInterval !== 'YEARLY')) return null;
+              const candidateTax = taxes[candidate.currency] && typeof taxes[candidate.currency] === 'object' && !Array.isArray(taxes[candidate.currency])
+                ? taxes[candidate.currency] as Record<string, unknown> : {};
+              const candidateRate = candidateTax.taxRateBasisPoints ?? (candidate.currency === 'INR' ? ent.taxRateBasisPoints : null);
+              const candidateMode = candidateTax.taxMode === 'EXCLUSIVE' || candidateTax.taxMode === 'INCLUSIVE'
+                ? candidateTax.taxMode : candidate.currency === 'INR' && ent.taxMode === 'EXCLUSIVE' ? 'EXCLUSIVE' : 'INCLUSIVE';
+              try { return calculateSubscriptionPrice({ planPriceMinor: 0, perEmployeeMonthlyFeeMinor: candidate.amountMinor, activeEmployees, interval: candidate.billingInterval, minimumBillableEmployees: minEmployees, includedEmployees: typeof ent.includedEmployees === 'number' ? ent.includedEmployees : 0, discountBasisPoints: typeof ent.discountBasisPoints === 'number' ? ent.discountBasisPoints : null, creditMinor: typeof ent.creditMinor === 'number' ? ent.creditMinor : 0, taxRateBasisPoints: typeof candidateRate === 'number' ? candidateRate : null, taxMode: candidateMode }).totalMinor; }
               catch { return null; }
             };
-            const monthlyEstimateMinor = estimateFor(monthlyPrice);
+            const sixMonthlyEstimateMinor = estimateFor(sixMonthlyPrice);
             const yearlyEstimateMinor = estimateFor(yearlyPrice);
             const isScheduled = scheduled?.targetPlanId === plan.id;
             const isRecommended = plan.key === 'enterprise';
@@ -279,9 +335,9 @@ export default function SubscriptionPage() {
             return <article key={plan.id} className={`relative flex flex-col rounded-2xl border bg-white p-5 shadow-[0_4px_18px_rgba(37,30,79,.04)] ${isRecommended ? 'border-amber-500 ring-1 ring-amber-300' : 'border-[#e7e5ef]'}`}>
               {isRecommended && <span className="absolute -top-3 right-4 rounded-full bg-amber-700 px-3 py-1 text-[10px] font-bold uppercase tracking-wide text-white shadow-sm">Recommended</span>}
               <div className="flex items-start justify-between gap-2"><div className="flex items-center gap-3"><span className={`flex h-10 w-10 items-center justify-center rounded-xl ${isRecommended ? 'bg-amber-100 text-amber-700' : 'bg-slate-100 text-slate-600'}`}>{isRecommended ? <Crown size={19}/> : <ShieldCheck size={19}/>}</span><div><h3 className="font-bold text-[#252943]">{plan.name}</h3><p className="text-xs text-slate-500">{ent.maxEmployees == null && ent.employeeLimit == null ? 'Employee limit not configured' : `Up to ${ent.maxEmployees ?? ent.employeeLimit} employees`}</p>{typeof ent.maxUsers === 'number' && <p className="text-[11px] text-slate-400">Up to {ent.maxUsers} registered users</p>}</div></div>{isCurrent && <span className="whitespace-nowrap rounded-full bg-emerald-50 px-2.5 py-1 text-[10px] font-bold text-emerald-700">Current plan</span>}</div>
-              <div className="mt-3 flex gap-2"><button type="button" disabled={!isCurrent && action !== 'SUBSCRIBE'} onClick={() => setBillingInterval('MONTHLY')} className={`rounded-md px-3 py-1.5 text-xs font-semibold ${selectedCycle === 'MONTHLY' ? 'bg-amber-700 text-white' : 'bg-slate-100 text-slate-600'} disabled:cursor-not-allowed disabled:opacity-70`}>Monthly</button><button type="button" disabled={!isCurrent && action !== 'SUBSCRIBE'} onClick={() => setBillingInterval('YEARLY')} className={`rounded-md px-3 py-1.5 text-xs font-semibold ${selectedCycle === 'YEARLY' ? 'bg-amber-700 text-white' : 'bg-slate-100 text-slate-600'} disabled:cursor-not-allowed disabled:opacity-70`}>Yearly</button></div>
-              {selectedCycle === 'YEARLY' && monthlyEstimateMinor !== null && yearlyEstimateMinor !== null && monthlyEstimateMinor * 12 > yearlyEstimateMinor && <p className="mt-1 text-xs font-semibold text-emerald-700">Save {money(monthlyEstimateMinor * 12 - yearlyEstimateMinor)} on yearly billing</p>}
-              <div className="mt-5 flex items-end gap-1"><span className="text-[28px] font-extrabold tracking-tight text-[#252943]">{price ? money(price.amountMinor, price.currency) : 'Price unavailable'}</span>{price && <span className="pb-1 text-xs text-slate-500">/ {selectedCycle.toLowerCase()}</span>}</div>
+              <div className="mt-3 flex gap-2"><button type="button" disabled={!isCurrent && action !== 'SUBSCRIBE'} onClick={() => setBillingInterval('SIX_MONTHLY')} className={`rounded-md px-3 py-1.5 text-xs font-semibold ${selectedCycle === 'SIX_MONTHLY' ? 'bg-amber-700 text-white' : 'bg-slate-100 text-slate-600'} disabled:cursor-not-allowed disabled:opacity-70`}>Six-monthly</button><button type="button" disabled={!isCurrent && action !== 'SUBSCRIBE'} onClick={() => setBillingInterval('YEARLY')} className={`rounded-md px-3 py-1.5 text-xs font-semibold ${selectedCycle === 'YEARLY' ? 'bg-amber-700 text-white' : 'bg-slate-100 text-slate-600'} disabled:cursor-not-allowed disabled:opacity-70`}>Yearly</button></div>
+              {selectedCycle === 'YEARLY' && sixMonthlyEstimateMinor !== null && yearlyEstimateMinor !== null && sixMonthlyEstimateMinor * 2 > yearlyEstimateMinor && <p className="mt-1 text-xs font-semibold text-emerald-700">Save {money(sixMonthlyEstimateMinor * 2 - yearlyEstimateMinor, price?.currency)} on yearly billing</p>}
+              <div className="mt-5 flex items-end gap-1"><span className="text-[28px] font-extrabold tracking-tight text-[#252943]">{price ? money(price.amountMinor, price.currency) : 'Price unavailable'}</span>{price && <span className="pb-1 text-xs text-slate-500">per employee/month · billed {selectedCycle === 'SIX_MONTHLY' ? 'six-monthly' : 'yearly'}</span>}</div>
               <p className="mt-1 text-xs text-slate-500">{perEmployee === null ? 'Per-employee fee unavailable' : `${money(perEmployee)} per billable employee / month · minimum ${minEmployees}`}</p>
               <div className="mt-2 rounded-lg bg-slate-50 px-3 py-2 text-xs leading-5 text-slate-600"><p>Active employees: {activeEmployees} · billable employees: {billableEmployees}</p><p>Estimated {selectedCycle.toLowerCase()} total: {estimateMinor === null ? 'Unavailable' : money(estimateMinor, price?.currency)} using configured inclusions and pricing adjustments.</p></div>
               <div className="my-4 border-t border-[#eeecf4]"/><p className="mb-2 text-[11px] font-bold uppercase tracking-wide text-slate-400">Included features</p>
@@ -334,13 +390,14 @@ export default function SubscriptionPage() {
         </section>
       </div>
 
-      {addOnOpen && <div className="fixed inset-0 z-[80] flex items-start justify-center overflow-y-auto overscroll-contain bg-slate-950/40 px-4 py-4 sm:items-center" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget && !busy) setAddOnOpen(false); }}><section role="dialog" aria-modal="true" aria-labelledby="addon-users-title" className={`my-auto max-h-[calc(100dvh_-_2rem)] w-full min-w-0 max-w-md overflow-y-auto overscroll-contain rounded-2xl bg-white p-6 shadow-2xl`}><div className="flex items-start justify-between gap-4"><div><span className="flex h-10 w-10 items-center justify-center rounded-xl bg-amber-100 text-amber-700"><Users size={19}/></span><h2 id="addon-users-title" className="mt-4 text-lg font-bold text-[#252943]">Add Additional Users</h2><p className="mt-1 text-sm leading-5 text-slate-500">Purchase additional registered-user capacity for {subscription?.plan.name}.</p></div><button type="button" onClick={() => setAddOnOpen(false)} aria-label="Close additional-user purchase" className="rounded-lg p-2 text-slate-400 hover:bg-slate-100"><X size={18}/></button></div>
-        <div className="mt-5 grid grid-cols-2 gap-2" aria-label="Current seat usage"><div className="rounded-lg bg-[#faf9fd] p-3"><p className="text-[11px] text-slate-500">Included seats</p><p className="mt-1 font-bold text-[#252943]">{includedSeats ?? 'Not configured'}</p></div><div className="rounded-lg bg-[#faf9fd] p-3"><p className="text-[11px] text-slate-500">Purchased add-on seats</p><p className="mt-1 font-bold text-[#252943]">{purchasedAdditionalSeats}</p></div><div className="rounded-lg bg-[#faf9fd] p-3"><p className="text-[11px] text-slate-500">Current usage</p><p className="mt-1 font-bold text-[#252943]">{usage?.billableUsers ?? 'Unavailable'} users</p></div><div className="rounded-lg bg-[#faf9fd] p-3"><p className="text-[11px] text-slate-500">Available seats</p><p className="mt-1 font-bold text-[#252943]">{usage?.availableSeats ?? 'Not configured'}</p></div></div>
-        <label htmlFor="addon-user-quantity" className="mt-5 block text-sm font-semibold text-slate-700">Additional users to purchase</label><input id="addon-user-quantity" type="number" min="1" step="1" value={addOnQuantity} onChange={(event) => setAddOnQuantity(event.target.value)} className="mt-2 w-full rounded-xl border border-[#dedbea] bg-white px-3 py-2.5 text-sm text-[#252943] focus:border-amber-500 focus:outline-none focus:ring-2 focus:ring-amber-100"/>
-        {addOnPriceConfigured ? <div className="mt-4 rounded-xl bg-[#faf9fd] p-4 text-sm"><div className="flex justify-between gap-4"><span className="text-slate-500">Price per user</span><strong>{money(addOnFee ?? 0)} / month</strong></div><div className="mt-2 flex justify-between gap-4"><span className="text-slate-500">Billing cycle</span><strong>{addOnBillingInterval?.toLowerCase()}</strong></div><div className="mt-3 border-t border-[#eeecf4] pt-3 flex justify-between gap-4"><span className="font-semibold text-slate-600">Calculated charge</span><strong>{addOnTotalIsSafe ? money(addOnTotalMinor ?? 0) : 'Amount exceeds supported limit'}</strong></div></div> : <p role="status" className="mt-4 rounded-xl bg-amber-50 p-3 text-sm text-amber-800">A positive additional-user price and user limit are required for this subscription. Contact your billing administrator.</p>}
+      {addOnOpen && <div className="fixed inset-0 z-[80] flex items-start justify-center overflow-y-auto overscroll-contain bg-slate-950/40 px-4 py-4 sm:items-center" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget && !busy) setAddOnOpen(false); }}><section role="dialog" aria-modal="true" aria-labelledby="addon-capacity-title" className="my-auto max-h-[calc(100dvh_-_2rem)] w-full min-w-0 max-w-md overflow-y-auto overscroll-contain rounded-2xl bg-white p-6 shadow-2xl"><div className="flex items-start justify-between gap-4"><div><span className="flex h-10 w-10 items-center justify-center rounded-xl bg-amber-100 text-amber-700"><Users size={19}/></span><h2 id="addon-capacity-title" className="mt-4 text-lg font-bold text-[#252943]">Add {addOnKind === 'EMPLOYEE' ? 'Employee Capacity' : 'Account Seats'}</h2><p className="mt-1 text-sm leading-5 text-slate-500">Purchase additional capacity for {subscription?.plan.name}.</p></div><button type="button" onClick={() => setAddOnOpen(false)} aria-label="Close capacity purchase" className="rounded-lg p-2 text-slate-400 hover:bg-slate-100"><X size={18}/></button></div>
+        <div className="mt-5 grid grid-cols-2 gap-2" aria-label="Current capacity usage"><div className="rounded-lg bg-[#faf9fd] p-3"><p className="text-[11px] text-slate-500">Plan capacity</p><p className="mt-1 font-bold text-[#252943]">{addOnLimit ?? 'Not configured'}</p></div><div className="rounded-lg bg-[#faf9fd] p-3"><p className="text-[11px] text-slate-500">Current usage</p><p className="mt-1 font-bold text-[#252943]">{addOnKind === 'EMPLOYEE' ? `${usage?.employeeCount ?? 0} employees` : `${usage?.billableUsers ?? 0} accounts`}</p></div><div className="rounded-lg bg-[#faf9fd] p-3"><p className="text-[11px] text-slate-500">Available capacity</p><p className="mt-1 font-bold text-[#252943]">{addOnKind === 'EMPLOYEE' ? usage?.availableEmployees ?? 'Not configured' : usage?.availableSeats ?? 'Not configured'}</p></div><div className="rounded-lg bg-[#faf9fd] p-3"><p className="text-[11px] text-slate-500">Billing cycle</p><p className="mt-1 font-bold text-[#252943]">{addOnBillingInterval?.replace('_', ' ') ?? 'Unavailable'}</p></div></div>
+        <label htmlFor="addon-capacity-quantity" className="mt-5 block text-sm font-semibold text-slate-700">Additional {addOnKind === 'EMPLOYEE' ? 'employees' : 'accounts'} to purchase</label><input id="addon-capacity-quantity" type="number" min="1" step="1" value={addOnQuantity} onChange={(event) => setAddOnQuantity(event.target.value)} className="mt-2 w-full rounded-xl border border-[#dedbea] bg-white px-3 py-2.5 text-sm text-[#252943] focus:border-amber-500 focus:outline-none focus:ring-2 focus:ring-amber-100"/>
+        {addOnPriceConfigured ? <div className="mt-4 rounded-xl bg-[#faf9fd] p-4 text-sm"><div className="flex justify-between gap-4"><span className="text-slate-500">Price per capacity unit / month</span><strong>{money(addOnFee ?? 0)} / month</strong></div><p className="mt-3 text-xs text-slate-500">The server calculates remaining-term proration and configured tax before checkout.</p></div> : <p role="status" className="mt-4 rounded-xl bg-amber-50 p-3 text-sm text-amber-800">A positive add-on price and capacity limit are required for this subscription.</p>}
         <p className="mt-3 text-xs leading-5 text-slate-500">The charge uses the current plan’s per-user rate and billing interval. Your registered-user limit increases only after successful payment verification; cancelled or failed payments do not change capacity.</p>
-        <div className="mt-6 flex justify-end gap-2"><button type="button" disabled={Boolean(busy)} onClick={() => setAddOnOpen(false)} className="rounded-lg border border-slate-200 px-4 py-2 text-sm font-semibold text-slate-600">Cancel</button><button type="button" disabled={Boolean(busy) || !canPurchaseAddOns || !addOnPriceConfigured || !addOnTotalIsSafe} onClick={() => void purchaseAdditionalUsers()} className="inline-flex items-center gap-2 rounded-lg bg-amber-700 px-4 py-2 text-sm font-semibold text-white disabled:cursor-not-allowed disabled:opacity-50">{busy === 'add-on-users' ? <Loader2 size={16} className="animate-spin"/> : <CreditCard size={16}/>} Continue to payment</button></div>
+        <div className="mt-6 flex justify-end gap-2"><button type="button" disabled={Boolean(busy)} onClick={() => setAddOnOpen(false)} className="rounded-lg border border-slate-200 px-4 py-2 text-sm font-semibold text-slate-600">Cancel</button><button type="button" disabled={Boolean(busy) || !canPurchaseAddOns || !addOnPriceConfigured || !addOnTotalIsSafe} onClick={() => void purchaseAdditionalCapacity()} className="inline-flex items-center gap-2 rounded-lg bg-amber-700 px-4 py-2 text-sm font-semibold text-white disabled:cursor-not-allowed disabled:opacity-50">{busy === `add-on-${addOnKind.toLowerCase()}` ? <Loader2 size={16} className="animate-spin"/> : <CreditCard size={16}/>} Continue to payment</button></div>
       </section></div>}
+      {capacityReductionOpen && subscription && <div className="fixed inset-0 z-[80] flex items-start justify-center overflow-y-auto overscroll-contain bg-slate-950/40 px-4 py-4 sm:items-center" role="presentation"><section role="dialog" aria-modal="true" aria-labelledby="capacity-reduction-title" className="my-auto w-full max-w-md rounded-2xl bg-white p-6 shadow-2xl"><h2 id="capacity-reduction-title" className="text-lg font-bold text-[#252943]">Schedule employee capacity reduction</h2><p className="mt-2 text-sm leading-6 text-slate-600">Current capacity: {usage?.employeeLimit ?? 'Not configured'} · Active employees: {usage?.employeeCount ?? 0} · Effective at: {date(subscription.expiresAt) ?? 'next renewal'}.</p><label className="mt-4 block text-sm font-semibold text-slate-700">Requested employee capacity<input type="number" min="10" step="1" value={capacityReductionQuantity} onChange={(event) => setCapacityReductionQuantity(event.target.value)} className="mt-2 w-full rounded-xl border border-slate-200 px-3 py-2.5"/></label><p className="mt-3 text-xs leading-5 text-slate-500">The change applies only during renewal. Employees are never automatically deactivated or deleted.</p><div className="mt-5 flex justify-end gap-2"><button type="button" onClick={() => setCapacityReductionOpen(false)} className="rounded-lg border border-slate-200 px-4 py-2 text-sm font-semibold text-slate-600">Cancel</button><button type="button" disabled={Boolean(busy)} onClick={() => void scheduleEmployeeCapacityReduction()} className="rounded-lg bg-amber-700 px-4 py-2 text-sm font-semibold text-white disabled:opacity-50">Schedule reduction</button></div></section></div>}
       {confirmSchedule && selectedPlan && <div className="fixed inset-0 z-[80] flex items-start justify-center overflow-y-auto overscroll-contain bg-slate-950/40 px-4 py-4 sm:items-center" role="presentation"><section role="dialog" aria-modal="true" aria-labelledby="confirm-plan-change" className={`my-auto max-h-[calc(100dvh_-_2rem)] w-full min-w-0 max-w-md overflow-y-auto overscroll-contain rounded-2xl bg-white p-6 shadow-2xl`}><div className="flex items-start justify-between"><div><span className="flex h-10 w-10 items-center justify-center rounded-xl bg-amber-100 text-amber-700"><Calendar size={19}/></span><h2 id="confirm-plan-change" className="mt-4 text-lg font-bold text-[#252943]">Confirm scheduled plan change</h2></div><button onClick={() => setConfirmSchedule(false)} aria-label="Close confirmation" className="rounded-lg p-2 text-slate-400 hover:bg-slate-100"><X size={18}/></button></div><p className="mt-3 text-sm leading-6 text-slate-600">Your <strong>{subscription?.plan.name}</strong> plan remains active through its current period. <strong>{selectedPlan.name}</strong> will take effect on {date(subscription?.expiresAt) ?? 'the renewal date'} after you manually renew.</p><p className="mt-3 rounded-lg bg-amber-50 p-3 text-xs leading-5 text-amber-800">Scheduling costs nothing and does not start a payment. The workspace must be within the target plan’s seat limit at renewal. No members or data will be removed automatically.</p><div className="mt-5 flex justify-end gap-2"><button onClick={() => setConfirmSchedule(false)} className="rounded-lg border border-slate-200 px-4 py-2 text-sm font-semibold text-slate-600">Keep current plan</button><button onClick={() => void scheduleDowngrade()} disabled={Boolean(busy)} className="rounded-lg bg-amber-700 px-4 py-2 text-sm font-semibold text-white disabled:opacity-50">{scheduled ? 'Replace schedule' : 'Schedule downgrade'}</button></div></section></div>}
       {confirmCancel && <div className="fixed inset-0 z-[80] flex items-start justify-center overflow-y-auto overscroll-contain bg-slate-950/40 px-4 py-4 sm:items-center"><section role="dialog" aria-modal="true" aria-labelledby="confirm-cancel-change" className={`my-auto max-h-[calc(100dvh_-_2rem)] w-full min-w-0 max-w-md overflow-y-auto overscroll-contain rounded-2xl bg-white p-6 shadow-2xl`}><h2 id="confirm-cancel-change" className="text-lg font-bold text-[#252943]">Cancel scheduled plan change?</h2><p className="mt-2 text-sm leading-6 text-slate-600">Your workspace will continue on {subscription?.plan.name} at renewal unless you schedule another change.</p><div className="mt-5 flex justify-end gap-2"><button onClick={() => setConfirmCancel(false)} className="rounded-lg border border-slate-200 px-4 py-2 text-sm font-semibold text-slate-600">Keep schedule</button><button onClick={() => void cancelDowngrade()} disabled={Boolean(busy)} className="rounded-lg bg-amber-700 px-4 py-2 text-sm font-semibold text-white disabled:opacity-50">Cancel scheduled change</button></div></section></div>}
     </div>

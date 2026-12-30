@@ -46,7 +46,7 @@ async function seed() {
       for (const interval of [BillingInterval.MONTHLY, BillingInterval.YEARLY]) {
         const multiplier = interval === BillingInterval.YEARLY ? 10 : 1;
         const price = await tx.planPrice.upsert({
-          where: { planId_billingInterval_currency_version: { planId: row.id, billingInterval: interval, currency: 'INR', version: 1 } },
+          where: { planId_billingInterval_currency_pricingKind_version: { planId: row.id, billingInterval: interval, currency: 'INR', pricingKind: 'BASE', version: 1 } },
           create: { planId: row.id, billingInterval: interval, amountMinor: plan.amountMinor * multiplier, currency: 'INR', version: 1, isActive: true },
           update: {},
         });

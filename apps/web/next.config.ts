@@ -99,7 +99,7 @@ const nextConfig = (phase: string): NextConfig => {
         { key: 'Permissions-Policy', value: 'camera=(self), geolocation=(self), microphone=()' },
         {
           key: 'Content-Security-Policy',
-          value: `default-src 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'none'; form-action 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self' data: https:; connect-src 'self' https: wss:${developmentConnectSources}`,
+          value: `default-src 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'none'; form-action 'self' https://test.payu.in https://secure.payu.in; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self' data: https:; connect-src 'self' https: wss:${developmentConnectSources}`,
         },
       ];
       if (phase !== PHASE_DEVELOPMENT_SERVER) {

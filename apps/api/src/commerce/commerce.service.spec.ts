@@ -3,6 +3,7 @@ import { CommerceOrderStatus, OutboxStatus, Prisma } from '@prisma/client';
 import { createHash, createHmac } from 'node:crypto';
 import { CommerceService } from './commerce.service';
 import { payuResponseHash } from './payu-hash';
+import { calculateProratedAmountMinor } from '@hrm/shared';
 
 describe('CommerceService payment webhook', () => {
   const secret = 'test-webhook-secret-value-at-least-thirty-two';
@@ -22,30 +23,96 @@ describe('CommerceService payment webhook', () => {
     await expect(service.createPaymentSession('order-1', accessToken)).rejects.toThrow('PLAN_2_SALES_PENDING_OWNER_CLEARANCE');
   });
 
-  it('serves approved tax-inclusive regional pricing and marks Plan 2 unavailable by default', () => {
+  it('does not advertise or enable checkout without persisted base and add-on price versions', async () => {
     delete process.env.PLAN_2_SALES_ENABLED;
-    const catalog = service.approvedPricing();
+    prisma.subscriptionPlan.findMany.mockResolvedValue([]);
+    const catalog = await service.approvedPricing();
     expect(catalog.minimumEmployees).toBe(10);
-    expect(catalog.taxInclusive).toBe(true);
+    expect(catalog.taxInclusive).toBe(false);
     const essential = catalog.plans.find((plan) => plan.key === 'essential')!;
-    expect(essential.pricing.find((price) => price.region === 'IN' && price.cycle === 'YEARLY')).toMatchObject({ currency: 'INR', monthlyMinor: 19_900, amountForMinimumEmployeesMinor: 2_388_000, tax: { taxableMinor: 2_023_729, taxMinor: 364_271 } });
-    expect(essential.pricing.find((price) => price.region === 'SA' && price.cycle === 'YEARLY')).toMatchObject({ currency: 'SAR', monthlyMinor: 3_800 });
-    expect(essential.pricing.find((price) => price.region === 'AE' && price.cycle === 'YEARLY')).toMatchObject({ currency: 'AED', monthlyMinor: 3_700 });
-    expect(essential.pricing.find((price) => price.region === 'ROW' && price.cycle === 'YEARLY')).toMatchObject({ currency: 'USD', monthlyMinor: 1_000 });
-    expect(catalog.plans.find((plan) => plan.key === 'complete-ai')).toMatchObject({ purchaseAvailable: false });
+    expect(essential).toMatchObject({ purchaseAvailable: false, pricing: [] });
+    expect(catalog.plans.find((plan) => plan.key === 'complete-ai')).toMatchObject({ purchaseAvailable: false, pricing: [] });
+  });
+
+  it('serves configured prices and applies saved minimum and tax settings to the public catalogue', async () => {
+    prisma.subscriptionPlan.findMany.mockResolvedValue([{
+      id: 'plan-1',
+      key: 'professional',
+      entitlements: { minimumBillableEmployees: 12, taxRateBasisPoints: 1800, taxMode: 'EXCLUSIVE' },
+      prices: [
+        { pricingKind: 'BASE', currency: 'INR', billingInterval: 'YEARLY', version: 3, amountMinor: 20_000 },
+        { pricingKind: 'ADD_ON', currency: 'INR', billingInterval: 'YEARLY', version: 2, amountMinor: 18_000 },
+      ],
+    }]);
+    const catalog = await service.approvedPricing();
+    const price = catalog.plans.find((plan) => plan.key === 'essential')?.pricing[0];
+    expect(price).toMatchObject({
+      currency: 'INR',
+      monthlyMinor: 20_000,
+      minimumEmployees: 12,
+      amountForMinimumEmployeesMinor: 3_398_400,
+      addOn: { monthlyMinor: 18_000 },
+      tax: { taxMode: 'EXCLUSIVE', taxRateBasisPoints: 1800 },
+    });
+    expect(catalog.taxInclusive).toBe(false);
   });
 
   it('creates an India approved checkout using server prices and a ten employee minimum', async () => {
     prisma.commerceOrder.findUnique.mockResolvedValue(null);
-    prisma.subscriptionPlan.findFirst.mockResolvedValue({ id: 'plan-1', key: 'professional', name: 'Professional', entitlements: {}, product: { id: 'product-1', slug: 'hrm' }, prices: [{ id: 'price-year', billingInterval: 'YEARLY' }] });
+    prisma.subscriptionPlan.findFirst.mockResolvedValue({
+      id: 'plan-1', key: 'professional', name: 'Professional',
+      entitlements: { minimumBillableEmployees: 10, taxRateBasisPoints: 1800, taxMode: 'INCLUSIVE' },
+      product: { id: 'product-1', slug: 'hrm' },
+      prices: [
+        { id: 'price-year', pricingKind: 'BASE', currency: 'INR', billingInterval: 'YEARLY', version: 1, amountMinor: 19_900 },
+        { id: 'addon-year', pricingKind: 'ADD_ON', currency: 'INR', billingInterval: 'YEARLY', version: 1, amountMinor: 17_900 },
+      ],
+    });
     prisma.user.findUnique.mockResolvedValue(null);
     prisma.commerceCustomer.upsert.mockResolvedValue({ id: 'customer-1' });
     const tx = { commerceOrder: { create: jest.fn(async ({ data }: any) => ({ ...data, status: 'PENDING_PAYMENT' })) }, commerceOrderItem: { create: jest.fn() } };
     prisma.$transaction.mockImplementation((fn: (value: unknown) => unknown) => fn(tx));
-    const result = await service.createApprovedOrder({ plan: 'essential', billingCountry: 'IN', billingCycle: 'YEARLY', employeeCount: 3, organizationName: 'Acme', organizationSlug: 'acme', ownerName: 'Owner', ownerEmail: 'owner@example.test' }, 'approved-order-01');
-    expect(result).toMatchObject({ amountMinor: 2_388_000, currency: 'INR', employeeCount: 3, billableEmployees: 10 });
-    expect(tx.commerceOrder.create.mock.calls[0][0].data).toMatchObject({ amountMinor: 2_388_000, currency: 'INR', planSnapshot: { approvedPricing: true, billingCountry: 'IN', employeeCount: 3, billableEmployees: 10, termMonths: 12, monthlyPerEmployeeMinor: 19_900, taxSnapshot: { taxableMinor: 2_023_729, taxMinor: 364_271 } } });
+    const result = await service.createApprovedOrder({ plan: 'essential', billingCountry: 'IN', billingCycle: 'YEARLY', employeeCount: 10, organizationName: 'Acme', organizationSlug: 'acme', ownerName: 'Owner', ownerEmail: 'owner@example.test' }, 'approved-order-01');
+    expect(result).toMatchObject({ amountMinor: 2_388_000, currency: 'INR', employeeCount: 10, billableEmployees: 10 });
+    expect(tx.commerceOrder.create.mock.calls[0][0].data).toMatchObject({ amountMinor: 2_388_000, currency: 'INR', planSnapshot: { approvedPricing: true, billingCountry: 'IN', employeeCount: 10, billableEmployees: 10, termMonths: 12, monthlyPerEmployeeMinor: 19_900, taxSnapshot: { taxableMinor: 2_023_729, taxMinor: 364_271 } } });
     expect(tx.commerceOrderItem.create.mock.calls[0][0].data).toMatchObject({ quantity: 10, totalAmountMinor: 2_388_000, currency: 'INR' });
+  });
+
+  it('rejects new subscription checkout below the minimum employee count', async () => {
+    prisma.subscriptionPlan.findFirst.mockResolvedValue({
+      id: 'plan-1', key: 'professional', name: 'Professional',
+      entitlements: { minimumBillableEmployees: 10 },
+      product: { id: 'product-1', slug: 'hrm' },
+      prices: [
+        { id: 'price-year', pricingKind: 'BASE', currency: 'INR', billingInterval: 'YEARLY', version: 1, amountMinor: 19_900 },
+        { id: 'addon-year', pricingKind: 'ADD_ON', currency: 'INR', billingInterval: 'YEARLY', version: 1, amountMinor: 17_900 },
+      ],
+    });
+    await expect(service.createApprovedOrder({
+      plan: 'essential', billingCountry: 'IN', billingCycle: 'YEARLY', employeeCount: 9,
+      organizationName: 'Acme', organizationSlug: 'acme', ownerName: 'Owner', ownerEmail: 'owner@example.test',
+    }, 'approved-order-under-minimum')).rejects.toThrow('MINIMUM_BILLABLE_EMPLOYEES_NOT_MET');
+  });
+
+  it('rejects checkout when its persisted base or add-on price is not configured', async () => {
+    prisma.subscriptionPlan.findFirst.mockResolvedValue({
+      id: 'plan-1',
+      key: 'professional',
+      name: 'Professional',
+      entitlements: {},
+      product: { id: 'product-1', slug: 'hrm' },
+      prices: [{ id: 'legacy-price', pricingKind: 'LEGACY_FLAT', currency: 'INR', billingInterval: 'YEARLY', version: 1, amountMinor: 2_388_000 }],
+    });
+    await expect(service.createApprovedOrder({
+      plan: 'essential',
+      billingCountry: 'IN',
+      billingCycle: 'YEARLY',
+      employeeCount: 10,
+      organizationName: 'Acme',
+      organizationSlug: 'acme',
+      ownerName: 'Owner',
+      ownerEmail: 'owner@example.test',
+    }, 'approved-order-price-missing')).rejects.toThrow('APPROVED_PLAN_PRICING_NOT_CONFIGURED');
   });
 
   it('rejects unsupported country checkout and keeps the Plan 2 gate closed server-side', async () => {
@@ -59,7 +126,7 @@ describe('CommerceService payment webhook', () => {
     process.env.PLAN_2_SALES_ENABLED = 'true';
     process.env.PAYMENT_WEBHOOK_SECRET = secret;
     process.env.ORDER_ACCESS_SECRET = secret;
-    prisma = { commercePayment: { findUnique: jest.fn() }, commerceOrder: { findUnique: jest.fn() }, commerceOutbox: { findUnique: jest.fn(), update: jest.fn() }, subscriptionPlan: { findFirst: jest.fn() }, user: { findUnique: jest.fn() }, commerceCustomer: { upsert: jest.fn() }, $transaction: jest.fn(), $queryRaw: jest.fn().mockResolvedValue([]) };
+    prisma = { commercePayment: { findUnique: jest.fn() }, commerceOrder: { findUnique: jest.fn() }, commerceOutbox: { findUnique: jest.fn(), update: jest.fn() }, subscriptionPlan: { findFirst: jest.fn(), findMany: jest.fn().mockResolvedValue([]) }, user: { findUnique: jest.fn() }, commerceCustomer: { upsert: jest.fn() }, $transaction: jest.fn(), $queryRaw: jest.fn().mockResolvedValue([]) };
     email = { enqueue: jest.fn().mockResolvedValue({ id: 'email-1', status: 'PENDING' }) };
     service = new CommerceService(prisma, {} as never, email);
   });
@@ -98,6 +165,7 @@ describe('CommerceService payment webhook', () => {
       amountMinor: 4_900, currency: 'INR',
       order: { id: 'order-1', organizationId: 'org-1', organizationName: 'Acme', amountMinor: 4_900, currency: 'INR', planSnapshot: { purpose: 'ADDITIONAL_USER_CAPACITY' } },
     };
+    const redemptions = [{ orderId: 'order-1', status: 'RESERVED', reservationExpiresAt: new Date(Date.now() + 60_000) }];
     const tx = {
       paymentWebhookEvent: {
         create: jest.fn().mockResolvedValue({ id: 'webhook-event-1' }),
@@ -108,6 +176,14 @@ describe('CommerceService payment webhook', () => {
         update: jest.fn().mockResolvedValue({}),
       },
       commerceOrder: { update: jest.fn().mockResolvedValue({}) },
+      subscriptionDiscountRedemption: {
+        updateMany: jest.fn(async ({ where, data }: any) => {
+          for (const redemption of redemptions) {
+            if (redemption.orderId === where.orderId && redemption.status === where.status) Object.assign(redemption, data);
+          }
+          return { count: redemptions.length };
+        }),
+      },
     };
     prisma.commercePayment.findUnique.mockResolvedValue(payment);
     prisma.$transaction.mockImplementation((callback: (value: unknown) => unknown) => callback(tx));
@@ -133,6 +209,12 @@ describe('CommerceService payment webhook', () => {
         where: { id: 'order-1' },
         data: { status: orderStatus },
       });
+      const redemptionStatus = verifiedStatus === 'FAILED' ? 'RELEASED' : 'CANCELLED';
+      expect(tx.subscriptionDiscountRedemption.updateMany).toHaveBeenCalledWith({
+        where: { orderId: 'order-1', status: 'RESERVED' },
+        data: { status: redemptionStatus, reservationExpiresAt: null },
+      });
+      expect(redemptions[0]).toMatchObject({ status: redemptionStatus, reservationExpiresAt: null });
     } finally {
       envKeys.forEach((key) => previous[key] === undefined ? delete process.env[key] : process.env[key] = previous[key]);
     }
@@ -184,7 +266,7 @@ describe('CommerceService payment webhook', () => {
       const keys = ['PAYMENT_PROVIDER_MODE', 'PAYU_ENV', 'PAYU_MERCHANT_KEY', 'PAYU_MERCHANT_SALT', 'PAYU_SUCCESS_URL', 'PAYU_FAILURE_URL'];
       const previous = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
       Object.assign(process.env, { PAYMENT_PROVIDER_MODE: 'payu', PAYU_ENV: 'test', PAYU_MERCHANT_KEY: 'merchant-test', PAYU_MERCHANT_SALT: 'merchant-salt', PAYU_SUCCESS_URL: 'https://app.example.test/return', PAYU_FAILURE_URL: 'https://app.example.test/failure' });
-      prisma.organization = { findFirst: jest.fn().mockResolvedValue({ id: 'org-1', status: 'ACTIVE' }) };
+      prisma.organization = { findFirst: jest.fn().mockResolvedValue({ id: 'org-1', status: 'ACTIVE', settings: { billing: { country: 'IN', currency: 'INR' } } }) };
       prisma.tenantSubscription = { findUnique: jest.fn().mockResolvedValue(null) };
       prisma.user.findUnique.mockResolvedValue({ firstName: 'Admin', lastName: 'User', email: 'admin@example.test' });
       prisma.subscriptionPlan.findFirst.mockResolvedValue({ id: 'plan-1', key: 'professional', name: 'Professional', tierRank: 1, entitlements: {}, product: { id: 'product-1', slug: 'hrm' } });
@@ -201,23 +283,23 @@ describe('CommerceService payment webhook', () => {
     });
   });
 
-  describe('monthly and yearly plan price versions', () => {
-    const validInput = { amountMinor: 149900, currency: 'INR', interval: 'MONTHLY' as const };
+  describe('yearly and six-monthly plan price versions', () => {
+    const validInput = { amountMinor: 149900, currency: 'INR', interval: 'YEARLY' as const };
     const transaction = () => ({
       subscriptionPlan: { findUnique: jest.fn().mockResolvedValue({ id: 'plan-1', key: 'professional', product: { slug: 'hrm' } }) },
-      planPrice: { findMany: jest.fn().mockResolvedValue([{ version: 3 }]), updateMany: jest.fn().mockResolvedValue({ count: 1 }), create: jest.fn().mockResolvedValue({ id: 'price-4', planId: 'plan-1', amountMinor: 149900, currency: 'INR', billingInterval: 'MONTHLY', version: 4 }), },
+      planPrice: { findMany: jest.fn().mockResolvedValue([{ version: 3 }]), updateMany: jest.fn().mockResolvedValue({ count: 1 }), create: jest.fn().mockResolvedValue({ id: 'price-4', planId: 'plan-1', amountMinor: 149900, currency: 'INR', billingInterval: 'YEARLY', version: 4 }), },
       auditLog: { create: jest.fn().mockResolvedValue({}) },
     });
 
-    it('creates the next immutable monthly INR version and deactivates the prior active version atomically', async () => {
+    it('creates the next immutable yearly INR version and deactivates the prior active version atomically', async () => {
       const tx = transaction();
       prisma.$transaction.mockImplementation((callback: (arg: typeof tx) => unknown) => callback(tx));
       await expect(service.createPrice('plan-1', validInput, 'platform-admin')).resolves.toMatchObject({ id: 'price-4', version: 4 });
-      expect(tx.planPrice.updateMany).toHaveBeenCalledWith({ where: { planId: 'plan-1', currency: 'INR', billingInterval: 'MONTHLY', isActive: true }, data: { isActive: false } });
-      expect(tx.planPrice.create).toHaveBeenCalledWith({ data: { planId: 'plan-1', amountMinor: 149900, currency: 'INR', billingInterval: 'MONTHLY', version: 4 } });
+      expect(tx.planPrice.updateMany).toHaveBeenCalledWith({ where: { planId: 'plan-1', currency: 'INR', billingInterval: 'YEARLY', pricingKind: 'BASE', isActive: true }, data: { isActive: false } });
+      expect(tx.planPrice.create).toHaveBeenCalledWith({ data: { planId: 'plan-1', amountMinor: 149900, currency: 'INR', billingInterval: 'YEARLY', pricingKind: 'BASE', version: 4 } });
     });
 
-    it('activates a plan only after confirming an active monthly INR price and valid entitlements', async () => {
+    it('activates a plan only after confirming an active base price and valid entitlements', async () => {
       const entitlements = { maxUsers: 100, perUserMonthlyFeeMinor: 0, modules: ['dashboard', 'employees'] };
       prisma.subscriptionPlan = {
         findUnique: jest.fn().mockResolvedValue({
@@ -233,14 +315,15 @@ describe('CommerceService payment webhook', () => {
       prisma.auditLog = { create: jest.fn().mockResolvedValue({}) };
 
       await expect(service.updatePlan('plan-1', { isActive: true }, 'platform-admin')).resolves.toMatchObject({ isActive: true });
-      expect(prisma.planPrice.count).toHaveBeenCalledWith({ where: { planId: 'plan-1', isActive: true, amountMinor: { gt: 0 }, currency: 'INR', billingInterval: 'MONTHLY' } });
+      expect(prisma.planPrice.count).toHaveBeenCalledWith({ where: { planId: 'plan-1', isActive: true, amountMinor: { gt: 0 }, currency: { in: ['INR', 'USD', 'AED', 'SAR'] }, billingInterval: { in: ['YEARLY', 'SIX_MONTHLY'] }, pricingKind: 'BASE' } });
       expect(prisma.subscriptionPlan.update).toHaveBeenCalledWith(expect.objectContaining({ where: { id: 'plan-1' }, data: expect.objectContaining({ isActive: true }) }));
     });
 
     it.each([
       [{ ...validInput, amountMinor: 0 }],
       [{ ...validInput, amountMinor: 1.5 }],
-      [{ ...validInput, currency: 'USD' }],
+      [{ ...validInput, currency: 'CAD' }],
+      [{ ...validInput, interval: 'SIX_MONTHLY' as const, currency: 'USD' }],
     ])('rejects an invalid plan price before starting a database transaction', async (input) => {
       await expect(service.createPrice('plan-1', input, 'platform-admin')).rejects.toBeInstanceOf(BadRequestException);
       expect(prisma.$transaction).not.toHaveBeenCalled();
@@ -251,7 +334,7 @@ describe('CommerceService payment webhook', () => {
       tx.planPrice.create.mockResolvedValue({ id: 'yearly-price', planId: 'plan-1', amountMinor: 2966600, currency: 'INR', billingInterval: 'YEARLY', version: 4 });
       prisma.$transaction.mockImplementation((callback: (arg: typeof tx) => unknown) => callback(tx));
       await expect(service.createPrice('plan-1', { amountMinor: 2966600, currency: 'INR', interval: 'YEARLY' }, 'platform-admin')).resolves.toMatchObject({ billingInterval: 'YEARLY', amountMinor: 2966600 });
-      expect(tx.planPrice.updateMany).toHaveBeenCalledWith({ where: { planId: 'plan-1', currency: 'INR', billingInterval: 'YEARLY', isActive: true }, data: { isActive: false } });
+      expect(tx.planPrice.updateMany).toHaveBeenCalledWith({ where: { planId: 'plan-1', currency: 'INR', billingInterval: 'YEARLY', pricingKind: 'BASE', isActive: true }, data: { isActive: false } });
     });
 
     it('returns a conflict if a concurrent request collides with the next unique price version', async () => {
@@ -377,6 +460,50 @@ describe('CommerceService payment webhook', () => {
     prisma.$transaction.mockRejectedValue(new Prisma.PrismaClientKnownRequestError('unique constraint', { code: 'P2002', clientVersion: '6.19.3' }));
     const request = signed(event);
     await expect(service.processWebhook('sandbox', request.body, request.timestamp, request.signature)).resolves.toEqual({ accepted: true, duplicate: true });
+  });
+
+  it('confirms a repeated successful webhook only once in persisted event and order state', async () => {
+    const payment = {
+      id: 'payment-1', provider: 'sandbox', providerPaymentId: event.paymentId,
+      orderId: event.orderId, amountMinor: 12500, currency: 'INR',
+      order: { id: event.orderId, amountMinor: 12500, currency: 'INR', status: 'PENDING_PAYMENT' },
+    };
+    prisma.commercePayment.findUnique.mockResolvedValue(payment);
+    const providerEvents = new Set<string>();
+    const outboxRows: unknown[] = [];
+    const invoiceRows: unknown[] = [];
+    const tx = {
+      paymentWebhookEvent: {
+        create: jest.fn(async ({ data }: any) => {
+          if (providerEvents.has(data.providerEventId)) {
+            throw new Prisma.PrismaClientKnownRequestError('duplicate provider event', { code: 'P2002', clientVersion: '6.19.3' });
+          }
+          providerEvents.add(data.providerEventId);
+          return { id: 'event-1' };
+        }),
+        update: jest.fn(),
+      },
+      commercePayment: {
+        update: jest.fn(async ({ data }: any) => Object.assign(payment, data)),
+      },
+      commerceOrder: {
+        update: jest.fn(async ({ data }: any) => Object.assign(payment.order, data)),
+      },
+      commerceOutbox: { createMany: jest.fn(async ({ data }: any) => { outboxRows.push(...data); }) },
+      commerceInvoice: { upsert: jest.fn(async ({ create }: any) => { invoiceRows.push(create); }) },
+    };
+    prisma.$transaction.mockImplementation((fn: (value: unknown) => unknown) => fn(tx));
+    const request = signed(event);
+
+    await expect(service.processWebhook('sandbox', request.body, request.timestamp, request.signature))
+      .resolves.toEqual({ accepted: true, duplicate: false });
+    await expect(service.processWebhook('sandbox', request.body, request.timestamp, request.signature))
+      .resolves.toEqual({ accepted: true, duplicate: true });
+
+    expect(providerEvents.size).toBe(1);
+    expect(payment).toMatchObject({ status: 'SUCCEEDED', order: { status: 'PAID' } });
+    expect(outboxRows).toHaveLength(1);
+    expect(invoiceRows).toHaveLength(1);
   });
 
   it('backs off and logs a missing outbox table once until recovery', async () => {
@@ -592,21 +719,19 @@ describe('CommerceService payment webhook', () => {
   });
 
   it.each([
-    ['professional', 'MONTHLY', 269900, 4900, 15, 15, 3, 318900],
-    ['enterprise', 'MONTHLY', 899900, 5900, 60, 60, 60, 1253900],
-    ['professional', 'YEARLY', 2966600, 4900, 15, 15, 3, 3554600],
-    ['enterprise', 'YEARLY', 9898900, 5900, 60, 60, 60, 14146900],
-  ])('uses active employee quantity with the minimum floor for %s %s checkout', async (planKey, interval, flat, perUser, limit, users, activeEmployees, expected) => {
+    ['professional', 'YEARLY', 19900, 4900, 15, 15, 10, 2388000],
+    ['enterprise', 'YEARLY', 39900, 5900, 60, 60, 60, 28728000],
+  ])('uses persisted per-employee price and minimum billable quantity for %s %s checkout', async (planKey, interval, flat, perUser, limit, users, activeEmployees, expected) => {
     const envKeys = ['PAYMENT_PROVIDER_MODE', 'PAYU_ENV', 'PAYU_MERCHANT_KEY', 'PAYU_MERCHANT_SALT', 'PAYU_SUCCESS_URL', 'PAYU_FAILURE_URL'];
     const previous = Object.fromEntries(envKeys.map((key) => [key, process.env[key]]));
     Object.assign(process.env, { PAYMENT_PROVIDER_MODE: 'payu', PAYU_ENV: 'test', PAYU_MERCHANT_KEY: 'merchant-test', PAYU_MERCHANT_SALT: 'merchant-salt', PAYU_SUCCESS_URL: 'https://app.example.test/return', PAYU_FAILURE_URL: 'https://app.example.test/failure' });
     try {
-      prisma.organization = { findFirst: jest.fn().mockResolvedValue({ id: 'org-1', name: 'Acme', slug: 'acme', status: 'ACTIVE' }) };
+      prisma.organization = { findFirst: jest.fn().mockResolvedValue({ id: 'org-1', name: 'Acme', slug: 'acme', status: 'ACTIVE', settings: { billing: { country: 'IN', currency: 'INR' } } }) };
       prisma.tenantSubscription = { findUnique: jest.fn().mockResolvedValue(null) };
       prisma.organizationMembership = { count: jest.fn().mockResolvedValue(users) };
       prisma.employeeProfile = { count: jest.fn().mockResolvedValue(activeEmployees) };
-      prisma.planPrice = { findFirst: jest.fn().mockResolvedValue({ id: 'price-1', planId: 'plan-1', amountMinor: flat, currency: 'INR', billingInterval: interval }) };
-      prisma.subscriptionPlan.findFirst.mockResolvedValue({ id: 'plan-1', key: planKey, name: planKey, tierRank: planKey === 'professional' ? 1 : 2, entitlements: { maxUsers: limit, maxEmployees: planKey === 'professional' ? 15 : 60, perUserMonthlyFeeMinor: perUser }, product: { id: 'product-1', slug: 'hrm' } });
+      prisma.planPrice = { findFirst: jest.fn().mockResolvedValue({ id: 'price-1', planId: 'plan-1', amountMinor: flat, currency: 'INR', billingInterval: interval, pricingKind: 'BASE' }) };
+      prisma.subscriptionPlan.findFirst.mockResolvedValue({ id: 'plan-1', key: planKey, name: planKey, tierRank: planKey === 'professional' ? 1 : 2, entitlements: { maxUsers: limit, maxEmployees: planKey === 'professional' ? 15 : 60, perUserMonthlyFeeMinor: perUser, salesEnabled: planKey === 'enterprise' }, product: { id: 'product-1', slug: 'hrm' } });
       prisma.user.findUnique.mockResolvedValue({ firstName: 'A', lastName: 'Admin', email: 'admin@example.test' });
       prisma.commerceCustomer = { upsert: jest.fn().mockResolvedValue({ id: 'customer-1' }) };
       prisma.commerceOrder.findUnique.mockResolvedValue(null);
@@ -619,7 +744,7 @@ describe('CommerceService payment webhook', () => {
       );
       expect(prisma.organizationMembership.count).toHaveBeenCalledWith({ where: { organizationId: 'org-1', user: { deletedAt: null, platformRoleId: null } } });
       expect(tx.commerceOrder.create.mock.calls[0][0].data.amountMinor).toBe(expected);
-      expect(tx.commerceOrder.create.mock.calls[0][0].data.planSnapshot).toMatchObject({ amountMinor: expected, billableUsers: users, activeEmployeeCount: activeEmployees, billableEmployees: Math.max(10, activeEmployees), pricingFormulaVersion: 3, perUserMonthlyFeeMinor: perUser, billingInterval: interval, catalogAmountMinor: flat, pricingBreakdown: { subtotalMinor: expected, discountMinor: 0, creditMinor: 0, totalMinor: expected } });
+      expect(tx.commerceOrder.create.mock.calls[0][0].data.planSnapshot).toMatchObject({ amountMinor: expected, billableUsers: users, activeEmployeeCount: activeEmployees, billableEmployees: Math.max(10, activeEmployees), pricingFormulaVersion: 3, perUserMonthlyFeeMinor: 0, billingInterval: interval, catalogAmountMinor: flat, pricingBreakdown: { subtotalMinor: expected, discountMinor: 0, creditMinor: 0, totalMinor: expected } });
       expect(result.action).toBe('SUBSCRIBE');
     } finally {
       envKeys.forEach((key) => previous[key] === undefined ? delete process.env[key] : process.env[key] = previous[key]);
@@ -637,6 +762,57 @@ describe('CommerceService payment webhook', () => {
     expect(prisma.organization).toBeUndefined();
   });
 
+  it('rejects an existing subscription checkout when the organization has fewer than ten employees', async () => {
+    const envKeys = ['PAYMENT_PROVIDER_MODE', 'PAYU_ENV', 'PAYU_MERCHANT_KEY', 'PAYU_MERCHANT_SALT', 'PAYU_SUCCESS_URL', 'PAYU_FAILURE_URL'];
+    const previous = Object.fromEntries(envKeys.map((key) => [key, process.env[key]]));
+    Object.assign(process.env, { PAYMENT_PROVIDER_MODE: 'payu', PAYU_ENV: 'test', PAYU_MERCHANT_KEY: 'merchant-test', PAYU_MERCHANT_SALT: 'merchant-salt', PAYU_SUCCESS_URL: 'https://app.example.test/return', PAYU_FAILURE_URL: 'https://app.example.test/failure' });
+    try {
+      prisma.organization = { findFirst: jest.fn().mockResolvedValue({ id: 'org-1', name: 'Acme', slug: 'acme', status: 'ACTIVE', settings: { billing: { country: 'IN', currency: 'INR' } } }) };
+      prisma.tenantSubscription = { findUnique: jest.fn().mockResolvedValue(null) };
+      prisma.organizationMembership = { count: jest.fn().mockResolvedValue(10) };
+      prisma.employeeProfile = { count: jest.fn().mockResolvedValue(9) };
+      prisma.planPrice = { findFirst: jest.fn().mockResolvedValue({ id: 'price-1', planId: 'plan-1', amountMinor: 19_900, currency: 'INR', billingInterval: 'YEARLY' }) };
+      prisma.subscriptionPlan.findFirst.mockResolvedValue({ id: 'plan-1', key: 'professional', name: 'Professional', tierRank: 1, entitlements: { maxUsers: 20, maxEmployees: 20 }, product: { id: 'product-1', slug: 'hrm' } });
+      prisma.user.findUnique.mockResolvedValue({ firstName: 'A', lastName: 'Admin', email: 'admin@example.test' });
+
+      await expect(service.createSubscriptionCheckoutSession(
+        { sub: 'admin-1', email: 'admin@example.test', orgId: 'org-1', role: 'org_admin', permissions: ['subscriptions.billing.manage'] },
+        { planKey: 'professional', priceId: 'price-1', interval: 'YEARLY', action: 'SUBSCRIBE' },
+        'checkout-under-minimum-01',
+      )).rejects.toThrow('MINIMUM_BILLABLE_EMPLOYEES_NOT_MET');
+    } finally {
+      envKeys.forEach((key) => previous[key] === undefined ? delete process.env[key] : process.env[key] = previous[key]);
+    }
+  });
+
+  it('rejects subscription discounts below their configured employee minimum', async () => {
+    const envKeys = ['PAYMENT_PROVIDER_MODE', 'PAYU_ENV', 'PAYU_MERCHANT_KEY', 'PAYU_MERCHANT_SALT', 'PAYU_SUCCESS_URL', 'PAYU_FAILURE_URL'];
+    const previous = Object.fromEntries(envKeys.map((key) => [key, process.env[key]]));
+    Object.assign(process.env, { PAYMENT_PROVIDER_MODE: 'payu', PAYU_ENV: 'test', PAYU_MERCHANT_KEY: 'merchant-test', PAYU_MERCHANT_SALT: 'merchant-salt', PAYU_SUCCESS_URL: 'https://app.example.test/return', PAYU_FAILURE_URL: 'https://app.example.test/failure' });
+    try {
+      prisma.organization = { findFirst: jest.fn().mockResolvedValue({ id: 'org-1', name: 'Acme', slug: 'acme', status: 'ACTIVE', settings: { billing: { country: 'IN', currency: 'INR' } } }) };
+      prisma.tenantSubscription = { findUnique: jest.fn().mockResolvedValue(null) };
+      prisma.organizationMembership = { count: jest.fn().mockResolvedValue(10) };
+      prisma.employeeProfile = { count: jest.fn().mockResolvedValue(10) };
+      prisma.planPrice = { findFirst: jest.fn().mockResolvedValue({ id: 'price-1', planId: 'plan-1', amountMinor: 19_900, currency: 'INR', billingInterval: 'YEARLY' }) };
+      prisma.subscriptionPlan.findFirst.mockResolvedValue({ id: 'plan-1', key: 'professional', name: 'Professional', tierRank: 1, entitlements: { maxUsers: 20, maxEmployees: 20 }, product: { id: 'product-1', slug: 'hrm' } });
+      prisma.user.findUnique.mockResolvedValue({ firstName: 'A', lastName: 'Admin', email: 'admin@example.test' });
+      (prisma as any).subscriptionDiscount = { findUnique: jest.fn().mockResolvedValue({
+        id: 'discount-1', isActive: true, startsAt: new Date(Date.now() - 60_000), expiresAt: new Date(Date.now() + 60_000),
+        eligiblePlanKeys: ['professional'], eligibleCurrencies: ['INR'], eligibleBillingCycles: ['YEARLY'],
+        minimumEmployees: 11, isFoundingOffer: false, discountType: 'PERCENTAGE', value: 1000,
+      }) };
+
+      await expect(service.createSubscriptionCheckoutSession(
+        { sub: 'admin-1', email: 'admin@example.test', orgId: 'org-1', role: 'org_admin', permissions: ['subscriptions.billing.manage'] },
+        { planKey: 'professional', priceId: 'price-1', interval: 'YEARLY', action: 'SUBSCRIBE', discountCode: 'MIN11' },
+        'discount-minimum-01',
+      )).rejects.toThrow('DISCOUNT_INVALID_OR_INELIGIBLE');
+    } finally {
+      envKeys.forEach((key) => previous[key] === undefined ? delete process.env[key] : process.env[key] = previous[key]);
+    }
+  });
+
   it('does not create sandbox sessions for organization subscription orders', async () => {
     process.env.PAYMENT_PROVIDER_MODE = 'sandbox';
     const accessToken = 'order-token-that-is-long-enough';
@@ -644,10 +820,7 @@ describe('CommerceService payment webhook', () => {
     await expect(service.createPaymentSession('order-sub-1', accessToken)).rejects.toThrow('PAYU_REQUIRED_FOR_SUBSCRIPTION_PAYMENT');
   });
 
-  it.each([
-    ['MONTHLY', 9_800, 4_900],
-    ['YEARLY', 117_600, 58_800],
-  ] as const)('creates a PayU add-on order using current-plan %s pricing for multiple users', async (interval, expectedTotal, expectedUnit) => {
+  it.each(['MONTHLY', 'YEARLY', 'SIX_MONTHLY'] as const)('creates a PayU add-on order using catalog and remaining-term %s pricing', async (interval) => {
     const envKeys = ['PAYMENT_PROVIDER_MODE', 'PAYU_ENV', 'PAYU_MERCHANT_KEY', 'PAYU_MERCHANT_SALT', 'PAYU_SUCCESS_URL', 'PAYU_FAILURE_URL', 'ORDER_ACCESS_SECRET'];
     const previous = Object.fromEntries(envKeys.map((key) => [key, process.env[key]]));
     Object.assign(process.env, {
@@ -660,14 +833,17 @@ describe('CommerceService payment webhook', () => {
       ORDER_ACCESS_SECRET: secret,
     });
     try {
+      const periodMonths = interval === 'YEARLY' ? 12 : interval === 'SIX_MONTHLY' ? 6 : 1;
+      const startsAt = new Date(Date.now() - 10_000);
+      const endsAt = new Date(Date.now() + periodMonths * 30 * 86_400_000);
       const current = {
         id: 'sub-1',
         organizationId: 'org-1',
         planId: 'plan-1',
         priceId: 'price-1',
         status: 'ACTIVE',
-        startsAt: new Date(Date.now() - 10_000),
-        endsAt: new Date(Date.now() + 86_400_000),
+        startsAt,
+        endsAt,
         updatedAt: new Date(),
         entitlements: { maxUsers: 15, perUserMonthlyFeeMinor: 4_900 },
         plan: {
@@ -679,10 +855,13 @@ describe('CommerceService payment webhook', () => {
       prisma.organization = { findFirst: jest.fn().mockResolvedValue({ id: 'org-1', name: 'Acme', slug: 'acme', status: 'ACTIVE' }) };
       prisma.user.findUnique.mockResolvedValue({ firstName: 'HR', lastName: 'Admin', email: 'hr@example.test' });
       prisma.tenantSubscription = { findUnique: jest.fn().mockResolvedValue(current) };
+      prisma.planPrice = { findFirst: jest.fn().mockResolvedValue({ id: 'addon-price-1', amountMinor: 4_900 }) };
       prisma.commerceOrder.findUnique.mockResolvedValue(null);
       prisma.commerceCustomer = { upsert: jest.fn().mockResolvedValue({ id: 'customer-1' }) };
       const tx = {
-        commerceOrder: { create: jest.fn(async ({ data }: any) => ({ ...data, status: CommerceOrderStatus.PENDING_PAYMENT })) },
+        $queryRaw: jest.fn().mockResolvedValue([{ id: 'sub-1' }]),
+        commerceOrder: { findMany: jest.fn().mockResolvedValue([]), create: jest.fn(async ({ data }: any) => ({ ...data, status: CommerceOrderStatus.PENDING_PAYMENT })) },
+        tenantSubscription: { findUnique: jest.fn().mockResolvedValue({ id: 'sub-1', updatedAt: current.updatedAt, status: 'ACTIVE', planId: 'plan-1', priceId: 'price-1', entitlements: current.entitlements }) },
         commerceOrderItem: { create: jest.fn() },
       };
       prisma.$transaction.mockImplementation((fn: (value: unknown) => unknown) => fn(tx));
@@ -693,10 +872,12 @@ describe('CommerceService payment webhook', () => {
         2,
         'addon-seat-request-01',
       );
+      const expectedTotal = calculateProratedAmountMinor(4_900, 2, periodMonths, startsAt, endsAt, new Date()).amountMinor;
+      const expectedUnit = calculateProratedAmountMinor(4_900, 1, periodMonths, startsAt, endsAt, new Date()).amountMinor;
       expect(result.quantity).toBe(2);
       expect(tx.commerceOrder.create.mock.calls[0][0].data.amountMinor).toBe(expectedTotal);
       expect(tx.commerceOrder.create.mock.calls[0][0].data.planSnapshot).toMatchObject({
-        purpose: 'ADDITIONAL_USER_CAPACITY', quantity: 2, perUserMonthlyFeeMinor: 4_900,
+        purpose: 'ADDITIONAL_USER_CAPACITY', quantity: 2, perUserMonthlyFeeMinor: 4_900, addOnPriceId: 'addon-price-1', originalSeatCount: 15, newSeatCount: 17,
         unitAmountMinor: expectedUnit, amountMinor: expectedTotal, billingInterval: interval,
       });
       expect(tx.commerceOrderItem.create).toHaveBeenCalledWith(expect.objectContaining({
@@ -730,15 +911,22 @@ describe('CommerceService payment webhook', () => {
       tenantSubscriptionEvent: { create: jest.fn().mockResolvedValue({}) },
       auditLog: { create: jest.fn().mockResolvedValue({}) },
     };
+    const startsAt = new Date(Date.now() - 10_000);
+    const endsAt = new Date(Date.now() + 86_400_000);
+    const calculatedAt = new Date();
+    const prorationPeriod = { startsAt: startsAt.toISOString(), endsAt: endsAt.toISOString(), remainingMilliseconds: endsAt.getTime() - calculatedAt.getTime(), periodMilliseconds: endsAt.getTime() - startsAt.getTime(), rounding: 'nearest minor unit, half up' };
+    const amountMinor = calculateProratedAmountMinor(4_900, 2, 1, startsAt, endsAt, calculatedAt).amountMinor;
+    const unitAmountMinor = calculateProratedAmountMinor(4_900, 1, 1, startsAt, endsAt, calculatedAt).amountMinor;
     const snapshot = {
       purpose: 'ADDITIONAL_USER_CAPACITY', organizationId: 'org-1', subscriptionId: 'sub-1',
-      planId: 'plan-1', priceId: 'price-1', quantity: 2, perUserMonthlyFeeMinor: 4_900,
-      unitAmountMinor: 4_900, amountMinor: 9_800, currency: 'INR', billingInterval: 'MONTHLY',
+      planId: 'plan-1', priceId: 'price-1', addOnPriceId: 'addon-price-1', quantity: 2, perUserMonthlyFeeMinor: 4_900,
+      originalSeatCount: 15, newSeatCount: 17, prorationPeriod, calculatedAt: calculatedAt.toISOString(),
+      unitAmountMinor, amountMinor, currency: 'INR', billingInterval: 'MONTHLY',
       initiatedByUserId: 'admin-1',
     };
     const order: any = {
       id: 'order-1', organizationId: 'org-1', planId: 'plan-1', priceId: 'price-1',
-      amountMinor: 9_800, currency: 'INR', planSnapshot: snapshot,
+      amountMinor, currency: 'INR', planSnapshot: snapshot,
     };
 
     await expect((service as any).applyVerifiedAdditionalUserOrder(tx, order)).resolves.toEqual({ maxUsers: 17 });
@@ -764,13 +952,20 @@ describe('CommerceService payment webhook', () => {
       tenantSubscriptionEvent: { create: jest.fn() },
       auditLog: { create: jest.fn() },
     };
+    const startsAt = new Date(Date.now() - 10_000);
+    const endsAt = new Date(Date.now() + 86_400_000);
+    const calculatedAt = new Date();
+    const amountMinor = calculateProratedAmountMinor(4_900, 1, 1, startsAt, endsAt, calculatedAt).amountMinor;
+    const unitAmountMinor = amountMinor;
     const order: any = {
       id: 'order-1', organizationId: 'org-1', planId: 'plan-1', priceId: 'price-1',
-      amountMinor: 4_900, currency: 'INR',
+      amountMinor, currency: 'INR',
       planSnapshot: {
         purpose: 'ADDITIONAL_USER_CAPACITY', organizationId: 'org-1', subscriptionId: 'sub-1',
-        planId: 'plan-1', priceId: 'price-1', quantity: 1, perUserMonthlyFeeMinor: 4_900,
-        unitAmountMinor: 4_900, amountMinor: 4_900, currency: 'INR', billingInterval: 'MONTHLY',
+        planId: 'plan-1', priceId: 'price-1', addOnPriceId: 'addon-price-1', quantity: 1, perUserMonthlyFeeMinor: 4_900,
+        originalSeatCount: 15, newSeatCount: 16,
+        prorationPeriod: { startsAt: startsAt.toISOString(), endsAt: endsAt.toISOString(), remainingMilliseconds: endsAt.getTime() - calculatedAt.getTime(), periodMilliseconds: endsAt.getTime() - startsAt.getTime(), rounding: 'nearest minor unit, half up' },
+        calculatedAt: calculatedAt.toISOString(), unitAmountMinor, amountMinor, currency: 'INR', billingInterval: 'MONTHLY',
         initiatedByUserId: 'admin-1',
       },
     };
@@ -792,10 +987,49 @@ describe('CommerceService payment webhook', () => {
       organizationMembership: { count: jest.fn().mockImplementation((args: any) => Promise.resolve(args.where.role ? 0 : users)) },
       auditLog: { create: jest.fn() },
     };
-    const snapshot = { purpose: 'ORGANIZATION_SUBSCRIPTION', action: 'RENEW', organizationId: 'org-1', subscriptionId: 'sub-1', currentPlanId: 'enterprise-id', currentPriceId: 'enterprise-price', planId: 'professional-id', planKey: 'professional', planName: 'Professional', priceId: 'professional-price', amountMinor: 13000, catalogAmountMinor: 12000, billableUsers: 10, perUserMonthlyFeeMinor: 100, currency: 'INR', billingInterval: 'MONTHLY', entitlements: { maxUsers: 20 }, scheduledChangeEventId: 'scheduled-event', initiatedByUserId: 'admin-1' };
-    const order: any = { id: 'order-1', organizationId: 'org-1', planId: 'professional-id', priceId: 'professional-price', amountMinor: 13000, currency: 'INR', planSnapshot: snapshot };
+    const snapshot = { purpose: 'ORGANIZATION_SUBSCRIPTION', action: 'RENEW', organizationId: 'org-1', subscriptionId: 'sub-1', currentPlanId: 'enterprise-id', currentPriceId: 'enterprise-price', planId: 'professional-id', planKey: 'professional', planName: 'Professional', priceId: 'professional-price', amountMinor: 120_000, catalogAmountMinor: 12_000, billableUsers: 10, billableEmployees: 10, pricingFormulaVersion: 3, perUserMonthlyFeeMinor: 0, currency: 'INR', billingInterval: 'MONTHLY', entitlements: { maxUsers: 20, minimumBillableEmployees: 10 }, scheduledChangeEventId: 'scheduled-event', initiatedByUserId: 'admin-1' };
+    const order: any = { id: 'order-1', organizationId: 'org-1', planId: 'professional-id', priceId: 'professional-price', amountMinor: 120_000, currency: 'INR', planSnapshot: snapshot };
     return { tx, order, endsAt };
   }
+
+  it('does not finalize Enterprise checkout after persisted catalog approval is revoked', async () => {
+    const priorGate = process.env.PLAN_2_SALES_ENABLED;
+    process.env.PLAN_2_SALES_ENABLED = 'true';
+    const tx: any = {
+      planPrice: { findUnique: jest.fn().mockResolvedValue({ id: 'enterprise-price', planId: 'enterprise-id', amountMinor: 100, currency: 'INR', billingInterval: 'YEARLY' }) },
+      subscriptionPlan: { findUnique: jest.fn().mockResolvedValue({ id: 'enterprise-id', key: 'enterprise', tierRank: 2, entitlements: { salesEnabled: false, minimumBillableEmployees: 10 } }) },
+    };
+    const order: any = {
+      id: 'enterprise-order',
+      organizationId: 'org-1',
+      planId: 'enterprise-id',
+      priceId: 'enterprise-price',
+      amountMinor: 100,
+      currency: 'INR',
+      planSnapshot: {
+        purpose: 'ORGANIZATION_SUBSCRIPTION',
+        action: 'SUBSCRIBE',
+        organizationId: 'org-1',
+        subscriptionId: null,
+        planId: 'enterprise-id',
+        priceId: 'enterprise-price',
+        amountMinor: 100,
+        catalogAmountMinor: 100,
+        billableEmployees: 10,
+        billableUsers: 10,
+        perUserMonthlyFeeMinor: 0,
+        currency: 'INR',
+        billingInterval: 'YEARLY',
+        entitlements: { salesEnabled: false, minimumBillableEmployees: 10 },
+      },
+    };
+    try {
+      await expect((service as any).applyVerifiedSubscriptionOrder(tx, order)).rejects.toThrow('PLAN_2_SALES_PENDING_OWNER_CLEARANCE');
+    } finally {
+      if (priorGate === undefined) delete process.env.PLAN_2_SALES_ENABLED;
+      else process.env.PLAN_2_SALES_ENABLED = priorGate;
+    }
+  });
 
   it('applies the scheduled downgrade only after verified manual renewal', async () => {
     const { tx, order } = renewalFixture(10);
@@ -809,5 +1043,202 @@ describe('CommerceService payment webhook', () => {
     const { tx, order } = renewalFixture(21);
     await expect((service as any).applyVerifiedSubscriptionOrder(tx, order)).rejects.toThrow('registered users exceed the Professional limit of 20');
     expect(tx.tenantSubscription.update).not.toHaveBeenCalled();
+  });
+
+  it('expires stale discount reservations through the administrative lifecycle view', async () => {
+    const updateMany = jest.fn().mockResolvedValue({ count: 2 });
+    (prisma as any).subscriptionDiscountRedemption = { updateMany, findMany: jest.fn().mockResolvedValue([]) };
+    (prisma as any).subscriptionDiscount = { findMany: jest.fn().mockResolvedValue([]) };
+    await service.adminDiscounts();
+    expect(updateMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: { status: 'RESERVED', reservationExpiresAt: { lte: expect.any(Date) } },
+      data: { status: 'EXPIRED', reservationExpiresAt: null },
+    }));
+  });
+
+  it('saves discounts with stacking disabled by default', async () => {
+    const created = { id: 'discount-1', code: 'SAFE10' };
+    (prisma as any).subscriptionDiscount = { create: jest.fn().mockResolvedValue(created), update: jest.fn() };
+    prisma.auditLog = { create: jest.fn().mockResolvedValue({}) };
+    const now = new Date();
+    await service.saveDiscount({
+      name: 'Safe founding offer',
+      code: 'safe10',
+      discountType: 'PERCENTAGE',
+      value: 1000,
+      eligiblePlanKeys: ['professional'],
+      eligibleCurrencies: ['INR'],
+      eligibleBillingCycles: ['YEARLY'],
+      minimumEmployees: 10,
+      allowStacking: false,
+      startsAt: now.toISOString(),
+      expiresAt: new Date(now.getTime() + 86_400_000).toISOString(),
+      maxUsesPerCustomer: 1,
+      isActive: true,
+      isFoundingOffer: true,
+      foundingOfferApproved: false,
+    }, 'admin-1');
+    expect((prisma as any).subscriptionDiscount.create).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ code: 'SAFE10', allowStacking: false, isActive: false, foundingOfferApproved: false }),
+    }));
+    await expect(service.saveDiscount({
+      name: 'Stacking offer',
+      code: 'STACK10',
+      discountType: 'PERCENTAGE',
+      value: 1000,
+      eligiblePlanKeys: ['professional'],
+      startsAt: now.toISOString(),
+      expiresAt: new Date(now.getTime() + 86_400_000).toISOString(),
+      maxUsesPerCustomer: 1,
+      allowStacking: true,
+      isActive: true,
+      isFoundingOffer: false,
+    }, 'admin-1')).rejects.toThrow('DISCOUNT_STACKING_NOT_SUPPORTED');
+  });
+
+  function createPersistedRedemptionHarness(
+    options: { maxUses: number | null; maxUsesPerCustomer: number },
+    orderOrganizations = new Map<string, string>(),
+  ) {
+    const now = Date.now();
+    const redemptions: Array<{ discountId: string; orderId: string; customerId: string; organizationId: string; status: string; reservationExpiresAt: Date | null }> = [];
+    const discount = {
+      id: 'discount-1',
+      isActive: true,
+      startsAt: new Date(now - 86_400_000),
+      expiresAt: new Date(now + 86_400_000),
+      maxUses: options.maxUses,
+      maxUsesPerCustomer: options.maxUsesPerCustomer,
+    };
+    const tx: any = {
+      subscriptionDiscount: { findUnique: jest.fn(async () => discount) },
+      subscriptionDiscountRedemption: {
+        updateMany: jest.fn(async ({ where, data }: any) => {
+          let count = 0;
+          for (const row of redemptions) {
+            if (row.status === where.status && row.reservationExpiresAt && row.reservationExpiresAt <= now) {
+              Object.assign(row, data.status === 'EXPIRED' ? { status: 'EXPIRED', reservationExpiresAt: null } : data);
+              count++;
+            }
+          }
+          return { count };
+        }),
+        count: jest.fn(async ({ where }: any) => {
+          const live = (row: (typeof redemptions)[number]) => row.status === 'CONFIRMED' || (row.status === 'RESERVED' && row.reservationExpiresAt && row.reservationExpiresAt > new Date());
+          let matches = redemptions.filter((row) => row.discountId === where.discountId && live(row));
+          if (where.customerId) matches = matches.filter((row) => row.customerId === where.customerId);
+          if (where.order?.organizationId) matches = matches.filter((row) => row.organizationId === where.order.organizationId);
+          return matches.length;
+        }),
+        create: jest.fn(async ({ data }: any) => {
+          redemptions.push({ ...data, organizationId: data.organizationId ?? orderOrganizations.get(data.orderId) ?? `org-${data.orderId}`, status: data.status, reservationExpiresAt: data.reservationExpiresAt });
+          return data;
+        }),
+      },
+    };
+    return { tx, redemptions, discount };
+  }
+
+  it('persists only the final global discount reservation and rejects the competitor', async () => {
+    const { tx, redemptions } = createPersistedRedemptionHarness({ maxUses: 1, maxUsesPerCustomer: 2 });
+    await (service as any).reserveDiscountForTransaction(tx, {
+      discountId: 'discount-1', orderId: 'order-1', customerId: 'customer-1', organizationId: 'org-1',
+      discountMinor: 1000, originalTotalMinor: 5000, finalTotalMinor: 4000,
+    });
+    redemptions[0].organizationId = 'org-1';
+    await expect((service as any).reserveDiscountForTransaction(tx, {
+      discountId: 'discount-1', orderId: 'order-2', customerId: 'customer-2', organizationId: 'org-2',
+      discountMinor: 1000, originalTotalMinor: 5000, finalTotalMinor: 4000,
+    })).rejects.toThrow('DISCOUNT_USAGE_LIMIT_REACHED');
+    expect(redemptions).toHaveLength(1);
+    expect(redemptions[0]).toMatchObject({ orderId: 'order-1', status: 'RESERVED' });
+  });
+
+  it('persists only the final per-organization discount reservation', async () => {
+    const { tx, redemptions } = createPersistedRedemptionHarness({ maxUses: null, maxUsesPerCustomer: 1 });
+    await (service as any).reserveDiscountForTransaction(tx, {
+      discountId: 'discount-1', orderId: 'order-1', customerId: 'customer-1', organizationId: 'org-1',
+      discountMinor: 1000, originalTotalMinor: 5000, finalTotalMinor: 4000,
+    });
+    redemptions[0].organizationId = 'org-1';
+    await expect((service as any).reserveDiscountForTransaction(tx, {
+      discountId: 'discount-1', orderId: 'order-2', customerId: 'customer-2', organizationId: 'org-1',
+      discountMinor: 1000, originalTotalMinor: 5000, finalTotalMinor: 4000,
+    })).rejects.toThrow('DISCOUNT_USAGE_LIMIT_REACHED');
+    expect(redemptions).toHaveLength(1);
+  });
+
+  it.each([
+    { limit: 'global' as const, maxUses: 1, maxUsesPerCustomer: 2, firstOrganization: 'org-1', secondOrganization: 'org-2' },
+    { limit: 'per-organization' as const, maxUses: null, maxUsesPerCustomer: 1, firstOrganization: 'org-1', secondOrganization: 'org-1' },
+  ])('serializes simultaneous checkout reservations competing for the final $limit use', async (options) => {
+    const orderOrganizations = new Map([['order-1', options.firstOrganization], ['order-2', options.secondOrganization]]);
+    const { tx, redemptions } = createPersistedRedemptionHarness(options, orderOrganizations);
+    let lockTail = Promise.resolve();
+    const attempt = async (orderId: string, organizationId: string) => {
+      let releaseLock: (() => void) | undefined;
+      const transaction = {
+        ...tx,
+        $queryRaw: async () => {
+          const previous = lockTail;
+          let unlock!: () => void;
+          lockTail = new Promise<void>((resolve) => { unlock = resolve; });
+          await previous;
+          releaseLock = unlock;
+        },
+      };
+      try {
+        await (service as any).reserveDiscountForTransaction(transaction, {
+          discountId: 'discount-1', orderId, customerId: `customer-${orderId}`,
+          organizationId, discountMinor: 1000, originalTotalMinor: 5000, finalTotalMinor: 4000,
+        });
+        return 'reserved';
+      } finally {
+        releaseLock?.();
+      }
+    };
+
+    const results = await Promise.allSettled([
+      attempt('order-1', options.firstOrganization),
+      attempt('order-2', options.secondOrganization),
+    ]);
+
+    expect(results.filter((result) => result.status === 'fulfilled')).toHaveLength(1);
+    expect(results).toEqual(expect.arrayContaining([
+      expect.objectContaining({ status: 'rejected', reason: expect.objectContaining({ message: 'DISCOUNT_USAGE_LIMIT_REACHED' }) }),
+    ]));
+    expect(redemptions).toHaveLength(1);
+    expect(redemptions[0]).toMatchObject({ status: 'RESERVED' });
+    await expect(tx.subscriptionDiscountRedemption.count({
+      where: { discountId: 'discount-1' },
+    })).resolves.toBe(1);
+  });
+
+  it('does not count expired reservations and confirmed redemptions continue counting', async () => {
+    const { tx, redemptions } = createPersistedRedemptionHarness({ maxUses: 2, maxUsesPerCustomer: 2 });
+    redemptions.push({
+      discountId: 'discount-1', orderId: 'expired', customerId: 'customer-expired', organizationId: 'org-expired',
+      status: 'RESERVED', reservationExpiresAt: new Date(Date.now() - 1000),
+    });
+    redemptions.push({
+      discountId: 'discount-1', orderId: 'confirmed', customerId: 'customer-confirmed', organizationId: 'org-confirmed',
+      status: 'CONFIRMED', reservationExpiresAt: null,
+    });
+    await (service as any).reserveDiscountForTransaction(tx, {
+      discountId: 'discount-1', orderId: 'order-1', customerId: 'customer-1', organizationId: 'org-1',
+      discountMinor: 1000, originalTotalMinor: 5000, finalTotalMinor: 4000,
+    });
+    expect(redemptions.filter((row) => row.status === 'CONFIRMED')).toHaveLength(1);
+    expect(redemptions.filter((row) => row.status === 'RESERVED')).toHaveLength(1);
+  });
+
+  it('rolls back reservation state when redemption creation fails', async () => {
+    const { tx, redemptions } = createPersistedRedemptionHarness({ maxUses: 2, maxUsesPerCustomer: 2 });
+    tx.subscriptionDiscountRedemption.create.mockRejectedValueOnce(new Error('reservation insert failed'));
+    await expect((service as any).reserveDiscountForTransaction(tx, {
+      discountId: 'discount-1', orderId: 'order-rollback', customerId: 'customer-1', organizationId: 'org-1',
+      discountMinor: 1000, originalTotalMinor: 5000, finalTotalMinor: 4000,
+    })).rejects.toThrow('reservation insert failed');
+    expect(redemptions).toHaveLength(0);
   });
 });

@@ -1,0 +1,2 @@
+ALTER TYPE "DiscountRedemptionStatus" ADD VALUE IF NOT EXISTS 'EXPIRED';
+ALTER TYPE "DiscountRedemptionStatus" ADD VALUE IF NOT EXISTS 'CANCELLED';

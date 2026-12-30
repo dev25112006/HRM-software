@@ -60,11 +60,11 @@ export class ProvisioningService {
     return { ...invitation, token };
   }
 
-  private async initializeTenant(tx: Prisma.TransactionClient, organizationId: string, plan: { id: string; entitlements: Prisma.JsonValue | null }, subscription: { status: 'ACTIVE' | 'TRIAL' | 'SUSPENDED'; startsAt?: Date; endsAt?: Date | null; trialEndsAt?: Date | null; priceId?: string }) {
+  private async initializeTenant(tx: Prisma.TransactionClient, organizationId: string, plan: { id: string; entitlements: Prisma.JsonValue | null }, subscription: { status: 'ACTIVE' | 'TRIAL' | 'SUSPENDED'; startsAt?: Date; endsAt?: Date | null; trialEndsAt?: Date | null; priceId?: string; billingCountry?: string; billingCurrency?: string }) {
     const role = await tx.role.create({ data: { name: 'Organization Owner', key: 'org_admin', scope: 'ORGANIZATION', organizationId, isSystem: true } });
     const permissions = await tx.permission.findMany({ where: { key: { not: { startsWith: 'platform.' } } } });
     await tx.rolePermission.createMany({ data: permissions.map((permission) => ({ roleId: role.id, permissionId: permission.id })), skipDuplicates: true });
-    const tenantSubscription = await tx.tenantSubscription.create({ data: { organizationId, planId: plan.id, priceId: subscription.priceId, status: subscription.status, startsAt: subscription.startsAt, endsAt: subscription.endsAt ?? null, trialEndsAt: subscription.trialEndsAt ?? null, entitlements: plan.entitlements ?? Prisma.JsonNull } });
+    const tenantSubscription = await tx.tenantSubscription.create({ data: { organizationId, planId: plan.id, priceId: subscription.priceId, status: subscription.status, startsAt: subscription.startsAt, endsAt: subscription.endsAt ?? null, trialEndsAt: subscription.trialEndsAt ?? null, entitlements: plan.entitlements ?? Prisma.JsonNull, billingCountry: subscription.billingCountry ?? null, billingCurrency: subscription.billingCurrency ?? null } as any });
     return { role, tenantSubscription };
   }
 
@@ -143,7 +143,7 @@ export class ProvisioningService {
         const startsAt = new Date();
         const endsAt = commercial ? new Date(startsAt) : undefined;
         if (endsAt && commercial) endsAt.setUTCMonth(endsAt.getUTCMonth() + commercial.termMonths);
-        await this.initializeTenant(tx, organization.id, plan, { status: 'ACTIVE', startsAt, endsAt, priceId: dto.priceId });
+        await this.initializeTenant(tx, organization.id, plan, { status: 'ACTIVE', startsAt, endsAt, priceId: dto.priceId, billingCountry: commercial?.billingCountry, billingCurrency: commercial?.currency });
         await tx.auditLog.create({ data: { organizationId: organization.id, action: 'tenant.payment_verified.pending_account_provisioning', entityType: 'Organization', entityId: organization.id, newValues: { orderId: dto.orderId, planKey: plan.key } as Prisma.InputJsonValue } });
         await tx.provisioningRequest.update({ where: { id: request.id }, data: { status: ProvisioningStatus.AWAITING_ACCOUNT_PROVISIONING, organizationId: organization.id } });
         return { requestId: request.id, status: ProvisioningStatus.AWAITING_ACCOUNT_PROVISIONING, organization: { id: organization.id, name: organization.name, slug: organization.slug } };

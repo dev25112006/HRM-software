@@ -5,9 +5,10 @@ import { RolesGuard } from '../auth/roles.guard';
 import { PermissionsGuard } from '../auth/guards/permissions.guard';
 import { ForbiddenException } from '@nestjs/common';
 import { SubscriptionsController } from './subscriptions.controller';
+import { PLATFORM_PERMISSIONS_KEY } from './platform.decorator';
 
 describe('SubscriptionsController authorization policy', () => {
-  it.each(['checkout', 'addOnUsersCheckout', 'scheduleDowngrade', 'cancelDowngrade'] as const)(
+  it.each(['checkout', 'addOnUsersCheckout', 'scheduleDowngrade', 'cancelDowngrade', 'scheduleEmployeeCapacity', 'cancelEmployeeCapacity'] as const)(
     '%s is restricted to tenant billing roles with billing permission',
     (method) => {
       const handler = SubscriptionsController.prototype[method];
@@ -73,5 +74,12 @@ describe('SubscriptionsController authorization policy', () => {
       3,
       'request-key-123',
     );
+  });
+
+  it('keeps platform employee-capacity schedule and cancel operations tenant-scoped', async () => {
+    const schedule = Reflect.getMetadata(PLATFORM_PERMISSIONS_KEY, SubscriptionsController.prototype.schedulePlatformEmployeeCapacity);
+    const cancel = Reflect.getMetadata(PLATFORM_PERMISSIONS_KEY, SubscriptionsController.prototype.cancelPlatformEmployeeCapacity);
+    expect(schedule).toEqual(['platform.tenants.manage']);
+    expect(cancel).toEqual(['platform.tenants.manage']);
   });
 });

@@ -106,7 +106,9 @@ export class PlanEntitlementService {
     const stored = plan.entitlements && typeof plan.entitlements === 'object' && !Array.isArray(plan.entitlements)
       ? plan.entitlements as Record<string, unknown>
       : {};
-    const configuredLimit = getConfiguredEmployeeLimit(stored);
+    const baseLimit = getConfiguredEmployeeLimit(stored);
+    const extraCapacity = typeof stored.additionalEmployeeCapacity === 'number' && Number.isSafeInteger(stored.additionalEmployeeCapacity) && stored.additionalEmployeeCapacity > 0 ? stored.additionalEmployeeCapacity : 0;
+    const configuredLimit = baseLimit === null ? null : baseLimit + extraCapacity;
     const configuredModules = stored.modules;
     const entitlement: PlanEntitlement = {
       key: plan.key,
@@ -178,7 +180,10 @@ export class PlanEntitlementService {
       ? snapshot as Record<string, unknown>
       : {};
     if (!subscription.plan.isActive) throw new BadRequestException('The assigned subscription plan is unavailable');
-    const employeeLimit = getConfiguredEmployeeLimit(values);
+    const baseEmployeeLimit = getConfiguredEmployeeLimit(values);
+    const purchasedCapacity = typeof values.additionalEmployeeCapacity === 'number' && Number.isSafeInteger(values.additionalEmployeeCapacity) && values.additionalEmployeeCapacity >= 0
+      ? values.additionalEmployeeCapacity : 0;
+    const employeeLimit = baseEmployeeLimit === null ? null : baseEmployeeLimit + purchasedCapacity;
     if (employeeLimit !== null && projectedTotal > employeeLimit) {
       throw new BadRequestException('Employee limit exceeded for the assigned plan');
     }

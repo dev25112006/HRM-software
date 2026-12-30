@@ -48,8 +48,17 @@ describe('subscription billing', () => {
 
   it('supports configured minimums and included employees without changing absent legacy configuration', () => {
     expect(getPricingRules({})).toMatchObject({ minimumBillableEmployees: 10, includedEmployees: 0, discountBasisPoints: null, creditMinor: 0, taxRateBasisPoints: null });
-    expect(calculateBillingTotalMinor(1000, 50, 3, 'MONTHLY', getPricingRules({ minimumBillableEmployees: 5, includedEmployees: 2 }))).toBe(1150);
-    expect(calculateBillingTotalMinor(1000, 50, 3, 'MONTHLY', getPricingRules({ minimumBillableEmployees: 0, includedEmployees: 2 }))).toBe(1050);
+    expect(getPricingRules({ minimumBillableEmployees: 5, includedEmployees: 2 }).minimumBillableEmployees).toBe(10);
+    expect(calculateBillingTotalMinor(1000, 50, 3, 'MONTHLY', getPricingRules({ minimumBillableEmployees: 5, includedEmployees: 2 }))).toBe(1400);
+    expect(calculateBillingTotalMinor(1000, 50, 3, 'MONTHLY', getPricingRules({ minimumBillableEmployees: 0, includedEmployees: 2 }))).toBe(1400);
+  });
+
+  it('does not apply legacy INR tax settings to an international price', () => {
+    const legacy = { taxRateBasisPoints: 1800, taxMode: 'INCLUSIVE' };
+    expect(getPricingRules(legacy, 'INR')).toMatchObject({ taxRateBasisPoints: 1800, taxMode: 'INCLUSIVE' });
+    expect(getPricingRules(legacy, 'USD')).toMatchObject({ taxRateBasisPoints: null, taxMode: 'INCLUSIVE' });
+    expect(getPricingRules({ taxByCurrency: { USD: { taxRateBasisPoints: 825, taxMode: 'EXCLUSIVE' } }, ...legacy }, 'USD'))
+      .toMatchObject({ taxRateBasisPoints: 825, taxMode: 'EXCLUSIVE' });
   });
 
   it('applies configured discount, credit and exclusive tax with deterministic minor-unit rounding', () => {

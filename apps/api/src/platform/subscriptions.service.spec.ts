@@ -11,7 +11,7 @@ describe('SubscriptionsService scheduled downgrades', () => {
     current = { id: 'sub-1', organizationId: 'org-1', planId: 'professional-id', priceId: 'professional-price', status: 'ACTIVE', endsAt, startsAt: new Date(), plan: { id: 'professional-id', key: 'professional', name: 'Professional', tierRank: 1, entitlements: { maxUsers: 100 } }, price: { id: 'professional-price', amountMinor: 50000, currency: 'INR', billingInterval: 'MONTHLY' }, entitlements: { maxUsers: 100 } };
     events = [];
     const tx = {
-      tenantSubscription: { findUnique: jest.fn(async () => current) },
+      tenantSubscription: { findUnique: jest.fn(async () => current), update: jest.fn(async ({ data }: any) => Object.assign(current, data)) },
       organization: { findUnique: jest.fn(async () => ({ settings: { billing: { employeeCountAtPurchase: 8, billableEmployeesAtPurchase: 10 } } })) },
       organizationMembership: { count: jest.fn().mockResolvedValue(10) },
       employeeProfile: { count: jest.fn().mockResolvedValue(10) },
@@ -109,7 +109,36 @@ describe('SubscriptionsService scheduled downgrades', () => {
     current.price.amountMinor = 1000;
     current.entitlements = { minimumBillableEmployees: 5, includedEmployees: 2, perUserMonthlyFeeMinor: 100, discountBasisPoints: 1000, creditMinor: 20, taxRateBasisPoints: 1000, taxMode: 'EXCLUSIVE' };
     const result = await service.findCurrent('org-1');
-    expect(result.usage).toMatchObject({ monthlyTotalMinor: 1265, billingTotalMinor: 1265 });
-    expect(result.quantityReconciliation).toMatchObject({ minimumBillableEmployees: 5, currentBillableEmployees: 5 });
+    expect(result.usage).toMatchObject({ monthlyTotalMinor: 1760, billingTotalMinor: 1760 });
+    expect(result.quantityReconciliation).toMatchObject({ minimumBillableEmployees: 10, currentBillableEmployees: 10 });
+  });
+
+  it('schedules and cancels a lower employee capacity at the renewal date', async () => {
+    current.entitlements = { maxEmployees: 10, additionalEmployeeCapacity: 10 };
+    current.plan.entitlements = current.entitlements;
+    prisma.employeeProfile.count.mockResolvedValue(12);
+
+    const scheduled = await service.scheduleEmployeeCapacity('org-1', 'admin', 15);
+    expect(scheduled).toMatchObject({ scheduledEmployeeCapacity: 15, currentCapacity: 20, activeEmployees: 12 });
+    expect(current.scheduledEmployeeCapacity).toBe(15);
+    expect(current.scheduledEmployeeCapacityAt).toEqual(endsAt);
+
+    await expect(service.scheduleEmployeeCapacity('org-1', 'admin', 11)).rejects.toThrow('active employees');
+    await expect(service.scheduleEmployeeCapacity('org-1', 'admin', 10)).rejects.toThrow();
+
+    await expect(service.cancelEmployeeCapacity('org-1', 'admin')).resolves.toEqual({ cancelled: true });
+    expect(current.scheduledEmployeeCapacity).toBeNull();
+  });
+
+  it('keeps repeated identical employee-capacity schedules idempotent', async () => {
+    current.entitlements = { maxEmployees: 10, additionalEmployeeCapacity: 10 };
+    current.plan.entitlements = current.entitlements;
+    prisma.employeeProfile.count.mockResolvedValue(12);
+
+    const first = await service.scheduleEmployeeCapacity('org-1', 'admin', 15);
+    const second = await service.scheduleEmployeeCapacity('org-1', 'admin', 15);
+    expect(first.unchanged).toBeUndefined();
+    expect(second.unchanged).toBe(true);
+    expect(events.filter((event) => event.action === 'subscription.employee_capacity_reduction.scheduled')).toHaveLength(1);
   });
 });
