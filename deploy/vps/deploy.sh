@@ -85,7 +85,11 @@ main() {
   if ! switch_to "$release"; then
     if [[ -n "$previous" && -d "$previous" ]]; then
       echo "The new version did not become healthy; returning to the previous one." >&2
-      switch_to "$previous" || true
+      if switch_to "$previous"; then
+        echo "==> The previous version is live again" >&2
+      else
+        echo "Deploy failed: the previous version is not responding either. Check the site now." >&2
+      fi
     fi
     echo "See: sudo journalctl -u hrm-api -u hrm-web -n 100" >&2
     exit 1
@@ -160,8 +164,10 @@ from_github() {
 switch_to() {
   ln -sfn "$1" "$current.new" && mv -T "$current.new" "$current"
   sudo -n /usr/bin/systemctl restart hrm-api hrm-web
-  local _
-  for _ in $(seq 1 45); do
+  # A busy server can need minutes to start the app. Switching back too early
+  # would only restart it again and keep the site offline for longer.
+  local deadline=$((SECONDS + ${HRM_HEALTH_SECONDS:-300}))
+  while (( SECONDS < deadline )); do
     if curl -fs -o /dev/null --max-time 5 "http://127.0.0.1:$HRM_API_PORT/health/readiness" \
       && curl -fs -o /dev/null --max-time 5 "http://127.0.0.1:$HRM_WEB_PORT/login"; then
       return 0
