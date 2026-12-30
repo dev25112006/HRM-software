@@ -91,6 +91,16 @@ main .bg-white,
   background-color: var(--card) !important;
 }
 
+main .bg-slate-50,
+[role="dialog"] .bg-slate-50 {
+  background-color: var(--muted) !important;
+}
+
+main .bg-slate-100,
+[role="dialog"] .bg-slate-100 {
+  background-color: var(--muted) !important;
+}
+
 main .text-slate-900,
 main .text-slate-800,
 main .text-slate-700,

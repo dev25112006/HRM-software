@@ -1,6 +1,7 @@
 'use client';
 
-import { createContext, useContext, useEffect, useState, useCallback } from 'react';
+import { createContext, useContext, useLayoutEffect, useState, useCallback } from 'react';
+import { usePathname } from 'next/navigation';
 
 export type Theme = 'light' | 'dark';
 
@@ -13,50 +14,45 @@ interface ThemeContextValue {
 const ThemeContext = createContext<ThemeContextValue | undefined>(undefined);
 
 const STORAGE_KEY = 'hrm.theme';
+const PLATFORM_STORAGE_KEY = 'hrm.theme.platform';
 
-function getInitialTheme(): Theme {
+function getInitialTheme(storageKey: string): Theme {
   if (typeof window === 'undefined') return 'light';
   try {
-    const stored = window.localStorage.getItem(STORAGE_KEY);
+    const stored = window.localStorage.getItem(storageKey);
     if (stored === 'light' || stored === 'dark') return stored;
   } catch {
     // ignore
-  }
-  if (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
-    return 'dark';
   }
   return 'light';
 }
 
 export function ThemeProvider({ children }: { children: React.ReactNode }) {
+  const pathname = usePathname();
+  const storageKey = pathname?.startsWith('/platform') ? PLATFORM_STORAGE_KEY : STORAGE_KEY;
   const [theme, setThemeState] = useState<Theme>('light');
-  const [mounted, setMounted] = useState(false);
 
-  useEffect(() => {
-    const initial = getInitialTheme();
+  useLayoutEffect(() => {
+    const initial = getInitialTheme(storageKey);
     setThemeState(initial);
     document.documentElement.classList.toggle('dark', initial === 'dark');
     document.documentElement.style.colorScheme = initial;
-    setMounted(true);
-  }, []);
+  }, [storageKey]);
 
   const setTheme = useCallback((next: Theme) => {
     setThemeState(next);
     try {
-      window.localStorage.setItem(STORAGE_KEY, next);
+      window.localStorage.setItem(storageKey, next);
     } catch {
       // ignore
     }
     document.documentElement.classList.toggle('dark', next === 'dark');
     document.documentElement.style.colorScheme = next;
-  }, []);
+  }, [storageKey]);
 
   const toggleTheme = useCallback(() => {
     setTheme(theme === 'dark' ? 'light' : 'dark');
   }, [theme, setTheme]);
-
-  // Avoid hydration mismatch by rendering children regardless; theme class applied via script.
-  void mounted;
 
   return (
     <ThemeContext.Provider value={{ theme, setTheme, toggleTheme }}>
