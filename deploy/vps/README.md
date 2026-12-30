@@ -52,7 +52,8 @@ sudo -iu slip bash /home/slip/hrm/deploy.sh              # newest commit of the 
 sudo -iu slip bash /home/slip/hrm/deploy.sh --rollback   # previous build
 ```
 
-An update builds beside the running version, backs up the database, applies
+Run by hand, an update is built on the server, which needs about 3 GB of memory
+and can slow down other sites for several minutes. It builds beside the running version, backs up the database, applies
 migrations, switches over and checks health. If the new version is unhealthy it
 returns to the previous build. Database migrations are not undone by a rollback.
 Change `HRM_BRANCH` in `/home/slip/hrm/shared/deploy.env` to follow another branch.
@@ -60,9 +61,10 @@ Change `HRM_BRANCH` in `/home/slip/hrm/shared/deploy.env` to follow another bran
 ## Automatic updates from GitHub
 
 Every push or merge to `main` runs the checks in `.github/workflows/ci.yml`. If
-they pass, GitHub logs in to the server and deploys that exact commit with
-`deploy.sh`, so the backup, health check and return to the previous build above
-also apply. If the checks fail, the live site is not touched.
+they pass, GitHub keeps the finished build and tells the server to deploy that
+exact commit. The server downloads the build and does not compile anything, so
+its other sites stay responsive. The backup, health check and return to the
+previous build above also apply. If the checks fail, the live site is not touched.
 
 To turn it on, log in to the server as root and run:
 
@@ -76,7 +78,15 @@ It prints one long line. In GitHub, open Settings > Secrets and variables >
 Actions > New repository secret, name it `VPS_DEPLOY_KEY` and paste the line. Then
 open Actions > HRM Monorepo CI > Run workflow to deploy the first time.
 
-- The key can only deploy commits of the configured branch. It cannot open a shell.
+- The key can only deploy commits of the configured branch. It cannot open a
+  shell or send code. The server fetches the build itself and accepts it only if
+  it comes from this repository's own checks of that commit on that branch, and
+  matches GitHub's checksum.
+- The site address, API port and Node.js version are fixed into the build. If you
+  change them on the server, change them in `ci.yml` too. Otherwise the deploy
+  stops and says what differs.
+- GitHub deletes builds after 3 days. To deploy an older commit again, start a new
+  run instead of re-running only the deploy job.
 - The provider's firewall must let GitHub reach the server's SSH port.
 - Running the setup again replaces the key, so update the secret afterwards.
 - To turn it off, delete the secret, and remove the line ending in
