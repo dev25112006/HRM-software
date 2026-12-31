@@ -11,6 +11,7 @@ const envSchema = z.object({
   API_PORT: z.coerce.number().int().positive().default(4000),
   PORT: z.coerce.number().int().positive().default(4000),
   API_HOST: z.string().default('0.0.0.0'),
+  API_BEHIND_LOCAL_PROXY: optional(z.enum(['true', 'false'])),
   CORS_ORIGIN: z.string().default('http://localhost:3000'),
   AUTH_COOKIE_SAME_SITE: optional(z.enum(['lax', 'strict', 'none'])),
   DATABASE_URL: z.string().min(1, 'DATABASE_URL is required').refine((value) => {
@@ -97,7 +98,10 @@ const envSchema = z.object({
     context.addIssue({ code: z.ZodIssueCode.custom, path: ['DEPLOYMENT_ENV'], message: 'DEPLOYMENT_ENV can only be set when NODE_ENV=production' });
   }
   if (env.NODE_ENV === 'production') {
-    if (env.API_HOST !== '0.0.0.0') {
+    // The live VPS needs this: nginx on the same server reaches the API on loopback,
+    // so the API port stays closed to the internet (deploy/vps/install.sh).
+    const loopbackAllowed = env.API_BEHIND_LOCAL_PROXY === 'true' && env.API_HOST === '127.0.0.1';
+    if (env.API_HOST !== '0.0.0.0' && !loopbackAllowed) {
       context.addIssue({ code: z.ZodIssueCode.custom, path: ['API_HOST'], message: 'must be 0.0.0.0 in production so Render can reach the API' });
     }
     if (!env.DEPLOYMENT_ENV) {
