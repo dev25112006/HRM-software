@@ -242,14 +242,11 @@ SENTRY_DSN=https://key@sentry.io/123
 
 ### 10. CI/CD
 
-The repository workflow at `.github/workflows/ci.yml` runs verification on
-pushes and pull requests to `main`; neither event deploys the VPS. Deployment
-is available only from a manual workflow dispatch on `main` with the required
-`deploy_vps` input set to `true`. The deploy job targets the GitHub
-`production` environment. Configure that environment with required reviewers
-and an appropriate branch policy in repository settings before enabling manual
-production deployments. Do not dispatch with `deploy_vps=true` for routine
-release verification.
+The workflow at `.github/workflows/ci.yml` checks every push and pull request to
+`main`. A push to `main` that passes its checks is deployed to the VPS
+automatically. Use another branch for work that is not ready to go live. To
+deploy `main` again by hand, open Actions > HRM Monorepo CI > Run workflow. See
+`deploy/vps/README.md` for rollback and backups.
 
 ### 11. Domain Configuration
 
