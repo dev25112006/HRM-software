@@ -2,12 +2,6 @@ name: HRM Monorepo CI
 
 on:
   workflow_dispatch:
-    inputs:
-      deploy_vps:
-        description: Deploy this main commit to the production VPS after CI succeeds
-        required: true
-        default: false
-        type: boolean
   push:
     branches:
       - main
@@ -133,12 +127,12 @@ jobs:
           retention-days: 7
 
       - name: Pack the build for the VPS
-        if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.deploy_vps == true }}
+        if: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
         run: |
           bash deploy/vps/package-build.sh "$RUNNER_TEMP/hrm-build-$GITHUB_SHA.tar.gz"
 
       - name: Upload the build
-        if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.deploy_vps == true }}
+        if: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
         uses: actions/upload-artifact@v7
         with:
           path: ${{ runner.temp }}/hrm-build-${{ github.sha }}.tar.gz
@@ -147,10 +141,12 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
+  # Every push to main that passes the checks goes live. The project owner chose
+  # this; agree with them before making deploys manual.
   deploy:
     name: Deploy to VPS
     needs: linux-build-test
-    if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.deploy_vps == true }}
+    if: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     environment: production
