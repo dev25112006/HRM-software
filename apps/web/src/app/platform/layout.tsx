@@ -150,16 +150,16 @@ export default function PlatformLayout({ children }: { children: React.ReactNode
   );
 
   return (
-    <div className="min-h-screen bg-background text-foreground">
-      <div className="flex min-h-screen">
-        <aside className={`hidden shrink-0 transition-[width] duration-200 lg:block ${collapsed ? 'w-20' : 'w-64'}`}>{sidebar}</aside>
+      <div className="min-h-screen bg-background text-foreground lg:h-screen lg:overflow-hidden">
+      <div className="flex min-h-screen lg:h-screen">
+        <aside className={`fixed inset-y-0 left-0 z-30 hidden transition-[width] duration-200 lg:block ${collapsed ? 'w-20' : 'w-64'}`}>{sidebar}</aside>
         {mobileOpen && (
           <div className="fixed inset-0 z-40 lg:hidden">
             <button className="absolute inset-0 bg-black/40" onClick={() => setMobileOpen(false)} aria-label="Close navigation" />
             <aside className="relative h-full w-72">{sidebar}</aside>
           </div>
         )}
-        <div className="flex min-w-0 flex-1 flex-col">
+        <div className={`flex min-w-0 flex-1 flex-col transition-[margin] duration-200 ${collapsed ? 'lg:ml-20' : 'lg:ml-64'} lg:h-screen lg:overflow-y-auto`}>
           <header className="sticky top-0 z-30 border-b border-border bg-card">
             <div className="flex h-16 items-center justify-between px-4 sm:px-6">
               <div className="flex items-center gap-3">

@@ -9,7 +9,7 @@ const actor: JwtPayload = { sub: 'user-own', email: 'employee@example.test', org
 describe('ReportsService access boundaries', () => {
   const prisma = {
     tenantSubscription: { findUnique: jest.fn().mockResolvedValue(null) },
-    organization: { findFirst: jest.fn().mockResolvedValue({ name: 'Example Org' }) },
+    organization: { findFirst: jest.fn().mockResolvedValue({ name: 'Example Org' }), findUnique: jest.fn().mockResolvedValue({ id: 'org-own', name: 'Example Org', settings: {} }) },
     organizationMembership: { findFirst: jest.fn() },
     employeeProfile: { findFirst: jest.fn(), findMany: jest.fn().mockResolvedValue([]), count: jest.fn(), groupBy: jest.fn(), aggregate: jest.fn().mockResolvedValue({ _min: { hireDate: null } }) },
     employmentRecord: { count: jest.fn(), groupBy: jest.fn().mockResolvedValue([]) },
@@ -19,7 +19,7 @@ describe('ReportsService access boundaries', () => {
     designation: { findMany: jest.fn() },
     attendanceRecord: { groupBy: jest.fn(), findMany: jest.fn() },
     leaveApplication: { groupBy: jest.fn(), findMany: jest.fn() },
-    leaveBalance: { findMany: jest.fn() },
+    leaveBalance: { findMany: jest.fn(), aggregate: jest.fn().mockResolvedValue({ _sum: { balance: 0 } }) },
     employeeDocument: { findMany: jest.fn() },
     documentRequirement: { findMany: jest.fn() },
     payrollRecord: { findMany: jest.fn().mockResolvedValue([]), groupBy: jest.fn() },
@@ -229,6 +229,15 @@ describe('ReportsService access boundaries', () => {
   it('requires reports.view to open organization overview for non-admin roles', async () => {
     prisma.organizationMembership.findFirst.mockResolvedValue({ role: { key: 'hr_manager', permissions: [{ permission: { key: 'employees.view' } }] } });
     await expect(service.overview({ ...actor, role: 'hr_manager', permissions: ['employees.view'] }, {})).rejects.toThrow('Missing reports.view permission');
+  });
+
+  it('allows an organization owner/admin to open tenant reports without granting reports.view to other roles', async () => {
+    prisma.organizationMembership.findFirst.mockResolvedValue({ role: { key: 'org_admin', permissions: [] } });
+    const section = jest.spyOn(service as any, 'section').mockResolvedValue({});
+    await expect(service.overview({ ...actor, role: 'org_admin', permissions: [] }, {})).resolves.toMatchObject({ scope: 'organization' });
+    prisma.organizationMembership.findFirst.mockResolvedValue({ role: { key: 'employee', permissions: [] } });
+    await expect(service.overview({ ...actor, role: 'employee', permissions: [] }, {})).rejects.toBeInstanceOf(ForbiddenException);
+    section.mockRestore();
   });
 
   it('hides categories from the overview when the tenant plan does not include that module', async () => {

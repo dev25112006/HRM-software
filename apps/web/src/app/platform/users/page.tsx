@@ -1,12 +1,17 @@
 ﻿'use client';
 
 import { useEffect, useState } from 'react';
+import { useSearchParams } from 'next/navigation';
 import * as P from '@/lib/platform';
+import { useAuth } from '@/lib/use-auth';
 
 export default function PlatformUsersPage() {
+  const searchParams = useSearchParams();
+  const { user: authUser } = useAuth();
+  const canManageUsers = authUser?.permissions.includes('platform.users.manage') ?? false;
   const [users, setUsers] = useState<P.PlatformUserRecord[]>([]);
   const [roles, setRoles] = useState<{ id: string; key: string; name: string }[]>([]);
-  const [search, setSearch] = useState('');
+  const [search, setSearch] = useState(() => searchParams?.get('search') ?? '');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
@@ -16,6 +21,7 @@ export default function PlatformUsersPage() {
   const [lastName, setLastName] = useState('');
   const [roleId, setRoleId] = useState('');
   const [saving, setSaving] = useState(false);
+  const [resetBusyId, setResetBusyId] = useState<string | null>(null);
 
   const load = async () => {
     setLoading(true);
@@ -71,6 +77,16 @@ export default function PlatformUsersPage() {
     }
   };
 
+  const resetPassword = async (u: P.PlatformUserRecord) => {
+    if (!window.confirm(`Send a secure, time-limited password reset link to ${u.email}?`)) return;
+    setResetBusyId(u.id); setError(null); setMessage(null);
+    try { await P.resetPlatformUserPassword(u.id); setMessage(`A password reset request was accepted for ${u.email}. If delivery is configured, a time-limited link will arrive by email.`); }
+    catch (err) { setError(err instanceof Error ? err.message : 'Could not initiate password reset'); }
+    finally { setResetBusyId(null); }
+  };
+
+  const date = (value?: string | null) => value ? new Date(value).toLocaleString() : 'Never';
+
   if (loading) return <div className="text-sm text-slate-500">Loading platform users...</div>;
 
   return (
@@ -89,7 +105,7 @@ export default function PlatformUsersPage() {
           <div className="overflow-x-auto">
             <table className="min-w-full text-left text-sm">
               <thead className="bg-slate-50 text-xs uppercase tracking-wider text-slate-500">
-                <tr><th className="px-4 py-3">Name</th><th className="px-4 py-3">Email</th><th className="px-4 py-3">Role</th><th className="px-4 py-3">Status</th><th className="px-4 py-3">Actions</th></tr>
+                <tr><th className="px-4 py-3">Name</th><th className="px-4 py-3">Email</th><th className="px-4 py-3">Role</th><th className="px-4 py-3">Last login</th><th className="px-4 py-3">Status</th><th className="px-4 py-3">Actions</th></tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
                 {users.map((u) => (
@@ -97,9 +113,11 @@ export default function PlatformUsersPage() {
                     <td className="px-4 py-3">{u.firstName} {u.lastName}</td>
                     <td className="px-4 py-3">{u.email}</td>
                     <td className="px-4 py-3">{u.platformRole?.name ?? u.platformRoleId}</td>
+                    <td className="px-4 py-3">{date(u.lastLoginAt)}</td>
                     <td className="px-4 py-3">{u.isActive ? 'Active' : 'Inactive'}</td>
                     <td className="px-4 py-3 flex gap-2">
                       <button onClick={() => openEdit(u)} className="text-blue-600">Edit</button>
+                      {canManageUsers && <button type="button" disabled={!u.isActive || resetBusyId === u.id} onClick={() => void resetPassword(u)} className="text-blue-600 disabled:opacity-50">{resetBusyId === u.id ? 'Sending…' : 'Reset password'}</button>}
                       <button onClick={() => toggleStatus(u)} className={u.isActive ? 'text-red-600' : 'text-emerald-600'}>{u.isActive ? 'Deactivate' : 'Activate'}</button>
                     </td>
                   </tr>

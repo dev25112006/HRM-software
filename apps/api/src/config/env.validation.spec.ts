@@ -91,11 +91,6 @@ describe('production environment security configuration', () => {
     expect(() => validateEnv({ ...productionEnv, API_HOST: '127.0.0.1' })).toThrow('API_HOST: must be 0.0.0.0 in production so Render can reach the API');
   });
 
-  it('allows loopback API binding only when a local reverse proxy is declared', () => {
-    expect(() => validateEnv({ ...productionEnv, API_HOST: '127.0.0.1', API_BEHIND_LOCAL_PROXY: 'true' })).not.toThrow();
-    expect(() => validateEnv({ ...productionEnv, API_HOST: '10.0.0.5', API_BEHIND_LOCAL_PROXY: 'true' })).toThrow('API_HOST');
-  });
-
   it('requires live PayU in production and test PayU in staging', () => {
     const livePayu = { ...productionEnv, PAYMENT_PROVIDER_MODE: 'payu', PAYU_ENV: 'test', PAYU_MERCHANT_KEY: 'key', PAYU_MERCHANT_SALT: 'salt', PAYU_SUCCESS_URL: 'https://api.example.invalid/return', PAYU_FAILURE_URL: 'https://api.example.invalid/return', PUBLIC_APP_URL: 'https://app.example.invalid' };
     expect(() => validateEnv(livePayu)).toThrow('PAYU_ENV: must be explicitly set to production for live PayU');
@@ -147,6 +142,14 @@ describe('production environment security configuration', () => {
       FILE_STORAGE_ENCRYPTION_KEY: productionEnv.FILE_STORAGE_ENCRYPTION_KEY,
       EMAIL_PROVIDER_URL: 'https://mailer.example.invalid/send',
     })).toThrow('EMAIL_PROVIDER_API_KEY: must be configured together');
+  });
+
+  it('validates complete authenticated SMTP environment settings and TLS port mode', () => {
+    const smtp = { NODE_ENV: 'development', DATABASE_URL: productionEnv.DATABASE_URL, JWT_SECRET: productionEnv.JWT_SECRET, FILE_STORAGE_ENCRYPTION_KEY: productionEnv.FILE_STORAGE_ENCRYPTION_KEY, SMTP_HOST: 'smtp.example.invalid', SMTP_PORT: '587', SMTP_SECURE: 'false', SMTP_USER: 'mailer', SMTP_PASSWORD: 'test-placeholder', SMTP_FROM_EMAIL: 'mail@example.invalid' };
+    expect(() => validateEnv(smtp)).not.toThrow();
+    expect(() => validateEnv({ ...smtp, SMTP_PASSWORD: undefined })).toThrow('SMTP_USER and SMTP_PASSWORD must be configured together');
+    expect(() => validateEnv({ ...smtp, SMTP_PORT: '25' })).toThrow('port 25 is not supported');
+    expect(() => validateEnv({ ...smtp, SMTP_PORT: '465', SMTP_SECURE: 'false' })).toThrow('must be true for SMTP port 465');
   });
 
   it('requires an explicitly configured production CORS allowlist', () => {

@@ -70,6 +70,6 @@ describe('PlatformGuard plan management permission', () => {
     expect(Reflect.getMetadata(PLATFORM_PERMISSIONS_KEY, SettingsController.prototype.getPlatformSettings)).toEqual(['platform.tenants.view']);
     expect(Reflect.getMetadata(PLATFORM_PERMISSIONS_KEY, SettingsController.prototype.updatePlatformSettings)).toEqual(['platform.tenants.manage']);
     expect(Reflect.getMetadata(PLATFORM_PERMISSIONS_KEY, CommerceController.prototype.payuConfigurationStatus)).toEqual(['platform.tenants.view']);
-    expect(Reflect.getMetadata(PLATFORM_PERMISSIONS_KEY, CommerceController.prototype.updatePayuConfiguration)).toEqual(['platform.tenants.manage']);
+    expect('updatePayuConfiguration' in CommerceController.prototype).toBe(false);
   });
 });

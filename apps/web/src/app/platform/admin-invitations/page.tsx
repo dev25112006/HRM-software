@@ -21,7 +21,7 @@ export default function PlatformAdminInvitationsPage() {
     try {
       const [invs, r] = await Promise.all([P.fetchPlatformAdminInvitations({ status: status || undefined }), P.fetchPlatformRoles()]);
       setInvitations(invs.data);
-      setRoles(r);
+      setRoles(r.filter((role) => role.key === 'platform_admin'));
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load invitations');
     } finally {
@@ -37,6 +37,7 @@ export default function PlatformAdminInvitationsPage() {
     setMessage(null);
     setDevToken(null);
     try {
+      if (!roles.some((role) => role.id === roleId && role.key === 'platform_admin')) throw new Error('Select a valid platform role.');
       const result = await P.createPlatformAdminInvitation({ email, platformRoleId: roleId, expiresInDays });
       setMessage('Platform invitation created.');
       if (result.invitationToken) setDevToken(result.invitationToken);
@@ -86,7 +87,7 @@ export default function PlatformAdminInvitationsPage() {
           <option value="">Select platform role</option>
           {roles.map((r) => <option key={r.id} value={r.id}>{r.name}</option>)}
         </select>
-        <input type="number" min={1} max={30} value={expiresInDays} onChange={(e) => setExpiresInDays(Number(e.target.value))} className="rounded-lg border border-slate-200 px-3 py-2 text-sm" />
+        <label className="grid gap-1 text-xs font-medium text-slate-600">Expires in days<input aria-label="Expires in days" type="number" min={1} max={30} value={expiresInDays} onChange={(e) => setExpiresInDays(Number(e.target.value))} className="rounded-lg border border-slate-200 px-3 py-2 text-sm" required /></label>
         <button className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white">Create invitation</button>
       </form>
 

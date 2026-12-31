@@ -1,18 +1,16 @@
-import { BadGatewayException, BadRequestException, ConflictException, ForbiddenException, Injectable, Logger, NotFoundException, OnModuleDestroy, OnModuleInit, Optional, ServiceUnavailableException, UnauthorizedException } from '@nestjs/common';
-import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { BadGatewayException, BadRequestException, ConflictException, ForbiddenException, Injectable, Logger, NotFoundException, OnModuleDestroy, OnModuleInit, Optional, UnauthorizedException } from '@nestjs/common';
+import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { BillingInterval, CommerceOrderStatus, CommercePaymentStatus, OutboxStatus, Prisma, SubscriptionStatus } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { ProvisioningService } from '../provisioning/provisioning.service';
 import { EmailService } from '../email/email.service';
-import { randomToken, sha256 } from '../auth/crypto';
 import { getSubscriptionLifecycle } from '../auth/subscription-lifecycle';
 import { PayuFields, payuCommandHash, payuRequestHash, payuResponseHash, safelyMatchesPayuHash } from './payu-hash';
 import { isCatalogPlanSalesEnabled, isPlan2SalesEnabled, taxInclusiveBreakdown, type PricingCycle, type PricingPlan, type PricingRegion } from './approved-pricing';
 import { assertSellablePlan, validatePlanEntitlements } from '../platform/plan-configuration';
 import { calculateBillingBreakdownMinor, calculateBillingTotalMinor, getBillableEmployeeQuantity, getConfiguredEmployeeLimit, getConfiguredUserLimit, getPerUserMonthlyFeeMinor, getPricingRules } from '../platform/subscription-billing';
 import { findLatestPlanChange, parseScheduledDowngrade } from '../platform/scheduled-plan-change';
-import { calculateFixedQuantityCharge, calculateProratedAmountMinor } from '@hrm/shared';
-import { PayuConfigurationDto } from './payu-configuration.dto';
+import { calculateProratedAmountMinor } from '@hrm/shared';
 
 type NewOrder = { productSlug: string; planKey: string; interval: 'MONTHLY' | 'YEARLY' | 'SIX_MONTHLY' | 'ONE_TIME'; currency: string; organizationName: string; organizationSlug: string; ownerName: string; ownerEmail: string; discountCode?: string };
 type ApprovedOrder = { plan: PricingPlan; billingCountry: string; billingCycle: PricingCycle; employeeCount: number; discountCode?: string; organizationName: string; organizationSlug: string; ownerName: string; ownerEmail: string };
@@ -143,42 +141,6 @@ export class CommerceService implements OnModuleInit, OnModuleDestroy {
 
   constructor(private readonly prisma: PrismaService, private readonly provisioning: ProvisioningService, @Optional() private readonly email?: EmailService) {}
 
-  private async storedPayuConfiguration(): Promise<{ managedByPlatform: boolean; value: Record<string, unknown> }> {
-    const findUnique = (this.prisma as any).platformSetting?.findUnique;
-    if (typeof findUnique !== 'function') return { managedByPlatform: false, value: {} };
-    const setting = await findUnique.call((this.prisma as any).platformSetting, { where: { key: 'payments.payu' } });
-    const value = setting?.value && typeof setting.value === 'object' && !Array.isArray(setting.value)
-      ? setting.value as Record<string, unknown> : {};
-    return { managedByPlatform: value.managedByPlatform === true, value };
-  }
-
-  private encryptionKey() {
-    const value = process.env.FILE_STORAGE_ENCRYPTION_KEY?.trim();
-    if (!value || !/^[a-f0-9]{64}$/i.test(value)) {
-      throw new ServiceUnavailableException({ code: 'PAYU_CREDENTIAL_ENCRYPTION_NOT_CONFIGURED', message: 'Secure payment credential storage is not configured on the API server.' });
-    }
-    return Buffer.from(value, 'hex');
-  }
-
-  private encryptPayuCredential(value: string) {
-    const iv = randomBytes(12);
-    const cipher = createCipheriv('aes-256-gcm', this.encryptionKey(), iv);
-    const ciphertext = Buffer.concat([cipher.update(value, 'utf8'), cipher.final()]);
-    return `${iv.toString('base64')}.${cipher.getAuthTag().toString('base64')}.${ciphertext.toString('base64')}`;
-  }
-
-  private decryptPayuCredential(value: string) {
-    const parts = value.split('.');
-    if (parts.length !== 3 || parts.some((part) => !part)) throw new ServiceUnavailableException('PAYU_CREDENTIAL_CIPHERTEXT_INVALID');
-    try {
-      const decipher = createDecipheriv('aes-256-gcm', this.encryptionKey(), Buffer.from(parts[0]!, 'base64'));
-      decipher.setAuthTag(Buffer.from(parts[1]!, 'base64'));
-      return Buffer.concat([decipher.update(Buffer.from(parts[2]!, 'base64')), decipher.final()]).toString('utf8');
-    } catch {
-      throw new ServiceUnavailableException('PAYU_CREDENTIAL_DECRYPTION_FAILED');
-    }
-  }
-
   private validPayuUrl(value: string, errorCode: string) {
     try {
       const url = new URL(value.trim());
@@ -188,30 +150,20 @@ export class CommerceService implements OnModuleInit, OnModuleDestroy {
   }
 
   private async effectivePaymentProviderMode() {
-    const stored = await this.storedPayuConfiguration();
-    if (stored.managedByPlatform) return stored.value.enabled === true ? 'payu' : 'disabled';
     return process.env.PAYMENT_PROVIDER_MODE ?? 'sandbox';
   }
 
   private async payuConfiguration() {
-    const stored = await this.storedPayuConfiguration();
-    const value = stored.value;
-    const environment = value.environment === 'production' || value.environment === 'test'
-      ? value.environment : process.env.PAYU_ENV === 'production' ? 'production' : 'test';
-    const envFallback = !stored.managedByPlatform;
-    const merchantKey = typeof value.encryptedMerchantKey === 'string'
-      ? this.decryptPayuCredential(value.encryptedMerchantKey)
-      : envFallback ? process.env.PAYU_MERCHANT_KEY?.trim() : undefined;
-    const merchantSalt = typeof value.encryptedMerchantSalt === 'string'
-      ? this.decryptPayuCredential(value.encryptedMerchantSalt)
-      : envFallback ? process.env.PAYU_MERCHANT_SALT : undefined;
-    const successUrl = typeof value.successUrl === 'string' ? value.successUrl : envFallback ? process.env.PAYU_SUCCESS_URL : undefined;
-    const failureUrl = typeof value.failureUrl === 'string' ? value.failureUrl : envFallback ? process.env.PAYU_FAILURE_URL : undefined;
+    const environment = process.env.PAYU_ENV === 'production' ? 'production' : 'test';
+    const merchantKey = process.env.PAYU_MERCHANT_KEY?.trim();
+    const merchantSalt = process.env.PAYU_MERCHANT_SALT;
+    const successUrl = process.env.PAYU_SUCCESS_URL;
+    const failureUrl = process.env.PAYU_FAILURE_URL;
     if (!merchantKey?.trim() || !merchantSalt) throw new BadRequestException('PAYU_CREDENTIALS_NOT_CONFIGURED');
     const paymentHost = environment === 'production' ? 'secure.payu.in' : 'test.payu.in';
     const verifyHost = environment === 'production' ? 'info.payu.in' : 'test.payu.in';
-    const paymentUrl = stored.managedByPlatform ? `https://${paymentHost}/_payment` : process.env.PAYU_PAYMENT_URL ?? `https://${paymentHost}/_payment`;
-    const verifyPaymentUrl = stored.managedByPlatform ? `https://${verifyHost}/merchant/postservice.php?form=2` : process.env.PAYU_VERIFY_PAYMENT_URL ?? `https://${verifyHost}/merchant/postservice.php?form=2`;
+    const paymentUrl = process.env.PAYU_PAYMENT_URL ?? `https://${paymentHost}/_payment`;
+    const verifyPaymentUrl = process.env.PAYU_VERIFY_PAYMENT_URL ?? `https://${verifyHost}/merchant/postservice.php?form=2`;
     let payment: URL;
     let verify: URL;
     try { payment = new URL(paymentUrl); verify = new URL(verifyPaymentUrl); } catch { throw new BadRequestException('PAYU_ENDPOINT_CONFIGURATION_INVALID'); }
@@ -234,8 +186,7 @@ export class CommerceService implements OnModuleInit, OnModuleDestroy {
   }
 
   async payuConfigurationStatus() {
-    const [stored, providerMode, lastSuccessful, lastFailed, pending, succeeded, failed] = await Promise.all([
-      this.storedPayuConfiguration(),
+    const [providerMode, lastSuccessful, lastFailed, pending, succeeded, failed] = await Promise.all([
       this.effectivePaymentProviderMode(),
       this.prisma.commercePayment.findFirst({ where: { provider: 'payu', status: CommercePaymentStatus.SUCCEEDED, verifiedAt: { not: null } }, orderBy: { verifiedAt: 'desc' }, select: { providerPaymentId: true, amountMinor: true, currency: true, verifiedAt: true } }),
       this.prisma.commercePayment.findFirst({ where: { provider: 'payu', status: CommercePaymentStatus.FAILED }, orderBy: { updatedAt: 'desc' }, select: { providerPaymentId: true, amountMinor: true, currency: true, updatedAt: true } }),
@@ -243,14 +194,12 @@ export class CommerceService implements OnModuleInit, OnModuleDestroy {
       this.prisma.commercePayment.count({ where: { provider: 'payu', status: CommercePaymentStatus.SUCCEEDED, verifiedAt: { not: null } } }),
       this.prisma.commercePayment.count({ where: { provider: 'payu', status: CommercePaymentStatus.FAILED } }),
     ]);
-    const envFallback = !stored.managedByPlatform;
-    const environment = stored.value.environment === 'production' || stored.value.environment === 'test'
-      ? stored.value.environment : process.env.PAYU_ENV === 'production' ? 'production' : 'test';
-    const merchantKeyConfigured = typeof stored.value.encryptedMerchantKey === 'string' || (envFallback && Boolean(process.env.PAYU_MERCHANT_KEY?.trim()));
-    const merchantSaltConfigured = typeof stored.value.encryptedMerchantSalt === 'string' || (envFallback && Boolean(process.env.PAYU_MERCHANT_SALT));
-    const successUrl = typeof stored.value.successUrl === 'string' ? stored.value.successUrl : envFallback ? process.env.PAYU_SUCCESS_URL : undefined;
-    const failureUrl = typeof stored.value.failureUrl === 'string' ? stored.value.failureUrl : envFallback ? process.env.PAYU_FAILURE_URL : undefined;
-    const webhookUrl = typeof stored.value.webhookUrl === 'string' ? stored.value.webhookUrl : envFallback ? process.env.PAYU_WEBHOOK_URL : undefined;
+    const environment = process.env.PAYU_ENV === 'production' ? 'production' : 'test';
+    const merchantKeyConfigured = Boolean(process.env.PAYU_MERCHANT_KEY?.trim());
+    const merchantSaltConfigured = Boolean(process.env.PAYU_MERCHANT_SALT);
+    const successUrl = process.env.PAYU_SUCCESS_URL;
+    const failureUrl = process.env.PAYU_FAILURE_URL;
+    const webhookUrl = process.env.PAYU_WEBHOOK_URL;
     const callbackUrlsConfigured = Boolean(successUrl && failureUrl);
     const configured = merchantKeyConfigured && merchantSaltConfigured && callbackUrlsConfigured;
     const enabled = providerMode === 'payu';
@@ -267,55 +216,6 @@ export class CommerceService implements OnModuleInit, OnModuleDestroy {
       verifyEndpoint: environment === 'production' ? 'https://info.payu.in/merchant/postservice.php?form=2' : 'https://test.payu.in/merchant/postservice.php?form=2',
       statistics: { pending, succeeded, failed }, lastSuccessful, lastFailed,
     };
-  }
-
-  async updatePayuConfiguration(dto: PayuConfigurationDto, userId: string) {
-    const stored = await this.storedPayuConfiguration();
-    const current = stored.value;
-    if (dto.clearMerchantKey && dto.merchantKey?.trim()) throw new BadRequestException('PAYU_KEY_REPLACEMENT_AND_CLEAR_ARE_MUTUALLY_EXCLUSIVE');
-    if (dto.clearMerchantSalt && dto.merchantSalt?.trim()) throw new BadRequestException('PAYU_SALT_REPLACEMENT_AND_CLEAR_ARE_MUTUALLY_EXCLUSIVE');
-    const environment = dto.environment ?? (current.environment === 'production' || (!stored.managedByPlatform && process.env.PAYU_ENV === 'production') ? 'production' : 'test');
-    if (environment !== 'test' && environment !== 'production') throw new BadRequestException('PAYU_ENVIRONMENT_INVALID');
-    const successUrl = dto.successUrl === undefined ? typeof current.successUrl === 'string' ? current.successUrl : stored.managedByPlatform ? '' : process.env.PAYU_SUCCESS_URL ?? '' : dto.successUrl.trim();
-    const failureUrl = dto.failureUrl === undefined ? typeof current.failureUrl === 'string' ? current.failureUrl : stored.managedByPlatform ? '' : process.env.PAYU_FAILURE_URL ?? '' : dto.failureUrl.trim();
-    const webhookUrl = dto.webhookUrl === undefined ? typeof current.webhookUrl === 'string' ? current.webhookUrl : stored.managedByPlatform ? '' : process.env.PAYU_WEBHOOK_URL ?? '' : dto.webhookUrl.trim();
-    const normalizedSuccessUrl = successUrl ? this.validPayuUrl(successUrl, 'PAYU_SUCCESS_URL_INVALID') : '';
-    const normalizedFailureUrl = failureUrl ? this.validPayuUrl(failureUrl, 'PAYU_FAILURE_URL_INVALID') : '';
-    const normalizedWebhookUrl = webhookUrl ? this.validPayuUrl(webhookUrl, 'PAYU_WEBHOOK_URL_INVALID') : '';
-
-    const priorMerchantKey = typeof current.encryptedMerchantKey === 'string' ? current.encryptedMerchantKey : undefined;
-    const priorMerchantSalt = typeof current.encryptedMerchantSalt === 'string' ? current.encryptedMerchantSalt : undefined;
-    const envMerchantKey = stored.managedByPlatform ? undefined : process.env.PAYU_MERCHANT_KEY?.trim();
-    const envMerchantSalt = stored.managedByPlatform ? undefined : process.env.PAYU_MERCHANT_SALT;
-    const merchantKey = dto.merchantKey?.trim();
-    const merchantSalt = dto.merchantSalt;
-    let encryptedMerchantKey = dto.clearMerchantKey ? undefined : merchantKey ? this.encryptPayuCredential(merchantKey) : priorMerchantKey;
-    let encryptedMerchantSalt = dto.clearMerchantSalt ? undefined : merchantSalt ? this.encryptPayuCredential(merchantSalt) : priorMerchantSalt;
-    if (!dto.clearMerchantKey && !encryptedMerchantKey && envMerchantKey) encryptedMerchantKey = this.encryptPayuCredential(envMerchantKey);
-    if (!dto.clearMerchantSalt && !encryptedMerchantSalt && envMerchantSalt) encryptedMerchantSalt = this.encryptPayuCredential(envMerchantSalt);
-    const enabled = dto.enabled ?? (stored.managedByPlatform ? current.enabled === true : process.env.PAYMENT_PROVIDER_MODE === 'payu');
-    if (enabled && (!encryptedMerchantKey || !encryptedMerchantSalt || !normalizedSuccessUrl || !normalizedFailureUrl)) {
-      throw new BadRequestException('PAYU_CREDENTIALS_AND_CALLBACK_URLS_REQUIRED_BEFORE_ENABLE');
-    }
-    // Fail closed if an existing encrypted value cannot be decrypted with the
-    // current API encryption key; never silently replace or downgrade it.
-    if (encryptedMerchantKey) this.decryptPayuCredential(encryptedMerchantKey);
-    if (encryptedMerchantSalt) this.decryptPayuCredential(encryptedMerchantSalt);
-    const next = {
-      managedByPlatform: true,
-      enabled,
-      environment,
-      ...(encryptedMerchantKey ? { encryptedMerchantKey } : {}),
-      ...(encryptedMerchantSalt ? { encryptedMerchantSalt } : {}),
-      successUrl: normalizedSuccessUrl,
-      failureUrl: normalizedFailureUrl,
-      webhookUrl: normalizedWebhookUrl,
-    };
-    await this.prisma.$transaction(async (tx) => {
-      await tx.platformSetting.upsert({ where: { key: 'payments.payu' }, create: { key: 'payments.payu', value: next as Prisma.InputJsonValue, updatedBy: userId }, update: { value: next as Prisma.InputJsonValue, updatedBy: userId } });
-      await tx.auditLog.create({ data: { userId, action: 'payments.payu.configuration.update', entityType: 'PlatformSetting', entityId: 'payments.payu', newValues: { environment, enabled, merchantKeyConfigured: Boolean(encryptedMerchantKey), merchantSaltConfigured: Boolean(encryptedMerchantSalt), callbackUrlsConfigured: Boolean(normalizedSuccessUrl && normalizedFailureUrl), webhookUrlConfigured: Boolean(normalizedWebhookUrl) } as Prisma.InputJsonValue } });
-    });
-    return this.payuConfigurationStatus();
   }
 
   onModuleInit() {

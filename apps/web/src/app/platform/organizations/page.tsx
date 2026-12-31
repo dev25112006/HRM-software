@@ -3,8 +3,11 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
 import * as P from '@/lib/platform';
+import { useAuth } from '@/lib/use-auth';
 
 export default function PlatformOrganizationsPage() {
+  const { user: authUser } = useAuth();
+  const canManageTenants = authUser?.permissions.includes('platform.tenants.manage') ?? false;
   const [organizations, setOrganizations] = useState<P.PlatformOrganization[]>([]);
   const [meta, setMeta] = useState({ page: 1, pageSize: 25, total: 0, totalPages: 1 });
   const [page, setPage] = useState(1);
@@ -18,6 +21,9 @@ export default function PlatformOrganizationsPage() {
   const [createdOrganizationId, setCreatedOrganizationId] = useState('');
   const [failedInviteOrganizationId, setFailedInviteOrganizationId] = useState('');
   const [resendingInvite, setResendingInvite] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<P.PlatformOrganization | null>(null);
+  const [deleteConfirmation, setDeleteConfirmation] = useState('');
+  const [deleting, setDeleting] = useState(false);
   const [createOpen, setCreateOpen] = useState(false);
   const [creating, setCreating] = useState(false);
   const [plans, setPlans] = useState<P.PlatformPlan[]>([]);
@@ -100,6 +106,18 @@ export default function PlatformOrganizationsPage() {
     catch (cause) { setError(cause instanceof Error ? cause.message : 'Status update failed.'); }
   };
 
+  const deleteWorkspace = async () => {
+    if (!deleteTarget || deleteConfirmation !== deleteTarget.slug) return;
+    setDeleting(true); setError(''); setMessage('');
+    try {
+      const result = await P.deletePlatformOrganization(deleteTarget.id);
+      setMessage(`Workspace ${result.name} (${result.slug}) was deleted.`);
+      setDeleteTarget(null); setDeleteConfirmation('');
+      await load();
+    } catch (cause) { setError(cause instanceof Error ? cause.message : 'Workspace deletion failed.'); }
+    finally { setDeleting(false); }
+  };
+
   return (
     <section className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -131,11 +149,11 @@ export default function PlatformOrganizationsPage() {
         ) : (
           <div className="overflow-x-auto">
             <table className="min-w-full text-left text-sm">
-              <thead className="bg-muted text-xs uppercase tracking-wider text-muted-foreground"><tr><th className="px-4 py-3">Name</th><th className="px-4 py-3">Slug</th><th className="px-4 py-3">Status</th><th className="px-4 py-3">Members</th><th className="px-4 py-3">Actions</th></tr></thead>
+              <thead className="bg-muted text-xs uppercase tracking-wider text-muted-foreground"><tr><th className="px-4 py-3">Name</th><th className="px-4 py-3">Slug</th><th className="px-4 py-3">Plan</th><th className="px-4 py-3">Currency</th><th className="px-4 py-3">Status</th><th className="px-4 py-3">Members</th><th className="px-4 py-3">Actions</th></tr></thead>
               <tbody className="divide-y divide-border">{organizations.map((organization) => (
                 <tr key={organization.id} className="hover:bg-muted/50">
-                  <td className="px-4 py-3">{organization.name}</td><td className="px-4 py-3">{organization.slug}</td><td className="px-4 py-3">{organization.status.replaceAll('_', ' ')}</td><td className="px-4 py-3">{organization._count?.memberships ?? 0}</td>
-                  <td className="flex gap-3 px-4 py-3"><Link href={`/platform/organizations/${organization.id}`} className="text-primary hover:underline">View</Link>{organization.status === 'SUSPENDED' && <button onClick={() => changeStatus(organization.id, 'ACTIVE')} className="font-medium text-primary">Activate</button>}{organization.status === 'ACTIVE' && <button onClick={() => changeStatus(organization.id, 'SUSPENDED')} className="font-medium text-muted-foreground">Suspend</button>}</td>
+                  <td className="px-4 py-3">{organization.name}</td><td className="px-4 py-3">{organization.slug}</td><td className="px-4 py-3">{organization.tenantSubscription?.plan?.name ?? 'No subscription'}</td><td className="px-4 py-3">{organization.tenantSubscription?.billingCurrency ?? organization.tenantSubscription?.price?.currency ?? '—'}</td><td className="px-4 py-3">{organization.status.replaceAll('_', ' ')}</td><td className="px-4 py-3">{organization._count?.memberships ?? 0}</td>
+                  <td className="flex gap-3 px-4 py-3"><Link href={`/platform/organizations/${organization.id}`} className="text-primary hover:underline">View</Link>{organization.status === 'SUSPENDED' && <button onClick={() => changeStatus(organization.id, 'ACTIVE')} className="font-medium text-primary">Activate</button>}{organization.status === 'ACTIVE' && <button onClick={() => changeStatus(organization.id, 'SUSPENDED')} className="font-medium text-muted-foreground">Suspend</button>}{canManageTenants && <button type="button" onClick={() => { setDeleteTarget(organization); setDeleteConfirmation(''); setError(''); }} className="font-medium text-destructive">Delete workspace</button>}</td>
                 </tr>
               ) )}</tbody>
             </table>
@@ -150,6 +168,7 @@ export default function PlatformOrganizationsPage() {
           <button type="button" onClick={() => setPage((current) => Math.min(meta.totalPages, current + 1))} disabled={loading || page >= meta.totalPages} className="rounded-lg border border-border px-3 py-2 disabled:opacity-50">Next</button>
         </div>
       </nav>
+      {deleteTarget && <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4"><section role="dialog" aria-modal="true" aria-labelledby="delete-workspace-title" className="w-full max-w-lg rounded-2xl border border-border bg-card p-6 shadow-2xl"><h2 id="delete-workspace-title" className="text-xl font-semibold">Delete workspace?</h2><p className="mt-3 text-sm text-muted-foreground">This will close and remove tenant access for <strong className="text-foreground">{deleteTarget.name}</strong> (<code>{deleteTarget.slug}</code>). Historical tenant and audit data is retained. Workspaces with issued invoices or verified payments cannot be deleted.</p><label className="mt-4 grid gap-1.5 text-sm">Type the workspace slug to confirm: <code>{deleteTarget.slug}</code><input value={deleteConfirmation} onChange={(event) => setDeleteConfirmation(event.target.value)} className="rounded-lg border border-border bg-background px-3 py-2" autoComplete="off" /></label>{error && <p role="alert" className="mt-3 text-sm text-destructive">{error}</p>}<div className="mt-5 flex justify-end gap-2"><button type="button" disabled={deleting} onClick={() => { setDeleteTarget(null); setDeleteConfirmation(''); }} className="rounded-lg border border-border px-4 py-2 text-sm">Cancel</button><button type="button" disabled={deleting || deleteConfirmation !== deleteTarget.slug} onClick={() => void deleteWorkspace()} className="rounded-lg bg-destructive px-4 py-2 text-sm font-medium text-white disabled:opacity-50">{deleting ? 'Deleting…' : 'Delete workspace'}</button></div></section></div>}
       {createOpen && <div className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-slate-950/40 p-4 sm:items-center" role="presentation"><section role="dialog" aria-modal="true" aria-labelledby="create-workspace-title" className="my-4 w-full max-w-2xl rounded-2xl border border-border bg-card p-5 shadow-2xl sm:p-7"><div className="flex items-start justify-between gap-4"><div><h2 id="create-workspace-title" className="text-xl font-semibold">Create Workspace</h2><p className="mt-1 text-sm text-muted-foreground">Provision a tenant and invite its Organization Admin.</p></div><button type="button" onClick={() => setCreateOpen(false)} aria-label="Close" className="rounded-lg border px-3 py-1.5 text-sm">Close</button></div>
       <form onSubmit={submitCreate} className="mt-5 grid gap-4 sm:grid-cols-2">
         <label className="grid gap-1.5 text-sm">Workspace name<input required minLength={2} maxLength={120} value={draft.organizationName} onChange={(event) => { const value = event.target.value; setDraft((current) => ({ ...current, organizationName: value, ...(!slugEdited ? { slug: value.toLowerCase().trim().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 60) } : {}) })); }} className="rounded-lg border border-border bg-background px-3 py-2" /></label>

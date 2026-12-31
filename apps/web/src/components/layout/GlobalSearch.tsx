@@ -7,8 +7,8 @@ import { apiFetch } from '@/lib/http';
 
 type SearchItem = { id: string; category: string; title: string; description: string; href: string; date?: string; status?: string };
 type SearchResponse = { items: SearchItem[]; total: number; page: number; limit: number; hasMore: boolean; partial?: boolean };
-const LABELS: Record<string, string> = { employees: 'Employees', attendance: 'Attendance', leave: 'Leave', payroll: 'Payroll', recruitment: 'Recruitment', documents: 'Documents', projects: 'Projects & Tasks', vendors: 'Vendors', assets: 'Assets', helpdesk: 'Helpdesk', training: 'Training', lifecycle: 'Onboarding & Offboarding', settings: 'Organization', subscription: 'Subscription', organizations: 'Organizations', departments: 'Departments', designations: 'Designations' };
-const ICONS: Record<string, typeof Search> = { employees: Users, attendance: Calendar, leave: FileText, payroll: DollarSign, recruitment: Briefcase, documents: FileText, projects: Briefcase, vendors: Building2, assets: Laptop, helpdesk: LifeBuoy, training: GraduationCap, lifecycle: Users, settings: Building2, subscription: DollarSign, organizations: Building2, departments: Building2, designations: Users };
+const LABELS: Record<string, string> = { employees: 'Employees', attendance: 'Attendance', leave: 'Leave', payroll: 'Payroll', recruitment: 'Recruitment', documents: 'Documents', projects: 'Projects & Tasks', vendors: 'Vendors', assets: 'Assets', helpdesk: 'Helpdesk', training: 'Training', lifecycle: 'Onboarding & Offboarding', settings: 'Organization', subscription: 'Subscription', organizations: 'Organizations', platform_users: 'Platform users', audit_logs: 'Audit logs', departments: 'Departments', designations: 'Designations' };
+const ICONS: Record<string, typeof Search> = { employees: Users, attendance: Calendar, leave: FileText, payroll: DollarSign, recruitment: Briefcase, documents: FileText, projects: Briefcase, vendors: Building2, assets: Laptop, helpdesk: LifeBuoy, training: GraduationCap, lifecycle: Users, settings: Building2, subscription: DollarSign, organizations: Building2, platform_users: Users, audit_logs: FileText, departments: Building2, designations: Users };
 const RECENTS_KEY = 'people-pilot.global-search.recent';
 
 function readRecents(): string[] { try { const value = JSON.parse(localStorage.getItem(RECENTS_KEY) ?? '[]'); return Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string').slice(0, 5) : []; } catch { return []; } }
@@ -45,7 +45,7 @@ export function GlobalSearch({ open, onClose, platform = false }: { open: boolea
     const timer = window.setTimeout(async () => {
       try {
         const endpoint = platform ? '/global-search/platform' : '/global-search';
-        const response = await apiFetch(`${endpoint}?q=${encodeURIComponent(normalized)}&limit=10&page=1${platform ? '&category=organizations' : ''}`, { signal: controller.signal });
+        const response = await apiFetch(`${endpoint}?q=${encodeURIComponent(normalized)}&limit=10&page=1`, { signal: controller.signal });
         if (!response.ok) throw new Error('Search is temporarily unavailable.');
         const data = await response.json() as SearchResponse;
         if (!controller.signal.aborted) { setItems(data.items); setPartial(data.partial ?? false); }

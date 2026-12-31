@@ -63,9 +63,11 @@ describe('organization staff invitation activation', () => {
 
   it('creates a user and assigns only the invited organization role when no account exists', async () => {
     prisma.user.findUnique.mockResolvedValue(null);
+    prisma.organizationInvitation.findUnique.mockResolvedValue({ ...invitation, email: 'Owner@Example.COM' });
     tx.user.create = jest.fn().mockResolvedValue({ id: 'new-user', email: invitation.email, firstName: 'New', lastName: 'Member' });
     await expect(service.activateOrganizationInvite(token, 'a-secure-password-123')).resolves.toEqual({ activated: true });
-    expect(tx.user.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ email: invitation.email, isActive: true, emailVerified: true }) }));
-    expect(tx.organizationMembership.upsert).toHaveBeenCalledWith({ where: { userId_organizationId: { userId: 'new-user', organizationId: 'org-1' } }, update: { roleId: 'role-admin-1', isActive: true }, create: { userId: 'new-user', organizationId: 'org-1', roleId: 'role-admin-1', isActive: true } });
+    expect(prisma.user.findUnique).toHaveBeenCalledWith({ where: { email: 'owner@example.com' } });
+    expect(tx.user.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ email: 'owner@example.com', isActive: true, emailVerified: true }) }));
+    expect(tx.organizationMembership.upsert).toHaveBeenCalledWith({ where: { userId_organizationId: { userId: 'new-user', organizationId: 'org-1' } }, update: { roleId: 'role-admin-1', isActive: true, accountAccessStatus: 'ACTIVE' }, create: { userId: 'new-user', organizationId: 'org-1', roleId: 'role-admin-1', isActive: true, accountAccessStatus: 'ACTIVE' } });
   });
 });

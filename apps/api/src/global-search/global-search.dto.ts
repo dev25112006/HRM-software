@@ -1,7 +1,7 @@
 import { IsIn, IsInt, IsOptional, IsString, Max, MaxLength, Min, MinLength } from 'class-validator';
 import { Type } from 'class-transformer';
 
-export const SEARCH_CATEGORIES = ['employees', 'attendance', 'leave', 'payroll', 'recruitment', 'documents', 'projects', 'vendors', 'assets', 'helpdesk', 'training', 'lifecycle', 'settings', 'subscription', 'departments', 'designations', 'organizations'] as const;
+export const SEARCH_CATEGORIES = ['employees', 'attendance', 'leave', 'payroll', 'recruitment', 'documents', 'projects', 'vendors', 'assets', 'helpdesk', 'training', 'lifecycle', 'settings', 'subscription', 'departments', 'designations', 'organizations', 'platform_users', 'audit_logs'] as const;
 export type SearchCategory = typeof SEARCH_CATEGORIES[number];
 
 export class GlobalSearchQueryDto {

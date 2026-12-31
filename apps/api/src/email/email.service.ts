@@ -13,7 +13,6 @@ type QueuedEmail = { organizationId?: string | null; recipient: string; category
 type RenderedEmail = { subject: string; text: string; html: string; activationUrl?: string };
 type EmailProvider = 'SMTP' | 'RESEND' | 'BREVO' | 'HTTP';
 type OrganizationTransportSetting = { provider?: EmailProvider; encryptedApiKey?: string; providers?: Partial<Record<EmailProvider, Record<string, unknown>>> };
-type PlatformSmtpSetting = { enabled?: boolean; host?: string; port?: number; encryption?: 'TLS' | 'SSL'; username?: string; encryptedPassword?: string; senderEmail?: string; senderName?: string };
 type EmailReadiness = { connectionVerifiedAt?: string; testAcceptedAt?: string; testDeliveredAt?: string; provider?: string; senderDomain?: string; senderDomainVerified?: boolean; spfVerified?: boolean; dkimVerified?: boolean; dmarcStatus?: 'record_found' | 'missing' | 'invalid' | 'not_checked'; providerMessageId?: string; dnsRecords?: Array<{ record: string; name: string; type: string; value: string; status: string; ttl: string | null; priority: number | null }> };
 const EDITABLE_TEMPLATES: Array<{ key: EmailTemplate; name: string; variables: string[] }> = [
   { key: 'employee_welcome', name: 'Welcome Email', variables: ['companyName', 'employeeName', 'employeeId', 'loginEmail', 'loginUrl', 'supportEmail'] },
@@ -29,6 +28,7 @@ const escapeHtml = (value: string) => value.replace(/[&<>"']/g, (c) => ({ '&': '
 @Injectable()
 export class EmailService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(EmailService.name);
+  private readonly testSendWindow = new Map<string, number[]>();
   private timer?: NodeJS.Timeout;
   private processing = false;
   private stopping = false;
@@ -36,7 +36,6 @@ export class EmailService implements OnModuleInit, OnModuleDestroy {
   private consecutiveQueueFailures = 0;
   private lastQueueErrorAt = 0;
   private lastEmailConfigSchemaWarnAt = 0;
-  private readonly testSendWindow = new Map<string, number[]>();
 
   constructor(private readonly prisma: PrismaService) {}
 
@@ -244,23 +243,24 @@ export class EmailService implements OnModuleInit, OnModuleDestroy {
     return { provider: 'BREVO' as const, apiKey, senderEmail, senderName: process.env.BREVO_FROM_NAME?.replace(/["\r\n]/g, '').trim() || undefined, replyTo: process.env.BREVO_REPLY_TO?.trim() || undefined };
   }
 
-  private async platformSmtpConfig() {
-    const model = (this.prisma as any).platformSetting;
-    if (typeof model?.findUnique !== 'function') return null;
-    const setting = await model.findUnique({ where: { key: 'email.platform.smtp' } });
-    const value = setting?.value as PlatformSmtpSetting | undefined;
-    if (!value || value.enabled !== true) return null;
-    if (!value.host || !value.port || !value.username || !value.encryptedPassword || !value.senderEmail) throw new ServiceUnavailableException('Platform SMTP configuration is incomplete.');
-    const secure = value.encryption === 'SSL';
-    const issue = this.smtpConfigurationIssue(value.host, value.port, secure);
-    if (issue) throw new ServiceUnavailableException('Platform SMTP configuration is invalid.');
-    const senderName = value.senderName?.replace(/["\r\n]/g, '').trim().slice(0, 120) || undefined;
-    return { provider: 'SMTP' as const, host: value.host, port: value.port, secure, auth: { user: value.username, pass: this.decryptSecret(value.encryptedPassword) }, senderEmail: value.senderEmail, senderName, replyTo: undefined, from: senderName ? `"${senderName}" <${value.senderEmail}>` : value.senderEmail };
+  private environmentSmtpConfig() {
+    const host = process.env.SMTP_HOST?.trim();
+    const port = Number(process.env.SMTP_PORT);
+    const senderEmail = process.env.SMTP_FROM_EMAIL?.trim();
+    const username = process.env.SMTP_USER?.trim();
+    const password = process.env.SMTP_PASSWORD;
+    if (!host && !process.env.SMTP_PORT && !senderEmail && !username && !password) return null;
+    if (!host || !Number.isInteger(port) || !senderEmail || !username || !password) throw new ServiceUnavailableException('Server SMTP environment configuration is incomplete.');
+    const secure = ['true', '1'].includes((process.env.SMTP_SECURE ?? 'false').toLowerCase());
+    const issue = this.smtpConfigurationIssue(host, port, secure);
+    if (issue) throw new ServiceUnavailableException('Server SMTP environment configuration is invalid.');
+    const senderName = process.env.SMTP_FROM_NAME?.replace(/["\r\n]/g, '').trim().slice(0, 120) || undefined;
+    return { provider: 'SMTP' as const, host, port, secure, auth: { user: username, pass: password }, senderEmail, senderName, replyTo: undefined, from: senderName ? `"${senderName}" <${senderEmail}>` : senderEmail };
   }
 
   private async systemProviderConfig() {
-    const platformSmtp = await this.platformSmtpConfig();
-    if (platformSmtp) return platformSmtp;
+    const smtp = this.environmentSmtpConfig();
+    if (smtp) return smtp;
     const endpoint = process.env.EMAIL_PROVIDER_URL?.trim();
     const apiKey = process.env.EMAIL_PROVIDER_API_KEY?.trim();
     if (endpoint && apiKey) return { provider: 'HTTP' as const, endpoint, apiKey, senderEmail: process.env.BREVO_FROM_EMAIL?.trim() || '', senderName: process.env.BREVO_FROM_NAME?.trim() || undefined, replyTo: process.env.BREVO_REPLY_TO?.trim() || undefined };
@@ -274,64 +274,6 @@ export class EmailService implements OnModuleInit, OnModuleDestroy {
   private async organizationConfig(organizationId?: string | null) {
     if (organizationId) return this.tenantConfig(organizationId);
     return this.systemProviderConfig();
-  }
-
-  private assertValidPlatformSmtp(input: { host: string; port: number; encryption: 'TLS' | 'SSL'; username: string; senderEmail: string }) {
-    if (this.smtpHostnameIssue(input.host)) throw new BadRequestException(this.smtpHostnameIssue(input.host)!);
-    if (!Number.isInteger(input.port) || input.port < 1 || input.port > 65535) throw new BadRequestException('SMTP port must be an integer from 1 to 65535.');
-    if (input.encryption !== 'TLS' && input.encryption !== 'SSL') throw new BadRequestException('Choose TLS or SSL encryption.');
-    const secure = input.encryption === 'SSL';
-    const issue = this.smtpConfigurationIssue(input.host, input.port, secure);
-    if (issue) throw new BadRequestException(issue);
-    if (!input.username.trim()) throw new BadRequestException('SMTP username is required.');
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(input.senderEmail.trim())) throw new BadRequestException('Sender email is invalid.');
-  }
-
-  async getPlatformSmtpConfiguration() {
-    const model = (this.prisma as any).platformSetting;
-    const setting = typeof model?.findUnique === 'function' ? await model.findUnique({ where: { key: 'email.platform.smtp' } }) : null;
-    const value = (setting?.value ?? {}) as PlatformSmtpSetting;
-    return { enabled: value.enabled === true, host: value.host ?? '', port: value.port ?? 587, encryption: value.encryption ?? 'TLS', username: value.username ?? '', senderEmail: value.senderEmail ?? '', senderName: value.senderName ?? '', passwordConfigured: typeof value.encryptedPassword === 'string', encryptionConfigured: /^[a-f0-9]{64}$/i.test(process.env.FILE_STORAGE_ENCRYPTION_KEY?.trim() ?? '') };
-  }
-
-  async savePlatformSmtpConfiguration(actor: JwtPayload, input: { enabled: boolean; host: string; port: number; encryption: 'TLS' | 'SSL'; username: string; senderEmail: string; senderName?: string; password?: string }) {
-    const model = (this.prisma as any).platformSetting;
-    if (typeof model?.upsert !== 'function') throw new ServiceUnavailableException('Platform email configuration storage is unavailable.');
-    const existing = await model.findUnique({ where: { key: 'email.platform.smtp' } });
-    const prior = (existing?.value ?? {}) as PlatformSmtpSetting;
-    const password = input.password?.trim();
-    const senderEmail = input.senderEmail.trim().toLowerCase();
-    const normalized = { ...input, host: input.host.trim(), username: input.username.trim(), senderEmail, senderName: input.senderName?.replace(/["\r\n]/g, '').trim().slice(0, 120) ?? '' };
-    this.assertValidPlatformSmtp(normalized);
-    const encryptedPassword = password ? this.encryptSecret(password) : prior.encryptedPassword;
-    if (input.enabled && !encryptedPassword) throw new BadRequestException('An SMTP password is required before enabling platform SMTP.');
-    const next: PlatformSmtpSetting = { enabled: input.enabled, host: normalized.host, port: input.port, encryption: input.encryption, username: normalized.username, senderEmail, senderName: normalized.senderName, ...(encryptedPassword ? { encryptedPassword } : {}) };
-    await this.prisma.$transaction(async (tx) => {
-      await (tx as any).platformSetting.upsert({ where: { key: 'email.platform.smtp' }, create: { key: 'email.platform.smtp', value: next as Prisma.InputJsonValue, updatedBy: actor.sub }, update: { value: next as Prisma.InputJsonValue, updatedBy: actor.sub } });
-      await tx.auditLog.create({ data: { userId: actor.sub, action: 'email.platform_smtp.updated', entityType: 'PlatformSetting', entityId: 'email.platform.smtp', newValues: { enabled: next.enabled, host: next.host, port: next.port, encryption: next.encryption, username: next.username, senderEmail: next.senderEmail, passwordConfigured: Boolean(encryptedPassword) } as Prisma.InputJsonValue } });
-    });
-    return this.getPlatformSmtpConfiguration();
-  }
-
-  async sendPlatformSmtpTest(actor: JwtPayload, recipient: string) {
-    const normalizedRecipient = recipient.trim().toLowerCase();
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedRecipient)) throw new BadRequestException('Test recipient email is invalid.');
-    const settings = await this.getPlatformSmtpConfiguration();
-    if (!settings.enabled || !settings.passwordConfigured) throw new BadRequestException('Enable and save a complete platform SMTP configuration before sending a test email.');
-    const now = Date.now();
-    const recent = (this.testSendWindow.get(`platform:${actor.sub}`) ?? []).filter((time) => now - time < 60 * 60 * 1000);
-    if (recent.length >= 5) throw new ConflictException('The platform test-email limit is 5 messages per hour. Try again later.');
-    recent.push(now);
-    this.testSendWindow.set(`platform:${actor.sub}`, recent);
-    try {
-      const result = await this.deliver(null, normalizedRecipient, { subject: 'Platform SMTP test', text: 'This is a test message from the People Pilot platform email configuration.', html: '<p>This is a test message from the People Pilot platform email configuration.</p>' }, `platform-smtp-test-${randomUUID()}`);
-      this.logger.log(JSON.stringify({ event: 'email.platform_smtp.test.accepted', actorId: actor.sub, provider: result.provider, providerMessageId: result.providerMessageId ?? null }));
-      return { success: true, message: 'The SMTP server accepted the test email.', providerMessageId: result.providerMessageId ?? null };
-    } catch (error) {
-      const details = this.deliveryFailure(error);
-      this.logger.warn(JSON.stringify({ event: 'email.platform_smtp.test.failed', actorId: actor.sub, errorCode: details.errorCode, providerStatus: details.providerStatus ?? null, providerCode: details.providerCode ?? null }));
-      return { success: false, message: 'SMTP authentication or delivery failed. Review the host, port, encryption, username and app password.', code: details.errorCode };
-    }
   }
 
   private notificationSettings(value: Prisma.JsonValue | null | undefined): Record<string, unknown> {

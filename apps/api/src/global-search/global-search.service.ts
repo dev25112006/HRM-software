@@ -14,15 +14,25 @@ export class GlobalSearchService {
   async searchPlatform(actor: JwtPayload, query: GlobalSearchQueryDto) {
     if (actor.role !== 'platform_admin' || actor.orgId !== null) throw new ForbiddenException('Platform administration access is required');
     const q = query.q.trim();
-    if (q.length < 3 || (query.category && query.category !== 'organizations')) return { items: [], total: 0, page: 1, limit: query.limit, hasMore: false };
-    const where = { OR: [{ name: { contains: q, mode: 'insensitive' as const } }, { slug: { contains: q, mode: 'insensitive' as const } }, { email: { contains: q, mode: 'insensitive' as const } }] };
+    if (q.length < 3) return { items: [], total: 0, page: query.page, limit: query.limit, hasMore: false };
+    const allowed = new Set(actor.permissions ?? []);
+    const categories = query.category ? [query.category] : ['organizations', 'platform_users', 'audit_logs'];
+    const jobs: Array<Promise<GlobalSearchResult[]>> = [];
+    if (categories.includes('organizations') && allowed.has('platform.tenants.view')) {
+      const where = { deletedAt: null, OR: [{ name: { contains: q, mode: 'insensitive' as const } }, { slug: { contains: q, mode: 'insensitive' as const } }, { email: { contains: q, mode: 'insensitive' as const } }] };
+      jobs.push(this.prisma.organization.findMany({ where, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: 50, select: { id: true, name: true, slug: true, email: true, status: true, createdAt: true } }).then((rows) => rows.map((organization) => ({ id: organization.id, category: 'organizations' as const, title: organization.name, description: [organization.slug, organization.email].filter(Boolean).join(' · '), href: `/platform/organizations/${organization.id}`, date: organization.createdAt.toISOString(), status: String(organization.status) }))));
+    }
+    if (categories.includes('platform_users') && allowed.has('platform.users.view')) {
+      jobs.push(this.prisma.user.findMany({ where: { deletedAt: null, platformRoleId: { not: null }, OR: [{ email: { contains: q, mode: 'insensitive' } }, { firstName: { contains: q, mode: 'insensitive' } }, { lastName: { contains: q, mode: 'insensitive' } }] }, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: 50, select: { id: true, email: true, firstName: true, lastName: true, isActive: true, createdAt: true, platformRole: { select: { name: true } } } }).then((rows) => rows.map((u) => ({ id: u.id, category: 'platform_users' as const, title: `${u.firstName} ${u.lastName}`.trim() || u.email, description: `${u.email} · ${u.platformRole?.name ?? 'Platform user'}`, href: `/platform/users?search=${encodeURIComponent(u.email)}`, date: u.createdAt.toISOString(), status: u.isActive ? 'Active' : 'Inactive' }))));
+    }
+    if (categories.includes('audit_logs') && allowed.has('platform.tenants.view')) {
+      jobs.push(this.prisma.auditLog.findMany({ where: { OR: [{ action: { contains: q, mode: 'insensitive' } }, { entityType: { contains: q, mode: 'insensitive' } }, { entityId: { contains: q, mode: 'insensitive' } }] }, orderBy: { createdAt: 'desc' }, take: 50, select: { id: true, action: true, entityType: true, entityId: true, createdAt: true } }).then((rows) => rows.map((log) => ({ id: log.id, category: 'audit_logs' as const, title: log.action, description: `${log.entityType} · ${log.entityId}`, href: `/platform/audit-logs?search=${encodeURIComponent(log.action)}`, date: log.createdAt.toISOString() }))));
+    }
+    const groups = await Promise.all(jobs);
+    const all = groups.flat().sort((a, b) => b.date!.localeCompare(a.date!) || a.title.localeCompare(b.title));
     const page = query.page;
     const limit = Math.min(query.limit, 50);
-    const [total, organizations] = await this.prisma.$transaction([
-      this.prisma.organization.count({ where }),
-      this.prisma.organization.findMany({ where, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], skip: (page - 1) * limit, take: limit, select: { id: true, name: true, slug: true, email: true, status: true, createdAt: true } }),
-    ]);
-    return { items: organizations.map((organization) => ({ id: organization.id, category: 'organizations' as const, title: organization.name, description: [organization.slug, organization.email].filter(Boolean).join(' · '), href: `/platform/organizations/${organization.id}`, date: organization.createdAt.toISOString(), status: String(organization.status) })), total, page, limit, hasMore: page * limit < total };
+    return { items: all.slice((page - 1) * limit, page * limit), total: all.length, page, limit, hasMore: page * limit < all.length };
   }
 
   async search(actor: JwtPayload, query: GlobalSearchQueryDto) {

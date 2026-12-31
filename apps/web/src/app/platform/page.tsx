@@ -65,6 +65,7 @@ function RevenueChart({ rows }: { rows: P.PlatformOverview['monthlyMetrics'] }) 
 export default function PlatformDashboardPage() {
   const [overview, setOverview] = useState<P.PlatformOverview | null>(null);
   const [period, setPeriod] = useState(6);
+  const [revenueCurrency, setRevenueCurrency] = useState('INR');
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
 
@@ -81,19 +82,27 @@ export default function PlatformDashboardPage() {
   if (error) return <div role="alert" className="rounded-xl border border-red-200 bg-red-50 p-4 text-sm text-red-700">{error}<button className="ml-3 font-semibold underline" onClick={() => { setLoading(true); setError(null); P.fetchPlatformOverview().then(setOverview).catch((err: unknown) => setError(err instanceof Error ? err.message : 'Failed to load platform overview')).finally(() => setLoading(false)); }}>Retry</button></div>;
   if (!overview) return null;
 
+  const revenueMinor = overview.verifiedRevenueByCurrency?.find((item) => item.currency === revenueCurrency)?.amountMinor ?? 0;
+
   const cards = [
     { label: 'Organizations', value: overview.totalOrganizations, detail: `${overview.activeOrganizations} active · ${overview.suspendedOrganizations} suspended`, Icon: Building2 },
     { label: 'Platform users', value: overview.totalUsers, detail: `${overview.totalEmployees} employee profiles`, Icon: Users },
     { label: 'Active subscriptions', value: overview.activeSubscriptions, detail: `${overview.trialSubscriptions} in trial`, Icon: CreditCard },
     { label: 'Expiring in 30 days', value: overview.expiringSubscriptions, detail: `${overview.expiredSubscriptions} expired`, Icon: Activity },
     { label: 'Pending payments', value: overview.pendingPayments, detail: `${overview.failedPayments} failed`, Icon: Wallet },
-    { label: 'Verified revenue · INR', value: currency(overview.verifiedRevenueMinor), detail: `${overview.successfulPayments} verified non-sandbox payments`, Icon: Wallet },
+    { label: `Verified revenue · ${revenueCurrency}`, value: money(revenueMinor, revenueCurrency), detail: `Native ${revenueCurrency} transactions · no exchange conversion`, Icon: Wallet },
   ];
 
   return <div className="space-y-6">
+    <section aria-label="Platform system status" className="flex flex-wrap items-center gap-x-6 gap-y-2 rounded-xl border border-border bg-card px-4 py-3 text-sm shadow-sm">
+      <span className="font-semibold text-foreground">System status</span>
+      <span className="inline-flex items-center gap-2"><i className={`h-2 w-2 rounded-full ${overview.systemStatus?.smtpEmail === 'ACTIVE' ? 'bg-emerald-500' : 'bg-red-500'}`} />SMTP Email: <strong>{overview.systemStatus?.smtpEmail === 'ACTIVE' ? 'Active' : 'Blocked'}</strong></span>
+      <span className="inline-flex items-center gap-2"><i className={`h-2 w-2 rounded-full ${overview.systemStatus?.payuGateway === 'CONFIGURED' ? 'bg-emerald-500' : 'bg-amber-500'}`} />PayU Gateway: <strong>{overview.systemStatus?.payuGateway === 'CONFIGURED' ? 'Configured' : 'Not Configured'}</strong></span>
+      <Link href="/platform/invitations" className="ml-auto rounded-lg bg-muted px-3 py-1.5 text-xs font-semibold text-foreground">Invitations · {overview.invitations?.pending ?? 0} pending · {overview.invitations?.failedEmail ?? 0} failed email</Link>
+    </section>
     <div className="flex flex-wrap items-end justify-between gap-4"><div><p className="text-xs font-semibold uppercase tracking-[.18em] text-primary">Control center</p><h1 className="mt-1 text-2xl font-semibold tracking-tight text-foreground">Platform overview</h1><p className="mt-1 text-sm text-muted-foreground">Live organization, subscription, and payment records.</p></div><div className="flex flex-wrap gap-2"><Link href="/platform/organizations" className="rounded-lg bg-primary px-3 py-2 text-sm font-medium text-white">Add organization</Link><Link href="/platform/subscriptions" className="rounded-lg border border-border bg-card px-3 py-2 text-sm font-medium text-foreground">Assign subscription</Link></div></div>
 
-    <section className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3" aria-label="Platform key metrics">{cards.map(({ label, value, detail, Icon }) => <article key={label} className="min-h-32 rounded-xl border border-border bg-card p-5 shadow-sm transition-shadow hover:shadow-md"><div className="flex items-start justify-between"><p className="text-sm font-medium text-muted-foreground">{label}</p><span className="rounded-lg bg-muted p-2 text-muted-foreground"><Icon className="h-4 w-4" /></span></div><p className="mt-3 text-3xl font-semibold tracking-tight">{value}</p><p className="mt-2 text-xs text-muted-foreground">{detail}</p></article>)}</section>
+    <section className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3" aria-label="Platform key metrics">{cards.map(({ label, value, detail, Icon }) => <article key={label} className="min-h-32 rounded-xl border border-border bg-card p-5 shadow-sm transition-shadow hover:shadow-md"><div className="flex items-start justify-between gap-3"><p className="text-sm font-medium text-muted-foreground">{label}</p>{label.startsWith('Verified revenue') ? <select aria-label="Verified revenue currency" value={revenueCurrency} onChange={(event) => setRevenueCurrency(event.target.value)} className="rounded-md border border-border bg-background px-2 py-1 text-xs">{['INR', 'USD', 'AED', 'SAR'].map((code) => <option key={code}>{code}</option>)}</select> : <span className="rounded-lg bg-muted p-2 text-muted-foreground"><Icon className="h-4 w-4" /></span>}</div><p className="mt-3 text-3xl font-semibold tracking-tight">{value}</p><p className="mt-2 text-xs text-muted-foreground">{detail}</p></article>)}</section>
 
     <section className="grid gap-5 xl:grid-cols-[1.5fr_1fr]">
       <article className="rounded-2xl border border-border bg-card p-5 shadow-sm"><div className="flex flex-wrap items-center justify-between gap-3"><div><h2 className="font-semibold text-foreground">Platform growth</h2><p className="mt-1 text-xs text-muted-foreground">Monthly organizations, subscriptions, and user records created</p></div><select aria-label="Growth chart date range" value={period} onChange={(event) => setPeriod(Number(event.target.value))} className="rounded-lg border border-border px-3 py-2 text-sm"><option value={3}>Last 3 months</option><option value={6}>Last 6 months</option></select></div>{trendRows.length ? <TrendChart rows={trendRows} /> : <p className="py-16 text-center text-sm text-muted-foreground">No history available for this period.</p>}</article>

@@ -120,6 +120,7 @@ export class PlatformService {
     await this.assertAccess(user, 'platform.tenants.view');
     const search = query.search?.trim();
     const where: Prisma.OrganizationWhereInput = {
+      deletedAt: null,
       ...(query.status ? { status: query.status } : {}),
       ...(search ? {
         OR: [
@@ -139,7 +140,16 @@ export class PlatformService {
         orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
         skip: (page - 1) * pageSize,
         take: pageSize,
-        include: { _count: { select: { memberships: true, employeeProfiles: true } } },
+        include: {
+          _count: { select: { memberships: true, employeeProfiles: true } },
+          tenantSubscription: {
+            select: {
+              billingCurrency: true,
+              price: { select: { currency: true } },
+              plan: { select: { id: true, key: true, name: true } },
+            },
+          },
+        },
       });
       return {
         data,
@@ -153,6 +163,7 @@ export class PlatformService {
     const search = query.search?.trim();
     const now = new Date();
     const where: Prisma.OrganizationWhereInput = {
+      deletedAt: null,
       ...(search ? { OR: [
         { name: { contains: search, mode: 'insensitive' } },
         { slug: { contains: search, mode: 'insensitive' } },
@@ -232,8 +243,8 @@ export class PlatformService {
 
   async getOrganization(user: JwtPayload, id: string) {
     await this.assertAccess(user, 'platform.tenants.view');
-    const organization = await this.prisma.organization.findUnique({
-      where: { id },
+    const organization = await this.prisma.organization.findFirst({
+      where: { id, deletedAt: null },
       include: { _count: { select: { memberships: true, employeeProfiles: true } } },
     });
     if (!organization) throw new NotFoundException('Organization not found');
@@ -264,7 +275,7 @@ export class PlatformService {
     await this.assertAccess(user, 'platform.tenants.manage');
     if (!Object.values(OrganizationStatus).includes(status)) throw new BadRequestException('Invalid organization status');
 
-    const existing = await this.prisma.organization.findUnique({ where: { id } });
+    const existing = await this.prisma.organization.findFirst({ where: { id, deletedAt: null } });
     if (!existing) throw new NotFoundException('Organization not found');
 
     const updated = await this.prisma.organization.update({
@@ -286,6 +297,77 @@ export class PlatformService {
 
     return updated;
   }
+
+  async deleteOrganization(user: JwtPayload, id: string) {
+    await this.assertAccess(user, 'platform.tenants.manage');
+    try {
+      return await this.prisma.$transaction(async (tx) => {
+        await tx.$queryRaw`SELECT "id" FROM "Organization" WHERE "id" = ${id} FOR UPDATE`;
+        const organization = await tx.organization.findFirst({
+          where: { id, deletedAt: null },
+          select: { id: true, name: true, slug: true, email: true },
+        });
+        if (!organization) throw new NotFoundException('Organization not found');
+
+        const [invoice, paidOrder, verifiedPayment] = await Promise.all([
+          tx.commerceInvoice.findFirst({ where: { order: { organizationId: id } }, select: { id: true, invoiceNumber: true } }),
+          tx.commerceOrder.findFirst({ where: { organizationId: id, status: { in: ['PAID', 'PROVISIONING', 'PROVISIONING_FAILED', 'COMPLETED'] } }, select: { id: true, status: true } }),
+          tx.commercePayment.findFirst({ where: { order: { organizationId: id }, OR: [{ status: 'SUCCEEDED' }, { verifiedAt: { not: null } }] }, select: { id: true } }),
+        ]);
+        if (invoice || paidOrder || verifiedPayment) {
+          throw new ConflictException('WORKSPACE_HAS_FINANCIAL_RECORDS; deletion is blocked to preserve invoices and payment history.');
+        }
+
+        const memberships = await tx.organizationMembership.findMany({
+          where: { organizationId: id },
+          select: { userId: true },
+        });
+        const userIds = [...new Set(memberships.map((membership) => membership.userId))];
+        await tx.organizationInvitation.deleteMany({ where: { organizationId: id } });
+        await tx.session.updateMany({ where: { organizationId: id, revokedAt: null }, data: { revokedAt: new Date() } });
+        await tx.organizationMembership.deleteMany({ where: { organizationId: id } });
+
+        for (const userId of userIds) {
+          if (await tx.organizationMembership.count({ where: { userId } }) !== 0) continue;
+          const account = await tx.user.findFirst({
+            where: { id: userId, platformRoleId: null, deletedAt: null },
+            select: { id: true },
+          });
+          if (!account) continue;
+          await tx.session.updateMany({ where: { userId, revokedAt: null }, data: { revokedAt: new Date() } });
+          await tx.user.update({
+            where: { id: userId },
+            data: { isActive: false, deletedAt: new Date(), email: `deleted+${userId}@invalid.myr` },
+          });
+        }
+
+        const deletedAt = new Date();
+        const tombstoneSlug = `${organization.slug}-deleted-${organization.id.replaceAll('-', '').slice(0, 12)}`;
+        await tx.organization.update({
+          where: { id },
+          data: { status: 'CLOSED', deletedAt, slug: tombstoneSlug, email: null },
+        });
+        await tx.auditLog.create({
+          data: {
+            userId: user.sub,
+            organizationId: id,
+            action: 'platform.organization.delete',
+            entityType: 'Organization',
+            entityId: id,
+            oldValues: { name: organization.name, slug: organization.slug } as Prisma.InputJsonValue,
+            newValues: { deletedAt: deletedAt.toISOString(), slugReleased: true, financialRecordsPreserved: true } as Prisma.InputJsonValue,
+          },
+        });
+        return { deleted: true as const, organizationId: id, name: organization.name, slug: organization.slug };
+      }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+    } catch (error) {
+      if (error && typeof error === 'object' && 'code' in error && error.code === 'P2003') {
+        throw new ConflictException('WORKSPACE_HAS_RESTRICTED_TENANT_RECORDS; deletion was rolled back to preserve dependent data.');
+      }
+      throw error;
+    }
+  }
+
   private slugify(value: string): string {
     return value.toLowerCase().trim().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60) || 'organization';
   }
@@ -660,6 +742,119 @@ export class PlatformService {
     return this.rotateOrganizationInvitation(user, id, true);
   }
 
+  async reinviteOrganizationUser(user: JwtPayload, id: string) {
+    await this.assertAccess(user, 'platform.tenants.manage');
+    if (!this.email) throw new HttpException('Platform email delivery is not configured.', HttpStatus.SERVICE_UNAVAILABLE);
+    this.checkInvitationActionRateLimit(user.sub, id);
+    const result = await this.prisma.$transaction(async (tx) => {
+      const previous = await tx.organizationInvitation.findUnique({
+        where: { id },
+        include: { organization: true, role: true },
+      });
+      if (!previous) throw new NotFoundException('Invitation not found');
+      if (!['REVOKED', 'EXPIRED', 'FAILED', 'PENDING'].includes(previous.status) || previous.redeemedAt) {
+        throw new ConflictException('Invitation cannot be reissued.');
+      }
+      if (!previous.organization || previous.organization.status !== 'ACTIVE' || !previous.role) {
+        throw new ConflictException('Organization or invitation role is unavailable.');
+      }
+      const pending = await tx.organizationInvitation.findFirst({
+        where: {
+          organizationId: previous.organizationId,
+          email: previous.email,
+          status: 'PENDING',
+          expiresAt: { gt: new Date() },
+          id: { not: id },
+        },
+      });
+      if (pending) throw new ConflictException('A pending invitation already exists for this email.');
+      if (previous.status === 'PENDING') {
+        await tx.organizationInvitation.updateMany({
+          where: { id, status: 'PENDING', redeemedAt: null, revokedAt: null },
+          data: { status: 'REVOKED', revokedAt: new Date() },
+        });
+      }
+      const rawToken = randomToken(32);
+      const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
+      const invitation = await tx.organizationInvitation.create({
+        data: {
+          organizationId: previous.organizationId,
+          email: previous.email,
+          roleId: previous.roleId,
+          invitedById: user.sub,
+          tokenHash: sha256(rawToken),
+          expiresAt,
+          status: 'PENDING',
+        },
+      });
+      const activationUrl = this.invitationActivationUrl(rawToken);
+      const emailNotification = await this.email!.enqueue(tx, {
+        organizationId: previous.organizationId,
+        recipient: previous.email,
+        category: 'PLATFORM_INVITATION',
+        templateKey: 'account_access',
+        idempotencyKey: `platform-invitation:${invitation.id}:${sha256(rawToken)}`,
+        relatedEntityType: 'OrganizationInvitation',
+        relatedEntityId: invitation.id,
+        platformProvider: true,
+        data: {
+          companyName: previous.organization.name,
+          employeeName: previous.email,
+          loginEmail: previous.email,
+          activationUrl,
+          expiry: '7 days',
+        },
+      });
+      if (!emailNotification) throw new ConflictException('Invitation email could not be queued.');
+      await tx.auditLog.create({
+        data: {
+          userId: user.sub,
+          organizationId: previous.organizationId,
+          action: 'platform.invitation.reissued',
+          entityType: 'OrganizationInvitation',
+          entityId: invitation.id,
+          newValues: {
+            previousInvitationId: id,
+            email: previous.email,
+            expiresAt: expiresAt.toISOString(),
+            deliveryStatus: emailNotification.status,
+          } as Prisma.InputJsonValue,
+        },
+      });
+      return { invitation, emailNotification, activationUrl };
+    });
+    return {
+      invitationId: result.invitation.id,
+      expiresAt: result.invitation.expiresAt,
+      activationUrl: result.activationUrl,
+      emailDelivery: { status: result.emailNotification.status },
+    };
+  }
+
+  async resetOrganizationInvitationOwner(user: JwtPayload, id: string) {
+    await this.assertAccess(user, 'platform.tenants.manage');
+    if (!this.email) throw new HttpException('Platform email delivery is not configured.', HttpStatus.SERVICE_UNAVAILABLE);
+    const invitation = await this.prisma.organizationInvitation.findUnique({
+      where: { id },
+      include: { role: true },
+    });
+    if (!invitation) throw new NotFoundException('Invitation not found');
+    if (invitation.status !== 'REDEEMED' || invitation.role?.key !== 'org_admin') {
+      throw new ConflictException('Password reset is available only for a redeemed organization owner/admin invitation.');
+    }
+    await this.auth.requestPasswordReset(invitation.email);
+    await this.prisma.auditLog.create({
+      data: {
+        userId: user.sub,
+        organizationId: invitation.organizationId,
+        action: 'platform.invitation.owner_password_reset_requested',
+        entityType: 'OrganizationInvitation',
+        entityId: id,
+      },
+    });
+    return { accepted: true };
+  }
+
   private demoRateLimits = new Map<string, number[]>();
 
   private checkDemoRateLimit(ip: string) {
@@ -864,7 +1059,12 @@ export class PlatformService {
       ? calculateBillingBreakdownMinor(Number(addOnTermMinor), price.amountMinor, employeeCount, price.billingInterval as 'MONTHLY' | 'YEARLY' | 'SIX_MONTHLY', getPricingRules(plan.entitlements, billingCurrency))
       : null;
     const totalMinor = BigInt(pricingBreakdown?.totalMinor ?? 0);
-    const trialEndsAt = dto.trialEndsAt ? new Date(dto.trialEndsAt) : null;
+    let trialEndsAt = dto.trialEndsAt ? new Date(dto.trialEndsAt) : null;
+    if (status === 'TRIAL' && !trialEndsAt) {
+      trialEndsAt = new Date();
+      trialEndsAt.setDate(trialEndsAt.getDate() + 14);
+    }
+    if (trialEndsAt && Number.isNaN(trialEndsAt.getTime())) throw new BadRequestException('INVALID_TRIAL_END_DATE');
     if (status === 'TRIAL' && trialEndsAt && trialEndsAt <= new Date()) throw new BadRequestException('Trial end date must be in the future');
     if (status === 'ACTIVE' && dto.trialEndsAt) throw new BadRequestException('An active subscription cannot have a trial end date');
 
@@ -1024,12 +1224,55 @@ export class PlatformService {
       successfulPayments,
       failedPayments,
       verifiedRevenueMinor: verifiedRevenue._sum.amountMinor ?? 0,
+      systemStatus: await this.getSafeSystemStatus(),
       planDistribution: planGroups.map((group) => ({ ...(planNameById.get(group.planId) ?? { key: group.planId, name: 'Unknown plan' }), count: group._count._all })),
       recentOrganizations,
       recentSubscriptions,
       recentPayments,
       recentActivities,
       monthlyMetrics: monthlyMetrics.map((item) => ({ ...item, revenueMinor: Number(item.revenueMinor) })),
+    };
+  }
+
+  private async getSafeSystemStatus() {
+    const smtpHost = process.env.SMTP_HOST?.trim();
+    const smtpPort = Number(process.env.SMTP_PORT);
+    const smtpSender = process.env.SMTP_FROM_EMAIL?.trim();
+    const smtpUser = process.env.SMTP_USER?.trim();
+    const smtpPassword = process.env.SMTP_PASSWORD;
+    const smtpSecure = ['true', '1'].includes((process.env.SMTP_SECURE ?? 'false').toLowerCase());
+    const smtpConfigured = Boolean(
+      smtpHost &&
+      Number.isInteger(smtpPort) &&
+      smtpPort >= 1 &&
+      smtpPort <= 65535 &&
+      smtpPort !== 25 &&
+      smtpSender &&
+      smtpUser &&
+      smtpPassword &&
+      (smtpPort !== 465 || smtpSecure) &&
+      (smtpPort !== 587 || !smtpSecure),
+    );
+    const validCallback = (value: string | undefined) => {
+      try {
+        const url = new URL(value ?? '');
+        return url.protocol === 'https:' && !url.username && !url.password && !url.hash;
+      } catch {
+        return false;
+      }
+    };
+    const payuConfigured =
+      process.env.PAYMENT_PROVIDER_MODE === 'payu' &&
+      Boolean(
+        process.env.PAYU_MERCHANT_KEY?.trim() &&
+        process.env.PAYU_MERCHANT_SALT &&
+        process.env.PUBLIC_APP_URL &&
+        validCallback(process.env.PAYU_SUCCESS_URL) &&
+        validCallback(process.env.PAYU_FAILURE_URL),
+      );
+    return {
+      smtpEmail: smtpConfigured ? 'ACTIVE' : 'BLOCKED',
+      payuGateway: payuConfigured ? 'CONFIGURED' : 'NOT_CONFIGURED',
     };
   }
 
@@ -1050,10 +1293,52 @@ export class PlatformService {
       ];
     }
     const [data, total] = await Promise.all([
-      this.prisma.auditLog.findMany({ where, orderBy: { createdAt: 'desc' }, skip, take: pageSize }),
+      this.prisma.auditLog.findMany({
+        where,
+        orderBy: { createdAt: 'desc' },
+        skip,
+        take: pageSize,
+        include: {
+          user: { select: { email: true, firstName: true, lastName: true } },
+          organization: { select: { name: true, slug: true } },
+        },
+      }),
       this.prisma.auditLog.count({ where }),
     ]);
-    return { data, meta: { page, pageSize, total, totalPages: Math.max(1, Math.ceil(total / pageSize)) } };
+    return {
+      data: data.map((row: any) => ({
+        id: row.id,
+        userId: row.userId,
+        organizationId: row.organizationId,
+        action: row.action,
+        entityType: row.entityType,
+        entityId: row.entityId,
+        createdAt: row.createdAt,
+        ipAddress: row.ipAddress,
+        user: row.user,
+        organization: row.organization,
+        metadata: this.sanitizeAuditPayload({ oldValues: row.oldValues, newValues: row.newValues }),
+      })),
+      meta: { page, pageSize, total, totalPages: Math.max(1, Math.ceil(total / pageSize)) },
+    };
+  }
+
+  private sanitizeAuditPayload(value: unknown): unknown {
+    const blocked = /password|secret|token|credential|authorization|salt|hash/i;
+    const walk = (input: unknown, depth = 0): unknown => {
+      if (depth > 8) return '[depth limited]';
+      if (Array.isArray(input)) return input.slice(0, 200).map((item) => walk(item, depth + 1));
+      if (input && typeof input === 'object') {
+        return Object.fromEntries(
+          Object.entries(input as Record<string, unknown>)
+            .slice(0, 200)
+            .map(([key, item]) => [key, blocked.test(key) ? '[redacted]' : walk(item, depth + 1)]),
+        );
+      }
+      if (typeof input === 'string' && input.length > 4000) return `${input.slice(0, 4000)}… [truncated]`;
+      return input;
+    };
+    return walk(value);
   }
 
   async listPlatformRoles(user: JwtPayload) {
@@ -1168,6 +1453,32 @@ export class PlatformService {
     });
 
     return updated;
+  }
+
+  async resetPlatformUserPassword(user: JwtPayload, id: string) {
+    await this.assertAccess(user, 'platform.users.manage');
+    const target = await this.prisma.user.findFirst({
+      where: {
+        id,
+        platformRoleId: { not: null },
+        platformRole: { scope: 'PLATFORM' },
+        isActive: true,
+        deletedAt: null,
+      },
+      select: { id: true, email: true },
+    });
+    if (!target) throw new NotFoundException('Active platform user not found');
+    await this.auth.requestPasswordReset(target.email);
+    await this.prisma.auditLog.create({
+      data: {
+        userId: user.sub,
+        action: 'platform.user.password_reset_requested',
+        entityType: 'User',
+        entityId: target.id,
+        newValues: { targetEmail: target.email, method: 'time_limited_email_token' } as Prisma.InputJsonValue,
+      },
+    });
+    return { accepted: true };
   }
 
   private platformInvitationRateLimits = new Map<string, number[]>();

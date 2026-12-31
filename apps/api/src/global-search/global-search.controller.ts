@@ -3,7 +3,6 @@ import type { AuthenticatedRequest } from '../auth/auth.types';
 import { GlobalSearchService } from './global-search.service';
 import { GlobalSearchQueryDto } from './global-search.dto';
 import { PlatformGuard } from '../platform/platform.guard';
-import { PlatformPermissions } from '../platform/platform.decorator';
 
 @Controller('global-search')
 export class GlobalSearchController {
@@ -14,7 +13,6 @@ export class GlobalSearchController {
 
   @Get('platform')
   @UseGuards(PlatformGuard)
-  @PlatformPermissions('platform.tenants.view')
   searchPlatformRecords(@Req() request: AuthenticatedRequest, @Query() query: GlobalSearchQueryDto) {
     return this.search.searchPlatform(request.user!, query);
   }

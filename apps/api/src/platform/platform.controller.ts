@@ -1,6 +1,7 @@
 import {
   Body,
   Controller,
+  Delete,
   Get,
   Param,
   ParseUUIDPipe,
@@ -90,6 +91,12 @@ export class PlatformController {
     @Param('id', ParseUUIDPipe) id: string,
   ) {
     return this.service.getOrganization(req.user as JwtPayload, id);
+  }
+
+  @Delete('organizations/:id')
+  @PlatformPermissions('platform.tenants.manage')
+  deleteOrganization(@Req() req: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string) {
+    return this.service.deleteOrganization(req.user as JwtPayload, id);
   }
 
   @Post('organizations/:id/admin-invitation/resend')
@@ -206,6 +213,18 @@ export class PlatformController {
   @PlatformPermissions('platform.tenants.manage')
   resendInvitation(@Req() req: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string) {
     return this.service.resendInvitation(req.user as JwtPayload, id);
+  }
+
+  @Post('invitations/:id/reinvite')
+  @PlatformPermissions('platform.tenants.manage')
+  reinviteOrganizationUser(@Req() req: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string) {
+    return this.service.reinviteOrganizationUser(req.user as JwtPayload, id);
+  }
+
+  @Post('invitations/:id/reset-owner-password')
+  @PlatformPermissions('platform.tenants.manage')
+  resetOrganizationInvitationOwner(@Req() req: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string) {
+    return this.service.resetOrganizationInvitationOwner(req.user as JwtPayload, id);
   }
 
   @Post('invitations/:id/revoke')
@@ -371,6 +390,12 @@ export class PlatformController {
       id,
       dto.isActive,
     );
+  }
+
+  @Post('users/:id/password-reset')
+  @PlatformPermissions('platform.users.manage')
+  resetPlatformUserPassword(@Req() req: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string) {
+    return this.service.resetPlatformUserPassword(req.user as JwtPayload, id);
   }
 
   // ---------------- PLATFORM ROLES ----------------

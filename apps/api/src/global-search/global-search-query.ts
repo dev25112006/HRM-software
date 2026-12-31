@@ -16,6 +16,8 @@ const CATEGORY_WORDS: Record<SearchCategory, string[]> = {
   settings: ['organization', 'organisation', 'settings', 'company'],
   subscription: ['subscription', 'subscriptions', 'billing', 'plan'],
   organizations: ['organization', 'organizations', 'organisation', 'organisations'],
+  platform_users: ['platform user', 'platform users', 'admin', 'admins'],
+  audit_logs: ['audit', 'audits', 'audit log', 'audit logs'],
   departments: ['department', 'departments'],
   designations: ['designation', 'designations', 'role', 'roles'],
 };

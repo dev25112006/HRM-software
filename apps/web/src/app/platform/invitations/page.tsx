@@ -54,6 +54,36 @@ export default function PlatformInvitationsPage() {
     finally { setBusyId(null); }
   };
 
+  const reinvite = async (invitation: P.PlatformInvitation) => {
+    if (!window.confirm(`Create a fresh invitation for ${invitation.email}? Any previous invitation token will remain invalid.`)) return;
+    setBusyId(invitation.id); setError(null); setMessage(null);
+    try {
+      const result = await P.reinviteOrganizationUser(invitation.id);
+      await navigator.clipboard.writeText(result.activationUrl);
+      setMessage(`A new invitation was created and emailed to ${invitation.email}; its link was copied. Delivery: ${deliveryLabel(result.emailDelivery.status)}. Expires ${date(result.expiresAt)}.`);
+      await load();
+    } catch (err) { setError(err instanceof Error ? err.message : 'Could not create a new invitation'); }
+    finally { setBusyId(null); }
+  };
+
+  const resetOwnerPassword = async (invitation: P.PlatformInvitation) => {
+    if (!window.confirm(`Send a time-limited password reset link to ${invitation.email}?`)) return;
+    setBusyId(invitation.id); setError(null); setMessage(null);
+    try {
+      await P.resetOrganizationInvitationOwner(invitation.id);
+      setMessage(`A password reset link was queued for ${invitation.email}.`);
+    } catch (err) { setError(err instanceof Error ? err.message : 'Could not send the password reset link'); }
+    finally { setBusyId(null); }
+  };
+
+  const revoke = async (invitation: P.PlatformInvitation) => {
+    if (!window.confirm(`Revoke the pending invitation for ${invitation.email}?`)) return;
+    setBusyId(invitation.id); setError(null); setMessage(null);
+    try { await P.revokePlatformInvitation(invitation.id, 'Revoked by platform admin'); setMessage(`Invitation for ${invitation.email} revoked.`); await load(); }
+    catch (err) { setError(err instanceof Error ? err.message : 'Failed to revoke invitation'); }
+    finally { setBusyId(null); }
+  };
+
   if (loading && invitations.length === 0) return <div className="text-sm text-muted-foreground">Loading invitations…</div>;
 
   return (
@@ -72,6 +102,7 @@ export default function PlatformInvitationsPage() {
               <tbody className="divide-y divide-border">
                 {invitations.map((invitation) => {
                   const eligible = invitation.status === 'PENDING';
+                  const closed = ['REVOKED', 'EXPIRED', 'FAILED'].includes(invitation.status) || (invitation.status === 'PENDING' && invitation.deliveryStatus === 'FAILED');
                   const busy = busyId === invitation.id;
                   return <tr key={invitation.id} className="hover:bg-muted/50">
                     <td className="whitespace-nowrap px-4 py-3">{invitation.email}</td>
@@ -83,9 +114,11 @@ export default function PlatformInvitationsPage() {
                     <td className="whitespace-nowrap px-4 py-3">{date(invitation.lastEmailAttemptAt)}</td>
                     <td className="px-4 py-3"><span>{deliveryLabel(invitation.deliveryStatus)}</span>{invitation.deliveryFailureMessage && <p className="mt-1 max-w-xs whitespace-normal text-xs text-destructive" title={invitation.deliveryFailureReason ?? undefined}>{invitation.deliveryFailureMessage}</p>}</td>
                     <td className="whitespace-nowrap px-4 py-3"><div className="flex gap-3">
-                      {eligible && <button type="button" disabled={busy} onClick={() => void copyLink(invitation)} className="font-medium text-primary underline disabled:opacity-50">{busy ? 'Working…' : 'Copy invite link'}</button>}
-                      {eligible && <button type="button" disabled={busy} onClick={() => void resend(invitation)} className="font-medium text-primary underline disabled:opacity-50">Resend</button>}
-                      {eligible && <button type="button" disabled={busy} onClick={() => { void P.revokePlatformInvitation(invitation.id, 'Revoked by platform admin').then(() => load()).catch((err) => setError(err instanceof Error ? err.message : 'Failed to revoke invitation')); }} className="font-medium text-destructive underline disabled:opacity-50">Revoke</button>}
+                      {eligible && !closed && <button type="button" disabled={busy} onClick={() => void copyLink(invitation)} className="font-medium text-primary underline disabled:opacity-50">{busy ? 'Working…' : 'Copy invite link'}</button>}
+                      {eligible && !closed && <button type="button" disabled={busy} onClick={() => void resend(invitation)} className="font-medium text-primary underline disabled:opacity-50">Resend</button>}
+                      {eligible && !closed && <button type="button" disabled={busy} onClick={() => void revoke(invitation)} className="font-medium text-destructive underline disabled:opacity-50">Revoke</button>}
+                      {closed && <button type="button" disabled={busy} onClick={() => void reinvite(invitation)} className="font-medium text-primary underline disabled:opacity-50">{busy ? 'Working…' : 'Re-invite / create new invite'}</button>}
+                      {invitation.status === 'REDEEMED' && invitation.role?.key === 'org_admin' && <button type="button" disabled={busy} onClick={() => void resetOwnerPassword(invitation)} className="font-medium text-primary underline disabled:opacity-50">Reset owner password</button>}
                     </div></td>
                   </tr>;
                 })}

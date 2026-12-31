@@ -36,13 +36,15 @@ describe('PlatformService', () => {
         create: jest.fn(),
         updateMany: jest.fn(),
       },
-      auditLog: { create: jest.fn().mockResolvedValue({}) },
+      auditLog: { create: jest.fn().mockResolvedValue({}), findMany: jest.fn(), count: jest.fn() },
+      platformSetting: { findUnique: jest.fn() },
       organizationInvitation: {
         findUnique: jest.fn(),
         findFirst: jest.fn(),
         count: jest.fn().mockResolvedValue(0),
         create: jest.fn(),
         update: jest.fn(),
+        deleteMany: jest.fn().mockResolvedValue({ count: 0 }),
         findMany: jest.fn(),
       },
       publicDemoRequest: {
@@ -91,8 +93,13 @@ describe('PlatformService', () => {
         upsert: jest.fn().mockResolvedValue({}),
         create: jest.fn().mockResolvedValue({}),
         findUnique: jest.fn().mockResolvedValue(null),
+        findMany: jest.fn().mockResolvedValue([]),
+        deleteMany: jest.fn().mockResolvedValue({ count: 0 }),
         count: jest.fn().mockResolvedValue(3),
       },
+      commerceInvoice: { findFirst: jest.fn().mockResolvedValue(null) },
+      commerceOrder: { findFirst: jest.fn().mockResolvedValue(null) },
+      commercePayment: { findFirst: jest.fn().mockResolvedValue(null) },
       employeeProfile: { count: jest.fn().mockResolvedValue(3) },
       provisioningRequest: { findUnique: jest.fn(), findMany: jest.fn(), update: jest.fn() },
       emailNotification: { findMany: jest.fn().mockResolvedValue([]), findFirst: jest.fn().mockResolvedValue(null), create: jest.fn(), updateMany: jest.fn().mockResolvedValue({ count: 0 }) },
@@ -121,6 +128,33 @@ describe('PlatformService', () => {
     prisma.emailNotification.findMany.mockResolvedValue([{ id: 'email-1', relatedEntityId: 'order-1', status: 'PENDING', createdAt, sentAt: null }]);
     const rows = await service.listPendingAccountProvisioning(platformUser);
     expect(rows[0].order.emailAttempts).toEqual([{ kind: 'MANUAL_WELCOME', status: 'PENDING', createdAt, sentAt: null }]);
+  });
+
+  it('returns audit context with secret-bearing payload keys redacted', async () => {
+    prisma.user.findUnique.mockResolvedValue({ id: 'platform-user', isActive: true, platformRole: { scope: 'PLATFORM', permissions: [{ permission: { key: 'platform.tenants.view' } }] } });
+    prisma.auditLog.findMany.mockResolvedValue([{ id: 'log-1', userId: 'actor-1', organizationId: 'org-1', action: 'workspace.updated', entityType: 'Organization', entityId: 'org-1', createdAt: new Date(), ipAddress: '127.0.0.1', oldValues: { name: 'Old', resetToken: 'unsafe' }, newValues: { name: 'New', passwordHash: 'unsafe-too' }, user: { email: 'admin@example.test' }, organization: { name: 'Acme', slug: 'acme' } }]);
+    prisma.auditLog.count.mockResolvedValue(1);
+    const result = await service.listAuditLogs(platformUser, { page: 1, pageSize: 10 });
+    expect(result.data[0]).toMatchObject({ user: { email: 'admin@example.test' }, organization: { name: 'Acme' }, metadata: { oldValues: { resetToken: '[redacted]' }, newValues: { passwordHash: '[redacted]' } } });
+    expect(result.data[0]).not.toHaveProperty('oldValues');
+  });
+
+  it('returns only safe platform configuration state booleans', async () => {
+    const prior = { SMTP_HOST: process.env.SMTP_HOST, SMTP_PORT: process.env.SMTP_PORT, SMTP_SECURE: process.env.SMTP_SECURE, SMTP_USER: process.env.SMTP_USER, SMTP_PASSWORD: process.env.SMTP_PASSWORD, SMTP_FROM_EMAIL: process.env.SMTP_FROM_EMAIL, PAYMENT_PROVIDER_MODE: process.env.PAYMENT_PROVIDER_MODE, PAYU_MERCHANT_KEY: process.env.PAYU_MERCHANT_KEY, PAYU_MERCHANT_SALT: process.env.PAYU_MERCHANT_SALT, PAYU_SUCCESS_URL: process.env.PAYU_SUCCESS_URL, PAYU_FAILURE_URL: process.env.PAYU_FAILURE_URL, PUBLIC_APP_URL: process.env.PUBLIC_APP_URL };
+    Object.assign(process.env, { SMTP_HOST: 'smtp.test', SMTP_PORT: '587', SMTP_SECURE: 'false', SMTP_USER: 'mailer', SMTP_PASSWORD: 'test-only-password', SMTP_FROM_EMAIL: 'no-reply@example.test', PAYMENT_PROVIDER_MODE: 'payu', PAYU_MERCHANT_KEY: 'test-key', PAYU_MERCHANT_SALT: 'test-salt', PAYU_SUCCESS_URL: 'https://x.test/success', PAYU_FAILURE_URL: 'https://x.test/failure', PUBLIC_APP_URL: 'https://app.example.test' });
+    const status = await (service as any).getSafeSystemStatus();
+    expect(status).toEqual({ smtpEmail: 'ACTIVE', payuGateway: 'CONFIGURED' });
+    expect(JSON.stringify(status)).not.toMatch(/encrypted-secret|salt|key/);
+    for (const [key, value] of Object.entries(prior)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
+    expect(prisma.platformSetting.findUnique).not.toHaveBeenCalled();
+  });
+
+  it('marks SMTP blocked and PayU unconfigured when required environment settings are absent', async () => {
+    const keys = ['SMTP_HOST', 'SMTP_PORT', 'SMTP_SECURE', 'SMTP_USER', 'SMTP_PASSWORD', 'SMTP_FROM_EMAIL', 'PAYMENT_PROVIDER_MODE', 'PAYU_MERCHANT_KEY', 'PAYU_MERCHANT_SALT', 'PAYU_SUCCESS_URL', 'PAYU_FAILURE_URL', 'PUBLIC_APP_URL'] as const;
+    const prior = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
+    for (const key of keys) delete process.env[key];
+    await expect((service as any).getSafeSystemStatus()).resolves.toEqual({ smtpEmail: 'BLOCKED', payuGateway: 'NOT_CONFIGURED' });
+    for (const key of keys) { const value = prior[key]; if (value === undefined) delete process.env[key]; else process.env[key] = value; }
   });
 
   afterEach(() => {
@@ -208,6 +242,7 @@ describe('PlatformService', () => {
     const result = await service.listOrganizations(platformUser);
     expect(result).toEqual({ data: [{ id: 'org-1' }], meta: { page: 1, pageSize: 25, total: 1, totalPages: 1 } });
     expect(prisma.organization.findMany).toHaveBeenCalledWith(expect.objectContaining({ skip: 0, take: 25 }));
+    expect(prisma.organization.findMany).toHaveBeenCalledWith(expect.objectContaining({ include: expect.objectContaining({ tenantSubscription: expect.objectContaining({ select: expect.objectContaining({ billingCurrency: true, plan: expect.any(Object) }) }) }) }));
   });
 
   it('applies identical search and status filters to count and page data', async () => {
@@ -218,6 +253,7 @@ describe('PlatformService', () => {
     const result = await service.listOrganizations(platformUser, { page: 2, limit: 25, search: 'Acme', status: 'ACTIVE' });
 
     const where = {
+      deletedAt: null,
       status: 'ACTIVE',
       OR: [
         { name: { contains: 'Acme', mode: 'insensitive' } },
@@ -270,6 +306,7 @@ describe('PlatformService', () => {
     const result = await service.listSubscriptionsPage(platformUser, { page: 2, limit: 25, search: ' acme ', status: 'ACTIVE' });
 
     const where = {
+      deletedAt: null,
       OR: [
         { name: { contains: 'acme', mode: 'insensitive' } },
         { slug: { contains: 'acme', mode: 'insensitive' } },
@@ -292,7 +329,7 @@ describe('PlatformService', () => {
 
     const result = await service.listSubscriptionsPage(platformUser, { page: 9, limit: 25, search: undefined, status: 'UNASSIGNED' });
 
-    const where = { tenantSubscription: { is: null } };
+    const where = { deletedAt: null, tenantSubscription: { is: null } };
     expect(prisma.organization.count).toHaveBeenCalledWith({ where });
     expect(prisma.organization.findMany).toHaveBeenCalledWith(expect.objectContaining({ where, skip: 0, take: 25 }));
     expect(result).toEqual({ data: [{ organization: { id: 'org-free', name: 'Free' }, subscription: null }], meta: { page: 1, pageSize: 25, total: 1, totalPages: 1 } });
@@ -359,7 +396,7 @@ describe('PlatformService', () => {
 
   it('updates organization status and records an audit log', async () => {
     prisma.user.findUnique.mockResolvedValue({ id: 'platform-user', isActive: true, platformRole: { scope: 'PLATFORM', permissions: [{ permission: { key: 'platform.tenants.manage' } }] } });
-    prisma.organization.findUnique.mockResolvedValue({ id: 'org-1', status: 'ACTIVE' });
+    prisma.organization.findFirst.mockResolvedValue({ id: 'org-1', status: 'ACTIVE' });
     prisma.organization.update.mockResolvedValue({ id: 'org-1', status: 'SUSPENDED' });
     const result = await service.updateOrganizationStatus(platformUser, 'org-1', 'SUSPENDED' as any);
     expect(result.status).toBe('SUSPENDED');
@@ -570,6 +607,28 @@ describe('PlatformService', () => {
     }));
   });
 
+  it('rejects invalid additional employee capacity before subscription persistence', async () => {
+    prisma.user.findUnique.mockResolvedValue({ id: 'platform-user', isActive: true, platformRole: { scope: 'PLATFORM', permissions: [{ permission: { key: 'platform.tenants.manage' } }] } });
+    prisma.organization.findFirst.mockResolvedValue({ id: 'org-1' });
+    prisma.subscriptionPlan.findFirst.mockResolvedValue({ id: 'plan-1', key: 'professional', isActive: true, entitlements: { minimumBillableEmployees: 10 } });
+    for (const additionalEmployeeCapacity of [-1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+      await expect(service.assignSubscription(platformUser, 'org-1', { planKey: 'professional', additionalEmployeeCapacity })).rejects.toThrow('INVALID_ADDITIONAL_EMPLOYEE_CAPACITY');
+    }
+    expect(prisma.tenantSubscription.upsert).not.toHaveBeenCalled();
+  });
+
+  it('defaults a trial end date to fourteen days from assignment when omitted', async () => {
+    prisma.user.findUnique.mockResolvedValue({ id: 'platform-user', isActive: true, platformRole: { scope: 'PLATFORM', permissions: [{ permission: { key: 'platform.tenants.manage' } }] } });
+    prisma.organization.findFirst.mockResolvedValue({ id: 'org-1' });
+    prisma.subscriptionPlan.findFirst.mockResolvedValue({ id: 'plan-1', key: 'professional', isActive: true, entitlements: { minimumBillableEmployees: 10 } });
+    prisma.tenantSubscription.upsert.mockResolvedValue({ id: 'sub-1', organizationId: 'org-1', planId: 'plan-1', status: 'TRIAL' });
+    const before = Date.now();
+    await service.assignSubscription(platformUser, 'org-1', { planKey: 'professional', status: 'TRIAL' });
+    const saved = prisma.tenantSubscription.upsert.mock.calls.at(-1)![0].create.trialEndsAt as Date;
+    expect(saved.getTime()).toBeGreaterThanOrEqual(before + 14 * 86_400_000 - 100);
+    expect(saved.getTime()).toBeLessThanOrEqual(Date.now() + 14 * 86_400_000 + 100);
+  });
+
   it.each([
     ['catalog approval', true, false],
     ['deployment safety', false, true],
@@ -617,6 +676,64 @@ describe('PlatformService', () => {
     await expect(service.assignSubscription(platformUser, 'org-1', { planKey: 'professional', priceId: 'one-time-usd-price', status: 'ACTIVE' })).rejects.toThrow('Select an active base price in the locked currency and a supported billing cycle');
     expect(prisma.planPrice.findFirst).toHaveBeenCalledWith({ where: { id: 'one-time-usd-price', planId: 'plan-1', isActive: true, amountMinor: { gt: 0 }, currency: 'INR', pricingKind: 'BASE', billingInterval: { in: ['YEARLY', 'SIX_MONTHLY'] } } });
     expect(prisma.tenantSubscription.upsert).not.toHaveBeenCalled();
+  });
+
+  it('blocks workspace deletion when an invoice or verified payment exists and leaves tenant records intact', async () => {
+    prisma.user.findUnique.mockResolvedValue({ id: 'platform-user', isActive: true, platformRole: { scope: 'PLATFORM', permissions: [{ permission: { key: 'platform.tenants.manage' } }] } });
+    prisma.organization.findFirst.mockResolvedValue({ id: 'org-1', name: 'Acme', slug: 'acme' });
+    prisma.commerceInvoice.findFirst.mockResolvedValue({ id: 'invoice-1', invoiceNumber: 'INV-1' });
+    await expect(service.deleteOrganization(platformUser, 'org-1')).rejects.toThrow('WORKSPACE_HAS_FINANCIAL_RECORDS');
+    expect(prisma.organization.update).not.toHaveBeenCalled();
+    expect(prisma.organizationMembership.deleteMany).not.toHaveBeenCalled();
+  });
+
+  it('soft deletes an eligible workspace, removes invitations and memberships, and preserves its audit history', async () => {
+    const actor = { sub: 'platform-user', permissions: [] };
+    prisma.user.findUnique.mockResolvedValue({ id: 'platform-user', isActive: true, platformRole: { scope: 'PLATFORM', permissions: [{ permission: { key: 'platform.tenants.manage' } }] } });
+    prisma.organization.findFirst.mockResolvedValue({ id: 'org-1', name: 'Acme', slug: 'acme', email: 'contact@acme.test' });
+    prisma.organizationMembership.findMany.mockResolvedValue([{ userId: 'owner-1' }]);
+    prisma.organizationMembership.count.mockResolvedValue(0);
+    prisma.user.findFirst.mockResolvedValue({ id: 'owner-1' });
+    const result = await service.deleteOrganization(actor as any, 'org-1');
+    expect(result).toEqual({ deleted: true, organizationId: 'org-1', name: 'Acme', slug: 'acme' });
+    expect(prisma.organizationInvitation.deleteMany).toHaveBeenCalledWith({ where: { organizationId: 'org-1' } });
+    expect(prisma.organizationMembership.deleteMany).toHaveBeenCalledWith({ where: { organizationId: 'org-1' } });
+    expect(prisma.user.update).toHaveBeenCalledWith(expect.objectContaining({ where: { id: 'owner-1' }, data: expect.objectContaining({ isActive: false, deletedAt: expect.any(Date), email: 'deleted+owner-1@invalid.myr' }) }));
+    expect(prisma.organization.update).toHaveBeenCalledWith(expect.objectContaining({ where: { id: 'org-1' }, data: expect.objectContaining({ status: 'CLOSED', deletedAt: expect.any(Date), email: null, slug: expect.stringMatching(/^acme-deleted-/) }) }));
+    expect(prisma.auditLog.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ action: 'platform.organization.delete', organizationId: 'org-1' }) }));
+  });
+
+  it('requires platform tenant management permission to delete a workspace', async () => {
+    prisma.user.findUnique.mockResolvedValue({ id: 'platform-user', isActive: true, platformRole: { scope: 'PLATFORM', permissions: [] } });
+    await expect(service.deleteOrganization(platformUser, 'org-1')).rejects.toThrow('Insufficient permissions');
+    expect(prisma.organization.findFirst).not.toHaveBeenCalled();
+  });
+
+  it('reports restricted tenant foreign keys clearly and rolls workspace deletion back', async () => {
+    prisma.user.findUnique.mockResolvedValue({ id: 'platform-user', isActive: true, platformRole: { scope: 'PLATFORM', permissions: [{ permission: { key: 'platform.tenants.manage' } }] } });
+    prisma.organization.findFirst.mockResolvedValue({ id: 'org-1', name: 'Acme', slug: 'acme' });
+    prisma.organizationMembership.deleteMany.mockRejectedValue({ code: 'P2003' });
+    await expect(service.deleteOrganization(platformUser, 'org-1')).rejects.toThrow('WORKSPACE_HAS_RESTRICTED_TENANT_RECORDS');
+    expect(prisma.organization.update).not.toHaveBeenCalled();
+    expect(prisma.auditLog.create).not.toHaveBeenCalled();
+  });
+
+  it('initiates a time-limited reset flow for an authorized platform user and audits it without returning a token', async () => {
+    const actor = { sub: 'platform-user', permissions: [] };
+    prisma.user.findUnique.mockResolvedValue({ id: 'platform-user', isActive: true, platformRole: { scope: 'PLATFORM', permissions: [{ permission: { key: 'platform.users.manage' } }] } });
+    prisma.user.findFirst.mockResolvedValue({ id: 'target-user', email: 'target@example.test' });
+    const result = await service.resetPlatformUserPassword(actor as any, 'target-user');
+    expect(result).toEqual({ accepted: true });
+    expect((service as any).auth.requestPasswordReset).toHaveBeenCalledWith('target@example.test');
+    expect(prisma.auditLog.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ action: 'platform.user.password_reset_requested', entityId: 'target-user' }) }));
+    expect(JSON.stringify(result)).not.toMatch(/[a-f0-9]{64}/i);
+  });
+
+  it('requires platform user management permission before initiating a password reset', async () => {
+    prisma.user.findUnique.mockResolvedValue({ id: 'platform-user', isActive: true, platformRole: { scope: 'PLATFORM', permissions: [] } });
+    await expect(service.resetPlatformUserPassword(platformUser, 'target-user')).rejects.toThrow('Insufficient permissions');
+    expect(prisma.user.findFirst).not.toHaveBeenCalled();
+    expect((service as any).auth.requestPasswordReset).not.toHaveBeenCalled();
   });
 
   it('does not allow status-only activation without a valid recurring price', async () => {

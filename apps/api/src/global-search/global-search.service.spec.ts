@@ -16,7 +16,9 @@ describe('GlobalSearchService', () => {
     shift: { findMany: jest.fn() },
     candidate: { findMany: jest.fn() },
     jobOpening: { findMany: jest.fn() },
-    organization: { findFirst: jest.fn() },
+    organization: { findFirst: jest.fn(), findMany: jest.fn() },
+    user: { findMany: jest.fn() },
+    auditLog: { findMany: jest.fn() },
     tenantSubscription: { findUnique: jest.fn() },
   } as unknown as PrismaService;
   const service = new GlobalSearchService(prisma);
@@ -76,5 +78,31 @@ describe('GlobalSearchService', () => {
 
   it('rejects platform search when the actor is not a platform admin', async () => {
     await expect(service.searchPlatform(actor(), { q: 'acme', page: 1, limit: 10 })).rejects.toThrow('Platform administration access is required');
+  });
+
+  it('returns platform user result types only when platform user view is authorized', async () => {
+    const platformActor = actor({ role: 'platform_admin', orgId: null, permissions: ['platform.users.view'] });
+    (prisma.user.findMany as jest.Mock).mockResolvedValue([{ id: 'admin-1', email: 'admin@example.test', firstName: 'Asha', lastName: 'Rao', isActive: true, createdAt: new Date('2026-12-01T00:00:00Z'), platformRole: { name: 'Super Admin' } }]);
+    const response = await service.searchPlatform(platformActor, { q: 'asha', page: 1, limit: 10 });
+    expect(response.items).toEqual([expect.objectContaining({ category: 'platform_users', title: 'Asha Rao', href: '/platform/users?search=admin%40example.test' })]);
+    expect(prisma.organization.findMany).not.toHaveBeenCalled();
+    expect(prisma.auditLog.findMany).not.toHaveBeenCalled();
+  });
+
+  it('searches organizations and audit records under their platform permissions', async () => {
+    const platformActor = actor({ role: 'platform_admin', orgId: null, permissions: ['platform.tenants.view'] });
+    (prisma.organization.findMany as jest.Mock).mockResolvedValue([{ id: 'org-1', name: 'Acme', slug: 'acme', email: 'admin@acme.test', status: 'ACTIVE', createdAt: new Date('2026-12-01T00:00:00Z') }]);
+    (prisma.auditLog.findMany as jest.Mock).mockResolvedValue([{ id: 'log-1', action: 'platform.workspace.created', entityType: 'Organization', entityId: 'org-1', createdAt: new Date('2026-12-02T00:00:00Z') }]);
+    const response = await service.searchPlatform(platformActor, { q: 'acme', page: 1, limit: 10 });
+    expect(response.items.map((item) => item.category)).toEqual(['audit_logs', 'organizations']);
+    expect(prisma.organization.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({ deletedAt: null }) }));
+    expect(prisma.user.findMany).not.toHaveBeenCalled();
+  });
+
+  it('does not query platform data for an actor without search permissions', async () => {
+    await expect(service.searchPlatform(actor({ role: 'platform_admin', orgId: null, permissions: [] }), { q: 'acme', page: 1, limit: 10 })).resolves.toMatchObject({ items: [], total: 0 });
+    expect(prisma.organization.findMany).not.toHaveBeenCalled();
+    expect(prisma.user.findMany).not.toHaveBeenCalled();
+    expect(prisma.auditLog.findMany).not.toHaveBeenCalled();
   });
 });

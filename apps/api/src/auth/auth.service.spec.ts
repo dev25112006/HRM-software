@@ -192,6 +192,7 @@ describe('AuthService', () => {
         expect(sessionArg.refreshTokenHash).toBe(sha256(result.refreshToken));
         expect(sessionArg.refreshTokenHash).not.toBe(result.refreshToken);
         expect(sessionArg.userId).toBe(baseUser.id);
+        expect(prisma.user.updateMany).toHaveBeenCalledWith({ where: { id: baseUser.id, isActive: true, deletedAt: null }, data: { lastLoginAt: expect.any(Date) } });
         const sevenDays = 7 * 24 * 60 * 60 * 1000;
         expect(sessionArg.expiresAt.getTime()).toBeGreaterThanOrEqual(Date.now() + sevenDays - 1000);
         expect(sessionArg.expiresAt.getTime()).toBeLessThanOrEqual(Date.now() + sevenDays);

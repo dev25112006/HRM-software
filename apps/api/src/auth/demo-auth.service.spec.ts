@@ -17,7 +17,7 @@ const DEMO_EMAILS = {
 describe('AuthService demo login', () => {
   let service: AuthService;
   let prisma: {
-    user: { findUnique: jest.Mock };
+    user: { findUnique: jest.Mock; updateMany: jest.Mock };
     session: { create: jest.Mock; updateMany: jest.Mock };
     auditLog: { create: jest.Mock };
     $transaction: jest.Mock;
@@ -38,7 +38,7 @@ describe('AuthService demo login', () => {
     }
 
     prisma = {
-      user: { findUnique: jest.fn() },
+      user: { findUnique: jest.fn(), updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
       auditLog: { create: jest.fn().mockResolvedValue({}) },
       $transaction: jest.fn(async (callback: (tx: any) => any) => callback(prisma)),
       session: {

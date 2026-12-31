@@ -11,7 +11,6 @@ const envSchema = z.object({
   API_PORT: z.coerce.number().int().positive().default(4000),
   PORT: z.coerce.number().int().positive().default(4000),
   API_HOST: z.string().default('0.0.0.0'),
-  API_BEHIND_LOCAL_PROXY: optional(z.enum(['true', 'false'])),
   CORS_ORIGIN: z.string().default('http://localhost:3000'),
   AUTH_COOKIE_SAME_SITE: optional(z.enum(['lax', 'strict', 'none'])),
   DATABASE_URL: z.string().min(1, 'DATABASE_URL is required').refine((value) => {
@@ -83,6 +82,10 @@ const envSchema = z.object({
   const hasSmtp = smtpParts === 3;
   if (smtpParts !== 0 && !hasSmtp) context.addIssue({ code: z.ZodIssueCode.custom, path: ['SMTP_HOST'], message: 'SMTP_HOST, SMTP_PORT, and SMTP_FROM_EMAIL must be configured together' });
   if (Boolean(env.SMTP_USER) !== Boolean(env.SMTP_PASSWORD)) context.addIssue({ code: z.ZodIssueCode.custom, path: ['SMTP_USER'], message: 'SMTP_USER and SMTP_PASSWORD must be configured together' });
+  if (hasSmtp && (!env.SMTP_USER || !env.SMTP_PASSWORD)) context.addIssue({ code: z.ZodIssueCode.custom, path: ['SMTP_USER'], message: 'SMTP_USER and SMTP_PASSWORD are required by the SMTP transport' });
+  if (hasSmtp && env.SMTP_PORT === 25) context.addIssue({ code: z.ZodIssueCode.custom, path: ['SMTP_PORT'], message: 'port 25 is not supported; use a provider-supported submission port' });
+  if (hasSmtp && env.SMTP_PORT === 465 && !['true', '1'].includes(env.SMTP_SECURE ?? 'false')) context.addIssue({ code: z.ZodIssueCode.custom, path: ['SMTP_SECURE'], message: 'must be true for SMTP port 465' });
+  if (hasSmtp && env.SMTP_PORT === 587 && ['true', '1'].includes(env.SMTP_SECURE ?? 'false')) context.addIssue({ code: z.ZodIssueCode.custom, path: ['SMTP_SECURE'], message: 'must be false for STARTTLS SMTP port 587' });
   if (hasEmailProviderUrl !== hasEmailProviderKey) {
     const missingField = hasEmailProviderUrl ? 'EMAIL_PROVIDER_API_KEY' : 'EMAIL_PROVIDER_URL';
     context.addIssue({ code: z.ZodIssueCode.custom, path: [missingField], message: 'must be configured together with the other email provider setting' });
@@ -94,9 +97,7 @@ const envSchema = z.object({
     context.addIssue({ code: z.ZodIssueCode.custom, path: ['DEPLOYMENT_ENV'], message: 'DEPLOYMENT_ENV can only be set when NODE_ENV=production' });
   }
   if (env.NODE_ENV === 'production') {
-    // A reverse proxy on the same server (deploy/vps) reaches the API on loopback.
-    const loopbackAllowed = env.API_BEHIND_LOCAL_PROXY === 'true' && env.API_HOST === '127.0.0.1';
-    if (env.API_HOST !== '0.0.0.0' && !loopbackAllowed) {
+    if (env.API_HOST !== '0.0.0.0') {
       context.addIssue({ code: z.ZodIssueCode.custom, path: ['API_HOST'], message: 'must be 0.0.0.0 in production so Render can reach the API' });
     }
     if (!env.DEPLOYMENT_ENV) {

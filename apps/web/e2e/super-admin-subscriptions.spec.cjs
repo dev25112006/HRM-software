@@ -155,7 +155,7 @@ async function mockPlatform(page, { unauthorized = false } = {}) {
           user: { id: 'platform-admin', email: 'admin@example.test', firstName: 'Platform', lastName: 'Admin' },
           organization: null,
           role: 'platform_admin',
-          permissions: [],
+          permissions: ['platform.tenants.manage', 'platform.tenants.view', 'platform.users.manage', 'platform.users.view'],
           planModules: [],
           mustChangePassword: false,
         }),
@@ -166,7 +166,7 @@ async function mockPlatform(page, { unauthorized = false } = {}) {
       await route.fulfill({
         status: 200,
         contentType: 'application/json',
-        body: JSON.stringify({ id: 'platform-admin', email: 'admin@example.test', firstName: 'Platform', lastName: 'Admin', platformPermissions: ['platform.tenants.view', 'platform.tenants.manage', 'platform.plans.manage'] }),
+        body: JSON.stringify({ id: 'platform-admin', email: 'admin@example.test', firstName: 'Platform', lastName: 'Admin', platformPermissions: ['platform.tenants.view', 'platform.tenants.manage', 'platform.plans.manage', 'platform.users.view', 'platform.users.manage'] }),
       });
       return;
     }
@@ -827,4 +827,31 @@ test('Super Admin creates and edits discount expiry and usage limits, then reloa
   await expect(page.getByLabel('Expires at')).toHaveValue('2027-02-01T10:00');
   await expect(page.getByPlaceholder('Maximum uses (optional)')).toHaveValue('3');
   expect(saveRequests[1].path).toContain('/discount-1/update');
+});
+
+test('Super Admin can delete an organization only after slug confirmation', async ({ page }) => {
+  await mockPlatform(page);
+  let deleteRequests = 0;
+  await page.route(`**/platform/organizations/${orgId}`, async (route) => {
+    if (route.request().method() !== 'DELETE') {
+      await route.continue();
+      return;
+    }
+    deleteRequests++;
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ deleted: true, organizationId: orgId, name: 'Acme HRM', slug: 'acme' }),
+    });
+  });
+
+  await page.goto('/platform/organizations');
+  await expect(page.getByRole('main').getByRole('heading', { name: 'Organizations' })).toBeVisible();
+  await page.getByRole('button', { name: 'Delete workspace' }).click();
+  const confirm = page.getByRole('dialog', { name: 'Delete workspace?' });
+  await expect(confirm.getByRole('button', { name: 'Delete workspace' })).toBeDisabled();
+  await confirm.getByRole('textbox').fill('acme');
+  await confirm.getByRole('button', { name: 'Delete workspace' }).click();
+  await expect.poll(() => deleteRequests).toBe(1);
+  await expect(page.getByRole('status')).toContainText('Workspace Acme HRM (acme) was deleted.');
 });
