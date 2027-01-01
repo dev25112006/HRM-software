@@ -253,6 +253,18 @@ describe('AuthService', () => {
       } finally { jest.restoreAllMocks(); }
     });
 
+    it('keeps a successful login usable when stale session revocation fails', async () => {
+      jest.spyOn(crypto, 'verifyPassword').mockReturnValue(true);
+      jest.spyOn(service, 'logout').mockRejectedValueOnce(new Error('session revocation failed'));
+      try {
+        await expect(service.login(baseUser.email, 'pw', {
+          previousAccessTokens: ['previous-access-token'],
+        })).resolves.toMatchObject({ role: 'admin' });
+      } finally {
+        jest.restoreAllMocks();
+      }
+    });
+
     it('throws when the user has no active membership', async () => {
       jest.spyOn(crypto, 'verifyPassword').mockReturnValue(true);
       prisma.organizationMembership.findFirst.mockResolvedValueOnce(null);

@@ -189,8 +189,28 @@ export class AuthService {
 
     // Password and role were validated before revoking the prior browser
     // session. Account switching cannot leave the old platform JWT usable.
-    for (const token of new Set(meta.previousAccessTokens ?? [])) await this.logout(undefined, token);
-    for (const token of new Set(meta.previousRefreshTokens ?? [])) await this.logout(token);
+    for (const token of new Set(meta.previousAccessTokens ?? [])) {
+      try {
+        await this.logout(undefined, token);
+      } catch (error) {
+        this.logger.warn(JSON.stringify({
+          event: 'auth.login.previous_session_revocation_failed',
+          sessionKind: 'access',
+          errorType: error instanceof Error ? error.name : 'Error',
+        }));
+      }
+    }
+    for (const token of new Set(meta.previousRefreshTokens ?? [])) {
+      try {
+        await this.logout(token);
+      } catch (error) {
+        this.logger.warn(JSON.stringify({
+          event: 'auth.login.previous_session_revocation_failed',
+          sessionKind: 'refresh',
+          errorType: error instanceof Error ? error.name : 'Error',
+        }));
+      }
+    }
     return result;
   }
 

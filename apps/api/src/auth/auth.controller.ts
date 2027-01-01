@@ -1,4 +1,4 @@
-import { Controller, Post, Body, Req, Res, Get, HttpException, HttpStatus, UnauthorizedException, GoneException, ForbiddenException, NotFoundException } from '@nestjs/common';
+import { Controller, Post, Body, Req, Res, Get, HttpException, HttpStatus, UnauthorizedException, GoneException, ForbiddenException, NotFoundException, Logger } from '@nestjs/common';
 import type { Request, Response } from 'express';
 import { AuthService } from './auth.service';
 import { Public } from './decorators/public.decorator';
@@ -60,6 +60,7 @@ class ActivateOrganizationInviteDto {
 @Controller('auth')
 @Public()
 export class AuthController {
+  private readonly logger = new Logger(AuthController.name);
   private attempts = new Map<string, { count: number; resetAt: number }>();
 
   constructor(private readonly auth: AuthService) {}
@@ -192,6 +193,12 @@ export class AuthController {
       if (error instanceof UnauthorizedException) {
         this.recordFailedAttempt(key);
         await this.auth.recordFailedLoginAttempt({ ipAddress: ip, userAgent: req.headers['user-agent'] });
+      } else {
+        this.logger.error(JSON.stringify({
+          event: 'auth.login.unexpected_failure',
+          errorType: error instanceof Error ? error.name : 'Error',
+          requestId: (req as Request & { requestId?: string }).requestId,
+        }));
       }
       throw error;
     }
