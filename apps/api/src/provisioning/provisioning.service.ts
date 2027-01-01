@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { CommerceOrderStatus, Prisma, ProvisioningStatus } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
-import { randomToken, sha256 } from '../auth/crypto';
+import { randomTokenBase64Url, sha256 } from '../auth/crypto';
 
 @Injectable()
 export class ProvisioningService {
@@ -21,7 +21,7 @@ export class ProvisioningService {
     if (!plan?.isActive || !plan.product?.isActive || plan.product.slug !== 'hrm') throw new NotFoundException('ACTIVE_HRM_PLAN_NOT_FOUND');
     const price = dto.billingInterval ? plan.prices.find((item) => item.billingInterval === dto.billingInterval) : null;
     if (dto.billingInterval && !price) throw new BadRequestException('ACTIVE_PRICE_NOT_FOUND_FOR_BILLING_INTERVAL');
-    const token = randomToken();
+    const token = randomTokenBase64Url();
     try {
       const created = await this.prisma.$transaction(async (tx) => {
         if (await tx.organization.findUnique({ where: { slug }, select: { id: true } })) throw new ConflictException('ORGANIZATION_SLUG_ALREADY_IN_USE');
@@ -47,7 +47,7 @@ export class ProvisioningService {
   }
 
   async rotateManualAdminInvitation(actorId: string, organizationId: string) {
-    const token = randomToken();
+    const token = randomTokenBase64Url();
     const invitation = await this.prisma.$transaction(async (tx) => {
       if (await tx.provisioningRequest.findUnique({ where: { organizationId }, select: { id: true } })) throw new ConflictException('PAID_PROVISIONING_INVITATIONS_ARE_MANAGED_BY_ORDER_FLOW');
       const current = await tx.organizationInvitation.findFirst({ where: { organizationId, status: 'PENDING', role: { key: 'org_admin' } }, include: { organization: true } });

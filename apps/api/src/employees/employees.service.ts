@@ -22,7 +22,7 @@ import { validate } from "class-validator";
 import { parseEmployeeFile } from "./csv-import";
 import { UploadedFile } from "../common/uploaded-file";
 import { PlanEntitlementService } from "../services/plan-entitlement.service";
-import { randomToken, sha256 } from "../auth/crypto";
+import { randomTokenBase64Url, sha256 } from "../auth/crypto";
 import { DocumentStorage } from "../documents/document-storage";
 import {
   EmployeeProfileDetailsDto,
@@ -1486,7 +1486,7 @@ export class EmployeesService {
                       }),
                     );
                   else recordProvisioningReuse("existing_membership_reuse");
-                  const activationToken = existingUser || dto.initialPassword ? null : randomToken();
+                  const activationToken = existingUser || dto.initialPassword ? null : randomTokenBase64Url();
                   const createdInvitation = activationToken
                     ? await runProvisioningOperation(
                         "invitation_creation",

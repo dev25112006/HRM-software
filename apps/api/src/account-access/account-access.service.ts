@@ -5,7 +5,7 @@ import { NotificationsService } from '../notifications/notifications.service';
 import { NotificationsGateway } from '../notifications/notifications.gateway';
 import { AuthService } from '../auth/auth.service';
 import { EmailService } from '../email/email.service';
-import { randomToken, sha256 } from '../auth/crypto';
+import { randomTokenBase64Url, sha256 } from '../auth/crypto';
 
 type Actor = { sub: string; orgId: string | null; role: string | null };
 
@@ -57,7 +57,7 @@ export class AccountAccessService {
     const { organizationId, membership } = await this.manageableTarget(actor, targetUserId);
     const target = membership.user;
     if (target.passwordHash || target.isActive) throw new ConflictException('This account is already activated. Use password reset instead.');
-    const token = randomToken();
+    const token = randomTokenBase64Url();
     const expiresAt = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000);
     const invitation = await this.prisma.$transaction(async (tx) => {
       await tx.organizationInvitation.updateMany({ where: { organizationId, email: target.email, status: 'PENDING' }, data: { status: 'REVOKED', revokedAt: new Date() } });

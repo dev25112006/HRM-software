@@ -10,11 +10,20 @@ describe('organization staff invitation activation', () => {
   let tx: any;
 
   beforeEach(() => {
+    process.env.JWT_SECRET = 'test-secret';
     tx = {
       organizationInvitation: { findUnique: jest.fn().mockResolvedValue(invitation), updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
-      user: { update: jest.fn().mockResolvedValue({ id: 'user-1' }) },
-      organizationMembership: { updateMany: jest.fn().mockResolvedValue({ count: 1 }), upsert: jest.fn().mockResolvedValue({}) },
+      user: {
+        update: jest.fn().mockResolvedValue({ id: 'user-1', email: 'owner@example.com', firstName: 'Owner', lastName: 'Admin', mustChangePassword: false }),
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+      },
+      organizationMembership: {
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+        upsert: jest.fn().mockResolvedValue({}),
+        findUnique: jest.fn().mockResolvedValue({ organizationId: 'org-1', organization: { id: 'org-1', name: 'Acme', slug: 'acme' }, role: { key: 'employee', permissions: [{ permission: { key: 'employees.self.view' } }] } }),
+      },
       auditLog: { create: jest.fn().mockResolvedValue({}) },
+      session: { create: jest.fn().mockResolvedValue({ id: 'session-1' }) },
     };
     prisma = {
       organizationInvitation: { findUnique: jest.fn().mockResolvedValue(invitation) },
@@ -25,7 +34,7 @@ describe('organization staff invitation activation', () => {
   });
 
   it('sets a password and consumes the expiring invitation once', async () => {
-    await expect(service.activateOrganizationInvite(token, 'a-secure-password-123')).resolves.toEqual({ activated: true });
+    await expect(service.activateOrganizationInvite(token, 'a-secure-password-123')).resolves.toMatchObject({ activated: true, sessionId: 'session-1' });
     expect(prisma.organizationInvitation.findUnique).toHaveBeenCalledWith({
       where: { tokenHash: sha256(token) },
       include: { role: true, organization: { include: { provisioningRequest: true } } },
@@ -42,6 +51,12 @@ describe('organization staff invitation activation', () => {
     expect(prisma.$transaction).not.toHaveBeenCalled();
   });
 
+  it('rejects mismatched or weak confirmation passwords before consuming the invitation', async () => {
+    await expect(service.activateOrganizationInvite(token, 'a-secure-password-123', 'different-password')).rejects.toThrow('Passwords do not match');
+    await expect(service.activateOrganizationInvite(token, 'short', 'short')).rejects.toThrow('PASSWORD_TOO_SHORT');
+    expect(prisma.$transaction).not.toHaveBeenCalled();
+  });
+
   it('does not reset a password on an already active account', async () => {
     prisma.user.findUnique.mockResolvedValue({ id: 'user-1', passwordHash: 'existing', isActive: true });
     await expect(service.activateOrganizationInvite(token, 'a-secure-password-123')).rejects.toThrow('ACCOUNT_NOT_AWAITING_ACTIVATION');
@@ -50,7 +65,7 @@ describe('organization staff invitation activation', () => {
 
   it('activates an admin account created by manual workspace provisioning', async () => {
     prisma.organizationInvitation.findUnique.mockResolvedValue({ ...invitation, role: { key: 'org_admin' }, organization: { ...invitation.organization, provisioningRequest: null } });
-    await expect(service.activateOrganizationInvite(token, 'a-secure-password-123')).resolves.toEqual({ activated: true });
+    await expect(service.activateOrganizationInvite(token, 'a-secure-password-123')).resolves.toMatchObject({ activated: true, sessionId: 'session-1' });
     expect(tx.organizationMembership.updateMany).toHaveBeenCalledWith({ where: { userId: 'user-1', organizationId: 'org-1', roleId: 'role-admin-1', isActive: false }, data: { isActive: true } });
   });
 
@@ -65,7 +80,7 @@ describe('organization staff invitation activation', () => {
     prisma.user.findUnique.mockResolvedValue(null);
     prisma.organizationInvitation.findUnique.mockResolvedValue({ ...invitation, email: 'Owner@Example.COM' });
     tx.user.create = jest.fn().mockResolvedValue({ id: 'new-user', email: invitation.email, firstName: 'New', lastName: 'Member' });
-    await expect(service.activateOrganizationInvite(token, 'a-secure-password-123')).resolves.toEqual({ activated: true });
+    await expect(service.activateOrganizationInvite(token, 'a-secure-password-123')).resolves.toMatchObject({ activated: true, sessionId: 'session-1' });
     expect(prisma.user.findUnique).toHaveBeenCalledWith({ where: { email: 'owner@example.com' } });
     expect(tx.user.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ email: 'owner@example.com', isActive: true, emailVerified: true }) }));
     expect(tx.organizationMembership.upsert).toHaveBeenCalledWith({ where: { userId_organizationId: { userId: 'new-user', organizationId: 'org-1' } }, update: { roleId: 'role-admin-1', isActive: true, accountAccessStatus: 'ACTIVE' }, create: { userId: 'new-user', organizationId: 'org-1', roleId: 'role-admin-1', isActive: true, accountAccessStatus: 'ACTIVE' } });

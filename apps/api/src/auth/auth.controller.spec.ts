@@ -223,7 +223,17 @@ describe('AuthController (e2e)', () => {
     it('counts password-reset completions and invite activations', async () => {
       const auth = app.get(AuthService);
       const resetPassword = jest.spyOn(auth, 'resetPassword').mockResolvedValue({ reset: true });
-      const activate = jest.spyOn(auth, 'activateOrganizationInvite').mockResolvedValue({ activated: true } as never);
+      const activate = jest.spyOn(auth, 'activateOrganizationInvite').mockResolvedValue({
+        activated: true,
+        accessToken: 'access',
+        refreshToken: 'refresh',
+        user: { id: 'user-1', email: 'member@example.test', firstName: 'Member', lastName: 'User' },
+        organization: { id: 'org-1', name: 'Acme', slug: 'acme' },
+        role: 'employee',
+        permissions: ['employees.self.view'],
+        mustChangePassword: false,
+        sessionId: 'session-1',
+      } as never);
       for (let attempt = 0; attempt < 10; attempt += 1) {
         await request(app.getHttpServer()).post('/auth/password/reset').send({ token: 'a'.repeat(64), password: 'a'.repeat(12), confirmPassword: 'a'.repeat(12) }).expect(201);
       }
@@ -235,6 +245,33 @@ describe('AuthController (e2e)', () => {
       expect(resetPassword).toHaveBeenCalledTimes(10);
       expect(activate).toHaveBeenCalledTimes(10);
     });
+
+  it('sets HttpOnly auth cookies and returns an authenticated activation response', async () => {
+    const auth = app.get(AuthService);
+    jest.spyOn(auth, 'activateOrganizationInvite').mockResolvedValue({
+      activated: true,
+      accessToken: 'access-secret-test-value',
+      refreshToken: 'refresh-secret-test-value',
+      user: { id: 'user-1', email: 'member@example.test', firstName: 'Member', lastName: 'User' },
+      organization: org,
+      role: 'employee',
+      permissions: ['employees.self.view'],
+      mustChangePassword: false,
+      sessionId: 'session-1',
+    } as never);
+
+    const response = await request(app.getHttpServer())
+      .post('/auth/activate')
+      .send({ token: 'b'.repeat(32), password: 'a-secure-password', confirmPassword: 'a-secure-password' })
+      .expect(201);
+
+    const cookies = (response.headers['set-cookie'] ?? []) as string[];
+    expect(cookies.some((cookie) => cookie.startsWith('access_token=') && cookie.includes('HttpOnly') && cookie.includes('SameSite=Lax'))).toBe(true);
+    expect(cookies.some((cookie) => cookie.startsWith('refresh_token=') && cookie.includes('Path=/auth'))).toBe(true);
+    expect(response.body).toMatchObject({ activated: true, role: 'employee', organization: { id: 'org-1' } });
+    expect(JSON.stringify(response.body)).not.toContain('access-secret-test-value');
+    expect(JSON.stringify(response.body)).not.toContain('refresh-secret-test-value');
+  });
   });
 
   it('does not allow customer self-registration', () => {

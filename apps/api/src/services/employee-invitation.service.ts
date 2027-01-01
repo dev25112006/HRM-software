@@ -1,6 +1,6 @@
 import { Injectable, BadRequestException, ForbiddenException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
-import { hashPassword, randomToken, sha256 } from '../auth/crypto';
+import { hashPassword, randomTokenBase64Url, sha256 } from '../auth/crypto';
 import { PlanEntitlementService } from './plan-entitlement.service';
 
 @Injectable()
@@ -43,7 +43,7 @@ export class EmployeeInvitationService {
       });
     }
 
-    const rawToken = randomToken();
+    const rawToken = randomTokenBase64Url();
     const tokenHash = sha256(rawToken);
     const expiresAt = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000); // 30 days
 

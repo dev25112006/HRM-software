@@ -21,11 +21,18 @@ function ActivationForm() {
     if (password !== confirmation) { setMessage('Passwords do not match.'); return; }
     setBusy(true);
     try {
-      const response = await fetch(`${API}/auth/activate`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ token, password }) });
+      const response = await fetch(`${API}/auth/activate`, { method: 'POST', credentials: 'include', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ token, password, confirmPassword: confirmation }) });
       const data = await response.json();
       if (!response.ok) throw new Error(data.message ?? 'Activation failed.');
-      setMessage('Your account is active. You can now sign in.');
-      setPassword(''); setConfirmation('');
+      setMessage('Your account is active. Opening your workspace…');
+      setPassword('');
+      setConfirmation('');
+      const redirect = data.role === 'platform_admin'
+        ? '/platform'
+        : data.organization
+          ? '/dashboard'
+          : '/login';
+      window.setTimeout(() => window.location.assign(redirect), 300);
     } catch (error) { setMessage(error instanceof Error ? error.message : 'Activation failed.'); }
     finally { setBusy(false); }
   }

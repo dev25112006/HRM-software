@@ -20,6 +20,7 @@ import {
   signJwt,
   verifyJwt,
   randomToken,
+  randomTokenBase64Url,
   sha256,
   JwtPayload,
 } from './crypto';
@@ -299,7 +300,8 @@ export class AuthService {
     }
   }
 
-  private async issueSession(
+  private async issueSessionWithClient(
+    tx: Prisma.TransactionClient,
     user: {
       id: string;
       email: string;
@@ -316,23 +318,20 @@ export class AuthService {
     meta: { ipAddress?: string; userAgent?: string },
   ) {
     const refreshToken = randomToken(48);
-    const session = await this.prisma.$transaction(async (tx) => {
-      const created = await tx.session.create({
-        data: {
-          userId: user.id,
-          organizationId: membership?.organizationId ?? null,
-          refreshTokenHash: sha256(refreshToken),
-          expiresAt: new Date(Date.now() + REFRESH_TTL * 1000),
-          ipAddress: meta.ipAddress,
-          userAgent: meta.userAgent,
-        },
-      });
-      await tx.user.updateMany({ where: { id: user.id, isActive: true, deletedAt: null }, data: { lastLoginAt: new Date() } });
-      await tx.auditLog.create({ data: { userId: user.id, organizationId: membership?.organizationId ?? null, action: 'auth.login', entityType: 'Session', entityId: created.id, ipAddress: meta.ipAddress, userAgent: meta.userAgent } });
-      return created;
+    const created = await tx.session.create({
+      data: {
+        userId: user.id,
+        organizationId: membership?.organizationId ?? null,
+        refreshTokenHash: sha256(refreshToken),
+        expiresAt: new Date(Date.now() + REFRESH_TTL * 1000),
+        ipAddress: meta.ipAddress,
+        userAgent: meta.userAgent,
+      },
     });
+    await tx.user.updateMany({ where: { id: user.id, isActive: true, deletedAt: null }, data: { lastLoginAt: new Date() } });
+    await tx.auditLog.create({ data: { userId: user.id, organizationId: membership?.organizationId ?? null, action: 'auth.login', entityType: 'Session', entityId: created.id, ipAddress: meta.ipAddress, userAgent: meta.userAgent } });
     const accessToken = signJwt(
-      { sub: user.id, email: user.email, orgId: membership?.organizationId ?? null, role, permissions, sid: session.id, mustChangePassword: user.mustChangePassword },
+      { sub: user.id, email: user.email, orgId: membership?.organizationId ?? null, role, permissions, sid: created.id, mustChangePassword: user.mustChangePassword },
       this.jwtSecret,
       ACCESS_TTL,
     );
@@ -356,8 +355,29 @@ export class AuthService {
       role,
       permissions,
       mustChangePassword: user.mustChangePassword,
-      sessionId: session.id,
+      sessionId: created.id,
     };
+  }
+
+  private async issueSession(
+    user: {
+      id: string;
+      email: string;
+      firstName: string;
+      lastName: string;
+      mustChangePassword: boolean;
+    },
+    membership: {
+      organizationId: string;
+      organization: { id: string; name: string; slug: string };
+    } | null,
+    role: string | null,
+    permissions: string[],
+    meta: { ipAddress?: string; userAgent?: string },
+  ) {
+    return this.prisma.$transaction((tx) =>
+      this.issueSessionWithClient(tx, user, membership, role, permissions, meta),
+    );
   }
 
   async demoLogin(
@@ -753,7 +773,9 @@ export class AuthService {
     return { verified: true, userId: user!.id, organizationId: invitation.organizationId };
   }
 
-  async activateOrganizationInvite(token: string, password: string) {
+  async activateOrganizationInvite(token: string, password: string, confirmPassword?: string, meta: { ipAddress?: string; userAgent?: string } = {}) {
+    if (password.length < 12) throw new BadRequestException('PASSWORD_TOO_SHORT');
+    if (confirmPassword !== undefined && password !== confirmPassword) throw new BadRequestException('Passwords do not match');
     const tokenHash = sha256(token);
     const invitation = await this.prisma.organizationInvitation.findUnique({ where: { tokenHash }, include: { role: true, organization: { include: { provisioningRequest: true } } } });
     if (!invitation || invitation.status !== 'PENDING' || invitation.revokedAt || invitation.expiresAt <= new Date()) {
@@ -765,7 +787,7 @@ export class AuthService {
     const normalizedEmail = invitation.email.trim().toLowerCase();
     const existingUser = await this.prisma.user.findUnique({ where: { email: normalizedEmail } });
     if (existingUser && (existingUser.passwordHash || existingUser.isActive)) throw new BadRequestException('ACCOUNT_NOT_AWAITING_ACTIVATION');
-    await this.prisma.$transaction(async (tx) => {
+    const session = await this.prisma.$transaction(async (tx) => {
       const current = await tx.organizationInvitation.findUnique({ where: { id: invitation.id } });
       if (!current || current.status !== 'PENDING' || current.revokedAt || current.expiresAt <= new Date()) throw new BadRequestException('ACTIVATION_TOKEN_INVALID_OR_EXPIRED');
       const consumed = await tx.organizationInvitation.updateMany({ where: { id: current.id, status: 'PENDING', redeemedAt: null, revokedAt: null, expiresAt: { gt: new Date() } }, data: { status: 'REDEEMED', redeemedAt: new Date() } });
@@ -782,11 +804,43 @@ export class AuthService {
         await tx.organizationMembership.upsert({ where: { userId_organizationId: { userId: user.id, organizationId: current.organizationId } }, update: { roleId: current.roleId, isActive: true, accountAccessStatus: 'ACTIVE' }, create: { userId: user.id, organizationId: current.organizationId, roleId: current.roleId, isActive: true, accountAccessStatus: 'ACTIVE' } });
       }
       await tx.auditLog.create({ data: { userId: user.id, organizationId: current.organizationId, action: 'account.activated', entityType: 'User', entityId: user.id, newValues: { method: 'paid_onboarding_invitation' } as Prisma.InputJsonValue } });
+      const membership = await tx.organizationMembership.findUnique({
+        where: { userId_organizationId: { userId: user.id, organizationId: current.organizationId } },
+        include: {
+          organization: { select: { id: true, name: true, slug: true } },
+          role: { include: { permissions: { include: { permission: true } } } },
+        },
+      });
+      if (!membership?.organization || !membership.role) throw new BadRequestException('INVITATION_MEMBERSHIP_UNAVAILABLE');
+      const permissions = membership.role.permissions.map(({ permission }) => permission.key).filter((key) => !key.startsWith('platform.'));
+      const loginSession = await this.issueSessionWithClient(
+        tx,
+        {
+          id: user.id,
+          email: user.email,
+          firstName: user.firstName,
+          lastName: user.lastName,
+          mustChangePassword: false,
+        },
+        { organizationId: membership.organizationId, organization: membership.organization },
+        membership.role.key,
+        permissions,
+        meta,
+      );
       if (this.email) {
         const organization = await tx.organization.findUnique({ where: { id: current.organizationId }, select: { name: true } });
-        await this.email.enqueue(tx, { organizationId: current.organizationId, recipient: invitation.email, category: 'ACCOUNT_ACCESS', templateKey: 'account_activated', idempotencyKey: `account-activated:${current.id}`, data: { companyName: organization?.name ?? 'your workspace', employeeName: `${user.firstName} ${user.lastName}`, loginEmail: user.email, loginUrl: this.appUrl('/login') }, relatedEntityType: 'OrganizationInvitation', relatedEntityId: current.id });
+        try {
+          await this.email.enqueue(tx, { organizationId: current.organizationId, recipient: invitation.email, category: 'ACCOUNT_ACCESS', templateKey: 'account_activated', idempotencyKey: `account-activated:${current.id}`, data: { companyName: organization?.name ?? 'your workspace', employeeName: `${user.firstName} ${user.lastName}`, loginEmail: user.email, loginUrl: this.appUrl('/login') }, relatedEntityType: 'OrganizationInvitation', relatedEntityId: current.id });
+        } catch (error) {
+          this.logger.warn(JSON.stringify({
+            event: 'auth.activation.email_queue_failed',
+            organizationId: current.organizationId,
+            errorType: error instanceof Error ? error.name : 'Error',
+          }));
+        }
       }
+      return loginSession;
     });
-    return { activated: true };
+    return { activated: true, ...session };
   }
 }

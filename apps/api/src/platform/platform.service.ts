@@ -1,7 +1,7 @@
 ﻿import { Injectable, NotFoundException, BadRequestException, ForbiddenException, ConflictException, HttpException, HttpStatus } from '@nestjs/common';
 import { OrganizationStatus, Prisma, SubscriptionStatus, PublicDemoRequestStatus } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
-import { JwtPayload, hashPassword, randomToken, sha256 } from '../auth/crypto';
+import { JwtPayload, hashPassword, randomToken, randomTokenBase64Url, sha256 } from '../auth/crypto';
 import { PlanEntitlementService, billableEmployeeMembershipWhere } from './plan-entitlement.service';
 import { assertSellablePlan, validatePlanEntitlements } from './plan-configuration';
 import { findLatestPlanChange, parseScheduledDowngrade } from './scheduled-plan-change';
@@ -509,7 +509,7 @@ export class PlatformService {
     });
     if (existingPending) throw new ConflictException('A pending invitation already exists for this email');
 
-    const rawToken = randomToken();
+    const rawToken = randomTokenBase64Url();
     const tokenHash = sha256(rawToken);
     const expiresInDays = dto.expiresInDays || 7;
     const expiresAt = new Date(Date.now() + expiresInDays * 24 * 60 * 60 * 1000);
@@ -697,7 +697,7 @@ export class PlatformService {
   private async rotateOrganizationInvitation(user: JwtPayload, id: string, shouldResend: boolean) {
     await this.assertAccess(user, 'platform.tenants.manage');
     this.checkInvitationActionRateLimit(user.sub, id);
-    const rawToken = randomToken(32);
+    const rawToken = randomTokenBase64Url();
     const tokenHash = sha256(rawToken);
     const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
     const activationUrl = this.invitationActivationUrl(rawToken);
@@ -774,7 +774,7 @@ export class PlatformService {
           data: { status: 'REVOKED', revokedAt: new Date() },
         });
       }
-      const rawToken = randomToken(32);
+      const rawToken = randomTokenBase64Url();
       const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
       const invitation = await tx.organizationInvitation.create({
         data: {
@@ -1530,7 +1530,7 @@ export class PlatformService {
     });
     if (existingPending) throw new ConflictException('A pending platform invitation already exists for this email');
 
-    const rawToken = randomToken();
+    const rawToken = randomTokenBase64Url();
     const tokenHash = sha256(rawToken);
     const expiresInDays = dto.expiresInDays || 7;
     const expiresAt = new Date(Date.now() + expiresInDays * 24 * 60 * 60 * 1000);

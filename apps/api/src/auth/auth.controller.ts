@@ -55,6 +55,9 @@ class ActivateOrganizationInviteDto {
 
   @IsString() @MinLength(12) @MaxLength(1024)
   password!: string;
+
+  @IsOptional() @IsString() @MinLength(12) @MaxLength(1024)
+  confirmPassword?: string;
 }
 
 @Controller('auth')
@@ -262,9 +265,21 @@ export class AuthController {
   }
 
   @Post('activate')
-  async activateOrganizationInvite(@Body() dto: ActivateOrganizationInviteDto, @Req() req: Request) {
+  async activateOrganizationInvite(@Body() dto: ActivateOrganizationInviteDto, @Req() req: Request, @Res({ passthrough: true }) res: Response) {
     this.consumeRateLimit(`activate:${this.clientIp(req)}`);
-    return this.auth.activateOrganizationInvite(dto.token, dto.password);
+    const result = await this.auth.activateOrganizationInvite(dto.token, dto.password, dto.confirmPassword, {
+      ipAddress: this.clientIp(req),
+      userAgent: req.headers['user-agent'],
+    });
+    this.setCookies(res, result.accessToken, result.refreshToken, false);
+    return {
+      activated: result.activated,
+      user: result.user,
+      organization: result.organization,
+      role: result.role,
+      permissions: result.permissions,
+      mustChangePassword: result.mustChangePassword,
+    };
   }
 
   @Post('demo-login')

@@ -38,6 +38,10 @@ export function randomToken(bytes = 32): string {
   return crypto.randomBytes(bytes).toString('hex');
 }
 
+export function randomTokenBase64Url(bytes = 32): string {
+  return crypto.randomBytes(bytes).toString('base64url');
+}
+
 export function sha256(value: string): string {
   return crypto.createHash('sha256').update(value).digest('hex');
 }

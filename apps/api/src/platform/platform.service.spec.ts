@@ -448,7 +448,7 @@ describe('PlatformService', () => {
       const token = new URLSearchParams(parsed.hash.slice(1)).get('token');
       expect(parsed.origin).toBe('https://peoplepilot.example');
       expect(parsed.pathname).toBe('/activate');
-      expect(token).toMatch(/^[a-f0-9]{64}$/);
+      expect(token).toMatch(/^[A-Za-z0-9_-]{43}$/);
       expect(prisma.organizationInvitation.update).toHaveBeenCalledWith(expect.objectContaining({ where: { id: 'inv-1' }, data: expect.objectContaining({ tokenHash: expect.any(String), expiresAt: expect.any(Date) }) }));
       const storedHash = prisma.organizationInvitation.update.mock.calls[0][0].data.tokenHash;
       expect(storedHash).not.toBe(token);
