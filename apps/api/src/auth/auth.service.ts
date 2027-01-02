@@ -112,14 +112,18 @@ export class AuthService {
 
   async validateCredentials(email: string, password: string) {
     const normalizedEmail = email.trim().toLowerCase();
+    const include = {
+      platformRole: {
+        include: { permissions: { include: { permission: true } } },
+      },
+      memberships: { where: { isActive: true } },
+    };
     const user = await this.prisma.user.findUnique({
       where: { email: normalizedEmail },
-      include: {
-        platformRole: {
-          include: { permissions: { include: { permission: true } } },
-        },
-        memberships: { where: { isActive: true } },
-      },
+      include,
+    }) ?? await this.prisma.user.findFirst({
+      where: { email: { equals: normalizedEmail, mode: 'insensitive' } },
+      include,
     });
     if (!user || !user.passwordHash || !user.isActive || user.deletedAt) {
       verifyPassword(password, DUMMY_PASSWORD_HASH);
@@ -189,8 +193,28 @@ export class AuthService {
 
     // Password and role were validated before revoking the prior browser
     // session. Account switching cannot leave the old platform JWT usable.
-    for (const token of new Set(meta.previousAccessTokens ?? [])) await this.logout(undefined, token);
-    for (const token of new Set(meta.previousRefreshTokens ?? [])) await this.logout(token);
+    for (const token of new Set(meta.previousAccessTokens ?? [])) {
+      try {
+        await this.logout(undefined, token);
+      } catch (error) {
+        this.logger.warn(JSON.stringify({
+          event: 'auth.login.previous_session_revocation_failed',
+          sessionKind: 'access',
+          errorType: error instanceof Error ? error.name : 'Error',
+        }));
+      }
+    }
+    for (const token of new Set(meta.previousRefreshTokens ?? [])) {
+      try {
+        await this.logout(token);
+      } catch (error) {
+        this.logger.warn(JSON.stringify({
+          event: 'auth.login.previous_session_revocation_failed',
+          sessionKind: 'refresh',
+          errorType: error instanceof Error ? error.name : 'Error',
+        }));
+      }
+    }
     return result;
   }
 
@@ -741,7 +765,9 @@ export class AuthService {
     if (invitation.role?.key === 'org_admin' && invitation.organization?.provisioningRequest) throw new BadRequestException('PRIMARY_ADMIN_REQUIRES_MANUAL_PROVISIONING');
     if (!invitation.organization || invitation.organization.status !== 'ACTIVE') throw new BadRequestException('ORGANIZATION_NOT_ACTIVE');
     if (!invitation.roleId || !invitation.role) throw new BadRequestException('INVITATION_ROLE_UNAVAILABLE');
-    const existingUser = await this.prisma.user.findUnique({ where: { email: invitation.email } });
+    const normalizedEmail = invitation.email.trim().toLowerCase();
+    const existingUser = await this.prisma.user.findUnique({ where: { email: normalizedEmail } })
+      ?? await this.prisma.user.findFirst({ where: { email: { equals: normalizedEmail, mode: 'insensitive' } } });
     if (existingUser && (existingUser.passwordHash || existingUser.isActive)) throw new BadRequestException('ACCOUNT_NOT_AWAITING_ACTIVATION');
     await this.prisma.$transaction(async (tx) => {
       const current = await tx.organizationInvitation.findUnique({ where: { id: invitation.id } });
@@ -749,8 +775,8 @@ export class AuthService {
       const consumed = await tx.organizationInvitation.updateMany({ where: { id: current.id, status: 'PENDING', redeemedAt: null, revokedAt: null, expiresAt: { gt: new Date() } }, data: { status: 'REDEEMED', redeemedAt: new Date() } });
       if (consumed.count !== 1) throw new BadRequestException('ACTIVATION_TOKEN_INVALID_OR_EXPIRED');
       const user = existingUser
-        ? await tx.user.update({ where: { id: existingUser.id }, data: { passwordHash: hashPassword(password), isActive: true, emailVerified: true } })
-        : await tx.user.create({ data: { email: invitation.email, passwordHash: hashPassword(password), firstName: 'New', lastName: 'Member', isActive: true, emailVerified: true } });
+        ? await tx.user.update({ where: { id: existingUser.id }, data: { email: normalizedEmail, passwordHash: hashPassword(password), isActive: true, emailVerified: true } })
+        : await tx.user.create({ data: { email: normalizedEmail, passwordHash: hashPassword(password), firstName: 'New', lastName: 'Member', isActive: true, emailVerified: true } });
       if (invitation.role?.key === 'org_admin') {
         const membership = await tx.organizationMembership.updateMany({ where: { userId: user.id, organizationId: current.organizationId, roleId: current.roleId, isActive: false }, data: { isActive: true } });
         if (existingUser && membership.count !== 1) throw new BadRequestException('MANUAL_ADMIN_MEMBERSHIP_NOT_FOUND');

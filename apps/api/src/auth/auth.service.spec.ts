@@ -114,6 +114,18 @@ describe('AuthService', () => {
       jest.restoreAllMocks();
     });
 
+    it('finds an existing account whose stored email has different casing', async () => {
+      const mixedCaseUser = { ...baseUser, email: 'Jane@Example.com' };
+      prisma.user.findUnique.mockResolvedValueOnce(null);
+      prisma.user.findFirst.mockResolvedValueOnce(mixedCaseUser);
+      jest.spyOn(crypto, 'verifyPassword').mockReturnValue(true);
+
+      await expect(service.validateCredentials('JANE@EXAMPLE.COM', 'x')).resolves.toEqual(mixedCaseUser);
+      expect(prisma.user.findFirst).toHaveBeenCalledWith(expect.objectContaining({
+        where: { email: { equals: 'jane@example.com', mode: 'insensitive' } },
+      }));
+    });
+
     it('rejects an expired temporary credential even when its password is correct', async () => {
       jest.spyOn(crypto, 'verifyPassword').mockReturnValue(true);
       prisma.user.findUnique.mockResolvedValueOnce({ ...baseUser, mustChangePassword: true, temporaryPasswordExpiresAt: new Date(Date.now() - 1) });
@@ -250,6 +262,18 @@ describe('AuthService', () => {
         expect(prisma.session.updateMany).toHaveBeenCalledWith(expect.objectContaining({ where: { id: 'old-platform-session', userId: 'old-platform-user', revokedAt: null } }));
         expect(prisma.session.updateMany).toHaveBeenCalledWith(expect.objectContaining({ where: { id: 'old-refresh-session', userId: 'old-refresh-user', refreshTokenHash: sha256('old-refresh'), revokedAt: null } }));
       } finally { jest.restoreAllMocks(); }
+    });
+
+    it('keeps a successful login usable when stale session revocation fails', async () => {
+      jest.spyOn(crypto, 'verifyPassword').mockReturnValue(true);
+      jest.spyOn(service, 'logout').mockRejectedValueOnce(new Error('session revocation failed'));
+      try {
+        await expect(service.login(baseUser.email, 'pw', {
+          previousAccessTokens: ['previous-access-token'],
+        })).resolves.toMatchObject({ role: 'admin' });
+      } finally {
+        jest.restoreAllMocks();
+      }
     });
 
     it('throws when the user has no active membership', async () => {

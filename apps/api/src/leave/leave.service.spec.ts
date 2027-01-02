@@ -187,7 +187,7 @@ describe('LeaveService', () => {
   it('counts linked carry-forward lots once while preserving a separate legacy remainder', async () => {
     prisma.leaveBalance.findMany
       .mockResolvedValueOnce([{ id: 'bal-carry', leavePolicyId: 'lp-1', leavePolicy: { ...leavePolicy, annualEntitlementDays: 10 }, entitlementDays: 10, accruedDays: 0, adjustmentDays: 0, usedDays: 2, carryForwardConsumedDays: 2, pendingDays: 0, carryForwardDays: 5, carryForwardExpiresAt: null, leaveType: { name: 'Annual' }, employeeProfile: { hireDate: new Date('2020-01-01Z') } }])
-      .mockResolvedValueOnce([{ id: 'bal-carry', reconciledAt: new Date('2026-01-01Z'), carryForwardLots: [{ id: 'lot-1', grantDays: 4, remainingDays: 2, expiresAt: new Date('2027-01-01Z') }], ledgerEntries: [], consumptions: [] }]);
+      .mockResolvedValueOnce([{ id: 'bal-carry', reconciledAt: new Date('2026-01-01Z'), carryForwardLots: [{ id: 'lot-1', grantDays: 4, remainingDays: 2, expiresAt: new Date(Date.now() + 30 * 86_400_000) }], ledgerEntries: [], consumptions: [] }]);
 
     await expect(service.calculateBalanceSummaryForReport('org-1', { employeeProfileId: 'emp-1' })).resolves.toMatchObject({
       availableDays: 13,
@@ -199,7 +199,7 @@ describe('LeaveService', () => {
   it('keeps active tracked carry-forward when a separate legacy remainder has expired', async () => {
     prisma.leaveBalance.findMany
       .mockResolvedValueOnce([{ id: 'bal-mixed-expiry', leavePolicyId: 'lp-1', leavePolicy: { ...leavePolicy, annualEntitlementDays: 10 }, entitlementDays: 10, accruedDays: 0, adjustmentDays: 0, usedDays: 0, carryForwardConsumedDays: 0, pendingDays: 0, carryForwardDays: 5, carryForwardExpiresAt: new Date('2026-01-01Z'), leaveType: { name: 'Annual' }, employeeProfile: { hireDate: new Date('2020-01-01Z') } }])
-      .mockResolvedValueOnce([{ id: 'bal-mixed-expiry', reconciledAt: new Date('2026-01-01Z'), carryForwardLots: [{ id: 'lot-active', grantDays: 4, remainingDays: 2, expiresAt: new Date('2027-01-01Z') }], ledgerEntries: [], consumptions: [] }]);
+      .mockResolvedValueOnce([{ id: 'bal-mixed-expiry', reconciledAt: new Date('2026-01-01Z'), carryForwardLots: [{ id: 'lot-active', grantDays: 4, remainingDays: 2, expiresAt: new Date(Date.now() + 30 * 86_400_000) }], ledgerEntries: [], consumptions: [] }]);
 
     await expect(service.calculateBalanceSummaryForReport('org-1', { employeeProfileId: 'emp-1' })).resolves.toMatchObject({
       availableDays: 12,
@@ -589,8 +589,8 @@ describe('LeaveService', () => {
     prisma.leaveApplication.findFirst.mockResolvedValueOnce(application).mockResolvedValueOnce({ id: application.id, status: LeaveStatus.APPROVED });
     prisma.leaveBalance.findFirst.mockResolvedValue({ id: 'bal-1', pendingDays: 6, usedDays: 2 });
     prisma.leaveCarryForwardLot.findMany.mockResolvedValue([
-      { id: 'lot-soon', grantDays: 2, remainingDays: 2, expiresAt: new Date('2027-01-01Z') },
-      { id: 'lot-later', grantDays: 3, remainingDays: 3, expiresAt: new Date('2027-06-01Z') },
+      { id: 'lot-soon', grantDays: 2, remainingDays: 2, expiresAt: new Date(Date.now() + 30 * 86_400_000) },
+      { id: 'lot-later', grantDays: 3, remainingDays: 3, expiresAt: new Date(Date.now() + 180 * 86_400_000) },
     ]);
 
     await service.approveApplication(user, application.id);
@@ -731,8 +731,8 @@ describe('LeaveService', () => {
       { id: 'expired', leaveBalanceId: 'bal-1', employeeProfileId: 'emp-1', leavePolicyId: 'lp-1', type: 'CARRY_FORWARD', carryForwardLotId: 'lot-expired', days: 0.5 },
     ]);
     prisma.leaveCarryForwardLot.findFirst.mockImplementation(async ({ where }: any) => where.id === 'lot-active'
-      ? { id: 'lot-active', organizationId: 'org-1', employeeProfileId: 'emp-1', leaveBalanceId: 'bal-1', leavePolicyId: 'lp-1', grantDays: 2, remainingDays: 1, expiresAt: new Date('2027-01-01Z') }
-      : { id: 'lot-expired', organizationId: 'org-1', employeeProfileId: 'emp-1', leaveBalanceId: 'bal-1', leavePolicyId: 'lp-1', grantDays: 2, remainingDays: 0.5, expiresAt: new Date('2026-12-01Z') });
+      ? { id: 'lot-active', organizationId: 'org-1', employeeProfileId: 'emp-1', leaveBalanceId: 'bal-1', leavePolicyId: 'lp-1', grantDays: 2, remainingDays: 1, expiresAt: new Date(Date.now() + 30 * 86_400_000) }
+      : { id: 'lot-expired', organizationId: 'org-1', employeeProfileId: 'emp-1', leaveBalanceId: 'bal-1', leavePolicyId: 'lp-1', grantDays: 2, remainingDays: 0.5, expiresAt: new Date(Date.now() - 30 * 86_400_000) });
     prisma.leaveApplicationConsumption.updateMany.mockResolvedValueOnce({ count: 3 });
 
     await service.cancelApplication(user, application.id);
