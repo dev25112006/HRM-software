@@ -3,7 +3,7 @@
 const { createHash } = require('node:crypto');
 
 const APPROVED_SERVICE_ID = 'srv-dcgdvlg473hc73a0ag0g';
-const APPROVED_BRANCH = 'staging-deploy-fix-20261212';
+const APPROVED_BRANCH = 'staging';
 const SHA_PATTERN = /^[a-f\d]{40}$/i;
 const FINGERPRINT_PATTERN = /^[a-f\d]{64}$/i;
 
